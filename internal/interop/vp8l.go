@@ -30,9 +30,9 @@ import (
 
 // encodeStoredWebP writes m as a lossless WebP file without compression:
 // no transforms, no colour cache and no backward references, and every
-// 8-bit channel coded with a fixed 8-bit prefix code. It is a fixture for
-// checking the test harness on Go-encoded output before the webp package
-// has an encoder, not an encoder to use.
+// 8-bit channel coded with a fixed 8-bit prefix code. It is a fixture that
+// checks the test harness on Go-encoded output with a bitstream simple
+// enough to verify by hand, not an encoder to use.
 func encodeStoredWebP(w io.Writer, m image.Image) error {
 	b := m.Bounds()
 	bw := &bitWriter{}

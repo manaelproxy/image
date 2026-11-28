@@ -1,0 +1,95 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package webp_test
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"log"
+
+	"manael.org/x/image/webp"
+)
+
+// translucent returns a 4 × 3 image whose pixels are all c.
+func translucent(c color.NRGBA) *image.NRGBA {
+	m := image.NewNRGBA(image.Rect(0, 0, 4, 3))
+	for y := range 3 {
+		for x := range 4 {
+			m.SetNRGBA(x, y, c)
+		}
+	}
+	return m
+}
+
+func ExampleEncode() {
+	m := translucent(color.NRGBA{R: 0x20, G: 0x80, B: 0xe0, A: 0x80})
+
+	var lossy, lossless bytes.Buffer
+	if err := webp.Encode(&lossy, m, &webp.Options{Quality: 90}); err != nil {
+		log.Fatal(err)
+	}
+	if err := webp.Encode(&lossless, m, &webp.Options{Lossless: true}); err != nil {
+		log.Fatal(err)
+	}
+
+	for _, buf := range []*bytes.Buffer{&lossy, &lossless} {
+		got, err := webp.Decode(buf)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("%T alpha %d\n", got, color.NRGBAModel.Convert(got.At(0, 0)).(color.NRGBA).A)
+	}
+	// Output:
+	// *image.NYCbCrA alpha 128
+	// *image.NRGBA alpha 128
+}
+
+func ExampleDecodeConfig() {
+	var buf bytes.Buffer
+	if err := webp.Encode(&buf, translucent(color.NRGBA{A: 0xff}), nil); err != nil {
+		log.Fatal(err)
+	}
+
+	c, err := webp.DecodeConfig(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(c.Width, c.Height, c.ColorModel == color.YCbCrModel)
+	// Output: 4 3 true
+}
+
+// Importing the package registers the "webp" format, so image.Decode
+// reads WebP files.
+func Example_imageDecode() {
+	var buf bytes.Buffer
+	if err := webp.Encode(&buf, translucent(color.NRGBA{R: 0xff, A: 0xff}), &webp.Options{Lossless: true}); err != nil {
+		log.Fatal(err)
+	}
+
+	m, format, err := image.Decode(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(format, m.Bounds())
+	// Output: webp (0,0)-(4,3)
+}

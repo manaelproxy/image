@@ -34,6 +34,6 @@
 // nothing on the colour of fully transparent pixels and to keep that
 // colour from bleeding into the visible pixels beside them.
 //
-// The package is internal, for manael.org/x/image/webp, which is to wrap
-// the frames in the RIFF container of RFC 9649 and code alpha separately.
+// The package is internal, for manael.org/x/image/webp, which wraps the
+// frames in the RIFF container of RFC 9649 and codes alpha separately.
 package vp8

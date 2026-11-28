@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/webp"
 )
 
 // The benchmarks report, for each encoder and corpus image, the time and
@@ -105,8 +106,8 @@ func webpBenchEncoders() []benchEncoder {
 				return buf.Bytes()
 			}
 		}, decode: decode},
-		{name: "vp8l", prepare: func(b *testing.B, m image.Image) func() []byte {
-			return func() []byte { return encodeVP8LWebP(b, m) }
+		{name: "webp-lossless", prepare: func(b *testing.B, m image.Image) func() []byte {
+			return func() []byte { return encodeWebP(b, m, &webp.Options{Lossless: true}) }
 		}, decode: decode},
 		{name: "cwebp-lossless", prepare: cwebpEncoder("-lossless"), decode: decode},
 		{name: "cwebp-lossless-exact", prepare: cwebpEncoder("-lossless", "-exact"), decode: decode},
@@ -118,14 +119,11 @@ func webpBenchEncoders() []benchEncoder {
 			decode:  decode,
 		})
 	}
-	// The internal/vp8 and internal/alph encoders stand in for the lossy
-	// path of manael.org/x/image/webp.Encode, which replaces it at the same
-	// settings once it exists.
 	for _, q := range []int{50, 75, 90} {
 		encs = append(encs, benchEncoder{
-			name: fmt.Sprintf("vp8-q%d", q),
+			name: fmt.Sprintf("webp-q%d", q),
 			prepare: func(b *testing.B, m image.Image) func() []byte {
-				return func() []byte { return encodeVP8WebP(b, m, q) }
+				return func() []byte { return encodeWebP(b, m, &webp.Options{Quality: q}) }
 			},
 			decode: decode,
 		})

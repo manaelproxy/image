@@ -18,13 +18,27 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package webp will implement a WebP image decoder and encoder.
+// Package webp implements a WebP image decoder and encoder.
 //
-// WebP is specified by RFC 9649. The package is planned to cover still
-// images: lossy (VP8) and lossless (VP8L) bitstreams, and alpha in both. The
-// API follows image/jpeg and image/png: Decode, DecodeConfig and Encode,
-// with the "webp" format registered through image.RegisterFormat. See the
-// repository README for the full scope, limitations and API conventions.
+// WebP is specified by RFC 9649. The package covers still images: the
+// lossy (VP8, RFC 6386) and lossless (VP8L) formats, both with alpha, in
+// the simple and extended file formats. Animated images are rejected with
+// an UnsupportedError, and metadata ('ICCP', 'EXIF', 'XMP ') is skipped
+// when decoding and never written. Images are at most 16383x16383 pixels.
 //
-// No codec is available yet, so the package exports no identifiers.
+// The API follows image/jpeg and image/png. Decode checks the container
+// itself and leaves the bitstream to golang.org/x/image/webp, which this
+// package imports. Encode is written from the specifications.
+//
+// # Registration
+//
+// golang.org/x/image/webp registers the "webp" format with
+// image.RegisterFormat in its init function, so importing this package,
+// even with a blank import, makes image.Decode and image.DecodeConfig read
+// WebP files. This package registers no second decoder under the same name:
+// the image package uses the first registered format whose magic matches,
+// and that one, as a dependency, is always registered first, so a second
+// registration would never be used. image.Decode
+// therefore decodes with golang.org/x/image/webp directly; call Decode for
+// the size limits, error types and rejection of animation described here.
 package webp
