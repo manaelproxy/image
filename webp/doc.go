@@ -6,5 +6,5 @@
 // with the "webp" format registered through image.RegisterFormat. See the
 // repository README for the full scope, limitations and API conventions.
 //
-// Nothing is implemented yet, so the package exports no identifiers.
+// No codec is available yet, so the package exports no identifiers.
 package webp
