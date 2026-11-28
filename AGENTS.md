@@ -32,13 +32,16 @@ Long-lived documentation and code comments state the rule or decision and the re
 
 Run the checks for what changed, from the repository root, and do not describe an unrun command as passing.
 
-| Changed area     | Command                                                                |
-| ---------------- | ---------------------------------------------------------------------- |
-| Go code (`*.go`) | `go build ./...`, `go vet ./...`, `go test ./...`, `golangci-lint run` |
+| Changed area                       | Command                                                                                                                                                                       |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Go code (`*.go`)                   | `go build ./...`, `go vet ./...`, `go test ./...`, `golangci-lint run`                                                                                                        |
+| Interop-tagged code or a new codec | `go vet -tags interop ./...`, `golangci-lint run --build-tags interop`, and `go test -tags interop ./internal/interop/` with the reference codecs installed (CONTRIBUTING.md) |
 
 ## Implementation constraints
 
 - Production code and tests build with `CGO_ENABLED=0`, which the devcontainer and CI set. Use only the standard library and maintained `golang.org/x` packages: no cgo, WASM runtimes, external executables, handwritten assembly, or experimental SIMD packages, so that the module stays portable and auditable.
+- The one exception is `internal/interop`, whose differential tests and benchmarks run the pinned reference codecs (cwebp, dwebp, avifenc, avifdec). They build only with the `interop` build tag, so `go build ./...` and `go test ./...` never need a native tool. A new decoder or encoder joins the lists there, so that it is checked against the reference.
+- Test images come from the corpus in `internal/imagetest`, generated images plus files under its `testdata` recorded in `THIRD_PARTY.md`, all pinned by pixel hash; a generator change updates the hashes deliberately, because benchmark figures are only comparable on the same corpus.
 - Implement from the specifications linked in `README.md`, and cite the section a piece of code implements in a comment. Reading another codec to understand the text or to compare output is fine; translating one is not, because it imports that codec's licence and hides whether the specification was understood.
 - Decoders take untrusted input. Malformed input returns an error and must not panic, loop, or allocate from an unchecked size read from the stream.
 - The public API follows `image/jpeg` and `image/png` as described under "API conventions" in `README.md`. A change to it updates that section in the same pull request.

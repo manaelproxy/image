@@ -24,10 +24,15 @@ jobs:
           go-version: "1.27"
       - name: go vet
         run: go vet ./...
+      # The interop tests run only in their own workflow, but are vetted
+      # and linted here with everything else.
+      - name: go vet (interop)
+        run: go vet -tags interop ./...
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
+          args: --build-tags interop
 
   go-test:
     strategy:

@@ -4,3 +4,6 @@
 # Claude Code
 /.claude/settings.local.json
 /.claude/worktrees/
+
+# Reference codecs installed by scripts/install-reference-codecs.sh
+/.tools/

@@ -25,6 +25,28 @@ $ go vet ./...
 $ golangci-lint run
 ```
 
+## Interoperability tests and benchmarks
+
+`internal/interop` checks the codecs against the reference implementations: libwebp's `cwebp` and `dwebp`, and libavif's `avifenc` and `avifdec`. Files encoded by the reference encoders are decoded by the Go decoders and compared with the reference decoder's output, and files from the Go encoders are decoded by the reference decoders. Lossless output must match exactly. Lossy WebP output is compared as decoded Y, U and V planes, which RFC 6386 defines exactly, and lossy output against its source must reach PSNR and SSIM floors that catch gross errors rather than measure compression.
+
+These tests run external executables, so they build only with the `interop` build tag and are not part of `go test ./...`. The reference releases are pinned: the install script downloads them and checks their SHA-256, and the tests fail on another version unless `INTEROP_UNPINNED=1` is set.
+
+```console
+$ scripts/install-reference-codecs.sh
+$ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -v ./internal/interop/
+```
+
+Prebuilt releases exist for Linux on x86-64; on another platform, build the pinned versions and point `CWEBP`, `DWEBP`, `AVIFENC` and `AVIFDEC` at them. The [Interop workflow](.github/workflows/interop.yml) runs the same tests on every pull request, as an informative check.
+
+The benchmarks report time and allocations, and for encoders the output size (`bytes`, `bits/px`) and the quality of the decoded result (`PSNR-dB`, `SSIM`). Compare encoders by size against SSIM, not by quality setting, and compare runs with [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat):
+
+```console
+$ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -run '^$' -bench . -count 6 ./internal/interop/ | tee new.txt
+$ benchstat old.txt new.txt
+```
+
+Benchmarks that run a reference tool measure the whole process, so their time is an upper bound for comparison.
+
 ## Working from specifications
 
 Codecs are implemented from their specifications, listed in the [README](README.md). When code is written, cite the section it implements in a comment (for example `// RFC 9649, Section 3.7`), so that a reviewer can check it against the text.
@@ -33,8 +55,10 @@ Reading an existing codec to understand a passage of the specification or to com
 
 ## Dependencies
 
-Production code uses only the standard library and maintained `golang.org/x` packages, and must build with `CGO_ENABLED=0`. It contains no cgo, WASM runtimes, external executables, handwritten assembly, or experimental SIMD packages, so that it stays portable and auditable. Tests follow the same rule.
+Production code uses only the standard library and maintained `golang.org/x` packages, and must build with `CGO_ENABLED=0`. It contains no cgo, WASM runtimes, external executables, handwritten assembly, or experimental SIMD packages, so that it stays portable and auditable. Tests follow the same rule, except the interoperability tests above, which run the reference codecs only under the `interop` build tag.
 
 ## Test data
 
-Prefer test images that the tests generate or that were created for this repository. Any external file, such as a conformance stream, is recorded in [THIRD_PARTY.md](THIRD_PARTY.md) with its origin and licence.
+Prefer test images that the tests generate or that were created for this repository. `internal/imagetest` generates a corpus of photo-like, illustration, gradient, alpha and odd-sized images from fixed seeds with integer arithmetic, so it is identical on every platform, and adds a natural photograph from its `testdata` directory. A test pins each image by a hash of its pixels, and a deliberate change to a generator updates the hash. `imagetest` also provides truncated and corrupted variants of a file for testing decoders on malformed input.
+
+Any external file, such as a conformance stream, is recorded in [THIRD_PARTY.md](THIRD_PARTY.md) with its origin and licence.
