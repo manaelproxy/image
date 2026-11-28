@@ -39,19 +39,22 @@ The first releases cover **still images only**.
 
 ### AVIF
 
-| Feature                                          | Decode       | Encode       |
-| ------------------------------------------------ | ------------ | ------------ |
-| Single still image, 8-bit, 4:2:0 / 4:4:4 / 4:0:0 | Planned      | Planned      |
-| Alpha auxiliary image                            | Planned      | Planned      |
-| Image sequences (`avis`)                         | Not in scope | Not in scope |
-| Grid (`grid`) derived images                     | Later        | Not in scope |
-| 10-bit and 12-bit, HDR transfer characteristics  | Later        | Not in scope |
-| Film grain synthesis                             | Later        | Not in scope |
-| Metadata (ICC, Exif, XMP)                        | Skipped      | Not written  |
+The decoder is an AV1 Main profile decoder, because the AOMedia Patent License covers only a decoder that conforms to every non-optional part of the AV1 specification; see [PATENTS.md](PATENTS.md). `Decode` is not exposed until it conforms.
+
+| Feature                                                  | Decode       | Encode       |
+| -------------------------------------------------------- | ------------ | ------------ |
+| AV1 Main profile: 8-bit and 10-bit, 4:2:0 and monochrome | Planned      | 8-bit 4:2:0  |
+| Film grain synthesis                                     | Planned      | Not in scope |
+| Alpha auxiliary image                                    | Planned      | Planned      |
+| AV1 High profile (4:4:4), Professional profile (12-bit)  | Later        | Not in scope |
+| Grid (`grid`) derived images                             | Later        | Not in scope |
+| Image sequences (`avis`)                                 | Not in scope | Not in scope |
+| Metadata (ICC, Exif, XMP)                                | Skipped      | Not written  |
 
 ### Limitations
 
 - Animated WebP and AVIF image sequences are rejected with an unsupported-feature error rather than decoded as their first frame, so callers can tell them apart from a still image.
+- A binary that includes the `avif` package must carry [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE) in its legal notices, as Section 1.2.1 of that licence requires.
 - Colour management is out of scope: ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space.
 - Encoders target correct, conformant output first; compression efficiency and speed come after.
 
@@ -66,7 +69,7 @@ func Encode(w io.Writer, m image.Image, o *Options) error
 ```
 
 - **Registration.** Each package's `init` registers its format with `image.RegisterFormat` (`"webp"` with the `RIFF????WEBP` magic, `"avif"` with its `ftyp` brand), so a blank import makes `image.Decode` understand it.
-- **Image types.** `Decode` returns the standard library type that matches the coded data without conversion: `*image.YCbCr` for opaque lossy data, `*image.NYCbCrA` for lossy data with alpha, and `*image.NRGBA` for WebP lossless.
+- **Image types.** `Decode` returns the standard library type that matches the coded data, converting only when none does: `*image.YCbCr` for opaque 8-bit lossy data, `*image.NYCbCrA` for 8-bit lossy data with alpha, `*image.Gray` for 8-bit monochrome, and `*image.NRGBA` for WebP lossless. The standard library has no YCbCr type deeper than 8 bits, so 10-bit AVIF is returned as `*image.NRGBA64`, or `*image.Gray16` when monochrome.
 - **Options.** `Encode` accepts a nil `*Options` for defaults. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped. WebP additionally offers `Lossless`, which ignores `Quality`.
 - **Alpha.** Alpha is preserved when present. An image whose alpha is fully opaque is encoded without an alpha channel.
 - **Errors.** Malformed input returns a `FormatError`, and valid input that uses a feature outside the scope returns an `UnsupportedError`, both string types as in `image/png`. A truncated stream returns `io.ErrUnexpectedEOF`. Errors from the `io.Reader` or `io.Writer` are returned as is.

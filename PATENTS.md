@@ -1,28 +1,44 @@
 # Patent Notes
 
-This file records what the maintainers found when auditing the patent terms that apply to the formats this module implements. It is not legal advice, and it grants nothing: the [MIT License](LICENSE) covers copyright in this code only and carries no patent licence. Users who need certainty about patents should consult their own counsel.
+This file records the patent terms that apply to the formats this module implements, and the decisions the project takes because of them. It is not legal advice, and it grants nothing: the [MIT License](LICENSE) covers copyright in this code only and carries no patent licence. Users who need certainty about patents should consult their own counsel.
 
 The audit is repeated whenever a new format, bitstream feature, or licence document comes into scope, and this file is updated in the same pull request.
 
-## WebP (VP8 and VP8L)
+## WebP
 
-- **Specification.** [RFC 9649](https://www.rfc-editor.org/rfc/rfc9649.html) defines the container, the lossless (VP8L) bitstream and the alpha chunk. The lossy bitstream is VP8, defined by [RFC 6386](https://www.rfc-editor.org/rfc/rfc6386.html). IETF intellectual property disclosures for both are listed on the [IETF IPR page](https://datatracker.ietf.org/ipr/).
-- **Google's code grants.** Google distributes libvpx and libwebp with an "Additional IP Rights Grant (Patents)" in each project's `PATENTS` file. Those grants are worded to cover "this implementation", that is, Google's own code. This module is an independent implementation and contains none of that code, so it does not rely on them and does not reproduce them.
-- **VP8 bitstream licence.** Separately, the WebM Project's [bitstream licence](https://www.webmproject.org/license/bitstream/) grants a royalty-free patent licence, for Google's essential claims, to implementations of the WebM specifications, including written descriptions of them, so it is not tied to Google's code. It terminates for a licensee who brings patent litigation against an implementation of those specifications. It names the WebM codecs, which covers VP8; whether it also reaches the VP8L lossless bitstream and the WebP container, which are not WebM codecs, is an open item.
-- **VP8 cross-licence.** The WebM Project also runs a [VP8 Patent Cross-License](https://www.webmproject.org/cross-license/) that organisations sign to license their own VP8-essential patents to each other. It is an agreement between signatories, not a licence attached to code, and nothing in this repository depends on signing it.
+### Sources
 
-## AVIF (AV1)
+- **Specifications.** [RFC 9649](https://www.rfc-editor.org/rfc/rfc9649.html) defines the container, the lossless (VP8L) bitstream and the alpha chunk. The lossy bitstream is VP8, defined by [RFC 6386](https://www.rfc-editor.org/rfc/rfc6386.html).
+- **IETF disclosures.** Google disclosed five US patents against the WebP draft (IETF IPR disclosures 5840 to 5844), all offered royalty free on the terms of the libwebp `PATENTS` grant: US 8,615,138 (sub-resolution images), US 8,160,372 and US 8,175,403 (backward reference selection), US 8,897,591 (adaptive loop filter) and US 9,924,161 (adaptive segmentation). For VP8, Google filed a blanket royalty-free statement (disclosure 1571).
+- **Google's code grant.** The libvpx and libwebp `PATENTS` files grant a licence for "the copyrightable works that implement the WebM codecs distributed by Google as part of the WebM Project". It covers Google's code only, so an independent implementation cannot rely on it.
+- **WebM bitstream licence.** The WebM Project's [bitstream licence](https://www.webmproject.org/license/bitstream/) grants a royalty-free licence to Google's necessarily infringed claims for "implementations of the WebM Specifications", defined as the specifications of the WebM codecs "as embodied in the source code to the WebM codecs or any written description of such specifications". It terminates for a licensee who brings patent litigation against an implementation of those specifications.
 
-- **Specification.** The [AV1 Bitstream & Decoding Process Specification](https://aomediacodec.github.io/av1-spec/) defines the coded image, and the [AV1 Image File Format](https://aomediacodec.github.io/av1-avif/) defines how it is stored in a HEIF container.
-- **AOMedia Patent License 1.0.** Members of the Alliance for Open Media, and every licensee that distributes an implementation, license their claims necessary for AV1 royalty free under the [AOMedia Patent License 1.0](https://aomedia.org/license/patent-license/). The licence attaches to implementations of the specification generally, not to a particular codebase, but it has conditions:
-    - Section 1.2.1 requires the licence to be reproduced in the root directory of source distributions, and in the documentation or legal notices of any other distribution. It is reproduced verbatim in [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE), and a binary that embeds the `avif` package has to carry that file too.
-    - The same section makes the licence reciprocal: a licensee makes its own necessary claims available under it. The project holds no patents.
-    - Section 1.3 terminates the licence for a licensee who sues over an AV1 implementation.
-    - Section 2.3 defines a decoder as one that "conforms fully with all non-optional portions of the Specification". A decoder that supports only part of the bitstream, as the initial scope here does, may not qualify until it is complete; the conformance requirements are to be reviewed before the first release of `avif`.
-- **Outside AOMedia.** The licence binds only its licensors. Third parties have announced patent pools that claim patents essential to AV1; this project takes no position on those claims. The HEIF and ISO Base Media File Format containers are ISO/IEC standards outside the AOMedia licence, and their patent status is an open item.
+### Decisions
+
+- **VP8 and VP8L rely on the WebM bitstream licence.** RFC 6386 and RFC 9649 are written descriptions of codecs that Google itself calls WebM codecs: the libwebp grant above describes libwebp as implementing "the WebM codecs distributed by Google as part of the WebM Project". The licence is not tied to Google's code, so it covers this implementation for Google's claims that the specifications necessarily infringe.
+- **Encoders avoid encoder techniques the licence does not reach.** The bitstream licence covers only claims that the specification necessarily infringes. US 8,160,372 and US 8,175,403 claim ways of choosing backward references in a VP8L encoder, which the specification does not dictate, so the licence does not reach them. The VP8L encoder's backward reference search is designed against the claims of those two patents, and its code comments record how it differs. The same check applies to any other encoder-side search whose method the specification does not dictate.
+- **The VP8 Patent Cross-License is not signed.** The WebM Project's [VP8 Patent Cross-License](https://www.webmproject.org/cross-license/) is an agreement for organisations licensing their own VP8 patents to each other. The project holds no patents, so it has nothing to contribute and does not need it.
+
+## AVIF
+
+### Sources
+
+- **Specifications.** The [AV1 Bitstream & Decoding Process Specification](https://aomediacodec.github.io/av1-spec/) defines the coded image. The [AV1 Image File Format](https://aomediacodec.github.io/av1-avif/) (AVIF) v1.2.0 defines how it is stored in a HEIF container, and is an AOM Final Deliverable like AV1.
+- **AOMedia Patent License 1.0.** AOMedia working group participants make their essential claims for each Final Deliverable available under the [AOMedia Patent License 1.0](https://aomedia.org/license/patent-license/), according to the [AOM legal page](https://aomedia.org/about/legal/), so the licence applies to AV1 and to AVIF. It attaches to implementations of the specification, not to a particular codebase, and has these conditions:
+    - Section 1.2.1: the licence is reproduced in the root directory of source distributions, and in the documentation or legal notices of other distributions; and the licensee makes its own necessary claims available under it.
+    - Section 1.3: the licence terminates for a licensee who sues over an implementation.
+    - Section 2.3: a "Decoder" is one that "conforms fully with all non-optional portions of the Specification". Section 2.4: an "Encoder" is one that produces a bitstream a Decoder can decode. Section 2.6 covers components "only to the extent they are used as part of an Implementation".
+- **AV1 conformance.** The AV1 specification defines decoder conformance by profile: a Main profile decoder decodes every stream with `seq_profile` 0, that is 8-bit and 10-bit 4:2:0 and monochrome. When film grain parameters are present, a conformant decoder "shall implement a film grain synthesis process", so film grain is not optional. The AVIF Baseline profile requires the AV1 Main profile.
+
+### Decisions
+
+- **`avif` exposes decoding only as a conformant AV1 Main profile decoder.** A decoder that handles only part of the Main profile is not a "Decoder" under Section 2.3, and its parts are not covered on their own under Section 2.6. The package therefore exposes `Decode` only once its AV1 decoder conforms to the Main profile, including 10-bit and monochrome streams, film grain synthesis, and the inter prediction tools that Main profile streams may use, even though the public API returns still images only. README.md lists the resulting scope.
+- **The encoder may implement a subset.** An encoder is covered as long as its output is a conformant bitstream that a Decoder can decode, so the `avif` encoder can start with 8-bit 4:2:0 intra frames.
+- **The licence text is shipped.** It is reproduced verbatim in [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE), and README.md tells users that a binary embedding the `avif` package carries that text in its legal notices.
+- **Claims outside the licence are not licensed by the project.** The licence binds only its licensors. Third parties have announced patent pools claiming patents essential to AV1, and the HEIF, MIAF and ISO Base Media File Format standards that AVIF builds on are ISO/IEC standards with their own patent declarations. The project takes no licence from them and takes no position on those claims; users who need certainty about them decide for themselves. The `avif` package implements only the parts of those container standards that AVIF requires.
 
 ## Required notices
 
-- [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE): the AOMedia Patent License 1.0, required by its Section 1.2.1 for an AV1 implementation.
+- [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE): the AOMedia Patent License 1.0, required by its Section 1.2.1 for an AV1 or AVIF implementation.
 
 No other notice is required. If code or data from another project is incorporated later, any patent notice that comes with it is recorded in [THIRD_PARTY.md](THIRD_PARTY.md) and reproduced as its licence requires.
