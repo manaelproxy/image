@@ -5,6 +5,12 @@ name: Release
 # release. A Go module version is the Git tag alone, so there are no assets
 # to build and the release is not created as a draft, which would leave the
 # tag uncreated.
+#
+# The job uses GITHUB_TOKEN. The release pull request it opens runs CI once
+# a user with write access approves the run, which the required checks need
+# before it can be merged. Tags and releases created with GITHUB_TOKEN do not
+# trigger other workflows, so a job that has to run on a release belongs in
+# this workflow, gated on the release-please outputs.
 
 on:
   push:
@@ -13,18 +19,13 @@ on:
 jobs:
   release-please:
     runs-on: ubuntu-26.04
+    # contents for the tag and release, pull-requests for the release pull
+    # request, and issues for the autorelease labels it manages through the
+    # Issues API.
     permissions:
       contents: write
+      issues: write
       pull-requests: write
 
     steps:
-      # A GitHub App token rather than GITHUB_TOKEN, so that the release pull
-      # request triggers the CI workflows like any other pull request.
-      - id: generate_token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        with:
-          token: ${{ steps.generate_token.outputs.token }}
