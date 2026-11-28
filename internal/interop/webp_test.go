@@ -31,11 +31,8 @@ import (
 
 	xwebp "golang.org/x/image/webp"
 
-	"manael.org/x/image/internal/alph"
 	"manael.org/x/image/internal/imagetest"
-	"manael.org/x/image/internal/riff"
-	"manael.org/x/image/internal/vp8"
-	"manael.org/x/image/internal/vp8l"
+	"manael.org/x/image/webp"
 )
 
 // webpDecoders are the Go WebP decoders checked against dwebp.
@@ -44,7 +41,7 @@ import (
 // rather than at the decoder.
 var webpDecoders = []decoder{
 	{name: "x-image-webp", decode: xwebp.Decode},
-	// manael.org/x/image/webp.Decode is added here once it exists.
+	{name: "webp", decode: webp.Decode},
 }
 
 // webpEncoder is an encoder whose output dwebp decodes.
@@ -57,68 +54,23 @@ type webpEncoder struct {
 	encode func(testing.TB, image.Image) []byte
 }
 
-// encodeVP8WebP encodes m with the internal/vp8 encoder at quality, and
-// its alpha, if any, with the internal/alph encoder, until
-// manael.org/x/image/webp.Encode exists. An opaque image is wrapped in the
-// simple lossy file format, RFC 9649, Section 2.5, and one with alpha in
-// the extended format, with 'VP8X', 'ALPH' and 'VP8 ' chunks (Section 2.7,
-// Figure 15).
-func encodeVP8WebP(tb testing.TB, m image.Image, quality int) []byte {
+// encodeWebP encodes m with manael.org/x/image/webp.Encode and o.
+func encodeWebP(tb testing.TB, m image.Image, o *webp.Options) []byte {
 	tb.Helper()
-	frame, err := vp8.Encode(m, quality)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	var chunks []riff.Chunk
-	if a := alph.Plane(m); a != nil {
-		b := m.Bounds()
-		d, err := alph.Encode(a, b.Dx(), b.Dy())
-		if err != nil {
-			tb.Fatal(err)
-		}
-		// Figure 7: the Alpha flag, then the canvas width and height
-		// minus one as 24-bit little-endian values.
-		w, h := b.Dx()-1, b.Dy()-1
-		vp8x := []byte{0x10, 0, 0, 0, byte(w), byte(w >> 8), byte(w >> 16), byte(h), byte(h >> 8), byte(h >> 16)}
-		// Figure 10: Rsv, P, F and C from the most significant bits.
-		header := d.Filtering<<2 | d.Compression
-		chunks = append(chunks,
-			riff.Chunk{ID: riff.FourCC{'V', 'P', '8', 'X'}, Data: [][]byte{vp8x}},
-			riff.Chunk{ID: riff.FourCC{'A', 'L', 'P', 'H'}, Data: [][]byte{{header}, d.Bitstream}},
-		)
-	}
-	chunks = append(chunks, riff.Chunk{ID: riff.FourCC{'V', 'P', '8', ' '}, Data: [][]byte{frame}})
 	var buf bytes.Buffer
-	if err := riff.WriteForm(&buf, riff.FourCC{'W', 'E', 'B', 'P'}, chunks); err != nil {
-		tb.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
-// encodeVP8LWebP wraps the bitstream of the internal/vp8l encoder in the
-// simple lossless file format, RFC 9649, Section 2.6, until
-// manael.org/x/image/webp.Encode exists.
-func encodeVP8LWebP(tb testing.TB, m image.Image) []byte {
-	tb.Helper()
-	bitstream, err := vp8l.Encode(m)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	var buf bytes.Buffer
-	chunk := riff.Chunk{ID: riff.FourCC{'V', 'P', '8', 'L'}, Data: [][]byte{bitstream}}
-	if err := riff.WriteForm(&buf, riff.FourCC{'W', 'E', 'B', 'P'}, []riff.Chunk{chunk}); err != nil {
+	if err := webp.Encode(&buf, m, o); err != nil {
 		tb.Fatal(err)
 	}
 	return buf.Bytes()
 }
 
 // webpEncoders are the encoders whose output is checked. cwebp is a control
-// that shows the thresholds are reachable. The internal/vp8l encoder, and
-// the internal/vp8 and internal/alph encoders together, stand in for
-// manael.org/x/image/webp.Encode until it exists, and the stored VP8L
-// fixture checks the harness with a trivial bitstream.
+// that shows the thresholds are reachable, and the stored VP8L fixture
+// checks the harness with a trivial bitstream.
 var webpEncoders = []webpEncoder{
-	{name: "vp8l", lossless: true, exact: true, encode: encodeVP8LWebP},
+	{name: "webp-lossless", lossless: true, exact: true, encode: func(tb testing.TB, m image.Image) []byte {
+		return encodeWebP(tb, m, &webp.Options{Lossless: true})
+	}},
 	{name: "stored-vp8l-fixture", lossless: true, encode: func(tb testing.TB, m image.Image) []byte {
 		var buf bytes.Buffer
 		if err := encodeStoredWebP(&buf, m); err != nil {
@@ -129,8 +81,8 @@ var webpEncoders = []webpEncoder{
 	{name: "cwebp-q75", encode: func(tb testing.TB, m image.Image) []byte {
 		return cwebpEncode(tb, m, "-q", "75")
 	}},
-	{name: "vp8-q75", encode: func(tb testing.TB, m image.Image) []byte {
-		return encodeVP8WebP(tb, m, 75)
+	{name: "webp-q75", encode: func(tb testing.TB, m image.Image) []byte {
+		return encodeWebP(tb, m, &webp.Options{Quality: 75})
 	}},
 }
 
@@ -373,7 +325,7 @@ func TestVP8LEncodeEdgeCases(t *testing.T) {
 
 	for name, m := range cases {
 		t.Run(name, func(t *testing.T) {
-			data := encodeVP8LWebP(t, m)
+			data := encodeWebP(t, m, &webp.Options{Lossless: true})
 			ref := dwebpDecode(t, data)
 			if d, err := imagetest.Compare(ref, m, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
 				t.Fatalf("dwebp output against the source: %v %v", d, err)
@@ -453,7 +405,7 @@ func TestVP8AlphaEdgeCases(t *testing.T) {
 
 	for name, m := range cases {
 		t.Run(name, func(t *testing.T) {
-			data := encodeVP8WebP(t, m, 75)
+			data := encodeWebP(t, m, &webp.Options{Quality: 75})
 			ref := dwebpDecode(t, data)
 			d, err := imagetest.Compare(ref, m, imagetest.CompareOptions{IgnoreHiddenColor: true})
 			if err != nil {

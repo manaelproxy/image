@@ -21,7 +21,6 @@
 package webp
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -224,19 +223,13 @@ func (a *alphaData) validate(width, height int) error {
 // simple lossy file is taken from this header (RFC 9649, Section 2.5), and
 // the VP8X canvas must agree with it.
 func checkVP8Header(b []byte, width, height int) error {
-	const headerSize = 10 // 3-byte frame tag, 3-byte start code, 2 × 16-bit size.
-	if len(b) < headerSize {
-		return containerError("VP8 bitstream is %d bytes, shorter than its %d-byte header", len(b), headerSize)
+	if len(b) < vp8HeaderSize {
+		return containerError("VP8 bitstream is %d bytes, shorter than its %d-byte header", len(b), vp8HeaderSize)
 	}
-	if b[0]&1 != 0 {
-		return containerError("VP8 bitstream is not a key frame")
+	w, h, err := vp8FrameSize(b)
+	if err != nil {
+		return containerError("%v", err)
 	}
-	if b[3] != 0x9d || b[4] != 0x01 || b[5] != 0x2a {
-		return containerError("VP8 bitstream has no key frame start code")
-	}
-	// The upper 2 bits of each 16-bit field are a scaling hint.
-	w := int(binary.LittleEndian.Uint16(b[6:]) & 0x3fff)
-	h := int(binary.LittleEndian.Uint16(b[8:]) & 0x3fff)
 	if w != width || h != height {
 		return containerError("VP8 bitstream is %dx%d, want %dx%d", w, h, width, height)
 	}
@@ -244,22 +237,14 @@ func checkVP8Header(b []byte, width, height int) error {
 }
 
 // checkVP8LHeader checks that b starts with a VP8L header whose dimensions
-// are width × height, RFC 9649, Section 3.4: the signature byte, then 14
-// bits each of width and height minus one, an alpha hint bit and a 3-bit
-// version, packed least significant bit first.
+// are width × height, RFC 9649, Section 3.4.
 func checkVP8LHeader(b []byte, width, height int) error {
-	const headerSize = 5
-	if len(b) < headerSize {
-		return containerError("VP8L bitstream is %d bytes, shorter than its %d-byte header", len(b), headerSize)
+	if len(b) < vp8lHeaderSize {
+		return containerError("VP8L bitstream is %d bytes, shorter than its %d-byte header", len(b), vp8lHeaderSize)
 	}
-	if b[0] != vp8lSignature {
-		return containerError("VP8L bitstream has signature %#02x, want %#02x", b[0], vp8lSignature)
-	}
-	bits := binary.LittleEndian.Uint32(b[1:])
-	w := int(bits&0x3fff) + 1
-	h := int(bits>>14&0x3fff) + 1
-	if version := bits >> 29; version != 0 {
-		return containerError("VP8L version %d is not 0", version)
+	w, h, err := vp8lImageSize(b)
+	if err != nil {
+		return containerError("%v", err)
 	}
 	if w != width || h != height {
 		return containerError("VP8L bitstream is %dx%d, want %dx%d", w, h, width, height)
