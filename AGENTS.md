@@ -23,6 +23,7 @@ Long-lived documentation and code comments state the rule or decision and the re
 ## Git commits and pull requests
 
 - Commit subjects follow [Conventional Commits](https://www.conventionalcommits.org/); CodeRabbit checks the pull request title, which becomes the squash commit subject.
+- release-please derives the next version and `CHANGELOG.md` from those subjects, and only `feat` and `fix` (and a breaking change) produce a release entry. Use them for changes to the module's behaviour, and `chore`, `docs`, `ci`, `test`, `build` or `refactor` for everything else, so that the changelog lists only what importers see.
 - Disclose AI assistance with a single trailer in the form `Assisted-by: <tool>:<model>`, for example `Assisted-by: Claude Code:claude-opus-5-5`. Do not add `Co-Authored-By:` lines for an agent, or a "Generated with" footer to a pull request; `.claude/settings.json` turns Claude Code's own attribution off for this reason.
 - Link the Issue the pull request closes (`Closes #NNN`) in its body.
 - Pull requests are squash-merged and the merge commit message is the pull request body, so the per-commit trailers do not survive the merge. End the body with the same `Assisted-by:` trailer as its last paragraph.
