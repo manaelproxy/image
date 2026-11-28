@@ -350,6 +350,13 @@ func TestDecodeMalformed(t *testing.T) {
 	}
 }
 
+// fuzzMaxPixels is the largest image FuzzDecode decodes. A header of a
+// few dozen bytes can declare 16383x16383 pixels, which take a gigabyte
+// and seconds to decode, so the fuzz target decodes only images within a
+// pixel budget, as a server would. The headers of a larger image are
+// still checked by DecodeConfig.
+const fuzzMaxPixels = 1 << 18
+
 // FuzzDecode checks that Decode and DecodeConfig neither panic nor return
 // undocumented errors, and that they agree whenever Decode succeeds.
 func FuzzDecode(f *testing.F) {
@@ -360,6 +367,8 @@ func FuzzDecode(f *testing.F) {
 		c, cerr := DecodeConfig(bytes.NewReader(data))
 		if cerr != nil {
 			checkDecodeError(t, cerr)
+		} else if c.Width*c.Height > fuzzMaxPixels {
+			return
 		}
 		m, err := Decode(bytes.NewReader(data))
 		if err != nil {
@@ -371,6 +380,109 @@ func FuzzDecode(f *testing.F) {
 		}
 		if m.Bounds() != image.Rect(0, 0, c.Width, c.Height) || m.ColorModel() != c.ColorModel {
 			t.Fatalf("Decode returned %T with bounds %v, DecodeConfig %dx%d %v", m, m.Bounds(), c.Width, c.Height, c.ColorModel)
+		}
+	})
+}
+
+// fuzzImage returns an image of the kind that kind selects, w pixels wide
+// and with bounds starting at (x0, y0), whose pixels come from pix, or nil
+// if pix is too short for one row. NRGBA keeps colour under alpha 0, RGBA
+// is made valid premultiplied colour, and YCbCr and Paletted take their
+// samples and palette from pix as they are.
+func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
+	rect := func(h int) image.Rectangle { return image.Rect(x0, y0, x0+w, y0+h) }
+	switch kind % 5 {
+	case 0:
+		h := min(len(pix)/(4*w), 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewNRGBA(rect(h))
+		copy(m.Pix, pix)
+		return m
+	case 1:
+		h := min(len(pix)/(4*w), 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewRGBA(rect(h))
+		copy(m.Pix, pix)
+		for i := 0; i < len(m.Pix); i += 4 {
+			a := m.Pix[i+3]
+			m.Pix[i], m.Pix[i+1], m.Pix[i+2] = min(m.Pix[i], a), min(m.Pix[i+1], a), min(m.Pix[i+2], a)
+		}
+		return m
+	case 2:
+		h := min(len(pix)/w, 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewGray(rect(h))
+		copy(m.Pix, pix)
+		return m
+	case 3:
+		// 4:2:0 takes 1.5 bytes per pixel on even sizes, and the chroma
+		// planes round up.
+		h := min(len(pix)*2/(3*w), 64)
+		if h == 0 {
+			return nil
+		}
+		// image.NewYCbCr halves coordinates by truncating division, which
+		// makes the chroma planes too small for an odd negative origin.
+		x0, y0 = max(x0, 0), max(y0, 0)
+		m := image.NewYCbCr(rect(h), image.YCbCrSubsampleRatio420)
+		n := copy(m.Y, pix)
+		n += copy(m.Cb, pix[n:])
+		copy(m.Cr, pix[n:])
+		return m
+	default:
+		if len(pix) < 4 {
+			return nil
+		}
+		// The first byte sets the palette size, up to 16 colours.
+		var p color.Palette
+		for i := 1; i+4 <= len(pix) && len(p) <= int(pix[0]%16); i += 4 {
+			p = append(p, color.NRGBA{pix[i], pix[i+1], pix[i+2], pix[i+3]})
+		}
+		if len(p) == 0 {
+			return nil
+		}
+		indices := pix[1+4*len(p):]
+		h := min(len(indices)/w, 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewPaletted(rect(h), p)
+		for i := range m.Pix {
+			m.Pix[i] = indices[i] % uint8(len(p))
+		}
+		return m
+	}
+}
+
+// FuzzEncode encodes images of each type, content, origin and quality
+// with Encode, in both formats, and checks the properties that Encode
+// documents: it succeeds for every image of a valid size, and Decode
+// returns the image at the origin, exactly when lossless and with alpha
+// exact when lossy.
+func FuzzEncode(f *testing.F) {
+	f.Add(uint8(0), uint8(16), int8(0), int8(0), uint8(75), false, gradient(17, 9, 0x80).Pix)
+	f.Add(uint8(1), uint8(8), int8(-3), int8(5), uint8(100), true, gradient(9, 9, 0x40).Pix)
+	f.Add(uint8(2), uint8(0), int8(1), int8(1), uint8(1), false, []byte{0x00})
+	f.Add(uint8(3), uint8(4), int8(0), int8(-1), uint8(50), true, bytes.Repeat([]byte{0x10, 0x80, 0xf0}, 32))
+	f.Add(uint8(4), uint8(7), int8(2), int8(0), uint8(90), false, bytes.Repeat([]byte{0x03, 0xff, 0x00, 0x7f, 0x80}, 40))
+	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, quality uint8, lossless bool, pix []byte) {
+		src := fuzzImage(kind, int(width)%64+1, int(x0), int(y0), pix)
+		if src == nil {
+			return
+		}
+		got := decodeBoth(t, encode(t, src, &Options{Quality: int(quality), Lossless: lossless}))
+		d, err := imagetest.Compare(got, src, imagetest.CompareOptions{IgnoreHiddenColor: !lossless})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lossless && d.Mismatched != 0 || d.MaxDelta[3] != 0 {
+			t.Fatalf("%T %v, lossless %v: decoded image differs from the source: %v", src, src.Bounds(), lossless, d)
 		}
 	})
 }

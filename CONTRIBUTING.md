@@ -31,6 +31,18 @@ $ go vet ./...
 $ golangci-lint run
 ```
 
+## Fuzzing
+
+Every decoder has a fuzz target that feeds it arbitrary bytes, and every encoder one that feeds it arbitrary images, checking that it returns a documented error or a correct result and never panics. Without `-fuzz`, `go test` runs each target on its seed corpus and on the files under the package's `testdata/fuzz`, so a short run of one target is:
+
+```console
+$ go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 5m ./webp/
+```
+
+When the fuzzer finds a failure, it writes the input to `testdata/fuzz/<target>/` in the package. Commit that file with the fix, so that every later `go test` checks it as a regression test; do the same for an input that took too long or allocated too much, together with the change that bounds it.
+
+The [Fuzz workflow](.github/workflows/fuzz.yml) runs every `Fuzz` function it finds, for several minutes each, once a day and on demand, and keeps the failing input as an artifact.
+
 ## Interoperability tests and benchmarks
 
 `internal/interop` checks the codecs against the reference implementations: libwebp's `cwebp` and `dwebp`, and libavif's `avifenc` and `avifdec`. Files encoded by the reference encoders are decoded by the Go decoders and compared with the reference decoder's output, and files from the Go encoders are decoded by the reference decoders. Lossless output must match exactly. Lossy WebP output is compared as decoded Y, U and V planes, which RFC 6386 defines exactly, and lossy output against its source must reach PSNR and SSIM floors that catch gross errors rather than measure compression.
@@ -72,5 +84,7 @@ Any external file, such as a conformance stream, is recorded in [THIRD_PARTY.md]
 ## Releases
 
 Releases are made by [release-please](https://github.com/googleapis/release-please) in the [Release workflow](.github/workflows/release.yml). From the Conventional Commits subjects on `main`, it keeps a release pull request open that bumps the version and updates `CHANGELOG.md`; merging that pull request tags the commit `vX.Y.Z` and publishes the GitHub release. The tag is the Go module version, so a release has no assets.
+
+Merging the release pull request is the security gate: before merging it, check that the latest Fuzz run on `main` passed, and that every decoder added or changed since the last release has been reviewed for the untrusted-input rules in the [README](README.md) (bounded allocation, no panics or unbounded loops on malformed input) and has a fuzz target.
 
 Before 1.0.0, a breaking change (`feat!:` or a `BREAKING CHANGE:` footer) bumps the minor version rather than moving to 1.0.0, and `feat` and `fix` both bump the patch version, so that a new minor version is the signal that the API changed incompatibly. From 1.0.0 the usual rules apply: `fix` bumps the patch version, `feat` the minor version and a breaking change the major version. Other types do not appear in the changelog.
