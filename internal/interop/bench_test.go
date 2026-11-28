@@ -64,6 +64,9 @@ type benchEncoder struct {
 	name    string
 	prepare func(b *testing.B, m image.Image) (encode func() []byte)
 	decode  func(b *testing.B, data []byte) image.Image
+	// opaqueOnly marks an encoder that codes colour only, which is
+	// benchmarked on the opaque images alone.
+	opaqueOnly bool
 }
 
 // toolEncoder runs rt with the arguments that args returns for the input
@@ -114,8 +117,19 @@ func webpBenchEncoders() []benchEncoder {
 			decode:  decode,
 		})
 	}
-	// manael.org/x/image/webp.Encode is added here at the same settings
-	// once it exists.
+	// The internal/vp8 encoder stands in for the lossy path of
+	// manael.org/x/image/webp.Encode, which replaces it at the same
+	// settings once it exists.
+	for _, q := range []int{50, 75, 90} {
+		encs = append(encs, benchEncoder{
+			name: fmt.Sprintf("vp8-q%d", q),
+			prepare: func(b *testing.B, m image.Image) func() []byte {
+				return func() []byte { return encodeVP8WebP(b, m, q) }
+			},
+			decode:     decode,
+			opaqueOnly: true,
+		})
+	}
 	return encs
 }
 
@@ -136,6 +150,9 @@ func avifBenchEncoders() []benchEncoder {
 func runEncodeBenchmarks(b *testing.B, encs []benchEncoder) {
 	for _, enc := range encs {
 		for _, c := range benchCorpus() {
+			if enc.opaqueOnly && !imagetest.Opaque(c.Image) {
+				continue
+			}
 			b.Run(fmt.Sprintf("%s/%s", enc.name, c.Name), func(b *testing.B) {
 				encode := enc.prepare(b, c.Image)
 				var data []byte

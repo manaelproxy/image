@@ -30,6 +30,8 @@ import (
 	xwebp "golang.org/x/image/webp"
 
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/riff"
+	"manael.org/x/image/internal/vp8"
 )
 
 // webpDecoders are the Go WebP decoders checked against dwebp.
@@ -45,12 +47,34 @@ var webpDecoders = []decoder{
 type webpEncoder struct {
 	name     string
 	lossless bool
-	encode   func(testing.TB, image.Image) []byte
+	// opaqueOnly marks an encoder that codes colour only, which is checked
+	// on the opaque images of the corpus.
+	opaqueOnly bool
+	encode     func(testing.TB, image.Image) []byte
+}
+
+// encodeVP8WebP encodes m with the internal/vp8 encoder at quality and
+// wraps the frame in the simple lossy file format, RFC 9649, Section 2.5,
+// until manael.org/x/image/webp.Encode exists. The encoder codes colour
+// only.
+func encodeVP8WebP(tb testing.TB, m image.Image, quality int) []byte {
+	tb.Helper()
+	frame, err := vp8.Encode(m, quality)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	var buf bytes.Buffer
+	chunk := riff.Chunk{ID: riff.FourCC{'V', 'P', '8', ' '}, Data: [][]byte{frame}}
+	if err := riff.WriteForm(&buf, riff.FourCC{'W', 'E', 'B', 'P'}, []riff.Chunk{chunk}); err != nil {
+		tb.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 // webpEncoders are the encoders whose output is checked. cwebp is a control
 // that shows the thresholds are reachable, and the stored VP8L fixture
-// checks the lossless path until manael.org/x/image/webp.Encode exists.
+// checks the lossless path until manael.org/x/image/webp.Encode exists, as
+// the internal/vp8 encoder does the lossy one.
 var webpEncoders = []webpEncoder{
 	{name: "stored-vp8l-fixture", lossless: true, encode: func(tb testing.TB, m image.Image) []byte {
 		var buf bytes.Buffer
@@ -61,6 +85,9 @@ var webpEncoders = []webpEncoder{
 	}},
 	{name: "cwebp-q75", encode: func(tb testing.TB, m image.Image) []byte {
 		return cwebpEncode(tb, m, "-q", "75")
+	}},
+	{name: "vp8-q75", opaqueOnly: true, encode: func(tb testing.TB, m image.Image) []byte {
+		return encodeVP8WebP(tb, m, 75)
 	}},
 }
 
@@ -196,6 +223,9 @@ func TestWebPEncode(t *testing.T) {
 		t.Run(enc.name, func(t *testing.T) {
 			for _, c := range imagetest.Corpus() {
 				t.Run(c.Name, func(t *testing.T) {
+					if enc.opaqueOnly && !imagetest.Opaque(c.Image) {
+						t.Skip("the encoder codes colour only")
+					}
 					data := enc.encode(t, c.Image)
 					ref := dwebpDecode(t, data)
 					d, err := imagetest.Compare(ref, c.Image, imagetest.CompareOptions{IgnoreHiddenColor: true})
