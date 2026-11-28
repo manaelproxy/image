@@ -1,0 +1,81 @@
+name: Fuzz
+
+# Runs every fuzz target for longer than CI can. go test runs each target
+# only on its seed corpus and committed testdata/fuzz inputs; this workflow
+# searches for new failures once a day, and on demand. Targets are found by
+# name, so a new Fuzz function joins without being listed here.
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: How long to fuzz each target, as for go test -fuzztime
+        default: 10m
+
+env:
+  CGO_ENABLED: 0
+
+jobs:
+  targets:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+
+      # go test -list prints the matching names of a package's tests and
+      # then a line "ok <package> <time>", so each name is paired with the
+      # package line that follows it.
+      - name: List fuzz targets
+        id: list
+        shell: bash
+        run: |
+          targets=$(go test -list '^Fuzz' ./... | awk '
+            /^Fuzz/ { names[n++] = $1; next }
+            /^ok/ { for (i = 0; i < n; i++) printf "{\"package\":\"%s\",\"name\":\"%s\"}\n", $2, names[i]; n = 0 }
+          ' | jq -sc .)
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    needs: targets
+    name: ${{ matrix.target.name }} (${{ matrix.target.package }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.targets) }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+
+      - name: Fuzz
+        env:
+          FUZZTIME: ${{ inputs.fuzztime || '10m' }}
+          PACKAGE: ${{ matrix.target.package }}
+          TARGET: ${{ matrix.target.name }}
+        run: go test -run '^$' -fuzz "^${TARGET}\$" -fuzztime "$FUZZTIME" "$PACKAGE"
+
+      # The fuzzer writes the input that failed under the package's
+      # testdata/fuzz; it is committed with the fix as a regression test.
+      - name: Upload failing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target.name }}-${{ strategy.job-index }}
+          path: "**/testdata/fuzz/${{ matrix.target.name }}/"
+          if-no-files-found: ignore
