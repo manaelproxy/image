@@ -1,0 +1,482 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package vp8
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"image"
+	"image/color"
+	"math"
+	"testing"
+
+	xvp8 "golang.org/x/image/vp8"
+
+	"manael.org/x/image/internal/imagetest"
+)
+
+// decode decodes a VP8 frame with golang.org/x/image/vp8, a decoder
+// independent of this package.
+func decode(tb testing.TB, frame []byte) *image.YCbCr {
+	tb.Helper()
+	d := xvp8.NewDecoder()
+	d.Init(bytes.NewReader(frame), len(frame))
+	if _, err := d.DecodeFrameHeader(); err != nil {
+		tb.Fatalf("DecodeFrameHeader: %v", err)
+	}
+	m, err := d.DecodeFrame()
+	if err != nil {
+		tb.Fatalf("DecodeFrame: %v", err)
+	}
+	return m
+}
+
+// encodeWith encodes m with p and returns the frame and the encoder, whose
+// reconstruction the frame must decode to when p.filterLevel is 0.
+func encodeWith(tb testing.TB, m image.Image, p params) ([]byte, *encoder) {
+	tb.Helper()
+	e, err := newEncoder(m, p)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	e.analyze()
+	frame, err := e.frame()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return frame, e
+}
+
+// reconstruction returns the encoder's reconstruction cropped to the
+// image, as a decoder returns it.
+func (e *encoder) reconstruction() *image.YCbCr {
+	m := image.NewYCbCr(image.Rect(0, 0, e.width, e.height), image.YCbCrSubsampleRatio420)
+	for y := range e.height {
+		copy(m.Y[y*m.YStride:], e.recY[y*e.yStride:y*e.yStride+e.width])
+	}
+	cw, ch := (e.width+1)/2, (e.height+1)/2
+	for y := range ch {
+		copy(m.Cb[y*m.CStride:], e.recU[y*e.uvStride:y*e.uvStride+cw])
+		copy(m.Cr[y*m.CStride:], e.recV[y*e.uvStride:y*e.uvStride+cw])
+	}
+	return m
+}
+
+// TestReconstruction checks that a frame decodes to exactly the encoder's
+// own reconstruction, over the corpus and a range of quantizer indices,
+// with the loop filter off so that the planes are comparable. This holds
+// only if the frame header, the modes, the tokens and the probability
+// updates are coded as the decoder reads them, and if the encoder's
+// prediction, dequantization and inverse transforms match the decoder's.
+func TestReconstruction(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		for _, q := range []int{0, 10, 40, 80, 127} {
+			t.Run(fmt.Sprintf("%s/q%d", c.Name, q), func(t *testing.T) {
+				frame, e := encodeWith(t, c.Image, params{qIndex: q})
+				got := decode(t, frame)
+				if err := imagetest.CompareYCbCr(got, e.reconstruction()); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+}
+
+// FuzzReconstruction checks the property of TestReconstruction on images
+// of arbitrary size and content.
+func FuzzReconstruction(f *testing.F) {
+	f.Add(uint8(1), uint8(1), uint8(0), uint64(1))
+	f.Add(uint8(33), uint8(17), uint8(64), uint64(2))
+	f.Add(uint8(48), uint8(48), uint8(127), uint64(3))
+	f.Fuzz(func(t *testing.T, w, h, q uint8, seed uint64) {
+		if w == 0 || h == 0 {
+			return
+		}
+		m := image.NewNRGBA(image.Rect(0, 0, int(w), int(h)))
+		for i := range m.Pix {
+			// A xorshift generator, with runs of equal values so that
+			// some blocks quantize to zero.
+			seed ^= seed << 13
+			seed ^= seed >> 7
+			seed ^= seed << 17
+			if seed%4 != 0 && i >= 4 {
+				m.Pix[i] = m.Pix[i-4]
+			} else {
+				m.Pix[i] = uint8(seed >> 32)
+			}
+		}
+		frame, e := encodeWith(t, m, params{qIndex: int(q) % 128})
+		if err := imagetest.CompareYCbCr(decode(t, frame), e.reconstruction()); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// TestSkip checks both settings of mb_no_skip_coeff: a flat image, whose
+// macroblocks after the first have no residual, and noise at the finest
+// quantizer, where every macroblock has one.
+func TestSkip(t *testing.T) {
+	flat := image.NewGray(image.Rect(0, 0, 64, 48))
+	for i := range flat.Pix {
+		flat.Pix[i] = 0x60
+	}
+	noise := image.NewGray(image.Rect(0, 0, 64, 48))
+	for i := range noise.Pix {
+		noise.Pix[i] = uint8(i * 7919 >> 3)
+	}
+	for _, tc := range []struct {
+		name    string
+		m       image.Image
+		skipped bool
+	}{
+		{"flat", flat, true},
+		{"noise", noise, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame, e := encodeWith(t, tc.m, params{qIndex: 0})
+			if n := e.countSkipped(); (n > 0) != tc.skipped {
+				t.Errorf("%d of %d macroblocks skipped", n, len(e.mbs))
+			}
+			if err := imagetest.CompareYCbCr(decode(t, frame), e.reconstruction()); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// TestFrameHeader checks the uncompressed data chunk, RFC 6386, Section
+// 9.1, field by field.
+func TestFrameHeader(t *testing.T) {
+	m := image.NewGray(image.Rect(0, 0, 300, 7))
+	frame, err := Encode(m, 75)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag := uint32(frame[0]) | uint32(frame[1])<<8 | uint32(frame[2])<<16
+	if tag&1 != 0 {
+		t.Error("not a key frame")
+	}
+	if v := tag >> 1 & 7; v != 0 {
+		t.Errorf("version %d, want 0", v)
+	}
+	if tag>>4&1 != 1 {
+		t.Error("show_frame is not set")
+	}
+	if size := int(tag >> 5); size <= 0 || 10+size > len(frame) {
+		t.Errorf("first_part_size %d does not fit in a %d-byte frame", size, len(frame))
+	}
+	if !bytes.Equal(frame[3:6], []byte{0x9d, 0x01, 0x2a}) {
+		t.Errorf("start code % x", frame[3:6])
+	}
+	if w, h := binary.LittleEndian.Uint16(frame[6:]), binary.LittleEndian.Uint16(frame[8:]); w != 300 || h != 7 {
+		t.Errorf("size fields %#04x x %#04x, want 300 x 7 with no scaling", w, h)
+	}
+}
+
+func TestSizeLimits(t *testing.T) {
+	for _, r := range []image.Rectangle{
+		image.Rect(0, 0, 0, 0),
+		image.Rect(0, 0, 0, 5),
+		image.Rect(0, 0, MaxDimension+1, 1),
+		image.Rect(0, 0, 1, MaxDimension+1),
+	} {
+		if _, err := Encode(image.NewGray(r), 75); err == nil {
+			t.Errorf("%v: no error", r)
+		}
+	}
+	if _, err := Encode(image.NewGray(image.Rect(0, 0, MaxDimension, 1)), 75); err != nil {
+		t.Errorf("%dx1: %v", MaxDimension, err)
+	}
+}
+
+func TestParamsForQuality(t *testing.T) {
+	for _, tc := range []struct{ quality, qIndex int }{
+		{-5, 127}, {0, 127}, {1, 127}, {50, 64}, {75, 32}, {100, 0}, {101, 0},
+	} {
+		if p := paramsForQuality(tc.quality); p.qIndex != tc.qIndex {
+			t.Errorf("quality %d: index %d, want %d", tc.quality, p.qIndex, tc.qIndex)
+		}
+	}
+	prev := -1
+	for q := MinQuality; q <= MaxQuality; q++ {
+		p := paramsForQuality(q)
+		if prev >= 0 && p.qIndex >= prev {
+			t.Errorf("quality %d: index %d, not below %d at quality %d", q, p.qIndex, prev, q-1)
+		}
+		prev = p.qIndex
+		if p.filterLevel < 0 || p.filterLevel > 63 {
+			t.Errorf("quality %d: filter level %d", q, p.filterLevel)
+		}
+	}
+}
+
+// TestIgnoresAlpha checks that only the non-premultiplied colour is coded.
+func TestIgnoresAlpha(t *testing.T) {
+	opaque := image.NewNRGBA(image.Rect(0, 0, 40, 24))
+	translucent := image.NewNRGBA(opaque.Rect)
+	for i := 0; i < len(opaque.Pix); i += 4 {
+		c := color.NRGBA{uint8(i), uint8(i >> 3), uint8(i >> 5), 0xff}
+		opaque.SetNRGBA(i/4%40, i/4/40, c)
+		c.A = uint8(i >> 2)
+		translucent.SetNRGBA(i/4%40, i/4/40, c)
+	}
+	a, err := Encode(opaque, 75)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Encode(translucent, 75)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(a, b) {
+		t.Error("the frames differ")
+	}
+}
+
+// toRGB converts decoded planes to RGB with the inverse of the encoder's
+// BT.601 conversion, upsampling chroma by repetition. image.YCbCr itself
+// would convert with the full-range JFIF equations.
+func toRGB(m *image.YCbCr) *image.RGBA {
+	b := m.Bounds()
+	out := image.NewRGBA(b)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			yy := (float64(m.Y[m.YOffset(x, y)]) - 16) * 255 / 219
+			cb := (float64(m.Cb[m.COffset(x, y)]) - 128) * 255 / 224
+			cr := (float64(m.Cr[m.COffset(x, y)]) - 128) * 255 / 224
+			r := yy + 1.402*cr
+			g := yy - 0.344136*cb - 0.714136*cr
+			bl := yy + 1.772*cb
+			out.SetRGBA(x, y, color.RGBA{clampF(r), clampF(g), clampF(bl), 0xff})
+		}
+	}
+	return out
+}
+
+func clampF(v float64) uint8 {
+	return uint8(math.Round(min(max(v, 0), 255)))
+}
+
+// TestQuality checks the decoded frame, loop filter included, against the
+// opaque images of the corpus: the PSNR at quality 75 must reach the floor
+// of the interoperability tests, and higher quality must cost more bytes
+// and give a higher PSNR, over the range from 1 to 100.
+func TestQuality(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		if !imagetest.Opaque(c.Image) {
+			continue
+		}
+		t.Run(c.Name, func(t *testing.T) {
+			size := map[int]int{}
+			psnr := map[int]float64{}
+			for _, q := range []int{1, 75, 100} {
+				frame, err := Encode(c.Image, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				size[q] = len(frame)
+				if psnr[q], err = imagetest.PSNR(c.Image, toRGB(decode(t, frame))); err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("quality %3d: %6d bytes, PSNR %.2f dB", q, size[q], psnr[q])
+			}
+			if psnr[75] < 22 {
+				t.Errorf("PSNR %.2f dB at quality 75, want at least 22 dB", psnr[75])
+			}
+			if size[100] <= size[1] {
+				t.Errorf("%d bytes at quality 100, not more than %d at quality 1", size[100], size[1])
+			}
+			if psnr[100] <= psnr[1] {
+				t.Errorf("PSNR %.2f dB at quality 100, not above %.2f dB at quality 1", psnr[100], psnr[1])
+			}
+		})
+	}
+}
+
+// boolDecoder is the boolean entropy decoder of RFC 6386, Section 7.3,
+// for checking the encoder independently of a VP8 decoder.
+type boolDecoder struct {
+	in       []byte
+	rng      uint32
+	value    uint32
+	bitCount int
+}
+
+func newBoolDecoder(in []byte) *boolDecoder {
+	d := &boolDecoder{in: in, rng: 255}
+	for range 2 {
+		d.value = d.value<<8 | uint32(d.next())
+	}
+	return d
+}
+
+func (d *boolDecoder) next() byte {
+	if len(d.in) == 0 {
+		return 0
+	}
+	b := d.in[0]
+	d.in = d.in[1:]
+	return b
+}
+
+func (d *boolDecoder) readBool(prob uint8) bool {
+	split := 1 + (d.rng-1)*uint32(prob)>>8
+	bigSplit := split << 8
+	var b bool
+	if d.value >= bigSplit {
+		b = true
+		d.rng -= split
+		d.value -= bigSplit
+	} else {
+		d.rng = split
+	}
+	for d.rng < 128 {
+		d.value <<= 1
+		d.rng <<= 1
+		d.bitCount++
+		if d.bitCount == 8 {
+			d.bitCount = 0
+			d.value |= uint32(d.next())
+		}
+	}
+	return b
+}
+
+func TestBoolEncoder(t *testing.T) {
+	type sym struct {
+		b    bool
+		prob uint8
+	}
+	var syms []sym
+	s := uint32(1)
+	for range 20000 {
+		s = s*1664525 + 1013904223
+		prob := uint8(s>>24) | 1
+		// Mostly follow the probability, so that long runs of carries and
+		// of 0xff bytes occur, as well as unlikely values.
+		b := uint8(s>>8) >= prob
+		if s>>4&15 == 0 {
+			b = !b
+		}
+		syms = append(syms, sym{b, prob})
+	}
+	for _, p := range []uint8{1, 255} {
+		for range 300 {
+			syms = append(syms, sym{p == 1, p})
+		}
+	}
+	e := newBoolEncoder()
+	for _, s := range syms {
+		e.putBool(s.b, s.prob)
+	}
+	e.putLiteral(0x5a5, 11)
+	e.putSigned(-9, 4)
+	d := newBoolDecoder(e.finish())
+	for i, s := range syms {
+		if got := d.readBool(s.prob); got != s.b {
+			t.Fatalf("bool %d: got %v, want %v", i, got, s.b)
+		}
+	}
+	v := 0
+	for range 11 {
+		v = v<<1 | btoi(d.readBool(128))
+	}
+	if v != 0x5a5 {
+		t.Errorf("literal %#x, want 0x5a5", v)
+	}
+	m := 0
+	for range 4 {
+		m = m<<1 | btoi(d.readBool(128))
+	}
+	if !d.readBool(128) || m != 9 {
+		t.Errorf("signed value: magnitude %d, want 9 with the sign set", m)
+	}
+}
+
+// TestTransforms checks that the forward transforms invert the decoder's
+// inverse transforms up to rounding.
+func TestTransforms(t *testing.T) {
+	s := uint32(7)
+	rnd := func(n int32) int32 {
+		s = s*1664525 + 1013904223
+		return int32(s>>8)%(2*n+1) - n
+	}
+	for range 2000 {
+		var in, coeffs, out [16]int32
+		for i := range in {
+			in[i] = rnd(255)
+		}
+		fdct(&in, &coeffs)
+		idct(&coeffs, &out)
+		for i := range in {
+			if d := out[i] - in[i]; d < -1 || d > 1 {
+				t.Fatalf("DCT of %v: inverse %v", in, out)
+			}
+		}
+
+		for i := range in {
+			in[i] = rnd(2040)
+		}
+		fwht(&in, &coeffs)
+		iwht(&coeffs, &out)
+		for i := range in {
+			if d := out[i] - in[i]; d < -1 || d > 1 {
+				t.Fatalf("WHT of %v: inverse %v", in, out)
+			}
+		}
+	}
+}
+
+func TestLog2Fixed(t *testing.T) {
+	for x := uint32(1); x <= 1<<16; x++ {
+		want := math.Log2(float64(x)) * 65536
+		if got := float64(log2Fixed(x)); got > want+1e-6 || got < want-2 {
+			t.Fatalf("log2Fixed(%d) = %v, want %v rounded down", x, got, want)
+		}
+	}
+}
+
+func TestProbFromCounts(t *testing.T) {
+	for _, tc := range []struct {
+		n0, n1 uint32
+		want   uint8
+	}{
+		{1, 0, 255}, {0, 1, 1}, {1, 1, 128}, {3, 1, 192}, {1, 1000000, 1},
+	} {
+		if got := probFromCounts(tc.n0, tc.n1); got != tc.want {
+			t.Errorf("probFromCounts(%d, %d) = %d, want %d", tc.n0, tc.n1, got, tc.want)
+		}
+	}
+}
+
+func BenchmarkEncode(b *testing.B) {
+	for _, c := range imagetest.Corpus()[:2] {
+		b.Run(c.Name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := Encode(c.Image, 75); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
