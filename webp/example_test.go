@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"io"
 	"log"
 
 	"manael.org/x/image/webp"
@@ -76,6 +77,39 @@ func ExampleDecodeConfig() {
 	}
 	fmt.Println(c.Width, c.Height, c.ColorModel == color.YCbCrModel)
 	// Output: 4 3 true
+}
+
+// A program that decodes untrusted images limits the bytes it reads and
+// checks the size that DecodeConfig reports before Decode allocates the
+// image. The bytes that DecodeConfig reads are kept and read again by
+// Decode, so the input need not be held twice.
+func Example_untrustedInput() {
+	const (
+		maxBytes  = 8 << 20     // 8 MiB of compressed data
+		maxPixels = 4096 * 4096 // 64 MiB as NRGBA
+	)
+	var upload bytes.Buffer // stands for a request body or a file
+	if err := webp.Encode(&upload, translucent(color.NRGBA{G: 0xff, A: 0xff}), nil); err != nil {
+		log.Fatal(err)
+	}
+
+	r := io.LimitReader(&upload, maxBytes)
+	var head bytes.Buffer
+	c, err := webp.DecodeConfig(io.TeeReader(r, &head))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if c.Width*c.Height > maxPixels {
+		log.Fatalf("image of %dx%d pixels is over the limit", c.Width, c.Height)
+	}
+	// A file larger than maxBytes is cut short by the LimitReader, and
+	// Decode returns io.ErrUnexpectedEOF for it.
+	m, err := webp.Decode(io.MultiReader(&head, r))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(m.Bounds())
+	// Output: (0,0)-(4,3)
 }
 
 // Importing the package registers the "webp" format, so image.Decode
