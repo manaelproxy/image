@@ -30,6 +30,10 @@
 // mode decision, B_PRED subblock prediction, segmentation and rate
 // control are left for later.
 //
+// Alpha is not part of a VP8 frame, but the encoder reads it to spend
+// nothing on the colour of fully transparent pixels and to keep that
+// colour from bleeding into the visible pixels beside them.
+//
 // The package is internal, for manael.org/x/image/webp, which is to wrap
 // the frames in the RIFF container of RFC 9649 and code alpha separately.
 package vp8

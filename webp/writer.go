@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 
+	"manael.org/x/image/internal/alph"
 	"manael.org/x/image/internal/riff"
 )
 
@@ -64,22 +65,22 @@ const (
 
 // Alpha filtering methods, RFC 9649, Section 2.7.1.2.
 const (
-	alphaFilterNone       = 0
-	alphaFilterHorizontal = 1
-	alphaFilterVertical   = 2
-	alphaFilterGradient   = 3
+	alphaFilterNone       = alph.FilterNone
+	alphaFilterHorizontal = alph.FilterHorizontal
+	alphaFilterVertical   = alph.FilterVertical
+	alphaFilterGradient   = alph.FilterGradient
 )
 
 // Alpha compression methods, RFC 9649, Section 2.7.1.2.
 const (
-	alphaCompressionNone     = 0
-	alphaCompressionLossless = 1
+	alphaCompressionNone     = alph.CompressionNone
+	alphaCompressionLossless = alph.CompressionLossless
 )
 
 // Alpha preprocessing values, RFC 9649, Section 2.7.1.2.
 const (
-	alphaPreprocessingNone           = 0
-	alphaPreprocessingLevelReduction = 1
+	alphaPreprocessingNone           = alph.PreprocessingNone
+	alphaPreprocessingLevelReduction = alph.PreprocessingLevelReduction
 )
 
 // alphaData is the content of an 'ALPH' chunk, RFC 9649, Section 2.7.1.2.

@@ -80,12 +80,19 @@ func filterLevelFor(q int) int {
 // quality from MinQuality to MaxQuality; values out of range are clamped.
 // Quality maps linearly onto the quantizer index, 100 to the finest and 1
 // to the coarsest, so higher quality means a larger frame closer to m.
-// Only the colour of m is coded: alpha, if any, is ignored, and the colour
-// of each pixel is taken without premultiplication.
+// Only the colour of m is coded, without premultiplication; its alpha, if
+// any, is for the caller to code separately (RFC 9649, Section 2.7.1.2).
+// The encoder uses alpha to code colour where it shows: chroma is
+// subsampled with each pixel weighted by its alpha, and the colour of a
+// pixel with alpha 0 is not kept, so that it costs nothing and does not
+// spill into the visible pixels around it; next to visible pixels it takes
+// their colour instead. An image whose alpha is the same value above 0
+// everywhere is coded as if it were opaque.
 //
 // The frame is intra coded with the 16x16 luma and 8x8 chroma prediction
 // modes of RFC 6386, Section 12, chosen per macroblock by the squared
-// error of the prediction, and a single token partition.
+// error of the prediction over the pixels whose alpha is not 0, and a
+// single token partition.
 func Encode(m image.Image, quality int) ([]byte, error) {
 	e, err := newEncoder(m, paramsForQuality(quality))
 	if err != nil {
@@ -161,6 +168,11 @@ type encoder struct {
 	yStride          int
 	uvStride         int
 
+	// hidY and hidUV mark the luma pixels and chroma samples of srcY and
+	// srcU or srcV that are fully transparent, whose value does not
+	// matter. Each is nil when it marks nothing.
+	hidY, hidUV []bool
+
 	qY, qY2, qUV quantizer
 
 	mbs []macroblock
@@ -223,9 +235,10 @@ func (e *encoder) analyze() {
 // bestMode returns the prediction mode for the n×n blocks at (x, y) of the
 // one or two planes in src whose sum of squared errors against src is the
 // smallest, predicting from rec, and fills pred with its prediction for
-// each plane. Ties go to the mode written with the fewest bits, which
-// comes first.
-func bestMode(src, rec [][]uint8, stride, x, y, n int, pred [][]uint8) int {
+// each plane. Positions marked in hid, if it is not nil, are left out of
+// the sum. Ties go to the mode written with the fewest bits, which comes
+// first.
+func bestMode(src, rec [][]uint8, hid []bool, stride, x, y, n int, pred [][]uint8) int {
 	var edges [2]predEdges
 	for i := range src {
 		loadEdges(&edges[i], rec[i], stride, x, y, n)
@@ -237,8 +250,12 @@ func bestMode(src, rec [][]uint8, stride, x, y, n int, pred [][]uint8) int {
 		for i := range src {
 			predict(tmp[:], &edges[i], mode, n)
 			for r := range n {
-				row := src[i][(y+r)*stride+x:]
+				off := (y+r)*stride + x
+				row := src[i][off:]
 				for c := range n {
+					if hid != nil && hid[off+c] {
+						continue
+					}
 					d := int(row[c]) - int(tmp[r*n+c])
 					sse += d * d
 				}
@@ -260,7 +277,7 @@ func bestMode(src, rec [][]uint8, stride, x, y, n int, pred [][]uint8) int {
 func (e *encoder) codeLuma(mb *macroblock, mbx, mby int) {
 	x0, y0 := 16*mbx, 16*mby
 	var pred [256]uint8
-	mb.yMode = uint8(bestMode([][]uint8{e.srcY}, [][]uint8{e.recY}, e.yStride, x0, y0, 16, [][]uint8{pred[:]}))
+	mb.yMode = uint8(bestMode([][]uint8{e.srcY}, [][]uint8{e.recY}, e.hidY, e.yStride, x0, y0, 16, [][]uint8{pred[:]}))
 
 	var coeffs [16][16]int32
 	var dc [16]int32
@@ -272,6 +289,7 @@ func (e *encoder) codeLuma(mb *macroblock, mbx, mby int) {
 				res[4*r+c] = int32(e.srcY[(y0+by+r)*e.yStride+x0+bx+c]) - int32(pred[(by+r)*16+bx+c])
 			}
 		}
+		fillHidden(&res, e.hidY, e.yStride, x0+bx, y0+by)
 		fdct(&res, &coeffs[b])
 		dc[b] = coeffs[b][0]
 	}
@@ -313,7 +331,7 @@ func (e *encoder) codeChroma(mb *macroblock, mbx, mby int) {
 	src := [][]uint8{e.srcU, e.srcV}
 	rec := [][]uint8{e.recU, e.recV}
 	pred := [][]uint8{predU[:], predV[:]}
-	mb.uvMode = uint8(bestMode(src, rec, e.uvStride, x0, y0, 8, pred))
+	mb.uvMode = uint8(bestMode(src, rec, e.hidUV, e.uvStride, x0, y0, 8, pred))
 
 	for p := range 2 {
 		for b := range 4 {
@@ -324,6 +342,7 @@ func (e *encoder) codeChroma(mb *macroblock, mbx, mby int) {
 					res[4*r+c] = int32(src[p][(y0+by+r)*e.uvStride+x0+bx+c]) - int32(pred[p][(by+r)*8+bx+c])
 				}
 			}
+			fillHidden(&res, e.hidUV, e.uvStride, x0+bx, y0+by)
 			fdct(&res, &coeffs)
 			for i, z := range zigzag {
 				level, d := e.qUV.quantize(coeffs[z], int(z))
@@ -335,6 +354,50 @@ func (e *encoder) codeChroma(mb *macroblock, mbx, mby int) {
 				for c := range 4 {
 					rec[p][(y0+by+r)*e.uvStride+x0+bx+c] = clamp255(int(pred[p][(by+r)*8+bx+c]) + int(res[4*r+c]))
 				}
+			}
+		}
+	}
+}
+
+// fillHidden replaces the residual of each position of the 4x4 block at
+// (x, y) that hid marks with the mean residual of the block's other
+// positions, rounded to the nearest integer, or with 0 when the whole
+// block is hidden. hid may be nil, when nothing is hidden.
+//
+// The value under a hidden position is not seen, so it is chosen to make
+// the residual cheap and harmless: a block that is entirely hidden costs
+// no coefficients, and filling the rest of a block with the mean of its
+// visible residuals moves no energy into the AC coefficients, which would
+// otherwise ring into the visible pixels when quantized.
+func fillHidden(res *[16]int32, hid []bool, stride, x, y int) {
+	if hid == nil {
+		return
+	}
+	var sum, n int32
+	for r := range 4 {
+		for c := range 4 {
+			if !hid[(y+r)*stride+x+c] {
+				sum += res[4*r+c]
+				n++
+			}
+		}
+	}
+	if n == 16 {
+		return
+	}
+	mean := int32(0)
+	if n > 0 {
+		// Rounded half away from zero.
+		if sum >= 0 {
+			mean = (2*sum + n) / (2 * n)
+		} else {
+			mean = -((-2*sum + n) / (2 * n))
+		}
+	}
+	for r := range 4 {
+		for c := range 4 {
+			if hid[(y+r)*stride+x+c] {
+				res[4*r+c] = mean
 			}
 		}
 	}

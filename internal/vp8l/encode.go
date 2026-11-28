@@ -79,7 +79,30 @@ func Encode(m image.Image) ([]byte, error) {
 	}
 	w.writeBits(alphaIsUsed, 1)
 	w.writeBits(0, 3) // version_number
-	writeImageStream(w, argb, width, height)
+	writeImageStream(w, argb, width, height, true)
+	return w.bytes(), nil
+}
+
+// EncodeAlpha returns alpha, the width × height alpha values of an image in
+// scan order, compressed with the WebP lossless format for an 'ALPH' chunk,
+// RFC 9649, Section 2.7.1.2: an image-stream of implicit dimensions, with
+// no header, whose green channel carries the values.
+//
+// The other channels are constant, red and blue 0 and alpha 255, so that
+// their prefix codes have a single symbol and take no bits.
+func EncodeAlpha(alpha []uint8, width, height int) ([]byte, error) {
+	if width < 1 || height < 1 || width > MaxDimension || height > MaxDimension {
+		return nil, fmt.Errorf("vp8l: image size %dx%d is outside 1x1 to %dx%d", width, height, MaxDimension, MaxDimension)
+	}
+	if len(alpha) != width*height {
+		return nil, fmt.Errorf("vp8l: %d alpha values for a %dx%d image", len(alpha), width, height)
+	}
+	argb := make([]uint32, len(alpha))
+	for i, a := range alpha {
+		argb[i] = argbOf(0xff, 0, a, 0)
+	}
+	w := &bitWriter{}
+	writeImageStream(w, argb, width, height, false)
 	return w.bytes(), nil
 }
 
@@ -132,18 +155,20 @@ func unpremultiply(r, g, b, a uint8) uint32 {
 // image-stream: transforms followed by the spatially coded image, RFC
 // 9649, Section 3.8.1.
 //
-// The image is coded with the subtract green, predictor and color
-// transforms. An image of at most 256 colours is also coded with the color
-// indexing transform alone, and the smaller of the two is written. argb
-// is overwritten.
-func writeImageStream(w *bitWriter, argb []uint32, width, height int) {
+// The image is coded with the predictor transform, preceded by subtract
+// green and followed by the color transform when colour is set. Those two
+// transforms act between channels, and are of no use to an image whose
+// only varying channel is green. An image of at most 256 colours is also
+// coded with the color indexing transform alone, and the smaller of the
+// two is written. argb is overwritten.
+func writeImageStream(w *bitWriter, argb []uint32, width, height int, colour bool) {
 	var indexed *bitWriter
 	if colors := palette(argb); colors != nil {
 		indexed = &bitWriter{}
 		writeIndexedStream(indexed, argb, width, height, colors)
 	}
 	transformed := &bitWriter{}
-	writeTransformedStream(transformed, argb, width, height)
+	writeTransformedStream(transformed, argb, width, height, colour)
 	if indexed != nil && indexed.bitLen() <= transformed.bitLen() {
 		w.append(indexed)
 	} else {
@@ -166,13 +191,16 @@ func writeIndexedStream(w *bitWriter, argb []uint32, width, height int, colors [
 }
 
 // writeTransformedStream writes an image-stream with the subtract green,
-// predictor and color transforms, RFC 9649, Sections 3.5.1 to 3.5.3. They
-// are written and applied in that order, and the decoder inverts them in
+// predictor and color transforms, RFC 9649, Sections 3.5.1 to 3.5.3, or
+// with the predictor transform alone when colour is not set. They are
+// written and applied in that order, and the decoder inverts them in
 // reverse (Section 3.5). argb is overwritten.
-func writeTransformedStream(w *bitWriter, argb []uint32, width, height int) {
-	w.writeBits(1, 1)
-	w.writeBits(subtractGreenTransform, 2)
-	subtractGreen(argb)
+func writeTransformedStream(w *bitWriter, argb []uint32, width, height int, colour bool) {
+	if colour {
+		w.writeBits(1, 1)
+		w.writeBits(subtractGreenTransform, 2)
+		subtractGreen(argb)
+	}
 
 	w.writeBits(1, 1)
 	w.writeBits(predictorTransform, 2)
@@ -180,11 +208,13 @@ func writeTransformedStream(w *bitWriter, argb []uint32, width, height int) {
 	cols, _ := blockGrid(width, height, predictorBits)
 	writeImageData(w, applyPredictor(argb, width, height, predictorBits), cols, false)
 
-	w.writeBits(1, 1)
-	w.writeBits(colorTransform, 2)
-	w.writeBits(colorTransformBits-2, 3)
-	cols, _ = blockGrid(width, height, colorTransformBits)
-	writeImageData(w, applyColorTransform(argb, width, height, colorTransformBits), cols, false)
+	if colour {
+		w.writeBits(1, 1)
+		w.writeBits(colorTransform, 2)
+		w.writeBits(colorTransformBits-2, 3)
+		cols, _ = blockGrid(width, height, colorTransformBits)
+		writeImageData(w, applyColorTransform(argb, width, height, colorTransformBits), cols, false)
+	}
 
 	w.writeBits(0, 1) // No more transforms.
 	writeImageData(w, argb, width, true)
