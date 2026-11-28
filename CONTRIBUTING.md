@@ -4,11 +4,10 @@ manael.org/x/image welcomes your contribution!
 
 ## Development environment
 
-The repository includes a Dev Container (`.devcontainer/devcontainer.json`) with Go, Node.js, and pnpm. Outside it, install a supported Go release (1.26 or 1.27), and Node.js with pnpm for the formatting and commit hooks:
+The repository includes a Dev Container (`.devcontainer/devcontainer.json`) with Go and golangci-lint. Outside it, install a supported Go release (1.26 or 1.27) and [golangci-lint](https://golangci-lint.run/):
 
 ```console
 $ go mod download
-$ pnpm install
 ```
 
 ## Run test
@@ -24,7 +23,6 @@ Before opening a pull request, also run:
 ```console
 $ go vet ./...
 $ golangci-lint run
-$ pnpm format-check
 ```
 
 ## Working from specifications

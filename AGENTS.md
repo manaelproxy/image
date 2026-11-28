@@ -12,7 +12,7 @@ Code, identifiers, commit messages, and quoted technical terms stay as-is in eit
 
 ## Documentation, test names, and GitHub: English
 
-Every Markdown document this repository owns (`README.md`, `CONTRIBUTING.md`, this file, the pull request and issue templates) is written in English, and so are Go test names (`t.Run` labels and `Test*` functions). There are no translated copies, because a translation nothing checks drifts from its original.
+Every Markdown document this repository owns (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `PATENTS.md`, `THIRD_PARTY.md`, this file) is written in English, and so are Go test names (`t.Run` labels and `Test*` functions). There are no translated copies, because a translation nothing checks drifts from its original.
 
 What is filed on GitHub is English too: Issue titles and bodies, pull request titles and bodies, and commit messages, whatever language the session is held in. They outlive the session and are read by contributors who never saw it.
 
@@ -22,9 +22,9 @@ Long-lived documentation and code comments state the rule or decision and the re
 
 ## Git commits and pull requests
 
-- Commit subjects follow [Conventional Commits](https://www.conventionalcommits.org/); `commitlint` checks them in the `commit-msg` hook.
+- Commit subjects follow [Conventional Commits](https://www.conventionalcommits.org/); CodeRabbit checks the pull request title, which becomes the squash commit subject.
 - Disclose AI assistance with a single trailer in the form `Assisted-by: <tool>:<model>`, for example `Assisted-by: Claude Code:claude-opus-5-5`. Do not add `Co-Authored-By:` lines for an agent, or a "Generated with" footer to a pull request; `.claude/settings.json` turns Claude Code's own attribution off for this reason.
-- Fill in `.github/PULL_REQUEST_TEMPLATE.md` (Description / Related Issue / Checklist) and link the Issue the pull request closes.
+- Link the Issue the pull request closes (`Closes #NNN`) in its body.
 - Pull requests are squash-merged and the merge commit message is the pull request body, so the per-commit trailers do not survive the merge. End the body with the same `Assisted-by:` trailer as its last paragraph.
 - Commit or push only when asked, and branch off `main` first.
 
@@ -32,10 +32,9 @@ Long-lived documentation and code comments state the rule or decision and the re
 
 Run the checks for what changed, from the repository root, and do not describe an unrun command as passing.
 
-| Changed area                     | Command                                                                |
-| -------------------------------- | ---------------------------------------------------------------------- |
-| Go code (`*.go`)                 | `go build ./...`, `go vet ./...`, `go test ./...`, `golangci-lint run` |
-| Markdown, JSON, YAML, TypeScript | `pnpm format-check` (`pnpm format` to fix)                             |
+| Changed area     | Command                                                                |
+| ---------------- | ---------------------------------------------------------------------- |
+| Go code (`*.go`) | `go build ./...`, `go vet ./...`, `go test ./...`, `golangci-lint run` |
 
 ## Implementation constraints
 

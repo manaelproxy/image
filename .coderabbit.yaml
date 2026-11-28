@@ -8,12 +8,10 @@
 language: en-US
 
 tone_instructions: >-
-  Be concise and technical. No praise. Focus on bugs, security, specification conformance, public API breaks, and policy violations. Skip style nits and anything golangci-lint or oxlint already catches. Keep code identifiers, paths, and commands as-is.
+  Be concise and technical. No praise. Focus on bugs, security, specification conformance, public API breaks, and policy violations. Skip style nits and anything golangci-lint already catches. Keep code identifiers, paths, and commands as-is.
 
 reviews:
   profile: assertive
-  # CodeRabbit still writes the summary wherever `@coderabbitai summary`
-  # appears in a PR description, so the PR template leaves it out.
   high_level_summary: false
   review_status: false
   commit_status: false
@@ -42,7 +40,6 @@ reviews:
     # apply on top of these, but that list is not published, so nothing here leans on
     # it: every generated / lock / verbatim file is named even when a default may cover it.
     - "!go.sum"
-    - "!pnpm-lock.yaml"
     - "!.devcontainer/devcontainer-lock.json"
     - "!AOM_PATENT_LICENSE"
 

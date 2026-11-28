@@ -12,9 +12,7 @@
       "Bash(go vet ./...)",
       "Bash(gofmt -l *)",
       "Bash(golangci-lint run)",
-      "Bash(golangci-lint run *)",
-      "Bash(pnpm format)",
-      "Bash(pnpm format-check)"
+      "Bash(golangci-lint run *)"
     ]
   }
 }

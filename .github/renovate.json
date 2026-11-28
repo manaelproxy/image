@@ -3,7 +3,6 @@
   "extends": [
     "config:best-practices",
     "customManagers:githubActionsVersions",
-    "helpers:disableTypesNodeMajor",
     ":automergeMinor",
     ":automergeRequireAllStatusChecks",
     ":combinePatchMinorReleases",
@@ -17,8 +16,7 @@
     ":renovatePrefix",
     ":semanticCommitTypeAll(build)",
     ":separateMultipleMajorReleases",
-    ":timezone(Asia/Tokyo)",
-    ":widenPeerDependencies"
+    ":timezone(Asia/Tokyo)"
   ],
   "dependencyDashboard": {
     "labels": ["dependencies"]
@@ -35,7 +33,7 @@
     }
   ],
   "platformAutomerge": true,
-  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths", "pnpmDedupe"],
+  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths"],
   "rebaseWhen": "conflicted",
   "reviewers": ["ykzts"]
 }
