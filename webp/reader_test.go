@@ -265,3 +265,42 @@ func TestDecodeAllocation(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeConfigLargestImage checks the check that the package
+// documentation asks a server to make before Decode: files of a few dozen
+// bytes that declare the largest image, which Decode would take a
+// gigabyte to hold, report its size through DecodeConfig without
+// allocating for it.
+func TestDecodeConfigLargestImage(t *testing.T) {
+	const side = maxDimension
+	vp8 := cat(
+		[]byte{0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a},
+		binary.LittleEndian.AppendUint16(nil, side),
+		binary.LittleEndian.AppendUint16(nil, side),
+		make([]byte, 16),
+	)
+	for name, tc := range map[string]struct {
+		data  []byte
+		model color.Model
+	}{
+		"vp8":  {riffFile(chunk{"VP8 ", vp8}), color.YCbCrModel},
+		"vp8l": {riffFile(chunk{"VP8L", solidVP8L(side, side, color.NRGBA{A: 0xff})}), color.NRGBAModel},
+		"vp8x": {riffFile(vp8xChunk(0, side, side), chunk{"VP8L", solidVP8L(side, side, color.NRGBA{A: 0xff})}), color.NRGBAModel},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			c, err := DecodeConfig(bytes.NewReader(tc.data))
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatalf("DecodeConfig of %d bytes: %v", len(tc.data), err)
+			}
+			if c.Width != side || c.Height != side || c.ColorModel != tc.model {
+				t.Errorf("DecodeConfig = %dx%d %v, want %dx%d %v", c.Width, c.Height, c.ColorModel, side, side, tc.model)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; n > 1<<16 {
+				t.Errorf("DecodeConfig allocated %d bytes for a %d-byte file", n, len(tc.data))
+			}
+		})
+	}
+}
