@@ -65,6 +65,6 @@ Any external file, such as a conformance stream, is recorded in [THIRD_PARTY.md]
 
 ## Releases
 
-Releases are made by [release-please](https://github.com/googleapis/release-please) in the [Release workflow](.github/workflows/release.yml). From the Conventional Commits subjects on `main`, it keeps a release pull request open that bumps the version and updates `CHANGELOG.md`; merging that pull request tags the commit `vX.Y.Z` and publishes the GitHub release. The tag is the Go module version, so a release has no assets, and it is not a draft, because a draft release creates no tag. GitHub Actions opens the release pull request, so its CI runs only after someone with write access approves the run.
+Releases are made by [release-please](https://github.com/googleapis/release-please) in the [Release workflow](.github/workflows/release.yml). From the Conventional Commits subjects on `main`, it keeps a release pull request open that bumps the version and updates `CHANGELOG.md`; merging that pull request tags the commit `vX.Y.Z` and publishes the GitHub release. The tag is the Go module version, so a release has no assets.
 
 `fix` bumps the patch version and `feat` the minor version. Before 1.0.0 a breaking change (`feat!:` or a `BREAKING CHANGE:` footer) bumps the minor version too, rather than moving to 1.0.0. Other types do not appear in the changelog.
