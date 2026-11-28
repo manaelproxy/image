@@ -26,10 +26,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"image"
+	"image/color"
 	"testing"
 )
 
-// pixelHash hashes m's type, bounds and 16-bit RGBA values, so that it
+// pixelHash hashes m's type, bounds and 16-bit colour values, so that it
 // changes when a generator does.
 func pixelHash(m image.Image) string {
 	h := sha256.New()
@@ -38,7 +39,7 @@ func pixelHash(m image.Image) string {
 	var buf [8]byte
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		for x := b.Min.X; x < b.Max.X; x++ {
-			r, g, bl, a := m.At(x, y).RGBA()
+			r, g, bl, a := storedColor(m.At(x, y))
 			binary.BigEndian.PutUint16(buf[0:], uint16(r))
 			binary.BigEndian.PutUint16(buf[2:], uint16(g))
 			binary.BigEndian.PutUint16(buf[4:], uint16(bl))
@@ -47,6 +48,29 @@ func pixelHash(m image.Image) string {
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// storedColor returns c's colour as stored, in 16 bits per channel. RGBA
+// premultiplies, which maps every pixel with alpha 0 to zero; colour hidden
+// under alpha 0 still changes how an image compresses losslessly, so a
+// non-premultiplied colour is returned unmultiplied.
+func storedColor(c color.Color) (r, g, b, a uint32) {
+	switch c := c.(type) {
+	case color.NRGBA:
+		return uint32(c.R) * 0x101, uint32(c.G) * 0x101, uint32(c.B) * 0x101, uint32(c.A) * 0x101
+	case color.NRGBA64:
+		return uint32(c.R), uint32(c.G), uint32(c.B), uint32(c.A)
+	}
+	return c.RGBA()
+}
+
+func TestPixelHashHiddenColor(t *testing.T) {
+	a := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	b := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	b.Pix[0] = 1 // Red under alpha 0.
+	if pixelHash(a) == pixelHash(b) {
+		t.Error("pixelHash ignores colour under alpha 0")
+	}
 }
 
 // TestCorpusStable pins every generated image, so that results recorded
@@ -66,9 +90,9 @@ func TestCorpusStable(t *testing.T) {
 		"gradient-radial":        "49823ea9db561679e5ea5f8628823a28a1888bfc45f30b8ebbec7555c46aa484",
 		"gradient-dark":          "3d76cb4b64c197fc5a207149777c3a65a3ceb3147ab7539d0ef1076b5356c43d",
 		"alpha-opaque-nrgba":     "0f87dbd39d0f781db7da333712a36da2e033be68fa9b8274cf61728f803cfb72",
-		"alpha-binary":           "426b7f3d636041316add9cb30ff0248f451ab1aab4a92a28ea495bfc08991c8e",
-		"alpha-ramp":             "929fd5c891c1a1d2b02e96e3dab90880e2d3ae2f0302ef1b9d1923ae754e4ff3",
-		"alpha-transparent":      "3f0e6ec16ccb87b7f24d3bc38018cfbb79847027c73b10dd35303dddd3b8086c",
+		"alpha-binary":           "61c117c5a2a56c5a3af2565745b6fd2a3cda8a088f741efa4f56ece4e645300e",
+		"alpha-ramp":             "1fe3d51cd9f3ce4da483a89ae3fcc3754dd462e9c98514fb884e58c9bdd37af6",
+		"alpha-transparent":      "32e1eead181398ee750c03920187b3420266321fe8dda75205c40a5766abe6d9",
 		"alpha-premultiplied":    "5fd3fbf771c24f68ff2e8e1cd2083b3bf2e9efca7b593f68a19ae95b53841be8",
 		"odd-1x1":                "9daca6b3a94202fdf96aaec3491cf10727a7a29fcd3ce929ec494147789a25ce",
 		"odd-1x37":               "777becb8668f34ec37dc94af89631a2a83221bf6a6e8073ab40cc5c654d5e4ce",
