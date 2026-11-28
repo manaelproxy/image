@@ -35,6 +35,9 @@ jobs:
           args: --build-tags interop
 
   go-test:
+    # The ruleset requires these checks by name, so the name carries the
+    # architecture rather than the runner label, which Renovate updates.
+    name: go-test (${{ matrix.go-version }}, ${{ endsWith(matrix.os, '-arm') && 'arm64' || 'x64' }})
     strategy:
       matrix:
         go-version:
