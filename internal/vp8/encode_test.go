@@ -229,27 +229,193 @@ func TestParamsForQuality(t *testing.T) {
 	}
 }
 
-// TestIgnoresAlpha checks that only the non-premultiplied colour is coded.
-func TestIgnoresAlpha(t *testing.T) {
+// encodeFrame encodes m at quality and fails the test on an error.
+func encodeFrame(tb testing.TB, m image.Image, quality int) []byte {
+	tb.Helper()
+	frame, err := Encode(m, quality)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return frame
+}
+
+// TestUniformAlpha checks that alpha which is the same everywhere leaves
+// the frame as it is for the opaque image: only the non-premultiplied
+// colour is coded, and equal weights do not change the chroma.
+func TestUniformAlpha(t *testing.T) {
 	opaque := image.NewNRGBA(image.Rect(0, 0, 40, 24))
-	translucent := image.NewNRGBA(opaque.Rect)
 	for i := 0; i < len(opaque.Pix); i += 4 {
-		c := color.NRGBA{uint8(i), uint8(i >> 3), uint8(i >> 5), 0xff}
-		opaque.SetNRGBA(i/4%40, i/4/40, c)
-		c.A = uint8(i >> 2)
-		translucent.SetNRGBA(i/4%40, i/4/40, c)
+		opaque.SetNRGBA(i/4%40, i/4/40, color.NRGBA{uint8(i), uint8(i >> 3), uint8(i >> 5), 0xff})
 	}
-	a, err := Encode(opaque, 75)
-	if err != nil {
-		t.Fatal(err)
+	want := encodeFrame(t, opaque, 75)
+	for _, a := range []uint8{1, 0x80, 0xfe} {
+		m := image.NewNRGBA(opaque.Rect)
+		copy(m.Pix, opaque.Pix)
+		for i := 3; i < len(m.Pix); i += 4 {
+			m.Pix[i] = a
+		}
+		if !bytes.Equal(encodeFrame(t, m, 75), want) {
+			t.Errorf("alpha %d: the frame differs from the opaque one", a)
+		}
 	}
-	b, err := Encode(translucent, 75)
-	if err != nil {
-		t.Fatal(err)
+}
+
+// disc returns a width × height image whose pixels within radius of the
+// centre are c and opaque, and whose other pixels have alpha 0 and the
+// colour hidden(x, y).
+func disc(width, height, radius int, c color.NRGBA, hidden func(x, y int) color.NRGBA) *image.NRGBA {
+	m := image.NewNRGBA(image.Rect(0, 0, width, height))
+	for y := range height {
+		for x := range width {
+			dx, dy := x-width/2, y-height/2
+			if dx*dx+dy*dy < radius*radius {
+				m.SetNRGBA(x, y, c)
+			} else {
+				h := hidden(x, y)
+				h.A = 0
+				m.SetNRGBA(x, y, h)
+			}
+		}
 	}
-	if !bytes.Equal(a, b) {
-		t.Error("the frames differ")
+	return m
+}
+
+// noise returns a function of a pixel position with pseudo-random colours.
+func noise(seed uint64) func(x, y int) color.NRGBA {
+	return func(x, y int) color.NRGBA {
+		v := seed ^ uint64(x)*0x9e3779b97f4a7c15 ^ uint64(y)*0xbf58476d1ce4e5b9
+		v ^= v >> 31
+		v *= 0x94d049bb133111eb
+		v ^= v >> 29
+		return color.NRGBA{uint8(v), uint8(v >> 8), uint8(v >> 16), 0}
 	}
+}
+
+// TestHiddenColour checks that the colour of pixels with alpha 0 does not
+// reach the frame: images that differ only there are coded identically,
+// and a fully transparent image is coded with every macroblock skipped.
+func TestHiddenColour(t *testing.T) {
+	red := color.NRGBA{230, 20, 40, 0xff}
+	black := disc(97, 61, 23, red, func(int, int) color.NRGBA { return color.NRGBA{} })
+	for _, q := range []int{1, 75, 100} {
+		want := encodeFrame(t, black, q)
+		for seed := range uint64(3) {
+			if !bytes.Equal(encodeFrame(t, disc(97, 61, 23, red, noise(seed)), q), want) {
+				t.Errorf("quality %d, noise %d: the frame differs from the one over black", q, seed)
+			}
+		}
+	}
+
+	transparent := image.NewNRGBA(image.Rect(0, 0, 64, 48))
+	hide := noise(9)
+	for y := range 48 {
+		for x := range 64 {
+			transparent.SetNRGBA(x, y, hide(x, y))
+		}
+	}
+	frame, e := encodeWith(t, transparent, paramsForQuality(100))
+	if n := e.countSkipped(); n != len(e.mbs) {
+		t.Errorf("%d of %d macroblocks skipped, want all", n, len(e.mbs))
+	}
+	if err := imagetest.CompareYCbCr(decode(t, frame), e.reconstruction()); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestAlphaEdges checks a saturated disc on a transparent background,
+// whose straight colour is black as a premultiplied source leaves it. A
+// chroma sample on the edge covers both, and without weighting by alpha
+// the black would desaturate the visible pixels it shares a sample with,
+// a fringe that no quality setting removes, at about 33 dB from quality 50
+// to 90. Coding the edge as the disc's colour leaves only the quantization
+// error.
+func TestAlphaEdges(t *testing.T) {
+	src := disc(96, 64, 25, color.NRGBA{230, 20, 40, 0xff}, func(int, int) color.NRGBA { return color.NRGBA{} })
+	rgba := image.NewRGBA(src.Rect)
+	for y := range 64 {
+		for x := range 96 {
+			rgba.Set(x, y, src.At(x, y))
+		}
+	}
+	for _, q := range []int{50, 75, 90} {
+		frame := encodeFrame(t, rgba, q)
+		decoded := toRGB(decode(t, frame))
+		got := image.NewNRGBA(src.Rect)
+		for i := 0; i < len(got.Pix); i += 4 {
+			copy(got.Pix[i:i+3], decoded.Pix[i:i+3])
+			got.Pix[i+3] = src.Pix[i+3]
+		}
+		psnr, err := imagetest.PSNR(src, got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("quality %d: %d bytes, PSNR %.2f dB", q, len(frame), psnr)
+		if psnr < 40 {
+			t.Errorf("quality %d: PSNR %.2f dB, want at least 40 dB", q, psnr)
+		}
+	}
+}
+
+// TestAlphaEdgeChroma checks the chroma samples on the transparent side of
+// an edge, which cover only pixels with alpha 0 but which a decoder that
+// interpolates chroma blends into the visible pixels beside them: each
+// must decode to the colour of the visible side.
+func TestAlphaEdgeChroma(t *testing.T) {
+	red := color.NRGBA{230, 20, 40, 0xff}
+	src := disc(96, 64, 25, red, noise(1))
+	// The chroma of red, as toYCbCr computes it.
+	r, g, b := 4*int32(red.R), 4*int32(red.G), 4*int32(red.B)
+	wantU := int((cbR*r + cbG*g + cbB*b + 128<<18 + 1<<17) >> 18)
+	wantV := int((crR*r + crG*g + crB*b + 128<<18 + 1<<17) >> 18)
+
+	visible := func(cx, cy int) bool {
+		for _, p := range []image.Point{{0, 0}, {1, 0}, {0, 1}, {1, 1}} {
+			if src.NRGBAAt(2*cx+p.X, 2*cy+p.Y).A != 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, q := range []int{50, 75, 90} {
+		m := decode(t, encodeFrame(t, src, q))
+		n, worst := 0, 0
+		for cy := range 32 {
+			for cx := range 48 {
+				if visible(cx, cy) {
+					continue
+				}
+				edge := false
+				for dy := -1; dy <= 1; dy++ {
+					for dx := -1; dx <= 1; dx++ {
+						x, y := cx+dx, cy+dy
+						if x >= 0 && x < 48 && y >= 0 && y < 32 && visible(x, y) {
+							edge = true
+						}
+					}
+				}
+				if !edge {
+					continue
+				}
+				n++
+				i := m.COffset(2*cx, 2*cy)
+				worst = max(worst, abs(int(m.Cb[i])-wantU), abs(int(m.Cr[i])-wantV))
+			}
+		}
+		if n == 0 {
+			t.Fatal("no chroma sample on the edge")
+		}
+		t.Logf("quality %d: %d samples, differing by up to %d", q, n, worst)
+		if worst > 8 {
+			t.Errorf("quality %d: chroma on the edge differs from the visible side by up to %d, want at most 8", q, worst)
+		}
+	}
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 // toRGB converts decoded planes to RGB with the inverse of the encoder's

@@ -31,6 +31,7 @@ import (
 
 	xwebp "golang.org/x/image/webp"
 
+	"manael.org/x/image/internal/alph"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/riff"
 	"manael.org/x/image/internal/vp8"
@@ -50,28 +51,45 @@ var webpDecoders = []decoder{
 type webpEncoder struct {
 	name     string
 	lossless bool
-	// opaqueOnly marks an encoder that codes colour only, which is checked
-	// on the opaque images of the corpus.
-	opaqueOnly bool
 	// exact requires lossless output to keep the colour of fully
 	// transparent pixels too.
 	exact  bool
 	encode func(testing.TB, image.Image) []byte
 }
 
-// encodeVP8WebP encodes m with the internal/vp8 encoder at quality and
-// wraps the frame in the simple lossy file format, RFC 9649, Section 2.5,
-// until manael.org/x/image/webp.Encode exists. The encoder codes colour
-// only.
+// encodeVP8WebP encodes m with the internal/vp8 encoder at quality, and
+// its alpha, if any, with the internal/alph encoder, until
+// manael.org/x/image/webp.Encode exists. An opaque image is wrapped in the
+// simple lossy file format, RFC 9649, Section 2.5, and one with alpha in
+// the extended format, with 'VP8X', 'ALPH' and 'VP8 ' chunks (Section 2.7,
+// Figure 15).
 func encodeVP8WebP(tb testing.TB, m image.Image, quality int) []byte {
 	tb.Helper()
 	frame, err := vp8.Encode(m, quality)
 	if err != nil {
 		tb.Fatal(err)
 	}
+	var chunks []riff.Chunk
+	if a := alph.Plane(m); a != nil {
+		b := m.Bounds()
+		d, err := alph.Encode(a, b.Dx(), b.Dy())
+		if err != nil {
+			tb.Fatal(err)
+		}
+		// Figure 7: the Alpha flag, then the canvas width and height
+		// minus one as 24-bit little-endian values.
+		w, h := b.Dx()-1, b.Dy()-1
+		vp8x := []byte{0x10, 0, 0, 0, byte(w), byte(w >> 8), byte(w >> 16), byte(h), byte(h >> 8), byte(h >> 16)}
+		// Figure 10: Rsv, P, F and C from the most significant bits.
+		header := d.Filtering<<2 | d.Compression
+		chunks = append(chunks,
+			riff.Chunk{ID: riff.FourCC{'V', 'P', '8', 'X'}, Data: [][]byte{vp8x}},
+			riff.Chunk{ID: riff.FourCC{'A', 'L', 'P', 'H'}, Data: [][]byte{{header}, d.Bitstream}},
+		)
+	}
+	chunks = append(chunks, riff.Chunk{ID: riff.FourCC{'V', 'P', '8', ' '}, Data: [][]byte{frame}})
 	var buf bytes.Buffer
-	chunk := riff.Chunk{ID: riff.FourCC{'V', 'P', '8', ' '}, Data: [][]byte{frame}}
-	if err := riff.WriteForm(&buf, riff.FourCC{'W', 'E', 'B', 'P'}, []riff.Chunk{chunk}); err != nil {
+	if err := riff.WriteForm(&buf, riff.FourCC{'W', 'E', 'B', 'P'}, chunks); err != nil {
 		tb.Fatal(err)
 	}
 	return buf.Bytes()
@@ -95,10 +113,10 @@ func encodeVP8LWebP(tb testing.TB, m image.Image) []byte {
 }
 
 // webpEncoders are the encoders whose output is checked. cwebp is a control
-// that shows the thresholds are reachable. The internal/vp8l and
-// internal/vp8 encoders stand in for manael.org/x/image/webp.Encode until
-// it exists, and the stored VP8L fixture checks the harness with a trivial
-// bitstream.
+// that shows the thresholds are reachable. The internal/vp8l encoder, and
+// the internal/vp8 and internal/alph encoders together, stand in for
+// manael.org/x/image/webp.Encode until it exists, and the stored VP8L
+// fixture checks the harness with a trivial bitstream.
 var webpEncoders = []webpEncoder{
 	{name: "vp8l", lossless: true, exact: true, encode: encodeVP8LWebP},
 	{name: "stored-vp8l-fixture", lossless: true, encode: func(tb testing.TB, m image.Image) []byte {
@@ -111,7 +129,7 @@ var webpEncoders = []webpEncoder{
 	{name: "cwebp-q75", encode: func(tb testing.TB, m image.Image) []byte {
 		return cwebpEncode(tb, m, "-q", "75")
 	}},
-	{name: "vp8-q75", opaqueOnly: true, encode: func(tb testing.TB, m image.Image) []byte {
+	{name: "vp8-q75", encode: func(tb testing.TB, m image.Image) []byte {
 		return encodeVP8WebP(tb, m, 75)
 	}},
 }
@@ -249,9 +267,6 @@ func TestWebPEncode(t *testing.T) {
 		t.Run(enc.name, func(t *testing.T) {
 			for _, c := range imagetest.Corpus() {
 				t.Run(c.Name, func(t *testing.T) {
-					if enc.opaqueOnly && !imagetest.Opaque(c.Image) {
-						t.Skip("the encoder codes colour only")
-					}
 					data := enc.encode(t, c.Image)
 					ref := dwebpDecode(t, data)
 					d, err := imagetest.Compare(ref, c.Image, imagetest.CompareOptions{IgnoreHiddenColor: !enc.exact})
@@ -370,6 +385,102 @@ func TestVP8LEncodeEdgeCases(t *testing.T) {
 				} else if d, err := imagetest.Compare(got, m, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
 					t.Errorf("%s against the source: %v %v", dec.name, d, err)
 				}
+			}
+		})
+	}
+}
+
+// alphaDisc returns a 96 × 64 image with an opaque disc of colour c on a
+// background with alpha 0 whose colour is hidden(x, y).
+func alphaDisc(c color.NRGBA, hidden func(x, y int) color.NRGBA) *image.NRGBA {
+	m := image.NewNRGBA(image.Rect(0, 0, 96, 64))
+	for y := range 64 {
+		for x := range 96 {
+			if (x-48)*(x-48)+(y-32)*(y-32) < 25*25 {
+				m.SetNRGBA(x, y, c)
+			} else {
+				h := hidden(x, y)
+				h.A = 0
+				m.SetNRGBA(x, y, h)
+			}
+		}
+	}
+	return m
+}
+
+// minAlphaEdgePSNR is the PSNR at quality 75 that the internal/vp8 encoder
+// must reach on a flat disc over a transparent background, as dwebp
+// decodes it, chroma interpolation included. Colour from the hidden side
+// of the edge shows as a fringe around the disc: unless the chroma samples
+// on that side take the disc's colour, the fringe holds the encoder to
+// about 44 dB. cwebp, for comparison, reaches about 39 dB, and the encoder
+// about 58 dB.
+const minAlphaEdgePSNR = 50
+
+// TestVP8AlphaEdgeCases decodes, with dwebp and each Go decoder, lossy
+// output with alpha for images beyond the corpus: sizes at which the raw
+// alpha values are smaller than any compressed stream, all 256 alpha
+// values, a single translucent value, and flat discs over a transparent
+// background in three hidden colours. Alpha must be kept exactly, and the
+// discs must reach minAlphaEdgePSNR.
+func TestVP8AlphaEdgeCases(t *testing.T) {
+	gradient := func(w, h int, alpha func(x, y int) uint8) *image.NRGBA {
+		m := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			for x := range w {
+				m.SetNRGBA(x, y, color.NRGBA{uint8(9 * x), uint8(5 * y), 0x80, alpha(x, y)})
+			}
+		}
+		return m
+	}
+	cases := map[string]image.Image{
+		"1x1-raw":     gradient(1, 1, func(int, int) uint8 { return 0x80 }),
+		"2x2-raw":     gradient(2, 2, func(x, y int) uint8 { return uint8(85 * (2*y + x)) }),
+		"all-values":  gradient(64, 4, func(x, y int) uint8 { return uint8(64*y + x) }),
+		"translucent": gradient(33, 17, func(int, int) uint8 { return 0x40 }),
+		"tall":        gradient(1, 300, func(_, y int) uint8 { return uint8(y) }),
+	}
+	discs := map[string]image.Image{
+		"disc-on-black": alphaDisc(color.NRGBA{230, 20, 40, 0xff}, func(int, int) color.NRGBA { return color.NRGBA{} }),
+		"disc-on-white": alphaDisc(color.NRGBA{230, 20, 40, 0xff}, func(int, int) color.NRGBA { return color.NRGBA{0xff, 0xff, 0xff, 0} }),
+		"disc-on-noise": alphaDisc(color.NRGBA{20, 60, 220, 0xff}, func(x, y int) color.NRGBA {
+			return color.NRGBA{uint8(x * 37), uint8(y * 91), uint8(x * y), 0}
+		}),
+	}
+	for name, m := range discs {
+		cases[name] = m
+	}
+
+	for name, m := range cases {
+		t.Run(name, func(t *testing.T) {
+			data := encodeVP8WebP(t, m, 75)
+			ref := dwebpDecode(t, data)
+			d, err := imagetest.Compare(ref, m, imagetest.CompareOptions{IgnoreHiddenColor: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.MaxDelta[3] != 0 {
+				t.Errorf("alpha differs from the source by up to %d", d.MaxDelta[3])
+			}
+			if _, ok := discs[name]; ok {
+				psnr, err := imagetest.PSNR(m, ref)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("%d bytes, PSNR %.2f dB", len(data), psnr)
+				if psnr < minAlphaEdgePSNR {
+					t.Errorf("PSNR %.2f dB, want at least %d dB", psnr, minAlphaEdgePSNR)
+				}
+			}
+			b := m.Bounds()
+			refYUV := dwebpDecodeYUV(t, data, b.Dx(), b.Dy())
+			for _, dec := range webpDecoders {
+				got, err := decodeSafely(dec, data)
+				if err != nil {
+					t.Errorf("%s: %v", dec.name, err)
+					continue
+				}
+				checkLossyPlanes(t, dec.name, got, refYUV, ref)
 			}
 		})
 	}

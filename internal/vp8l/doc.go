@@ -20,6 +20,8 @@
 
 // Package vp8l implements a WebP lossless (VP8L) bitstream encoder, RFC
 // 9649, Section 3. The webp package wraps its output in a RIFF container.
+// EncodeAlpha codes the alpha channel of a lossy image the same way, as an
+// image-stream without the header, for an 'ALPH' chunk.
 //
 // The encoder aims at correct, conformant output with straightforward
 // choices:
