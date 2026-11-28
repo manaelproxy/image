@@ -25,6 +25,18 @@ $ go vet ./...
 $ golangci-lint run
 ```
 
+## Fuzzing
+
+Every decoder has a fuzz target that feeds it arbitrary bytes, and every encoder one that feeds it arbitrary images, checking that it returns a documented error or a correct result and never panics. Without `-fuzz`, `go test` runs each target on its seed corpus and on the files under the package's `testdata/fuzz`, so a short run of one target is:
+
+```console
+$ go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 5m ./webp/
+```
+
+When the fuzzer finds a failure, it writes the input to `testdata/fuzz/<target>/` in the package. Commit that file with the fix, so that every later `go test` checks it as a regression test; do the same for an input that took too long or allocated too much, together with the change that bounds it.
+
+The [Fuzz workflow](.github/workflows/fuzz.yml) runs every `Fuzz` function it finds, for several minutes each, once a day and on demand, and keeps the failing input as an artifact.
+
 ## Interoperability tests and benchmarks
 
 `internal/interop` checks the codecs against the reference implementations: libwebp's `cwebp` and `dwebp`, and libavif's `avifenc` and `avifdec`. Files encoded by the reference encoders are decoded by the Go decoders and compared with the reference decoder's output, and files from the Go encoders are decoded by the reference decoders. Lossless output must match exactly. Lossy WebP output is compared as decoded Y, U and V planes, which RFC 6386 defines exactly, and lossy output against its source must reach PSNR and SSIM floors that catch gross errors rather than measure compression.
