@@ -18,7 +18,7 @@ env:
 jobs:
   interop:
     # The pinned libavif release has prebuilt binaries for x86-64 only.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
 
