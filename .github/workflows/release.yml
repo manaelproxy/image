@@ -1,16 +1,8 @@
 name: Release
 
-# release-please keeps a release pull request open from the Conventional
-# Commits on main, and merging it tags the version and publishes the GitHub
-# release. A Go module version is the Git tag alone, so there are no assets
-# to build and the release is not created as a draft, which would leave the
-# tag uncreated.
-#
-# The job uses GITHUB_TOKEN. The release pull request it opens runs CI once
-# a user with write access approves the run, which the required checks need
-# before it can be merged. Tags and releases created with GITHUB_TOKEN do not
-# trigger other workflows, so a job that has to run on a release belongs in
-# this workflow, gated on the release-please outputs.
+# Tags and releases created with GITHUB_TOKEN do not trigger other
+# workflows, so a job that has to run on a release goes in this workflow,
+# gated on the release-please outputs.
 
 on:
   push:
@@ -19,9 +11,7 @@ on:
 jobs:
   release-please:
     runs-on: ubuntu-26.04
-    # contents for the tag and release, pull-requests for the release pull
-    # request, and issues for the autorelease labels it manages through the
-    # Issues API.
+    # issues: write is for the autorelease labels on the release pull request.
     permissions:
       contents: write
       issues: write
