@@ -1,0 +1,6 @@
+/go.work
+/go.work.sum
+
+# Claude Code
+/.claude/settings.local.json
+/.claude/worktrees/
