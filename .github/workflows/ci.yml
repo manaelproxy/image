@@ -65,9 +65,10 @@ jobs:
         run: go test -v ./...
 
       # A 32-bit int catches size arithmetic that only fits in 64 bits.
-      # 386 binaries run natively on x86-64.
+      # 386 binaries run natively on x86-64, so the step runs on every
+      # x86-64 runner, whatever its label.
       - name: Test (386)
-        if: matrix.os == 'ubuntu-24.04'
+        if: runner.arch == 'X64'
         env:
           GOARCH: "386"
         run: go test ./...
