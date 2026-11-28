@@ -60,6 +60,32 @@ jobs:
       - name: Build
         run: go build ./...
 
-      # -race needs cgo, so it is not used here.
+      # -race needs cgo on Linux, so the race job runs on macOS.
       - name: Test
         run: go test -v ./...
+
+      # A 32-bit int catches size arithmetic that only fits in 64 bits.
+      # 386 binaries run natively on x86-64, so the step runs on every
+      # x86-64 runner, whatever its label.
+      - name: Test (386)
+        if: runner.arch == 'X64'
+        env:
+          GOARCH: "386"
+        run: go test ./...
+
+  race:
+    # The race detector needs no cgo on macOS, so the tests run here as
+    # everywhere else, with CGO_ENABLED=0.
+    runs-on: macos-26
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+
+      - name: Test with the race detector
+        run: go test -race ./...

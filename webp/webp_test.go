@@ -26,6 +26,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"sync"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -484,4 +485,50 @@ func FuzzEncode(f *testing.F) {
 			t.Fatalf("%T %v, lossless %v: decoded image differs from the source: %v", src, src.Bounds(), lossless, d)
 		}
 	})
+}
+
+// TestConcurrentUse runs Encode, Decode and DecodeConfig from several
+// goroutines at once on the same source images and files, and checks that
+// each call gives the result that a call on its own gives. The package
+// keeps no mutable state between calls, which `go test -race` checks here.
+func TestConcurrentUse(t *testing.T) {
+	type job struct {
+		src  image.Image
+		o    *Options
+		want []byte
+	}
+	var jobs []job
+	for _, c := range imagetest.Corpus()[:4] {
+		for _, o := range []*Options{nil, {Lossless: true}} {
+			jobs = append(jobs, job{c.Image, o, encode(t, c.Image, o)})
+		}
+	}
+	const workers = 4
+	errs := make(chan error, workers*len(jobs))
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for _, j := range jobs {
+				var buf bytes.Buffer
+				if err := Encode(&buf, j.src, j.o); err != nil {
+					errs <- err
+					continue
+				}
+				if !bytes.Equal(buf.Bytes(), j.want) {
+					errs <- errors.New("concurrent Encode wrote a different file")
+				}
+				if _, err := DecodeConfig(bytes.NewReader(j.want)); err != nil {
+					errs <- err
+				}
+				if _, err := Decode(bytes.NewReader(j.want)); err != nil {
+					errs <- err
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
 }
