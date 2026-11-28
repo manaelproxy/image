@@ -18,6 +18,18 @@
     ":separateMultipleMajorReleases",
     ":timezone(Asia/Tokyo)"
   ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update Ubuntu runner labels listed in workflow matrices, which the github-actions manager reads only in runs-on",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": [
+        "[ \\t]-[ \\t]+ubuntu-(?<currentValue>\\d+\\.\\d+(?:-arm)?)[ \\t]*(?:#[^\\n]*)?\\r?\\n"
+      ],
+      "datasourceTemplate": "github-runners",
+      "depNameTemplate": "ubuntu"
+    }
+  ],
   "dependencyDashboard": {
     "labels": ["dependencies"]
   },
