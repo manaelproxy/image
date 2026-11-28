@@ -487,10 +487,11 @@ func FuzzEncode(f *testing.F) {
 	})
 }
 
-// TestConcurrentUse runs Encode, Decode and DecodeConfig from several
-// goroutines at once on the same source images and files, and checks that
-// each call gives the result that a call on its own gives. The package
-// keeps no mutable state between calls, which `go test -race` checks here.
+// TestConcurrentUse runs Encode, Decode, DecodeConfig and DecodeAll from
+// several goroutines at once on the same source images and files, and
+// checks that each call gives the result that a call on its own gives. The
+// package keeps no mutable state between calls, which `go test -race`
+// checks here.
 func TestConcurrentUse(t *testing.T) {
 	type job struct {
 		src  image.Image
@@ -503,8 +504,16 @@ func TestConcurrentUse(t *testing.T) {
 			jobs = append(jobs, job{c.Image, o, encode(t, c.Image, o)})
 		}
 	}
+	seq := imagetest.Sequences()[2]
+	anim := sequenceFile(t, &seq, color.NRGBA{}, 0)
+	a, err := DecodeAll(bytes.NewReader(anim))
+	if err != nil {
+		t.Fatal(err)
+	}
+	canvases := collectCanvases(t, a)
+
 	const workers = 4
-	errs := make(chan error, workers*len(jobs))
+	errs := make(chan error, workers*(len(jobs)+len(canvases)+1))
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
@@ -522,6 +531,16 @@ func TestConcurrentUse(t *testing.T) {
 				}
 				if _, err := Decode(bytes.NewReader(j.want)); err != nil {
 					errs <- err
+				}
+			}
+			a, err := DecodeAll(bytes.NewReader(anim))
+			if err != nil {
+				errs <- err
+				return
+			}
+			for i, c := range a.Canvases() {
+				if !bytes.Equal(c.Pix, canvases[i].Pix) {
+					errs <- errors.New("concurrent DecodeAll and Canvases gave a different canvas")
 				}
 			}
 		})
