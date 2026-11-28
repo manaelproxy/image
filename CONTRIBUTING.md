@@ -67,4 +67,6 @@ Any external file, such as a conformance stream, is recorded in [THIRD_PARTY.md]
 
 Releases are made by [release-please](https://github.com/googleapis/release-please) in the [Release workflow](.github/workflows/release.yml). From the Conventional Commits subjects on `main`, it keeps a release pull request open that bumps the version and updates `CHANGELOG.md`; merging that pull request tags the commit `vX.Y.Z` and publishes the GitHub release. The tag is the Go module version, so a release has no assets.
 
+Merging the release pull request is the security gate: before merging it, check that the latest Fuzz run on `main` passed, and that every decoder added or changed since the last release has been reviewed for the untrusted-input rules in the [README](README.md) (bounded allocation, no panics or unbounded loops on malformed input) and has a fuzz target.
+
 Before 1.0.0, a breaking change (`feat!:` or a `BREAKING CHANGE:` footer) bumps the minor version rather than moving to 1.0.0, and `feat` and `fix` both bump the patch version, so that a new minor version is the signal that the API changed incompatibly. From 1.0.0 the usual rules apply: `fix` bumps the patch version, `feat` the minor version and a breaking change the major version. Other types do not appear in the changelog.
