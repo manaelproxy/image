@@ -18,6 +18,12 @@ Tests run with cgo disabled, as in CI:
 $ CGO_ENABLED=0 go test -v ./...
 ```
 
+CI also runs the tests with the race detector, on macOS, where it needs no cgo. On Linux it does, so run it there with cgo enabled:
+
+```console
+$ CGO_ENABLED=1 go test -race ./...
+```
+
 Before opening a pull request, also run:
 
 ```console
