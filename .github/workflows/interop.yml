@@ -1,0 +1,43 @@
+name: Interop
+
+# Differential tests against the pinned reference codecs. The job is
+# separate from CI because it runs external executables, which the module's
+# own build and tests never do; it is informative and is not a required
+# check.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CGO_ENABLED: 0
+
+jobs:
+  interop:
+    # The pinned libavif release has prebuilt binaries for x86-64 only.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+
+      - name: Install reference codecs
+        run: |
+          scripts/install-reference-codecs.sh
+          echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: go test -tags interop -v ./internal/interop/
+
+      # One iteration of each benchmark, to keep them working; the figures
+      # from a shared runner are not meant for comparison.
+      - name: Benchmark smoke run
+        run: go test -tags interop -run '^$' -bench . -benchtime 1x ./internal/interop/
