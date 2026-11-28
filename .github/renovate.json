@@ -1,0 +1,41 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices",
+    "customManagers:githubActionsVersions",
+    "helpers:disableTypesNodeMajor",
+    ":automergeMinor",
+    ":automergeRequireAllStatusChecks",
+    ":combinePatchMinorReleases",
+    ":disableRateLimiting",
+    ":enableVulnerabilityAlertsWithLabel(security)",
+    ":label(dependencies)",
+    ":maintainLockFilesWeekly",
+    ":prImmediately",
+    ":preserveSemverRanges",
+    ":reviewer(ykzts)",
+    ":renovatePrefix",
+    ":semanticCommitTypeAll(build)",
+    ":separateMultipleMajorReleases",
+    ":timezone(Asia/Tokyo)",
+    ":widenPeerDependencies"
+  ],
+  "dependencyDashboard": {
+    "labels": ["dependencies"]
+  },
+  "lockFileMaintenance": {
+    "extends": [":semanticCommitType(build)"]
+  },
+  "packageRules": [
+    {
+      "description": "Keep go.mod language version pinned for CI floor",
+      "enabled": false,
+      "matchDatasources": ["golang-version"],
+      "matchManagers": ["gomod"]
+    }
+  ],
+  "platformAutomerge": true,
+  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths", "pnpmDedupe"],
+  "rebaseWhen": "conflicted",
+  "reviewers": ["ykzts"]
+}

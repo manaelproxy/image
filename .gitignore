@@ -1,0 +1,8 @@
+/.pnpm-store/
+/go.work
+/go.work.sum
+/node_modules/
+
+# Claude Code
+/.claude/settings.local.json
+/.claude/worktrees/
