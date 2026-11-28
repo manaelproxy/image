@@ -108,7 +108,11 @@ func webpBenchEncoders() []benchEncoder {
 				return buf.Bytes()
 			}
 		}, decode: decode},
+		{name: "vp8l", prepare: func(b *testing.B, m image.Image) func() []byte {
+			return func() []byte { return encodeVP8LWebP(b, m) }
+		}, decode: decode},
 		{name: "cwebp-lossless", prepare: cwebpEncoder("-lossless"), decode: decode},
+		{name: "cwebp-lossless-exact", prepare: cwebpEncoder("-lossless", "-exact"), decode: decode},
 	}
 	for _, q := range []string{"50", "75", "90"} {
 		encs = append(encs, benchEncoder{
