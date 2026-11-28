@@ -60,10 +60,13 @@ type refTool struct {
 }
 
 var (
-	cwebp   = &refTool{name: "cwebp", env: "CWEBP", version: libwebpVersion, verArgs: []string{"-version"}}
-	dwebp   = &refTool{name: "dwebp", env: "DWEBP", version: libwebpVersion, verArgs: []string{"-version"}}
-	avifenc = &refTool{name: "avifenc", env: "AVIFENC", version: libavifVersion, verArgs: []string{"--version"}}
-	avifdec = &refTool{name: "avifdec", env: "AVIFDEC", version: libavifVersion, verArgs: []string{"--version"}}
+	cwebp    = &refTool{name: "cwebp", env: "CWEBP", version: libwebpVersion, verArgs: []string{"-version"}}
+	dwebp    = &refTool{name: "dwebp", env: "DWEBP", version: libwebpVersion, verArgs: []string{"-version"}}
+	img2webp = &refTool{name: "img2webp", env: "IMG2WEBP", version: libwebpVersion, verArgs: []string{"-version"}}
+	webpmux  = &refTool{name: "webpmux", env: "WEBPMUX", version: libwebpVersion, verArgs: []string{"-version"}}
+	animDump = &refTool{name: "anim_dump", env: "ANIM_DUMP", version: libwebpVersion, verArgs: []string{"-version"}}
+	avifenc  = &refTool{name: "avifenc", env: "AVIFENC", version: libavifVersion, verArgs: []string{"--version"}}
+	avifdec  = &refTool{name: "avifdec", env: "AVIFDEC", version: libavifVersion, verArgs: []string{"--version"}}
 )
 
 // avifVersionRE matches libavif's "Version: 1.4.2 (codecs...)" line;

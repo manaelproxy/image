@@ -5,7 +5,7 @@
 
 Pure Go image codecs for WebP and AVIF, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still WebP images. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still WebP images and decodes animated ones. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
@@ -24,7 +24,7 @@ Both live in a single module, `manael.org/x/image`, and are versioned together. 
 
 ## Initial scope
 
-The first releases cover **still images only**.
+The first releases cover **still images**, and the decoding of animated WebP.
 
 ### WebP
 
@@ -34,10 +34,10 @@ The first releases cover **still images only**.
 | Lossless (`VP8L`)                     | Supported    | Supported    |
 | Alpha (`ALPH` with lossy, VP8L alpha) | Supported    | Supported    |
 | Extended format header (`VP8X`)       | Supported    | Supported    |
-| Animation (`ANIM`, `ANMF`)            | Not in scope | Not in scope |
+| Animation (`ANIM`, `ANMF`)            | Supported    | Planned      |
 | Metadata (`ICCP`, `EXIF`, `XMP `)     | Skipped      | Not written  |
 
-The decoder checks the container itself and leaves the VP8 and VP8L bitstreams, and the `ALPH` data, to the maintained [`golang.org/x/image/webp`](https://pkg.go.dev/golang.org/x/image/webp) rather than duplicate it. The encoder is written from the specifications.
+The decoder checks the container itself and leaves the VP8 and VP8L bitstreams, and the `ALPH` data, to the maintained [`golang.org/x/image/webp`](https://pkg.go.dev/golang.org/x/image/webp) rather than duplicate it; each frame of an animation is handed to it as a still image. The encoder is written from the specifications.
 
 ### AVIF
 
@@ -55,7 +55,7 @@ The decoder is an AV1 Main profile decoder, because the AOMedia Patent License c
 
 ### Limitations
 
-- Animated WebP and AVIF image sequences are rejected with an unsupported-feature error rather than decoded as their first frame, so callers can tell them apart from a still image.
+- `Decode` and `DecodeConfig` reject animated WebP and AVIF image sequences with an unsupported-feature error rather than decode them as their first frame, so callers can tell them apart from a still image. Animated WebP is decoded by `webp.DecodeAll` instead.
 - A binary that includes the `avif` package must carry [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE) in its legal notices, as Section 1.2.1 of that licence requires.
 - Colour management is out of scope: ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space.
 - Encoders target correct, conformant output first; compression efficiency and speed come after.
@@ -70,14 +70,22 @@ func DecodeConfig(r io.Reader) (image.Config, error)
 func Encode(w io.Writer, m image.Image, o *Options) error
 ```
 
+Animated WebP is decoded by a function modelled on `image/gif`'s `DecodeAll`, the standard library's precedent for animation:
+
+```go
+func DecodeAll(r io.Reader) (*Animation, error)
+func (a *Animation) Canvases() iter.Seq2[int, *image.NRGBA]
+```
+
 - **Registration.** Importing a package registers its format with `image.RegisterFormat`, so a blank import makes `image.Decode` understand it. The `avif` package registers `"avif"` with its `ftyp` brand in its own `init`. The `webp` package imports `golang.org/x/image/webp`, whose `init` registers `"webp"`, and registers nothing itself: `image.Decode` uses the first registered format whose magic matches, which is always that one, so `image.Decode` reads WebP with `golang.org/x/image/webp` directly, and `webp.Decode` adds the checks and errors below.
 - **Image types.** `Decode` returns the standard library type that matches the coded data, converting only when none does: `*image.YCbCr` for opaque 8-bit lossy data, `*image.NYCbCrA` for 8-bit lossy data with alpha, `*image.Gray` for 8-bit monochrome, and `*image.NRGBA` for WebP lossless. The standard library has no YCbCr type deeper than 8 bits, so 10-bit AVIF is returned as `*image.NRGBA64`, or `*image.Gray16` when monochrome.
 - **Options.** `Encode` accepts a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`.
 - **Image bounds.** `Encode` accepts any image from 1 × 1 to the format's maximum, whose bounds need not start at the origin, and returns a `FormatError` for a nil or larger image before writing anything. `Decode` returns an image whose bounds start at the origin.
 - **Alpha.** Alpha is preserved when present, exactly in lossy WebP as well, whose `ALPH` chunk is coded losslessly. An image whose alpha is fully opaque is encoded without an alpha channel. Lossless WebP also keeps the colour of fully transparent pixels, as `image/png` does, so that decoding returns exactly the pixels that were encoded. Lossy WebP does not keep it: the encoder replaces it, so that it costs nothing to code and does not bleed into the visible pixels at the edge.
+- **Animation.** `DecodeAll` returns the frames as they are coded, as `image/gif` does: each `Frame` holds its image, whose bounds are its rectangle on the canvas, its duration, and its blending and disposal methods, and the `Animation` holds the canvas size, the loop count and the background colour. Frames as coded keep memory in proportion to the input and let an animation be encoded again without loss; whole canvases would cost frames × canvas pixels, which a small file can make very large. `Canvases` assembles the canvas as RFC 9649, Section 2.7.2, describes, one frame at a time into a single canvas that it updates in place; that canvas is as large as the `VP8X` chunk declares, whatever the size of the frames, so a caller checks `Animation.Config` against its budget before calling `Canvases`. The background colour is a hint that a viewer need not use, and `Canvases` uses transparent black instead, at the start and on disposal, as libwebp's `anim_dump` does. Frames are alpha-blended with the formula of Section 2.7.1.1 on the coded values, rounded to nearest, rather than in linear light as that section recommends, since colour management is out of scope. A frame duration of 0, whose meaning the specification leaves to the application, is returned as 0. `DecodeAll` also reads a still file, as one frame that covers the canvas, played once.
 - **Errors.** Malformed input returns a `FormatError`, and valid input that uses a feature outside the scope returns an `UnsupportedError`, both string types as in `image/png`. A truncated stream returns `io.ErrUnexpectedEOF`. Errors from the `io.Reader` or `io.Writer` are returned as is.
-- **Resource limits.** `DecodeConfig` reads only the headers; for WebP it reads past, without keeping, the chunks that precede the bitstream. `Decode` checks the dimensions from the headers before allocating the image and rejects ones that would overflow or exceed the format's maximum (16383 × 16383 for WebP, with an `UnsupportedError` for a larger `VP8X` canvas or `VP8L` image; the limit for AVIF is documented with the decoder). Memory use is proportional to the size of the input and of the image, and no allocation is sized from a field of the stream before the data it describes has been read: WebP's `Decode` reads the compressed data into memory as it arrives, and decodes it only once it is complete. The image itself is still as large as its headers declare, and a file of a few dozen bytes can declare the largest one, about 1 GiB at 4 bytes per pixel for WebP's maximum. A caller decoding untrusted input therefore limits the bytes it reads and checks the size from `DecodeConfig` against its own budget before calling `Decode`, as the package documentation and example show.
-- **Concurrency and cancellation.** The packages keep no mutable state, so `Decode`, `DecodeConfig` and `Encode` may run in any number of goroutines at once, each with its own reader or writer. As in `image/jpeg` and `image/png`, they take no context: a reader that returns an error stops `Decode` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation.
+- **Resource limits.** `DecodeConfig` reads only the headers; for WebP it reads past, without keeping, the chunks that precede the bitstream. `Decode` checks the dimensions from the headers before allocating the image and rejects ones that would overflow or exceed the format's maximum (16383 × 16383 for WebP, with an `UnsupportedError` for a larger `VP8X` canvas or `VP8L` image; the limit for AVIF is documented with the decoder). Memory use is proportional to the size of the input and of the image, and no allocation is sized from a field of the stream before the data it describes has been read: WebP's `Decode` reads the compressed data into memory as it arrives, and decodes it only once it is complete. The image itself is still as large as its headers declare, and a file of a few dozen bytes can declare the largest one, about 1 GiB at 4 bytes per pixel for WebP's maximum. A caller decoding untrusted input therefore limits the bytes it reads and checks the size from `DecodeConfig` against its own budget before calling `Decode`, as the package documentation and example show. `DecodeAll` reads and checks every chunk and frame header of an animation before it decodes a frame, and returns an `UnsupportedError` for more than 65536 frames or for frames that hold more pixels together than the largest still image; its memory use is proportional to the size of the input and of the frames, whatever the canvas size. There is no counterpart of `DecodeConfig` for an animation, so that limit is the only one on what `DecodeAll` decodes.
+- **Concurrency and cancellation.** The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll` and `Encode` may run in any number of goroutines at once, each with its own reader or writer. As in `image/jpeg` and `image/png`, they take no context: a reader that returns an error stops `Decode` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation.
 
 ## License
 

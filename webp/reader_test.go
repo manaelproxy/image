@@ -54,7 +54,7 @@ func riffFile(chunks ...chunk) []byte {
 
 // chunksOf returns the chunks of a RIFF/WEBP file written by riffFile or
 // Encode.
-func chunksOf(t *testing.T, data []byte) []chunk {
+func chunksOf(t testing.TB, data []byte) []chunk {
 	t.Helper()
 	var cs []chunk
 	for b := data[riffHeaderSize:]; len(b) > 0; {

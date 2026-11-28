@@ -45,7 +45,7 @@ The [Fuzz workflow](.github/workflows/fuzz.yml) runs every `Fuzz` function it fi
 
 ## Interoperability tests and benchmarks
 
-`internal/interop` checks the codecs against the reference implementations: libwebp's `cwebp` and `dwebp`, and libavif's `avifenc` and `avifdec`. Files encoded by the reference encoders are decoded by the Go decoders and compared with the reference decoder's output, and files from the Go encoders are decoded by the reference decoders. Lossless output must match exactly. Lossy WebP output is compared as decoded Y, U and V planes, which RFC 6386 defines exactly, and lossy output against its source must reach PSNR and SSIM floors that catch gross errors rather than measure compression.
+`internal/interop` checks the codecs against the reference implementations: libwebp's `cwebp`, `dwebp`, `img2webp`, `webpmux` and `anim_dump`, and libavif's `avifenc` and `avifdec`. Files encoded by the reference encoders are decoded by the Go decoders and compared with the reference decoder's output, and files from the Go encoders are decoded by the reference decoders. Lossless output must match exactly. Lossy WebP output is compared as decoded Y, U and V planes, which RFC 6386 defines exactly, and lossy output against its source must reach PSNR and SSIM floors that catch gross errors rather than measure compression. Animated WebP from `img2webp`, and assembled by `webpmux`, is decoded frame by frame against `dwebp` on the frames that `webpmux` extracts, and its canvases are compared with those of `anim_dump`.
 
 These tests run external executables, so they build only with the `interop` build tag and are not part of `go test ./...`. The reference releases are pinned: the install script downloads them and checks their SHA-256, and the tests fail on another version unless `INTEROP_UNPINNED=1` is set.
 
@@ -54,7 +54,7 @@ $ scripts/install-reference-codecs.sh
 $ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -v ./internal/interop/
 ```
 
-Prebuilt releases exist for Linux on x86-64; on another platform, build the pinned versions and point `CWEBP`, `DWEBP`, `AVIFENC` and `AVIFDEC` at them. The [Interop workflow](.github/workflows/interop.yml) runs the same tests on every pull request, as an informative check.
+Prebuilt releases exist for Linux on x86-64; on another platform, build the pinned versions and point `CWEBP`, `DWEBP`, `IMG2WEBP`, `WEBPMUX`, `ANIM_DUMP`, `AVIFENC` and `AVIFDEC` at them. The [Interop workflow](.github/workflows/interop.yml) runs the same tests on every pull request, as an informative check.
 
 The benchmarks report time and allocations, and for encoders the output size (`bytes`, `bits/px`) and the quality of the decoded result (`PSNR-dB`, `SSIM`). Compare encoders by size against SSIM, not by quality setting, and compare runs with [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat):
 
@@ -77,7 +77,7 @@ Production code uses only the standard library and maintained `golang.org/x` pac
 
 ## Test data
 
-Prefer test images that the tests generate or that were created for this repository. `internal/imagetest` generates a corpus of photo-like, illustration, gradient, alpha and odd-sized images from fixed seeds with integer arithmetic, so it is identical on every platform, and adds a natural photograph from its `testdata` directory. A test pins each image by a hash of its pixels, and a deliberate change to a generator updates the hash. `imagetest` also provides truncated and corrupted variants of a file for testing decoders on malformed input.
+Prefer test images that the tests generate or that were created for this repository. `internal/imagetest` generates a corpus of photo-like, illustration, gradient, alpha and odd-sized images from fixed seeds with integer arithmetic, so it is identical on every platform, and adds a natural photograph from its `testdata` directory. It also builds animated sequences from the same generators, with the frame rectangles, durations, blending and disposal of an animated WebP, and a reference assembly of their canvases. A test pins each image and sequence by a hash of its pixels, and a deliberate change to a generator updates the hash. `imagetest` also provides truncated and corrupted variants of a file for testing decoders on malformed input.
 
 Any external file, such as a conformance stream, is recorded in [THIRD_PARTY.md](THIRD_PARTY.md) with its origin and licence.
 

@@ -120,15 +120,31 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 	return image.Config{ColorModel: h.colorModel(), Width: h.width, Height: h.height}, nil
 }
 
-// scanner reads the chunks of a RIFF/WEBP file.
+// scanner reads the chunks of a RIFF/WEBP file, or the chunks that make
+// up the Frame Data of an 'ANMF' chunk.
 type scanner struct {
 	r io.Reader
-	// remaining is the number of bytes of the RIFF payload not yet read.
+	// remaining is the number of bytes of the RIFF payload, or of the
+	// Frame Data, not yet read.
 	remaining uint32
 	// file, when non-nil, receives a copy of the file that holds only
 	// the chunks that golang.org/x/image/webp needs.
 	file *bytes.Buffer
-	buf  [vp8xPayloadSize]byte
+	// anim, when non-nil, receives the frames of an animated file, which
+	// is otherwise rejected with an UnsupportedError.
+	anim *animationScan
+	// inFrame is set for the Frame Data of an 'ANMF' chunk, whose
+	// chunks are read to their end, padding included.
+	inFrame bool
+	buf     [anmfHeaderSize]byte
+}
+
+// bound names what s.remaining counts down, for error messages.
+func (s *scanner) bound() string {
+	if s.inFrame {
+		return "ANMF chunk"
+	}
+	return "RIFF file size"
 }
 
 // scan reads the headers of a still WebP file from r and checks them
@@ -142,6 +158,13 @@ type scanner struct {
 // and each is read into file as its bytes arrive, so that a size field in
 // the stream never sets the size of an allocation.
 func scan(r io.Reader, file *bytes.Buffer) (fileHeader, error) {
+	return scanFile(r, file, nil)
+}
+
+// scanFile is scan, except that with a non-nil anim an animated file is
+// read into anim instead of being rejected. For an animated file, the
+// returned header holds the canvas size, and file holds no image.
+func scanFile(r io.Reader, file *bytes.Buffer, anim *animationScan) (fileHeader, error) {
 	var h fileHeader
 	var b [riffHeaderSize]byte
 	if _, err := io.ReadFull(r, b[:]); err != nil {
@@ -155,7 +178,7 @@ func scan(r io.Reader, file *bytes.Buffer) (fileHeader, error) {
 	if size < 4 || size > maxRIFFSize {
 		return h, FormatError(fmt.Sprintf("RIFF file size %d is outside 4 to %d", size, uint32(maxRIFFSize)))
 	}
-	s := &scanner{r: r, remaining: size - 4, file: file}
+	s := &scanner{r: r, remaining: size - 4, file: file, anim: anim}
 	if file != nil {
 		// The File Size is set once the copy is complete.
 		file.Write(b[:])
@@ -193,15 +216,19 @@ func (s *scanner) extended(h *fileHeader, n uint32) error {
 	if err := s.readFull(b); err != nil {
 		return err
 	}
-	if b[0]&vp8xAnimationFlag != 0 {
+	animated := b[0]&vp8xAnimationFlag != 0
+	if animated && s.anim == nil {
 		return UnsupportedError("animation")
 	}
 	// Figure 7: Canvas Width Minus One and Canvas Height Minus One are
 	// 24-bit little-endian values.
-	h.width = (int(b[4]) | int(b[5])<<8 | int(b[6])<<16) + 1
-	h.height = (int(b[7]) | int(b[8])<<8 | int(b[9])<<16) + 1
+	h.width = int(uint24(b[4:])) + 1
+	h.height = int(uint24(b[7:])) + 1
 	if err := checkLimit(h.width, h.height); err != nil {
 		return err
+	}
+	if animated {
+		return s.animation(h)
 	}
 	if s.file != nil {
 		// The flags are rewritten once the chunks are known: the copy
@@ -210,7 +237,14 @@ func (s *scanner) extended(h *fileHeader, n uint32) error {
 		s.writeChunkHeader(fourCCVP8X, n)
 		s.file.Write(b)
 	}
+	return s.imageData(h)
+}
 
+// imageData reads the image data of a single frame, Section 2.7, up to the
+// end of its bitstream chunk: an optional 'ALPH' chunk and the 'VP8 ' or
+// 'VP8L' chunk, skipping other chunks. h holds the frame size, and s.file,
+// when non-nil, the copy up to a 'VP8X' chunk whose flags imageData sets.
+func (s *scanner) imageData(h *fileHeader) error {
 	// The offset of the 'ALPH' chunk in the copy, which a 'VP8L'
 	// bitstream drops.
 	alphaOffset := -1
@@ -302,7 +336,8 @@ func (s *scanner) alphaChunk(h *fileHeader, n uint32) error {
 
 // bitstream reads a 'VP8 ' or 'VP8L' chunk of size n and sets h from its
 // header. In the extended format, the bitstream must have the canvas size
-// already in h, Section 2.7.1.1.
+// already in h, Section 2.7.1.1, and in an 'ANMF' chunk the frame size,
+// Section 2.7.2.
 func (s *scanner) bitstream(h *fileHeader, id riff.FourCC, n uint32, extended bool) error {
 	var head []byte
 	var width, height int
@@ -332,7 +367,11 @@ func (s *scanner) bitstream(h *fileHeader, id riff.FourCC, n uint32, extended bo
 	}
 	if extended {
 		if width != h.width || height != h.height {
-			return FormatError(fmt.Sprintf("bitstream is %dx%d, but the canvas is %dx%d", width, height, h.width, h.height))
+			what := "canvas"
+			if s.inFrame {
+				what = "frame"
+			}
+			return FormatError(fmt.Sprintf("bitstream is %dx%d, but the %s is %dx%d", width, height, what, h.width, h.height))
 		}
 	} else {
 		h.width, h.height = width, height
@@ -343,9 +382,9 @@ func (s *scanner) bitstream(h *fileHeader, id riff.FourCC, n uint32, extended bo
 	if s.file == nil {
 		return nil
 	}
-	// The padding byte of the last chunk is not needed, so it is not
-	// read, and it may be missing.
-	return s.copyChunk(id, n, head, false)
+	// The padding byte of the last chunk of a file is not needed, so it
+	// is not read, and it may be missing. In Frame Data, chunks follow.
+	return s.copyChunk(id, n, head, s.inFrame)
 }
 
 // next reads the header of the next chunk, RFC 9649, Section 2.3, and
@@ -355,7 +394,7 @@ func (s *scanner) next() (riff.FourCC, uint32, error) {
 		return riff.FourCC{}, 0, FormatError("no VP8 or VP8L chunk")
 	}
 	if s.remaining < chunkHeaderSize {
-		return riff.FourCC{}, 0, FormatError("chunk header beyond the RIFF file size")
+		return riff.FourCC{}, 0, FormatError("chunk header beyond the " + s.bound())
 	}
 	b := s.buf[:chunkHeaderSize]
 	if err := s.readFull(b); err != nil {
@@ -364,7 +403,7 @@ func (s *scanner) next() (riff.FourCC, uint32, error) {
 	id := riff.FourCC(b[:4])
 	n := binary.LittleEndian.Uint32(b[4:])
 	if n > s.remaining {
-		return riff.FourCC{}, 0, FormatError(fmt.Sprintf("%q chunk of %d bytes beyond the RIFF file size", id[:], n))
+		return riff.FourCC{}, 0, FormatError(fmt.Sprintf("%q chunk of %d bytes beyond the %s", id[:], n, s.bound()))
 	}
 	return id, n, nil
 }
@@ -384,7 +423,7 @@ func (s *scanner) readFull(b []byte) error {
 func (s *scanner) skip(n, done uint32) error {
 	padded := uint64(n-done) + uint64(n&1)
 	if padded > uint64(s.remaining) {
-		return FormatError("chunk padding beyond the RIFF file size")
+		return FormatError("chunk padding beyond the " + s.bound())
 	}
 	if _, err := io.CopyN(io.Discard, s.r, int64(padded)); err != nil {
 		return unexpectedEOF(err)
@@ -398,7 +437,7 @@ func (s *scanner) skip(n, done uint32) error {
 // byte, which is read from r too when readPadding is set.
 func (s *scanner) copyChunk(id riff.FourCC, n uint32, head []byte, readPadding bool) error {
 	if readPadding && n&1 != 0 && uint64(n)-uint64(len(head))+1 > uint64(s.remaining) {
-		return FormatError("chunk padding beyond the RIFF file size")
+		return FormatError("chunk padding beyond the " + s.bound())
 	}
 	s.writeChunkHeader(id, n)
 	s.file.Write(head)
@@ -419,6 +458,13 @@ func (s *scanner) copyChunk(id riff.FourCC, n uint32, head []byte, readPadding b
 func (s *scanner) writeChunkHeader(id riff.FourCC, n uint32) {
 	s.file.Write(id[:])
 	s.file.Write(binary.LittleEndian.AppendUint32(s.buf[:0:0], n))
+}
+
+// uint24 returns the 24-bit little-endian value at the start of b, the
+// form of the sizes and coordinates in 'VP8X' and 'ANMF', RFC 9649,
+// Section 2.7.
+func uint24(b []byte) uint32 {
+	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16
 }
 
 // checkLimit returns an UnsupportedError for an image larger than the

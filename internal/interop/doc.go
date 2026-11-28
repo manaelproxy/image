@@ -19,8 +19,9 @@
 // SOFTWARE.
 
 // Package interop holds the differential tests and benchmarks that check
-// the codecs against the reference implementations, libwebp's cwebp and
-// dwebp and libavif's avifenc and avifdec.
+// the codecs against the reference implementations, libwebp's cwebp,
+// dwebp, img2webp, webpmux and anim_dump, and libavif's avifenc and
+// avifdec.
 //
 // Those tests run external executables, so they build only with the
 // interop build tag and are never part of go test ./...:
@@ -29,7 +30,8 @@
 //	PATH="$PWD/.tools/bin:$PATH" go test -tags interop ./internal/interop/
 //
 // The script installs the pinned releases, and the tests fail on any other
-// version unless INTEROP_UNPINNED=1 is set. CWEBP, DWEBP, AVIFENC and
-// AVIFDEC override where each tool is found. The files without the tag
+// version unless INTEROP_UNPINNED=1 is set. CWEBP, DWEBP, IMG2WEBP,
+// WEBPMUX, ANIM_DUMP, AVIFENC and AVIFDEC override where each tool is
+// found. The files without the tag
 // hold fixtures that are checked by the ordinary tests.
 package interop

@@ -20,15 +20,26 @@
 
 // Package webp implements a WebP image decoder and encoder.
 //
-// WebP is specified by RFC 9649. The package covers still images: the
+// WebP is specified by RFC 9649. The package covers still images, the
 // lossy (VP8, RFC 6386) and lossless (VP8L) formats, both with alpha, in
-// the simple and extended file formats. Animated images are rejected with
-// an UnsupportedError, and metadata ('ICCP', 'EXIF', 'XMP ') is skipped
-// when decoding and never written. Images are at most 16383x16383 pixels.
+// the simple and extended file formats, and decodes animated images.
+// Metadata ('ICCP', 'EXIF', 'XMP ') is skipped when decoding and never
+// written. Images and canvases are at most 16383x16383 pixels.
 //
 // The API follows image/jpeg and image/png. Decode checks the container
 // itself and leaves the bitstream to golang.org/x/image/webp, which this
 // package imports. Encode is written from the specifications.
+//
+// # Animation
+//
+// Decode and DecodeConfig return an UnsupportedError for an animated file,
+// so that a caller that expects a still image can tell the two apart.
+// DecodeAll reads an animated file, as image/gif's DecodeAll does: it
+// returns each frame as it is coded, a rectangle of the canvas with its
+// duration and its blending and disposal methods, and Animation.Canvases
+// assembles the frames into the canvas that a viewer displays, RFC 9649,
+// Section 2.7.2. Frames as coded take memory in proportion to the input,
+// while whole canvases would take the canvas size for every frame.
 //
 // # Registration
 //
@@ -44,9 +55,10 @@
 //
 // # Untrusted input
 //
-// Decode and DecodeConfig are written to be fed arbitrary bytes: malformed
-// input returns an error rather than a panic, and no allocation is sized
-// from a field of the stream before the data it describes has been read.
+// Decode, DecodeConfig and DecodeAll are written to be fed arbitrary
+// bytes: malformed input returns an error rather than a panic, and no
+// allocation is sized from a field of the stream before the data it
+// describes has been read.
 // A valid file can still ask for much: one of a few dozen bytes can
 // declare a 16383x16383 image, which Decode holds in up to 4 bytes per
 // pixel, about 1 GiB, and takes seconds of CPU time to fill. A program
@@ -64,8 +76,20 @@
 //     such as one that checks a context, stops Decode only while it is
 //     still reading, not once it is decoding.
 //
-// The package keeps no mutable state, so Decode, DecodeConfig and Encode
-// may be called from any number of goroutines at once, each with its own
-// reader or writer. Encode takes time and memory in proportion to the
-// number of pixels of the image it is given.
+// DecodeAll reads an animation to its end and checks every frame header
+// before it decodes any frame. The frames may hold at most as many pixels
+// together as the largest still image, so that DecodeAll needs no more
+// memory than Decode does at worst, about 1 GiB. Canvases then allocates a
+// single canvas, however many frames there are, of up to 16383x16383
+// pixels, whatever the size of the frames, so a program checks the canvas
+// size in Animation.Config against its budget before calling it. The
+// package has no
+// counterpart of DecodeConfig for an animation, so that limit is the only
+// one on what DecodeAll decodes, and a program whose budget is smaller
+// does not call DecodeAll on untrusted input.
+//
+// The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll
+// and Encode may be called from any number of goroutines at once, each
+// with its own reader or writer. Encode takes time and memory in
+// proportion to the number of pixels of the image it is given.
 package webp
