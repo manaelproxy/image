@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/manaelproxy/image/compare/v0.1.0...v0.1.1) (2026-11-28)
+
+
+### Features
+
+* **webp:** add Encode, Decode and DecodeConfig ([#59](https://github.com/manaelproxy/image/issues/59)) ([a072af3](https://github.com/manaelproxy/image/commit/a072af38ccc9a7ff0758148e2983f4390a183db3)), closes [#7](https://github.com/manaelproxy/image/issues/7)
+
 ## 0.1.0 (2026-11-28)
 
 
