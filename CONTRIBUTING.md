@@ -62,3 +62,9 @@ Production code uses only the standard library and maintained `golang.org/x` pac
 Prefer test images that the tests generate or that were created for this repository. `internal/imagetest` generates a corpus of photo-like, illustration, gradient, alpha and odd-sized images from fixed seeds with integer arithmetic, so it is identical on every platform, and adds a natural photograph from its `testdata` directory. A test pins each image by a hash of its pixels, and a deliberate change to a generator updates the hash. `imagetest` also provides truncated and corrupted variants of a file for testing decoders on malformed input.
 
 Any external file, such as a conformance stream, is recorded in [THIRD_PARTY.md](THIRD_PARTY.md) with its origin and licence.
+
+## Releases
+
+Releases are made by [release-please](https://github.com/googleapis/release-please) in the [Release workflow](.github/workflows/release.yml). From the Conventional Commits subjects on `main`, it keeps a release pull request open that bumps the version and updates `CHANGELOG.md`; merging that pull request tags the commit `vX.Y.Z` and publishes the GitHub release. The tag is the Go module version, so a release has no assets.
+
+`fix` bumps the patch version and `feat` the minor version. Before 1.0.0 a breaking change (`feat!:` or a `BREAKING CHANGE:` footer) bumps the minor version too, rather than moving to 1.0.0. Other types do not appear in the changelog.

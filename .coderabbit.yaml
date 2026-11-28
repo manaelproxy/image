@@ -42,6 +42,7 @@ reviews:
     - "!go.sum"
     - "!.devcontainer/devcontainer-lock.json"
     - "!AOM_PATENT_LICENSE"
+    - "!CHANGELOG.md"
 
   path_instructions:
     - path: "**/*.go"
@@ -87,12 +88,13 @@ reviews:
 
     - path: ".github/workflows/**"
       instructions: |
-        CI workflows.
+        CI and release workflows.
 
         - Actions are pinned to a full commit SHA with a version comment, which
           Renovate updates. Flag tag-only references.
         - Flag secret exposure, pull_request_target, and permissions wider than
-          the job needs.
+          the job needs (release.yml legitimately needs contents / pull-requests
+          write for release-please).
         - Go jobs run with CGO_ENABLED=0 on amd64 and arm64; keep the Go version
           matrix consistent with go.mod.
 

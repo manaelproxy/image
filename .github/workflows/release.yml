@@ -1,0 +1,30 @@
+name: Release
+
+# release-please keeps a release pull request open from the Conventional
+# Commits on main, and merging it tags the version and publishes the GitHub
+# release. A Go module version is the Git tag alone, so there are no assets
+# to build and the release is not created as a draft, which would leave the
+# tag uncreated.
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  release-please:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      # A GitHub App token rather than GITHUB_TOKEN, so that the release pull
+      # request triggers the CI workflows like any other pull request.
+      - id: generate_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.generate_token.outputs.token }}
