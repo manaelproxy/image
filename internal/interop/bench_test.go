@@ -166,6 +166,65 @@ func BenchmarkWebPEncode(b *testing.B) { runEncodeBenchmarks(b, webpBenchEncoder
 
 func BenchmarkAVIFEncode(b *testing.B) { runEncodeBenchmarks(b, avifBenchEncoders()) }
 
+// BenchmarkWebPEncodeAll compares webp.EncodeAll with img2webp on each
+// sequence, losslessly and at quality 75, by time, allocations and size,
+// and by the mean SSIM of the canvases that anim_dump assembles against
+// those of the source. EncodeAll is given the frames as the sequence codes
+// them, while img2webp is given the canvases and chooses the frame
+// rectangles, blending and disposal itself, as well as dropping colour
+// under alpha 0 unless given -exact, so it has more freedom than EncodeAll
+// to make the file small.
+func BenchmarkWebPEncodeAll(b *testing.B) {
+	type animEncoder struct {
+		name    string
+		prepare func(*testing.B, *imagetest.Sequence) func() []byte
+	}
+	tool := func(args ...string) func(*testing.B, *imagetest.Sequence) func() []byte {
+		return func(b *testing.B, s *imagetest.Sequence) func() []byte {
+			return img2webpCommand(b, s, func(imagetest.SequenceFrame) []string { return args })
+		}
+	}
+	var encs []animEncoder
+	for _, enc := range webpAnimEncoders {
+		encs = append(encs, animEncoder{enc.name, func(b *testing.B, s *imagetest.Sequence) func() []byte {
+			return func() []byte { return encodeAllWebP(b, s, enc.o) }
+		}})
+	}
+	encs = append(encs,
+		animEncoder{"img2webp-lossless", tool("-lossless")},
+		animEncoder{"img2webp-lossless-exact", tool("-lossless", "-exact")},
+		animEncoder{"img2webp-q75", tool("-lossy", "-q", "75")},
+	)
+	for _, enc := range encs {
+		for _, s := range imagetest.Sequences() {
+			b.Run(fmt.Sprintf("%s/%s", enc.name, s.Name), func(b *testing.B) {
+				encode := enc.prepare(b, &s)
+				var data []byte
+				b.ReportAllocs()
+				for b.Loop() {
+					data = encode()
+				}
+				data = bytes.Clone(data)
+				b.ReportMetric(float64(len(data)), "bytes")
+				want := s.Canvases()
+				got := animDumpDecode(b, data)
+				if len(got) != len(want) {
+					b.Fatalf("anim_dump assembled %d canvases, want %d", len(got), len(want))
+				}
+				var sum float64
+				for i := range got {
+					ssim, err := imagetest.SSIM(want[i], got[i])
+					if err != nil {
+						b.Fatal(err)
+					}
+					sum += ssim
+				}
+				b.ReportMetric(sum/float64(len(got)), "SSIM")
+			})
+		}
+	}
+}
+
 func BenchmarkWebPDecode(b *testing.B) {
 	for _, c := range benchCorpus() {
 		for _, mode := range []struct {

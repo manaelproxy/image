@@ -25,8 +25,10 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"io"
 	"log"
+	"time"
 
 	"manael.org/x/image/webp"
 )
@@ -63,6 +65,50 @@ func ExampleEncode() {
 	// Output:
 	// *image.NYCbCrA alpha 128
 	// *image.NRGBA alpha 128
+}
+
+// An animation is encoded from frames as they are coded: each frame's
+// bounds are its rectangle on the canvas. Here a translucent red square is
+// alpha-blended onto an opaque white canvas at three places in turn.
+func ExampleEncodeAll() {
+	fill := func(r image.Rectangle, c color.NRGBA) *image.NRGBA {
+		m := image.NewNRGBA(r)
+		draw.Draw(m, r, image.NewUniform(c), image.Point{}, draw.Src)
+		return m
+	}
+	a := &webp.Animation{
+		Config:    image.Config{Width: 12, Height: 4},
+		LoopCount: 0, // Without end.
+		Frames: []webp.Frame{{
+			Image:    fill(image.Rect(0, 0, 12, 4), color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}),
+			Duration: 100 * time.Millisecond,
+		}},
+	}
+	for x := 0; x < 12; x += 4 {
+		a.Frames = append(a.Frames, webp.Frame{
+			Image:    fill(image.Rect(x, 0, x+4, 3), color.NRGBA{R: 0xff, A: 0x80}),
+			Duration: 50 * time.Millisecond,
+			Blend:    webp.BlendAlpha,
+		})
+	}
+
+	var buf bytes.Buffer
+	if err := webp.EncodeAll(&buf, a, &webp.Options{Lossless: true}); err != nil {
+		log.Fatal(err)
+	}
+	got, err := webp.DecodeAll(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for i, c := range got.Canvases() {
+		f := got.Frames[i]
+		fmt.Printf("%v for %v: (5,1) is %v\n", f.Image.Bounds(), f.Duration, c.NRGBAAt(5, 1))
+	}
+	// Output:
+	// (0,0)-(12,4) for 100ms: (5,1) is {255 255 255 255}
+	// (0,0)-(4,3) for 50ms: (5,1) is {255 255 255 255}
+	// (4,0)-(8,3) for 50ms: (5,1) is {255 127 127 255}
+	// (8,0)-(12,3) for 50ms: (5,1) is {255 127 127 255}
 }
 
 func ExampleDecodeConfig() {

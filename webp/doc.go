@@ -22,13 +22,14 @@
 //
 // WebP is specified by RFC 9649. The package covers still images, the
 // lossy (VP8, RFC 6386) and lossless (VP8L) formats, both with alpha, in
-// the simple and extended file formats, and decodes animated images.
+// the simple and extended file formats, and animated images.
 // Metadata ('ICCP', 'EXIF', 'XMP ') is skipped when decoding and never
 // written. Images and canvases are at most 16383x16383 pixels.
 //
 // The API follows image/jpeg and image/png. Decode checks the container
 // itself and leaves the bitstream to golang.org/x/image/webp, which this
-// package imports. Encode is written from the specifications.
+// package imports. Encode and EncodeAll are written from the
+// specifications.
 //
 // # Animation
 //
@@ -40,6 +41,13 @@
 // assembles the frames into the canvas that a viewer displays, RFC 9649,
 // Section 2.7.2. Frames as coded take memory in proportion to the input,
 // while whole canvases would take the canvas size for every frame.
+//
+// EncodeAll writes an Animation of the same form, as image/gif's
+// EncodeAll does, with each frame as it is given: its rectangle, duration,
+// blending and disposal, and the format that the Options select for every
+// frame. It makes no choice of its own, such as reducing a frame to the
+// rectangle that changes since the previous one, so a caller that wants
+// smaller files gives it frames that cover only what changes.
 //
 // # Registration
 //
@@ -88,8 +96,9 @@
 // one on what DecodeAll decodes, and a program whose budget is smaller
 // does not call DecodeAll on untrusted input.
 //
-// The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll
-// and Encode may be called from any number of goroutines at once, each
-// with its own reader or writer. Encode takes time and memory in
-// proportion to the number of pixels of the image it is given.
+// The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll,
+// Encode and EncodeAll may be called from any number of goroutines at
+// once, each with its own reader or writer. Encode takes time and memory in
+// proportion to the number of pixels of the image it is given, and
+// EncodeAll to the number of pixels of all its frames.
 package webp

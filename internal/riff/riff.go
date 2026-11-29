@@ -71,6 +71,30 @@ func paddedSize(n uint64) uint64 {
 	return chunkHeaderSize + n + n&1
 }
 
+// padding is the byte that pads a chunk of odd size.
+var padding = []byte{0}
+
+// Nest returns a chunk whose payload is header followed by chunks, each
+// with its own header and padding, as a chunk that contains chunks is laid
+// out (RFC 9649, Section 2.7.1.1, Figure 9). The payloads of chunks are
+// not copied. A chunk whose payload does not fit in 32 bits gets a
+// truncated Chunk Size field here, but the form that holds it is then too
+// large too, which WriteForm reports.
+func Nest(id FourCC, header []byte, chunks []Chunk) Chunk {
+	data := make([][]byte, 0, 1+3*len(chunks))
+	data = append(data, header)
+	for i := range chunks {
+		c := &chunks[i]
+		n := c.size()
+		data = append(data, binary.LittleEndian.AppendUint32(append([]byte(nil), c.ID[:]...), uint32(n)))
+		data = append(data, c.Data...)
+		if n&1 != 0 {
+			data = append(data, padding)
+		}
+	}
+	return Chunk{ID: id, Data: data}
+}
+
 // FormSize returns the value of the Chunk Size field of a 'RIFF' chunk
 // holding the form type and chunks: 4 bytes for the form type plus every
 // chunk with its header and padding. It is computed in uint64, so it does

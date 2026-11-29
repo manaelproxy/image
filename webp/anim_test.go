@@ -63,6 +63,13 @@ func frameChunks(t testing.TB, m image.Image, lossless bool) []chunk {
 	if lossless {
 		o = &Options{Lossless: true}
 	}
+	return stillChunks(t, m, o)
+}
+
+// stillChunks encodes m with Encode and o and returns the chunks of the
+// file other than 'VP8X'.
+func stillChunks(t testing.TB, m image.Image, o *Options) []chunk {
+	t.Helper()
 	var cs []chunk
 	for _, c := range chunksOf(t, encode(t, m, o)) {
 		if c.id != "VP8X" {
