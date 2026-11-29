@@ -27,6 +27,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -255,3 +256,88 @@ func checkDecodeError(t *testing.T, err error) {
 type iotestErrReader struct{ err error }
 
 func (r iotestErrReader) Read([]byte) (int, error) { return 0, r.err }
+
+// pix returns the pixels of a canvas that Canvases yields.
+func pix(m image.Image) []byte {
+	switch m := m.(type) {
+	case *image.NRGBA:
+		return m.Pix
+	case *image.NRGBA64:
+		return m.Pix
+	}
+	return nil
+}
+
+// TestConcurrentUse runs EncodeAll, DecodeAll and DecodeAllConfig from
+// several goroutines at once on the same animations and datastreams, and
+// Canvases on the same decoded animations, and checks that each call gives
+// the result that a call on its own gives. The package keeps no mutable
+// state between calls, which `go test -race` checks here.
+func TestConcurrentUse(t *testing.T) {
+	type job struct {
+		src      *Animation
+		data     []byte
+		config   AnimationConfig
+		decoded  *Animation
+		canvases []image.Image
+	}
+	var srcs []*Animation
+	for _, s := range imagetest.Sequences() {
+		srcs = append(srcs, fromSequence(&s, false, 0), fromSequence(&s, true, 1))
+	}
+	// A 16-bit datastream, which Canvases assembles in an *image.NRGBA64,
+	// with frames that EncodeAll converts.
+	full, part := images(image.Rect(0, 0, 8, 6)), images(image.Rect(2, 1, 7, 5))
+	srcs = append(srcs, &Animation{Config: image.Config{Width: 8, Height: 6}, DefaultIsFrame: true, Frames: []Frame{
+		{Image: full["nrgba64-translucent"]},
+		{Image: part["gray16"], Blend: BlendOver, Dispose: DisposalPrevious},
+		{Image: part["paletted200"], Blend: BlendOver},
+	}})
+	var jobs []job
+	for _, a := range srcs {
+		data := encode(t, a, nil)
+		d := decode(t, data)
+		jobs = append(jobs, job{a, data, configOf(d), d, canvases(d)})
+	}
+
+	const workers = 4
+	errs := make(chan error, workers*len(jobs)*4)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for _, j := range jobs {
+				var buf bytes.Buffer
+				if err := EncodeAll(&buf, j.src, nil); err != nil {
+					errs <- err
+				} else if !bytes.Equal(buf.Bytes(), j.data) {
+					errs <- errors.New("concurrent EncodeAll wrote a different datastream")
+				}
+				if c, err := DecodeAllConfig(bytes.NewReader(j.data)); err != nil {
+					errs <- err
+				} else if c != j.config {
+					errs <- fmt.Errorf("concurrent DecodeAllConfig = %+v, want %+v", c, j.config)
+				}
+				a, err := DecodeAll(bytes.NewReader(j.data))
+				if err != nil {
+					errs <- err
+					continue
+				}
+				// The canvases of the animation decoded here, and of the one
+				// that every goroutine shares.
+				for _, a := range []*Animation{a, j.decoded} {
+					for i, c := range a.Canvases() {
+						if !bytes.Equal(pix(c), pix(j.canvases[i])) {
+							errs <- fmt.Errorf("concurrent Canvases gave a different canvas %d", i)
+							break
+						}
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}

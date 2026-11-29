@@ -33,7 +33,9 @@ type FormatError string
 func (e FormatError) Error() string { return "apng: invalid format: " + string(e) }
 
 // UnsupportedError reports that the input is a valid datastream that uses
-// a feature outside the package's scope, or that exceeds its limits.
+// a feature outside the package's scope, or that exceeds its limits, or
+// that EncodeAll was given an image too large for an int to count or
+// index, as an int of 32 bits can be.
 type UnsupportedError string
 
 func (e UnsupportedError) Error() string { return "apng: unsupported feature: " + string(e) }

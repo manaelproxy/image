@@ -255,9 +255,17 @@ func TestMalformed(t *testing.T) {
 		{"filter method", pngFile(chunk{typ: "IHDR", data: append(be32(w, h), 8, 6, 0, 1, 0)}, idat(data), iend()), wantFormat},
 		{"interlace method", pngFile(ihdr(w, h, format{colorType: 6, depth: 8, interlace: 2}), idat(data), iend()), wantFormat},
 		{"image over 2^28 pixels", pngFile(ihdr(1<<14+1, 1<<14, rgba8), idat(data), iend()), wantUnsupported},
+		// 2^28 pixels where an int is 32 bits, whose output buffer of 8
+		// bytes per pixel an int cannot index.
+		{"image over the largest output buffer", pngFile(ihdr(maxCanvas+1, 1, format{colorType: 6, depth: 16}), idat(data), iend()), wantUnsupported},
 		{"second IHDR", pngFile(hdr, hdr, idat(data), iend()), wantFormat},
 		{"chunk type", pngFile(hdr, chunk{typ: "ab1d"}, idat(data), iend()), wantFormat},
 		{"chunk length over 2^31-1", raw(pngFile(hdr), be32(1<<31), []byte("teXt")), wantFormat},
+		// The longest chunks, cut short: their lengths are counted without
+		// overflow, and nothing is allocated for the data that is missing.
+		{"ancillary chunk of 2^31-1 bytes", raw(pngFile(hdr), be32(maxUint31), []byte("teXt"), data), wantEOF},
+		{"IDAT of 2^31-1 bytes", raw(pngFile(hdr), be32(maxUint31), []byte("IDAT"), data), wantEOF},
+		{"fdAT of 2^31-1 bytes", raw(pngFile(hdr, actl(1, 0), idat(data), fctl(0, part)), be32(maxUint31), []byte("fdAT"), be32(1), small), wantEOF},
 		{"unknown critical chunk", pngFile(hdr, chunk{typ: "CRIT"}, idat(data), iend()), wantUnsupported},
 		{"ancillary CRC", pngFile(hdr, bad(chunk{typ: "teXt", data: []byte("a")}), idat(data), iend()), wantFormat},
 		{"IDAT CRC", pngFile(hdr, bad(idat(data)), iend()), wantFormat},
@@ -324,7 +332,7 @@ func TestMalformed(t *testing.T) {
 		{"last frame without fdAT", pngFile(hdr, actl(1, 0), idat(data), fctl(0, part), iend()), wantFormat},
 		{"frame image data", pngFile(hdr, actl(1, 0), idat(data), fctl(0, part), fdat(1, data), iend()), wantBadData},
 		{"frame image data empty", pngFile(hdr, actl(1, 0), idat(data), fctl(0, part), fdat(1, nil), iend()), wantBadData},
-		{"frames over 2^28 pixels", pngFile(ihdr(1<<14, 1<<14, rgba8), actl(1, 0), idat(data), fctl(0, control{w: 1, h: 1}), fdat(1, pix1), iend()), wantUnsupported},
+		{"frames over 2^28 pixels", pngFile(ihdr(1<<14, 1<<14-1, rgba8), actl(1, 0), idat(data), fctl(0, control{w: 1 << 14, h: 2}), fdat(1, pix1), iend()), wantUnsupported},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -413,8 +421,9 @@ func TestDecodeAllConfigAllocs(t *testing.T) {
 
 // TestDecodeAllConfigLargestImage checks that DecodeAllConfig reports the
 // largest datastreams that DecodeAll accepts without allocating for their
-// images or frames: a default image of 2^28 pixels at 8 bytes per pixel,
-// and 65536 frames of one pixel each on an output buffer that brings the
+// images or frames: a default image of the largest output buffer at 8
+// bytes per pixel, 2^28 pixels, or 2^28-1 where an int is 32 bits, and
+// 65536 frames of one pixel each on an output buffer that brings the
 // pixels to 2^28 together, nearly the most frames times canvas there can
 // be.
 // Neither carries real image data, which DecodeAllConfig does not
@@ -431,8 +440,8 @@ func TestDecodeAllConfigLargestImage(t *testing.T) {
 		want AnimationConfig
 	}{
 		"default image": {
-			pngFile(ihdr(side, side, rgba16), idat(nil), iend()),
-			AnimationConfig{Config: image.Config{ColorModel: color.NRGBA64Model, Width: side, Height: side}, Frames: 1, FramePixels: maxPixels},
+			pngFile(ihdr(maxCanvas, 1, rgba16), idat(nil), iend()),
+			AnimationConfig{Config: image.Config{ColorModel: color.NRGBA64Model, Width: maxCanvas, Height: 1}, Frames: 1, FramePixels: maxCanvas},
 		},
 		"frames": {
 			pngFile(append(frames, iend())...),

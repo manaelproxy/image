@@ -31,6 +31,7 @@ import (
 	"image/png"
 	"io"
 	"slices"
+	"strconv"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -619,6 +620,61 @@ func TestEncodeAllErrors(t *testing.T) {
 	var buf bytes.Buffer
 	if err := EncodeAll(&buf, ok(), nil); err != nil {
 		t.Fatalf("EncodeAll of the valid animation: %v", err)
+	}
+}
+
+// uniformImage is an image of one colour c and of colour model m, which
+// takes no memory for its pixels however large it is.
+type uniformImage struct {
+	r image.Rectangle
+	c color.Color
+	m color.Model
+}
+
+func (u uniformImage) ColorModel() color.Model { return u.m }
+func (u uniformImage) Bounds() image.Rectangle { return u.r }
+func (u uniformImage) At(int, int) color.Color { return u.c }
+
+// TestEncodeAllIntLimits checks that EncodeAll returns an UnsupportedError
+// for an image too large for an int of 32 bits, rather than letting
+// image/png or an allocation panic: a 16-bit image wider than image/png
+// can count the bits of a row of, and an 8-bit one that EncodeAll would
+// convert to 16 bits into an image that an int cannot index. Where an int
+// is 64 bits, no image within PNG's limits is too wide, and one too large
+// to convert is too large to test, so the test runs only where an int is
+// 32 bits, as in the 386 job in CI.
+func TestEncodeAllIntLimits(t *testing.T) {
+	if strconv.IntSize != 32 {
+		t.Skipf("an int of %d bits holds every image this test could encode", strconv.IntSize)
+	}
+	translucent := color.NRGBA{0x10, 0x20, 0x30, 0x80}
+	translucent64 := color.NRGBA64{0x1000, 0x2000, 0x3000, 0x8000}
+	tests := []struct {
+		name string
+		a    *Animation
+	}{
+		{"wider than 2^25-1", &Animation{
+			Config: image.Config{Width: maxWidth + 1, Height: 1}, DefaultIsFrame: true,
+			Frames: []Frame{{Image: uniformImage{image.Rect(0, 0, maxWidth+1, 1), translucent64, color.NRGBA64Model}}},
+		}},
+		// The 8-bit frame is converted to 16 bits for the other frame, 8
+		// bytes for each of its 2^29 pixels.
+		{"converted beyond 2^31-1 bytes", &Animation{
+			Config: image.Config{Width: 1 << 13, Height: 1 << 16}, DefaultIsFrame: true,
+			Frames: []Frame{
+				{Image: uniformImage{image.Rect(0, 0, 1<<13, 1<<16), translucent, color.NRGBAModel}},
+				{Image: image.NewNRGBA64(image.Rect(0, 0, 1, 1))},
+			},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := EncodeAll(io.Discard, tt.a, nil)
+			var ue UnsupportedError
+			if !errors.As(err, &ue) {
+				t.Errorf("EncodeAll: error %v (%T), want an UnsupportedError", err, err)
+			}
+		})
 	}
 }
 

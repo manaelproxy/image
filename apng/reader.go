@@ -29,6 +29,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"math"
 	"slices"
 	"strconv"
 )
@@ -68,8 +69,14 @@ const (
 	seqLength = 4
 
 	// maxPixels is the most pixels that the images DecodeAll decodes may
-	// hold together, the default image included, and the largest canvas.
+	// hold together, the default image included.
 	maxPixels = 1 << 28
+	// maxCanvas is the most pixels of the default image, and so of the
+	// output buffer: maxPixels where an int is 64 bits, and one fewer
+	// where it is 32 bits, so that the output buffer that Canvases
+	// allocates at 8 bytes per pixel, and the default image that
+	// image/png allocates at up to as many, can be indexed by an int.
+	maxCanvas = min(maxPixels, math.MaxInt/8)
 	// maxFrames is the most frames DecodeAll returns.
 	maxFrames = 1 << 16
 )
@@ -171,9 +178,11 @@ type scanner struct {
 // The default image may be at most 2^28 pixels, and the images that
 // DecodeAll decodes, the default image and the frames from fdAT chunks,
 // may hold at most 2^28 pixels together; there may be at most 65536
-// frames. A larger datastream returns an UnsupportedError before anything
-// is decoded. Memory use is thus bounded by the size of the input and of
-// the images. DecodeAllConfig reports the number and the pixels of the
+// frames. Where an int is 32 bits, the default image may be at most
+// 2^28-1 pixels, so that an output buffer of 8 bytes per pixel can be
+// indexed by an int. A larger datastream returns an UnsupportedError
+// before anything is decoded. Memory use is thus bounded by the size of
+// the input and of the images. DecodeAllConfig reports the number and the pixels of the
 // frames, so that a caller can check them against a smaller budget first.
 //
 // A truncated datastream returns io.ErrUnexpectedEOF and a malformed one a
@@ -471,8 +480,8 @@ func (s *scanner) header(n uint32) error {
 	if b[12] > 1 {
 		return FormatError(fmt.Sprintf("unknown interlace method %d", b[12]))
 	}
-	if uint64(w)*uint64(h) > maxPixels && !s.unlimited {
-		return UnsupportedError(fmt.Sprintf("image of %dx%d pixels, more than %d", w, h, maxPixels))
+	if uint64(w)*uint64(h) > maxCanvas && !s.unlimited {
+		return UnsupportedError(fmt.Sprintf("image of %dx%d pixels, more than %d", w, h, maxCanvas))
 	}
 	s.width, s.height = int(w), int(h)
 	s.pixels = uint64(w) * uint64(h)
