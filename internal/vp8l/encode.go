@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math/bits"
 	"slices"
 )
 
@@ -35,11 +36,6 @@ const (
 	// MaxDimension is the largest width or height of a VP8L image: each
 	// is stored minus one in 14 bits, RFC 9649, Section 3.4.
 	MaxDimension = 1 << 14
-
-	// Block sizes of the predictor and color transform images, as
-	// size_bits, RFC 9649, Sections 3.5.1 and 3.5.2.
-	predictorBits      = 4
-	colorTransformBits = 5
 
 	// maxCacheBits is the largest color_cache_code_bits, RFC 9649,
 	// Section 3.6.2.3.
@@ -155,12 +151,12 @@ func unpremultiply(r, g, b, a uint8) uint32 {
 // image-stream: transforms followed by the spatially coded image, RFC
 // 9649, Section 3.8.1.
 //
-// The image is coded with the predictor transform, preceded by subtract
-// green and followed by the color transform when colour is set. Those two
-// transforms act between channels, and are of no use to an image whose
-// only varying channel is green. An image of at most 256 colours is also
-// coded with the color indexing transform alone, and the smaller of the
-// two is written. argb is overwritten.
+// The image is coded with the transforms that planTransforms chooses,
+// among which subtract green and the color transform are considered only
+// when colour is set: they act between channels, and are of no use to an
+// image whose only varying channel is green. An image of at most 256
+// colours is also coded with the color indexing transform alone, and the
+// smaller of the two is written. argb is overwritten.
 func writeImageStream(w *bitWriter, argb []uint32, width, height int, colour bool) {
 	var indexed *bitWriter
 	if colors := palette(argb); colors != nil {
@@ -168,7 +164,7 @@ func writeImageStream(w *bitWriter, argb []uint32, width, height int, colour boo
 		writeIndexedStream(indexed, argb, width, height, colors)
 	}
 	transformed := &bitWriter{}
-	writeTransformedStream(transformed, argb, width, height, colour)
+	writeTransformedStream(transformed, argb, width, height, planTransforms(argb, width, height, colour))
 	if indexed != nil && indexed.bitLen() <= transformed.bitLen() {
 		w.append(indexed)
 	} else {
@@ -190,32 +186,142 @@ func writeIndexedStream(w *bitWriter, argb []uint32, width, height int, colors [
 	writeImageData(w, packed, packedWidth, true)
 }
 
-// writeTransformedStream writes an image-stream with the subtract green,
-// predictor and color transforms, RFC 9649, Sections 3.5.1 to 3.5.3, or
-// with the predictor transform alone when colour is not set. They are
-// written and applied in that order, and the decoder inverts them in
-// reverse (Section 3.5). argb is overwritten.
-func writeTransformedStream(w *bitWriter, argb []uint32, width, height int, colour bool) {
+// transformPlan is the set of transforms an image-stream is coded with
+// when it is not color indexed.
+type transformPlan struct {
+	subtractGreen bool
+	// predictorBits is the size_bits of the predictor transform, and 0
+	// when it is not applied; predictors is its predictor image.
+	predictorBits int
+	predictors    []uint32
+	// colorBits is the size_bits of the color transform, and 0 when it
+	// is not applied; elements is its color transform image.
+	colorBits int
+	elements  []uint32
+}
+
+// Range of size_bits, RFC 9649, Sections 3.5.1 and 3.5.2: ReadBits(3) + 2.
+const (
+	minSizeBits = 2
+	maxSizeBits = 9
+)
+
+// planTransforms chooses the transforms for argb, a width × height image,
+// and the block sizes of the predictor and color transform images (RFC
+// 9649, Sections 3.5.1 and 3.5.2), by the estimate of entropy.go: the
+// bits of the transformed image and of those images. argb is not
+// modified.
+//
+// The predictor transform is chosen first, on the image after subtract
+// green when colour is set, and then the color transform on its
+// residuals; for each, searchSizes tries the block sizes, and the
+// transform is left out if no size lowers the estimate. Subtract green is
+// then left out too if the image takes fewer bits without it, with the
+// same predictor modes and the color transform at the block size already
+// chosen. Choosing the modes again without subtract green, or searching
+// the sizes again, would double the time for a gain that is seldom
+// there.
+func planTransforms(argb []uint32, width, height int, colour bool) transformPlan {
+	work := slices.Clone(argb)
 	if colour {
+		subtractGreen(work)
+	}
+	plan := transformPlan{subtractGreen: colour}
+	raw := channelBits(work)
+	plan.predictorBits, plan.predictors, _ = searchSizes(allSizes(width, height), raw[0]+raw[1]+raw[2]+raw[3],
+		func(sizeBits int) ([]uint32, float64) { return choosePredictors(work, width, height, sizeBits) })
+	if !colour {
+		return plan
+	}
+
+	// colorStage applies the predictor transform to work and chooses the
+	// color transform for the residuals, returning its estimate together
+	// with that of the green and alpha residuals, which the color
+	// transform leaves as they are. The modes chosen with subtract green
+	// are used for both, so the bits of the predictor image are left out.
+	colorStage := func(work []uint32, sizes sizeRange) (sizeBits int, elements []uint32, bits float64) {
+		if plan.predictorBits > 0 {
+			applyPredictor(work, width, height, plan.predictorBits, plan.predictors)
+		}
+		residual := channelBits(work)
+		rb := residual[codeRed] + residual[codeBlue]
+		sizeBits, elements, bits = searchSizes(sizes, rb,
+			func(sizeBits int) ([]uint32, float64) { return chooseColorTransform(work, width, height, sizeBits) })
+		return sizeBits, elements, bits + residual[codeGreen] + residual[codeAlpha]
+	}
+	var bits float64
+	plan.colorBits, plan.elements, bits = colorStage(work, allSizes(width, height))
+
+	sizes := sizeRange{plan.colorBits, plan.colorBits}
+	if plan.colorBits == 0 {
+		sizes = sizeRange{} // Empty: the transform is left out again.
+	}
+	colorBits, elements, altBits := colorStage(slices.Clone(argb), sizes)
+	if altBits < bits {
+		plan.subtractGreen, plan.colorBits, plan.elements = false, colorBits, elements
+	}
+	return plan
+}
+
+// sizeRange is a range of size_bits to search, from lo to hi. The zero
+// value holds no size.
+type sizeRange struct{ lo, hi int }
+
+// allSizes returns the range of size_bits for a width × height image, up
+// to the first size whose single block covers the image: a larger block
+// gives the same transform image.
+func allSizes(width, height int) sizeRange {
+	return sizeRange{minSizeBits, min(maxSizeBits, max(minSizeBits, bits.Len(uint(max(width, height)-1))))}
+}
+
+// searchSizes returns the size_bits in r for which choose returns the
+// fewest bits, with what choose returns for it, or 0 and bits if none
+// returns fewer than bits, which leaving the transform out takes. The
+// sizes are tried from the smallest up, and once one has returned fewer
+// bits the search stops at the first that returns more than the best so
+// far. A larger size wins a tie, since its image is smaller than the
+// estimate counts, and leaving the transform out wins a tie with any
+// size.
+func searchSizes[T any](r sizeRange, bits float64, choose func(sizeBits int) (T, float64)) (int, T, float64) {
+	best := 0
+	var result T
+	for sb := max(r.lo, minSizeBits); sb <= r.hi; sb++ {
+		v, n := choose(sb)
+		if n < bits || best != 0 && n == bits {
+			best, result, bits = sb, v, n
+		} else if best != 0 {
+			break
+		}
+	}
+	return best, result, bits
+}
+
+// writeTransformedStream writes an image-stream with the transforms of
+// plan, in the order subtract green, predictor and color transform, RFC
+// 9649, Sections 3.5.1 to 3.5.3. They are applied in that order, and the
+// decoder inverts them in reverse (Section 3.5). argb is overwritten.
+func writeTransformedStream(w *bitWriter, argb []uint32, width, height int, plan transformPlan) {
+	if plan.subtractGreen {
 		w.writeBits(1, 1)
 		w.writeBits(subtractGreenTransform, 2)
 		subtractGreen(argb)
 	}
-
-	w.writeBits(1, 1)
-	w.writeBits(predictorTransform, 2)
-	w.writeBits(predictorBits-2, 3)
-	cols, _ := blockGrid(width, height, predictorBits)
-	writeImageData(w, applyPredictor(argb, width, height, predictorBits), cols, false)
-
-	if colour {
+	if plan.predictorBits > 0 {
+		w.writeBits(1, 1)
+		w.writeBits(predictorTransform, 2)
+		w.writeBits(uint32(plan.predictorBits-minSizeBits), 3)
+		cols, _ := blockGrid(width, height, plan.predictorBits)
+		applyPredictor(argb, width, height, plan.predictorBits, plan.predictors)
+		writeImageData(w, plan.predictors, cols, false)
+	}
+	if plan.colorBits > 0 {
 		w.writeBits(1, 1)
 		w.writeBits(colorTransform, 2)
-		w.writeBits(colorTransformBits-2, 3)
-		cols, _ = blockGrid(width, height, colorTransformBits)
-		writeImageData(w, applyColorTransform(argb, width, height, colorTransformBits), cols, false)
+		w.writeBits(uint32(plan.colorBits-minSizeBits), 3)
+		cols, _ := blockGrid(width, height, plan.colorBits)
+		applyColorTransform(argb, width, height, plan.colorBits, plan.elements)
+		writeImageData(w, plan.elements, cols, false)
 	}
-
 	w.writeBits(0, 1) // No more transforms.
 	writeImageData(w, argb, width, true)
 }

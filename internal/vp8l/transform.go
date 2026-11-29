@@ -20,7 +20,10 @@
 
 package vp8l
 
-import "slices"
+import (
+	"math"
+	"slices"
+)
 
 // Transform types, RFC 9649, Section 3.5, Table 1.
 const (
@@ -47,9 +50,19 @@ func mapChannels(a, b uint32, f func(x, y uint8) uint8) uint32 {
 	return argbOf(f(alpha(a), alpha(b)), f(red(a), red(b)), f(green(a), green(b)), f(blue(a), blue(b)))
 }
 
-// subPixels subtracts b from a channel by channel, modulo 256.
+// Masks of the top bit and of the low seven bits of each channel.
+const (
+	channelTops = 0x80808080
+	channelLows = 0x7f7f7f7f
+)
+
+// subPixels subtracts b from a channel by channel, modulo 256. The low
+// seven bits of each channel are subtracted with the top bit of a set, so
+// that no channel borrows from the next, and the top bit of each channel
+// is then corrected: modulo 2 it is the top bit of a, less that of b, less
+// the borrow from the bits below.
 func subPixels(a, b uint32) uint32 {
-	return mapChannels(a, b, func(x, y uint8) uint8 { return x - y })
+	return (a | channelTops) - (b & channelLows) ^ (a^^b)&channelTops
 }
 
 // subtractGreen applies the subtract green transform, RFC 9649, Section
@@ -65,8 +78,12 @@ func subtractGreen(argb []uint32) {
 // 3.5.1, Table 2.
 const numPredictors = 14
 
+// average2 is Average2, RFC 9649, Section 3.5.1, channel by channel:
+// (x + y) / 2 is x & y, the bits both have, plus half of x ^ y, the bits
+// only one has, and the low bit of each channel of x ^ y is dropped before
+// the shift so that it does not move into the channel below.
 func average2(a, b uint32) uint32 {
-	return mapChannels(a, b, func(x, y uint8) uint8 { return uint8((uint16(x) + uint16(y)) / 2) })
+	return a&b + (a^b)&0xfefefefe>>1
 }
 
 func abs(x int) int {
@@ -111,6 +128,29 @@ func clampAddSubtractHalf(a, b uint32) uint32 {
 	return mapChannels(a, b, func(x, y uint8) uint8 {
 		return clamp255(int(x) + (int(x)-int(y))/2)
 	})
+}
+
+// predictAll sets p[mode] to predict(mode, argb, width, i) for every
+// mode, sharing the averages that several modes use.
+func predictAll(argb []uint32, width, i int, p *[numPredictors]uint32) {
+	l := argb[i-1]
+	t := argb[i-width]
+	tl := argb[i-width-1]
+	tr := argb[i-width+1]
+	p[0] = 0xff000000
+	p[1] = l
+	p[2] = t
+	p[3] = tr
+	p[4] = tl
+	p[5] = average2(average2(l, tr), t)
+	p[6] = average2(l, tl)
+	p[7] = average2(l, t)
+	p[8] = average2(tl, t)
+	p[9] = average2(t, tr)
+	p[10] = average2(p[6], p[9])
+	p[11] = selectPredictor(l, t, tl)
+	p[12] = clampAddSubtractFull(l, t, tl)
+	p[13] = clampAddSubtractHalf(p[7], tl)
 }
 
 // predict returns the prediction of the given mode for the pixel at index
@@ -158,17 +198,6 @@ func predict(mode int, argb []uint32, width, i int) uint32 {
 	}
 }
 
-// residualCost is the cost by which prediction modes are compared: the sum
-// of the magnitudes of the residual's channels, read as signed 8-bit
-// values.
-func residualCost(r uint32) int {
-	n := 0
-	for shift := 0; shift < 32; shift += 8 {
-		n += abs(int(int8(r >> shift)))
-	}
-	return n
-}
-
 // blockGrid returns the number of columns and rows of blocks of 1 <<
 // sizeBits pixels covering a width × height image, DIV_ROUND_UP in RFC
 // 9649, Section 3.5.1.
@@ -176,28 +205,113 @@ func blockGrid(width, height, sizeBits int) (cols, rows int) {
 	return (width + 1<<sizeBits - 1) >> sizeBits, (height + 1<<sizeBits - 1) >> sizeBits
 }
 
-// applyPredictor replaces argb, a width × height image, with its
-// residuals under the predictor transform, RFC 9649, Section 3.5.1, and
-// returns the predictor image. Each block of 1 << sizeBits pixels uses the
-// mode whose residuals have the lowest residualCost.
-func applyPredictor(argb []uint32, width, height, sizeBits int) []uint32 {
+// fixedPrediction returns the prediction that Section 3.5.1 gives the
+// pixel at (x, y) whatever its block's mode, and false for a pixel that
+// is predicted by the mode: the top-left pixel is predicted as
+// 0xff000000, the rest of the top row from L and the rest of the leftmost
+// column from T.
+func fixedPrediction(argb []uint32, width, x, y int) (uint32, bool) {
+	switch {
+	case x == 0 && y == 0:
+		return 0xff000000, true
+	case y == 0:
+		return argb[y*width+x-1], true
+	case x == 0:
+		return argb[(y-1)*width], true
+	}
+	return 0, false
+}
+
+// choosePredictors chooses a prediction mode for each block of 1 <<
+// sizeBits pixels of argb, a width × height image, and returns the
+// predictor image of RFC 9649, Section 3.5.1, and the estimated bits of
+// the residuals and of the modes. argb is not modified.
+//
+// The blocks are visited in scan order, and each takes the mode whose
+// residuals take the fewest bits by the histograms of the residuals of the
+// blocks before it, channel by channel, as entropy.go describes. The modes
+// chosen for other blocks do not enter the choice, so that no mode is
+// preferred because a neighbouring or earlier block uses it (see
+// PATENTS.md). The estimate returned is that of the histograms once every
+// block is counted, with the bits of the modes, which the choice of block
+// size weighs.
+func choosePredictors(argb []uint32, width, height, sizeBits int) (modes []uint32, bits float64) {
+	t := log2Table()
 	cols, rows := blockGrid(width, height, sizeBits)
-	modes := make([]uint32, cols*rows)
+	modes = make([]uint32, cols*rows)
+	residuals := newPixelModels()
+	var modeCounts [numPredictors]uint32
+
+	// A channel that holds the value of 0xff000000 throughout, such as
+	// alpha in an opaque image, has residual 0 under every mode, so only
+	// the others are compared.
+	type channel struct {
+		log2  []float64
+		shift uint
+	}
+	var channels []channel
+	for _, c := range []struct {
+		code  int
+		shift uint
+	}{{codeGreen, 8}, {codeRed, 16}, {codeBlue, 0}, {codeAlpha, 24}} {
+		for _, p := range argb {
+			if uint8(p>>c.shift) != uint8(uint32(0xff000000)>>c.shift) {
+				channels = append(channels, channel{residuals[c.code].log2, c.shift})
+				break
+			}
+		}
+	}
+
+	// res[mode] holds the residuals of the block under each mode.
+	var res [numPredictors][]uint32
+	n := min(1<<sizeBits, width) * min(1<<sizeBits, height) // Pixels in a block.
+	for mode := range res {
+		res[mode] = make([]uint32, 0, n)
+	}
 	for by := range rows {
 		for bx := range cols {
 			x0, y0 := bx<<sizeBits, by<<sizeBits
 			x1, y1 := min(x0+1<<sizeBits, width), min(y0+1<<sizeBits, height)
-			best, bestCost := 0, -1
-			for mode := range numPredictors {
-				cost := 0
-				for y := max(y0, 1); y < y1; y++ {
-					for x := max(x0, 1); x < x1; x++ {
-						i := y*width + x
-						cost += residualCost(subPixels(argb[i], predict(mode, argb, width, i)))
+			var gains [numPredictors]float64
+			for mode := range res {
+				res[mode] = res[mode][:0]
+			}
+			// The pixels of the top row and the left column have
+			// predictions of their own, and are counted below.
+			var pred [numPredictors]uint32
+			for y := max(y0, 1); y < y1; y++ {
+				for x := max(x0, 1); x < x1; x++ {
+					i := y*width + x
+					predictAll(argb, width, i, &pred)
+					for mode, p := range pred {
+						r := subPixels(argb[i], p)
+						g := 0.0
+						for _, c := range channels {
+							g += c.log2[uint8(r>>c.shift)]
+						}
+						gains[mode] += g
+						res[mode] = append(res[mode], r)
 					}
 				}
-				if bestCost < 0 || cost < bestCost {
-					best, bestCost = mode, cost
+			}
+			best := 0
+			for mode, g := range gains {
+				if g > gains[best] {
+					best = mode
+				}
+			}
+			bestRes := res[best]
+			modeCounts[best]++
+			for _, r := range bestRes {
+				residuals.add(t, r)
+			}
+			if x0 == 0 || y0 == 0 {
+				for y := y0; y < y1; y++ {
+					for x := x0; x < x1; x++ {
+						if pred, ok := fixedPrediction(argb, width, x, y); ok {
+							residuals.add(t, subPixels(argb[y*width+x], pred))
+						}
+					}
 				}
 			}
 			// The mode is carried in the green channel; alpha is 255 by
@@ -205,32 +319,29 @@ func applyPredictor(argb []uint32, width, height, sizeBits int) []uint32 {
 			modes[by*cols+bx] = argbOf(0xff, 0, uint8(best), 0)
 		}
 	}
+	return modes, residuals.bits() + entropyBits(modeCounts[:])
+}
 
+// applyPredictor replaces argb, a width × height image, with its
+// residuals under the predictor transform, RFC 9649, Section 3.5.1, with
+// the modes of the predictor image modes for blocks of 1 << sizeBits
+// pixels.
+func applyPredictor(argb []uint32, width, height, sizeBits int, modes []uint32) {
+	cols, _ := blockGrid(width, height, sizeBits)
 	// A prediction reads only pixels before the current one in scan
 	// order, so working from the last pixel back keeps every neighbour
 	// that is still to be read unchanged.
 	for y := height - 1; y >= 0; y-- {
 		for x := width - 1; x >= 0; x-- {
 			i := y*width + x
-			var pred uint32
-			switch {
-			case x == 0 && y == 0:
-				// Section 3.5.1: the top-left pixel is predicted as
-				// 0xff000000, the rest of the top row from L and the
-				// rest of the leftmost column from T, whatever the mode.
-				pred = 0xff000000
-			case y == 0:
-				pred = argb[i-1]
-			case x == 0:
-				pred = argb[i-width]
-			default:
+			pred, ok := fixedPrediction(argb, width, x, y)
+			if !ok {
 				mode := int(green(modes[(y>>sizeBits)*cols+x>>sizeBits]))
 				pred = predict(mode, argb, width, i)
 			}
 			argb[i] = subPixels(argb[i], pred)
 		}
 	}
-	return modes
 }
 
 // colorTransformElement is ColorTransformElement, RFC 9649, Section
@@ -252,22 +363,36 @@ func (e colorTransformElement) forward(p uint32) uint32 {
 	return argbOf(alpha(p), uint8(newRed), green(p), uint8(newBlue))
 }
 
-// bestMultiplier chooses t for which the values ys[k] - (t * xs[k] >> 5)
-// are smallest in magnitude. The least-squares fit gives a first estimate,
-// which is checked against its neighbours and against 0.
-func bestMultiplier(xs, ys []int8) int8 {
-	var sxy, sxx int
+// multiplierEstimate returns the least-squares estimate of the
+// multiplier t for which the values ys[k] - (t * xs[k] >> 5) are smallest
+// in magnitude, and 0 when every xs[k] is 0.
+//
+// The sums are kept in 64 bits: a block of 512 × 512 values of magnitude
+// up to 128 sums to 2^32 squared, and 32 times that, which an int of 32
+// bits does not hold.
+func multiplierEstimate(xs, ys []int8) int {
+	var sxy, sxx int64
 	for k, x := range xs {
-		sxy += int(x) * int(ys[k])
-		sxx += int(x) * int(x)
+		sxy += int64(x) * int64(ys[k])
+		sxx += int64(x) * int64(x)
 	}
 	if sxx == 0 {
 		return 0
 	}
-	est := (32*sxy + sxx/2) / sxx
-	if 32*sxy < 0 {
-		est = (32*sxy - sxx/2) / sxx
+	if sxy < 0 {
+		return int((32*sxy - sxx/2) / sxx)
 	}
+	return int((32*sxy + sxx/2) / sxx)
+}
+
+// bestMultiplier chooses t for which the values ys[k] - (t * xs[k] >> 5)
+// are smallest in magnitude. The least-squares fit gives a first estimate,
+// which is checked against its neighbours and against 0.
+//
+// The multipliers are fitted by magnitude, not by the entropy estimate of
+// entropy.go, which only the block size and whether to apply the color
+// transform are chosen by; see PATENTS.md.
+func bestMultiplier(xs, ys []int8) int8 {
 	cost := func(t int8) int {
 		n := 0
 		for k, x := range xs {
@@ -277,8 +402,9 @@ func bestMultiplier(xs, ys []int8) int8 {
 	}
 	best := int8(0)
 	bestCost := cost(0)
+	est := multiplierEstimate(xs, ys)
 	for t := est - 2; t <= est+2; t++ {
-		if t < -128 || t > 127 || t == 0 {
+		if t < math.MinInt8 || t > math.MaxInt8 || t == 0 {
 			continue
 		}
 		if c := cost(int8(t)); c < bestCost {
@@ -288,14 +414,19 @@ func bestMultiplier(xs, ys []int8) int8 {
 	return best
 }
 
-// applyColorTransform applies the color transform, RFC 9649, Section
-// 3.5.2, to argb, a width × height image, and returns the color transform
-// image. Each block of 1 << sizeBits pixels gets its own element, fitted
-// to the block's pixels by bestMultiplier.
-func applyColorTransform(argb []uint32, width, height, sizeBits int) []uint32 {
+// chooseColorTransform fits a color transform element to each block of 1
+// << sizeBits pixels of argb, a width × height image, with bestMultiplier,
+// and returns the color transform image of RFC 9649, Section 3.5.2, and
+// the estimated bits of the red and blue channels of the transformed image
+// and of the elements. argb is not modified.
+func chooseColorTransform(argb []uint32, width, height, sizeBits int) (elements []uint32, bits float64) {
 	cols, rows := blockGrid(width, height, sizeBits)
-	elements := make([]uint32, cols*rows)
-	n := 1 << (2 * sizeBits)
+	elements = make([]uint32, cols*rows)
+	var reds, blues [256]uint32
+	// Section 3.5.2: the element is stored with red_to_blue in red,
+	// green_to_blue in green and green_to_red in blue.
+	var redToBlue, greenToBlue, greenToRed [256]uint32
+	n := min(1<<sizeBits, width) * min(1<<sizeBits, height) // Pixels in a block.
 	rs, gs, bs := make([]int8, 0, n), make([]int8, 0, n), make([]int8, 0, n)
 	for by := range rows {
 		for bx := range cols {
@@ -317,18 +448,34 @@ func applyColorTransform(argb []uint32, width, height, sizeBits int) []uint32 {
 			}
 			e.redToBlue = bestMultiplier(rs, bs)
 
-			for y := y0; y < y1; y++ {
-				row := argb[y*width+x0 : y*width+x1]
-				for k, p := range row {
-					row[k] = e.forward(p)
-				}
+			for k, r := range rs {
+				reds[uint8(int(r)-colorTransformDelta(e.greenToRed, gs[k]))]++
+				blues[uint8(int(bs[k])-colorTransformDelta(e.redToBlue, r))]++
 			}
-			// Section 3.5.2: alpha 255, red_to_blue in red, green_to_blue
-			// in green and green_to_red in blue.
+			redToBlue[uint8(e.redToBlue)]++
+			greenToBlue[uint8(e.greenToBlue)]++
+			greenToRed[uint8(e.greenToRed)]++
 			elements[by*cols+bx] = argbOf(0xff, uint8(e.redToBlue), uint8(e.greenToBlue), uint8(e.greenToRed))
 		}
 	}
-	return elements
+	bits = entropyBits(reds[:]) + entropyBits(blues[:]) +
+		entropyBits(redToBlue[:]) + entropyBits(greenToBlue[:]) + entropyBits(greenToRed[:])
+	return elements, bits
+}
+
+// applyColorTransform applies the color transform, RFC 9649, Section
+// 3.5.2, to argb, a width × height image, with the elements of the color
+// transform image elements for blocks of 1 << sizeBits pixels.
+func applyColorTransform(argb []uint32, width, height, sizeBits int, elements []uint32) {
+	cols, _ := blockGrid(width, height, sizeBits)
+	for y := range height {
+		row := argb[y*width : (y+1)*width]
+		for x, p := range row {
+			q := elements[(y>>sizeBits)*cols+x>>sizeBits]
+			e := colorTransformElement{redToBlue: int8(red(q)), greenToBlue: int8(green(q)), greenToRed: int8(blue(q))}
+			row[x] = e.forward(p)
+		}
+	}
 }
 
 // maxPaletteSize is the largest color table, RFC 9649, Section 3.5.4.

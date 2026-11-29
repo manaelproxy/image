@@ -66,11 +66,18 @@
 // The encoder aims at correct, conformant output with straightforward
 // choices:
 //
-//   - The image is coded with the subtract green, predictor and color
-//     transforms, with one predictor mode per 16 × 16 block and one color
-//     transform element per 32 × 32 block. An image of at most 256 colours
-//     is also coded with the color indexing transform alone, with pixel
-//     bundling for 16 colours or fewer, and the smaller result is kept.
+//   - The transforms and their block sizes are chosen by an estimate of
+//     the bits of the result: the Shannon entropy of each channel, which
+//     the prefix codes come close to (see planTransforms). Each block of
+//     the predictor transform takes the mode whose residuals take the
+//     fewest bits by the histograms of the blocks before it, whatever the
+//     modes of other blocks, and each color transform element is fitted
+//     to its block by the magnitude of the transformed values. The block
+//     sizes of both are searched from 4 × 4 up, and subtract green and
+//     each of the two transforms are applied only if they lower the
+//     estimate. PATENTS.md explains why the choices stop there. An image of at most 256 colours is also
+//     coded with the color indexing transform alone, with pixel bundling
+//     for 16 colours or fewer, and the smaller result is kept.
 //   - Backward references come from a single greedy pass over hash chains;
 //     see backwardReferences for how the search keeps clear of the encoder
 //     patents described in PATENTS.md.
@@ -78,7 +85,7 @@
 //     result, and every image uses a single prefix code group, with
 //     length-limited canonical Huffman codes.
 //
-// Searching further, for example over transform combinations, block
-// sizes or several prefix code groups, is left for later work on
+// Searching further, for example over several prefix code groups or the
+// predictor transform on color indices, is left for later work on
 // compression.
 package vp8l
