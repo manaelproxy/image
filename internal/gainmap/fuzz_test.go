@@ -144,3 +144,121 @@ func FuzzApply(f *testing.F) {
 		}
 	})
 }
+
+// FuzzGenerate feeds Generate arbitrary renditions and options, NaN,
+// infinite, negative and huge samples among them. It checks that Generate
+// rejects exactly the inputs that its documentation rules out, and that
+// otherwise it returns a gain map of the documented size and type, with
+// metadata that is valid, within the documented limits, and that Apply
+// accepts.
+func FuzzGenerate(f *testing.F) {
+	pix := make([]byte, 512)
+	for i := range pix {
+		pix[i] = byte(i * 53)
+	}
+	f.Add(uint8(16), uint8(12), uint8(1), false, false, 1.0, 1.0/64, 1.0/64, pix, pix)
+	f.Add(uint8(17), uint8(13), uint8(4), true, false, 2.2, 0.0, 0.0, pix, pix)
+	f.Add(uint8(5), uint8(9), uint8(3), true, true, 0.5, 0.1, 1.0/256, pix, pix)
+	f.Add(uint8(1), uint8(64), uint8(200), false, false, 1.0, 1.0/64, 1.0/64, pix, []byte{0xff, 0xff, 0x7f, 0x7f})
+	f.Add(uint8(8), uint8(8), uint8(0), false, false, 1.0, 1.0/64, 1.0/64, pix, pix)
+	f.Add(uint8(8), uint8(8), uint8(2), false, false, math.NaN(), -1.0, math.Inf(1), pix, pix)
+
+	f.Fuzz(func(t *testing.T, w8, h8, scale uint8, multi, rawSDR bool, gamma, offSDR, offHDR float64, sdrBytes, hdrBytes []byte) {
+		w, h := int(w8)%fuzzMaxSide+1, int(h8)%fuzzMaxSide+1
+		word := func(b []byte, i int) uint32 {
+			if len(b) == 0 {
+				return 0
+			}
+			var v uint32
+			for k := range 4 {
+				v = v<<8 | uint32(b[(4*i+k)%len(b)])
+			}
+			return v
+		}
+		sdr := NewImage(image.Rect(-2, 5, w-2, h+5), BT709)
+		valid := true
+		for i := range sdr.Pix {
+			if rawSDR {
+				sdr.Pix[i] = math.Float32frombits(word(sdrBytes, i))
+			} else if len(sdrBytes) > 0 {
+				sdr.Pix[i] = float32(sdrBytes[i%len(sdrBytes)]) / 255
+			}
+			if v := sdr.Pix[i]; !(v >= 0 && v <= 1) {
+				valid = false
+			}
+		}
+		hdr := NewImage(image.Rect(0, 0, w, h), BT709)
+		for i := range hdr.Pix {
+			hdr.Pix[i] = math.Float32frombits(word(hdrBytes, i))
+			if v := float64(hdr.Pix[i]); math.IsNaN(v) || math.IsInf(v, 0) {
+				valid = false
+			}
+		}
+		o := Options{Scale: int(scale), MultiChannel: multi, Gamma: gamma, OffsetSDR: offSDR, OffsetHDR: offHDR}
+		if o.Scale < 1 || !(gamma > 0) || math.IsInf(gamma, 0) ||
+			!(offSDR >= 0) || math.IsInf(offSDR, 0) || !(offHDR >= 0) || math.IsInf(offHDR, 0) {
+			valid = false
+		}
+
+		gm, md, err := Generate(sdr, hdr, &o)
+		if err != nil {
+			if valid {
+				t.Fatalf("Generate rejected valid input: %v", err)
+			}
+			return
+		}
+		if !valid {
+			t.Fatal("Generate accepted invalid input")
+		}
+		mw, mh := (w-1)/o.Scale+1, (h-1)/o.Scale+1
+		if b := gm.Bounds(); b != image.Rect(0, 0, mw, mh) {
+			t.Fatalf("gain map bounds %v, want %dx%d", b, mw, mh)
+		}
+		switch g := gm.(type) {
+		case *image.Gray:
+			if multi {
+				t.Fatal("single-channel gain map for MultiChannel")
+			}
+		case *image.NRGBA:
+			if !multi {
+				t.Fatal("multi-channel gain map without MultiChannel")
+			}
+			for i := 3; i < len(g.Pix); i += 4 {
+				if g.Pix[i] != 0xff {
+					t.Fatalf("alpha %d at %d", g.Pix[i], i)
+				}
+			}
+		default:
+			t.Fatalf("gain map of type %T", gm)
+		}
+		if err := checkDimensions(w, h, mw, mh); err != nil {
+			t.Fatalf("gain map size: %v", err)
+		}
+		if err := md.Validate(); err != nil {
+			t.Fatalf("metadata: %v", err)
+		}
+		for c := range 3 {
+			if !(md.GainMapMin[c] <= 0 && md.GainMapMin[c] >= -log2GainLimit &&
+				md.GainMapMax[c] >= 0 && md.GainMapMax[c] <= log2GainLimit) {
+				t.Fatalf("channel %d: range [%g, %g]", c, md.GainMapMin[c], md.GainMapMax[c])
+			}
+		}
+		if md.HDRCapacityMin != 0 || md.HDRCapacityMax < minHDRCapacity || md.BaseRenditionIsHDR {
+			t.Fatalf("HDR capacity [%g, %g], BaseRenditionIsHDR %v", md.HDRCapacityMin, md.HDRCapacityMax, md.BaseRenditionIsHDR)
+		}
+		got, err := Apply(sdr, gm, md, math.Inf(1))
+		if err != nil {
+			// Offsets near the float64 limit overflow float32.
+			var ue UnsupportedError
+			if !errors.As(err, &ue) || max(offSDR, offHDR) < 1e30 {
+				t.Fatalf("Apply: %v", err)
+			}
+			return
+		}
+		for i, v := range got.Pix {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatalf("applied sample %d is %g", i, v)
+			}
+		}
+	})
+}
