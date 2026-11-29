@@ -46,8 +46,12 @@
 //
 // EncodeAll writes an Animation of the same form, as image/gif's
 // EncodeAll does, with each frame as it is given: its region, its delay
-// fraction, and its blending and disposal methods. It makes no choice of
-// its own, such as reducing a frame to the region that changes. Every
+// fraction, and its blending and disposal methods, and chooses neither
+// of those methods. Options.ReduceFrames has it reduce each frame to the
+// region that changes, the bounding rectangle of the pixels that the
+// frame or its disposal changes in the output buffer, so that frames
+// given as whole canvases are written as partial frames with the same
+// canvases. Every
 // frame of an APNG datastream shares one colour type, bit depth and
 // palette, so EncodeAll chooses them from what png.Encode writes for each
 // image alone, and converts an image that png.Encode would write

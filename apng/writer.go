@@ -41,6 +41,21 @@ type Options struct {
 	// default image and of every frame, as png.Encoder's CompressionLevel
 	// sets it for a still image. The zero value is png.DefaultCompression.
 	CompressionLevel png.CompressionLevel
+	// ReduceFrames writes each frame over only the part of its region
+	// that it changes, rather than over the whole region it is given, so
+	// that an animation of frames that each cover the output buffer is
+	// written with smaller frames where its pixels stay the same. Each
+	// frame keeps its image, delay, blending and disposal, and is reduced
+	// to the bounding rectangle of the pixels whose displayed colour
+	// differs from the output buffer before the frame, together with,
+	// for DisposalBackground, those that its disposal clears from a colour
+	// other than transparent black, so that Canvases assembles the same
+	// canvases from the datastream as without it. A frame that changes no
+	// pixel is written as one pixel at the top left of its region, since
+	// APNG has no empty frame. A first frame that is the default image
+	// keeps its region, which Section 11.3.6.2 requires to be the whole
+	// output buffer.
+	ReduceFrames bool
 }
 
 // maxChunkData is the most image data EncodeAll puts in one IDAT or fdAT
@@ -76,9 +91,14 @@ const maxWidth = (math.MaxInt - 7) / 64
 // Each frame is written as it is given: its image's bounds are its region
 // of the output buffer, which must be inside it, and its delay fraction
 // and its blending and disposal methods are written as they are coded.
-// EncodeAll makes no choice of its own: it neither compares frames with
-// each other, nor reduces them to the region that changes, nor chooses
-// their blending or disposal.
+// EncodeAll chooses no frame's blending or disposal, and leaves its
+// region as it is given unless o.ReduceFrames is set, when it reduces
+// the region as Options documents. To find what a frame changes, it
+// assembles the output buffer from the frames, as Canvases does from the
+// datastream, into a buffer of 4 bytes per pixel of a.Config, or 8 when
+// the datastream has a bit depth of 16, so a program that encodes
+// animations whose size it does not control checks a.Config.Width times
+// a.Config.Height against its budget before setting it.
 //
 // Every frame of an APNG datastream has the colour type and bit depth of
 // its IHDR chunk, and the palette of its PLTE chunk, Section 11.3.6.3.
@@ -124,12 +144,14 @@ const maxWidth = (math.MaxInt - 7) / 64
 // of 64 bits per pixel in an int, and one that EncodeAll would convert
 // into an image too large to be indexed by an int, return an
 // UnsupportedError: where an int is 32 bits, an image more than 2^25-1
-// pixels wide, or one converted into more than 2^31-1 bytes. An error
-// from w is returned as is.
+// pixels wide, or one converted into more than 2^31-1 bytes; so does an
+// output buffer that o.ReduceFrames would assemble in more bytes than an
+// int can index. An error from w is returned as is.
 //
 // EncodeAll holds one image's compressed data in memory at a time, and
-// the image converted from a frame when it converts one; it writes to w as
-// it goes, so an error from w can leave a partial datastream.
+// the image converted from a frame when it converts one, besides the
+// output buffer of o.ReduceFrames; it writes to w as it goes, so an error
+// from w can leave a partial datastream.
 func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 	images, err := a.check()
 	if err != nil {
@@ -144,6 +166,11 @@ func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 	e := &encoder{bw: bufio.NewWriterSize(w, 1<<16), f: chooseFormat(srcs)}
 	if o != nil {
 		e.enc.CompressionLevel = o.CompressionLevel
+		if o.ReduceFrames {
+			if e.z, err = newReducer(&e.f, a.Config.Width, a.Config.Height); err != nil {
+				return err
+			}
+		}
 	}
 	e.enc.BufferPool = &bufferPool{}
 
@@ -173,14 +200,31 @@ func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 	// IDAT, each an fcTL chunk and its fdAT chunks.
 	frames := a.Frames
 	if a.DefaultIsFrame {
-		e.frameControl(&frames[0])
+		e.frameControl(&frames[0], frames[0].Image.Bounds())
 		frames = frames[1:]
 	}
 	for i, s := range srcs {
-		if i > 0 {
-			e.frameControl(&frames[i-1])
+		name := a.imageName(i)
+		m, err := e.f.prepare(&s, name)
+		if err != nil {
+			return err
 		}
-		data, err := e.compress(s, a.imageName(i))
+		// The frame that the image is, if any: the default image is the
+		// first frame or outside the animation.
+		fi := i
+		if !a.DefaultIsFrame {
+			fi--
+		}
+		if e.z != nil && fi >= 0 {
+			r := e.z.frame(m, &a.Frames[fi], fi == 0)
+			if i > 0 {
+				m = e.f.crop(m, r)
+			}
+		}
+		if i > 0 {
+			e.frameControl(&frames[i-1], m.Bounds())
+		}
+		data, err := e.compress(m, name)
 		if err != nil {
 			return err
 		}
@@ -636,20 +680,19 @@ type encoder struct {
 	f   pngFormat
 	enc png.Encoder
 	buf bytes.Buffer
+	// z assembles the output buffer for Options.ReduceFrames, and is nil
+	// without it.
+	z *reducer
 	// seq is the sequence number of the next fcTL or fdAT chunk, Section
 	// 4.9.2.
 	seq uint32
 	err error
 }
 
-// compress returns the zlib datastream of the image of s, called name, as
-// png.Encode writes it, and checks that png.Encode wrote it in the format
-// of the datastream.
-func (e *encoder) compress(s source, name string) ([]byte, error) {
-	m, err := e.f.prepare(&s, name)
-	if err != nil {
-		return nil, err
-	}
+// compress returns the zlib datastream of m, the image called name as
+// prepare returns it, as png.Encode writes it, and checks that png.Encode
+// wrote it in the format of the datastream.
+func (e *encoder) compress(m image.Image, name string) ([]byte, error) {
 	e.buf.Reset()
 	if err := e.enc.Encode(&e.buf, m); err != nil {
 		return nil, err
@@ -710,9 +753,9 @@ func (e *encoder) sequence() []byte {
 	return b
 }
 
-// frameControl writes the fcTL chunk of f, Section 11.3.6.2, Table 27.
-func (e *encoder) frameControl(f *Frame) {
-	r := f.Image.Bounds()
+// frameControl writes the fcTL chunk of f, with r as its region, Section
+// 11.3.6.2, Table 27.
+func (e *encoder) frameControl(f *Frame, r image.Rectangle) {
 	b := e.sequence()
 	b = binary.BigEndian.AppendUint32(b, uint32(r.Dx()))
 	b = binary.BigEndian.AppendUint32(b, uint32(r.Dy()))

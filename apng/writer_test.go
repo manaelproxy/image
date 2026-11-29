@@ -929,7 +929,8 @@ var fuzzLevels = []png.CompressionLevel{png.DefaultCompression, png.NoCompressio
 // has the layout of Section 4.9.1, image/png reads its default image, and
 // DecodeAll returns the frames as they were given, each with the colours
 // that image/png gives it alone, which is APNG's precision, since the
-// format is lossless. It also checks that Canvases assembles the animation
+// format is lossless, and that Options.ReduceFrames writes the same
+// canvases, as checkReduced does. It also checks that Canvases assembles the animation
 // as given, at either bit depth, as checkCanvases does, which takes frames
 // of types that DecodeAll does not return and outside the output buffer.
 func FuzzEncodeAll(f *testing.F) {
@@ -1014,15 +1015,17 @@ func FuzzEncodeAll(f *testing.F) {
 		}
 		checkDatastream(t, buf.Bytes(), a)
 		checkRoundTrip(t, buf.Bytes(), a)
+		checkReduced(t, a)
 	})
 }
 
-// BenchmarkEncodeAll encodes the corpus sequences, and an animation of
-// the 256x192 corpus images of every type, which EncodeAll converts to
-// one format. It reports the size of the datastream, its bits per pixel
-// of the frames, and the size of the frames written alone by png.Encode,
-// for the overhead of the animation, along with the time and memory of
-// the encoder.
+// BenchmarkEncodeAll encodes the corpus sequences, as they are and as
+// full canvases, and an animation of the 256x192 corpus images of every
+// type, which EncodeAll converts to one format, with the frames as they
+// are given and reduced by Options.ReduceFrames. It reports the size of
+// the datastream, its bits per pixel of the frames as given, and the size
+// of those frames written alone by png.Encode, for the overhead of the
+// animation, along with the time and memory of the encoder.
 func BenchmarkEncodeAll(b *testing.B) {
 	type bench struct {
 		name string
@@ -1030,7 +1033,7 @@ func BenchmarkEncodeAll(b *testing.B) {
 	}
 	var benches []bench
 	for _, s := range imagetest.Sequences() {
-		benches = append(benches, bench{s.Name, fromSequence(&s, false, 0)})
+		benches = append(benches, bench{s.Name, fromSequence(&s, false, 0)}, bench{s.Name + "-full", fullCanvases(&s)})
 	}
 	mixed := &Animation{Config: image.Config{Width: 256, Height: 192}, DefaultIsFrame: true}
 	for _, c := range imagetest.Corpus() {
@@ -1044,34 +1047,44 @@ func BenchmarkEncodeAll(b *testing.B) {
 			name  string
 			level png.CompressionLevel
 		}{{"default", png.DefaultCompression}, {"best-speed", png.BestSpeed}, {"best-compression", png.BestCompression}} {
-			b.Run(bb.name+"/"+l.name, func(b *testing.B) {
-				o := &Options{CompressionLevel: l.level}
-				var buf bytes.Buffer
-				b.ReportAllocs()
-				for b.Loop() {
-					buf.Reset()
-					if err := EncodeAll(&buf, bb.a, o); err != nil {
-						b.Fatal(err)
-					}
+			for _, reduce := range []bool{false, true} {
+				frames := "given"
+				if reduce {
+					frames = "reduced"
 				}
-				var px, stills int
-				enc := png.Encoder{CompressionLevel: l.level}
-				for _, f := range bb.a.Frames {
-					r := f.Image.Bounds()
-					px += r.Dx() * r.Dy()
-					var s bytes.Buffer
-					if err := enc.Encode(&s, f.Image); err != nil {
-						b.Fatal(err)
-					}
-					stills += s.Len()
-				}
-				b.ReportMetric(float64(buf.Len()), "bytes")
-				b.ReportMetric(float64(buf.Len())*8/float64(px), "bits/px")
-				b.ReportMetric(float64(stills), "png-bytes")
-				if _, err := DecodeAll(io.Reader(&buf)); err != nil {
-					b.Fatal(err)
-				}
-			})
+				b.Run(bb.name+"/"+l.name+"/"+frames, func(b *testing.B) {
+					benchEncodeAll(b, bb.a, &Options{CompressionLevel: l.level, ReduceFrames: reduce})
+				})
+			}
 		}
+	}
+}
+
+// benchEncodeAll runs BenchmarkEncodeAll for a with o.
+func benchEncodeAll(b *testing.B, a *Animation, o *Options) {
+	var buf bytes.Buffer
+	b.ReportAllocs()
+	for b.Loop() {
+		buf.Reset()
+		if err := EncodeAll(&buf, a, o); err != nil {
+			b.Fatal(err)
+		}
+	}
+	var px, stills int
+	enc := png.Encoder{CompressionLevel: o.CompressionLevel}
+	for _, f := range a.Frames {
+		r := f.Image.Bounds()
+		px += r.Dx() * r.Dy()
+		var s bytes.Buffer
+		if err := enc.Encode(&s, f.Image); err != nil {
+			b.Fatal(err)
+		}
+		stills += s.Len()
+	}
+	b.ReportMetric(float64(buf.Len()), "bytes")
+	b.ReportMetric(float64(buf.Len())*8/float64(px), "bits/px")
+	b.ReportMetric(float64(stills), "png-bytes")
+	if _, err := DecodeAll(io.Reader(&buf)); err != nil {
+		b.Fatal(err)
 	}
 }

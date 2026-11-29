@@ -138,7 +138,7 @@ The `apng` package registers nothing: an APNG file starts with the PNG signature
 
 `Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`. `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
 
-APNG is lossless, so `apng.Options` holds only the `CompressionLevel` of `png.Encoder`, applied to every image, and a nil `*Options` means `png.DefaultCompression`.
+APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLevel` of `png.Encoder`, applied to every image, and `ReduceFrames`, described with `apng.EncodeAll` below; a nil `*Options` means `png.DefaultCompression` with frames written as they are given.
 
 ### Image bounds
 
@@ -203,7 +203,9 @@ Every frame of an APNG file has the colour type, bit depth and palette of its `I
 
 An image that `png.Encode` would write otherwise is converted without changing its colours, an 8-bit sample v becoming v × 257 at 16 bits, so that each frame decodes to what `image/png` decodes for it written alone. An opaque image in a file with alpha is written with an alpha of 255 or 65535.
 
-`EncodeAll` returns a `FormatError`, before writing anything, for an animation without frames, a frame outside the output buffer, a field its chunk cannot hold, or a paletted image with an empty palette or an index beyond it. Like `webp.EncodeAll`, it makes no choice of its own: it does not compare frames, reduce them to the region that changes, or choose their blending or disposal.
+`EncodeAll` returns a `FormatError`, before writing anything, for an animation without frames, a frame outside the output buffer, a field its chunk cannot hold, or a paletted image with an empty palette or an index beyond it. Like `webp.EncodeAll`, it does not choose a frame's blending or disposal, and by default it makes no other choice either, writing each region as it is given.
+
+`Options.ReduceFrames` reduces each frame to the region that changes, so that frames given as whole canvases are written as partial frames where the pixels stay the same. `EncodeAll` assembles the output buffer as `Canvases` does, at the bit depth of the file, and writes each frame over the bounding rectangle of the pixels whose displayed colour differs from the buffer before it, together with those that `DisposalBackground` clears from a colour other than transparent black. The frame keeps its image within that rectangle, its delay, blending and disposal, so `Canvases` assembles the same canvases from the file with the option as without it; a pixel that `DisposalPrevious` restores was unchanged while the frame was displayed. A frame that changes nothing is written as one pixel, since APNG has no empty frame, and a first frame that is the default image keeps the whole output buffer. The option costs an output buffer of 4 or 8 bytes per pixel, as `Canvases` does, so a caller that encodes animations of sizes it does not control checks `Animation.Config` first.
 
 ### Ultra HDR
 
