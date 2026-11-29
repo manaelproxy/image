@@ -23,6 +23,8 @@
 // encoder share: the bit-level descriptors, the OBU framing, the
 // sequence header, the frame header of an intra frame, the tile groups,
 // and the symbol decoder and encoder with the adaptation of their CDFs.
+// On them it builds the tile syntax of an intra frame and the intra
+// prediction process, and the first stage of a still-image encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
@@ -72,9 +74,49 @@
 // it causes, and ends a tile with the padding that exit_symbol() checks.
 // Its output is verified by decoding it.
 //
-// The default CDFs of Section 9.4 and the syntax that uses them are
-// left to the decoder and the encoder, as are the saved CDFs of
-// exit_symbol() and frame_end_update_cdf().
+// The saved CDFs of exit_symbol() and frame_end_update_cdf() are left
+// to the decoder, since the encoder's frames disable the frame end
+// update.
+//
+// # Tile syntax and prediction
+//
+// tileCoder codes decode_tile() and the syntax below it (Section 5.11)
+// in either direction, with one implementation: it reads each symbol,
+// or writes the value that the encoder chooses, with the default CDFs of
+// Section 9.4 and the contexts of Section 8.3.2. Both directions
+// reconstruct the frame as the decoding process does, so that the
+// encoder predicts from the samples the decoder will hold, and the
+// decoder (#10) can extend the reading direction rather than repeat the
+// syntax. It codes partitions, skip, the luma and chroma modes and their
+// angle deltas, and predicts each transform block with the intra
+// prediction process of Section 7.11.2. It does not code residuals yet,
+// nor chroma from luma, palette, filter intra, the intra edge filter,
+// intra block copy, segmentation, delta q or lf, CDEF or loop
+// restoration, and the reading direction returns an UnsupportedError for
+// a frame or block that uses them.
+//
+// The tables of Section 9.3 and the default CDFs are copied from the
+// specification, and the comment on each gives its name there.
+//
+// # Encoding
+//
+// Encode writes an 8-bit 4:2:0 or monochrome image as a still picture:
+// a sequence header and one frame OBU, as an AV1 image item holds them,
+// with the frame's reconstruction. The encoder is built in stages, and
+// at this one every block is skipped, so no residual is coded and the
+// output is the intra prediction alone. Without residuals every sample
+// derives from the values that Section 7.11.2.1 gives an edge with no
+// neighbour, 2^(BitDepth−1) and one either side of it, so the output is
+// close to uniform grey whatever the input: this stage builds and checks
+// the headers, the tile layout, the partition and mode syntax and the
+// prediction, which the coefficients of the next stage give real
+// content to predict from.
+//
+// The encoder splits each superblock down to 8 × 8 blocks, and gives
+// each block the luma and chroma modes and angle deltas whose prediction
+// has the least squared error against the source. A frame wider than
+// MAX_TILE_WIDTH, or larger than MAX_TILE_AREA, is split into the
+// fewest uniformly spaced tiles that the limits allow.
 //
 // # Untrusted input
 //
@@ -89,5 +131,8 @@
 //
 // The symbol decoder never reads past the data it is given, which a tile
 // size has bounded, and pads with zeros as the specification does, so a
-// tile cut short decodes to something; exit reports it.
+// tile cut short decodes to something; exit reports it. The reading
+// direction of the tile syntax walks the blocks that the frame size
+// determines, whatever the symbols, so it always ends; it allocates the
+// frame from the frame size, which its caller bounds.
 package av1

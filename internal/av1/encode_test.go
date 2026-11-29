@@ -1,0 +1,339 @@
+package av1
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"math/rand/v2"
+	"reflect"
+	"slices"
+	"testing"
+
+	"manael.org/x/image/internal/imagetest"
+)
+
+// toYCbCr420 converts m to 4:2:0 with the JFIF matrix of image/color,
+// each chroma sample the mean of the two by two pixels it covers, so
+// that the encoder can be tested before the colour conversion of the
+// avif package exists.
+func toYCbCr420(m image.Image) *image.YCbCr {
+	b := m.Bounds()
+	out := image.NewYCbCr(image.Rect(0, 0, b.Dx(), b.Dy()), image.YCbCrSubsampleRatio420)
+	cb := make([]int, len(out.Cb))
+	cr := make([]int, len(out.Cr))
+	n := make([]int, len(out.Cb))
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			c := color.YCbCrModel.Convert(m.At(b.Min.X+x, b.Min.Y+y)).(color.YCbCr)
+			out.Y[out.YOffset(x, y)] = c.Y
+			i := out.COffset(x, y)
+			cb[i] += int(c.Cb)
+			cr[i] += int(c.Cr)
+			n[i]++
+		}
+	}
+	for i := range n {
+		if n[i] > 0 {
+			out.Cb[i] = uint8((cb[i] + n[i]/2) / n[i])
+			out.Cr[i] = uint8((cr[i] + n[i]/2) / n[i])
+		}
+	}
+	return out
+}
+
+func toGray(m image.Image) *image.Gray {
+	b := m.Bounds()
+	out := image.NewGray(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			out.Set(x, y, m.At(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	return out
+}
+
+// decodeEncoded parses e.Data and decodes its frame with the reading
+// direction of the tile syntax, checking that the headers are the ones
+// that were written.
+func decodeEncoded(t *testing.T, e *Encoded, trace *[]int) *frameState {
+	t.Helper()
+	tu, err := ParseTemporalUnit(e.Data, nil)
+	if err != nil {
+		t.Fatalf("ParseTemporalUnit: %v", err)
+	}
+	if !reflect.DeepEqual(tu.Sequence, e.Sequence) {
+		t.Fatalf("sequence header %+v, want %+v", tu.Sequence, e.Sequence)
+	}
+	if len(tu.Frames) != 1 {
+		t.Fatalf("%d frames, want 1", len(tu.Frames))
+	}
+	fr := tu.Frames[0]
+	if fr.OBUHeader.Type != OBUFrame || fr.Header.FrameType != KeyFrame || !fr.Header.ShowFrame {
+		t.Fatalf("frame OBU type %d, frame type %d, shown %v; want a shown key frame in a frame OBU",
+			fr.OBUHeader.Type, fr.Header.FrameType, fr.Header.ShowFrame)
+	}
+	f, err := decodeTiles(tu.Sequence, fr.Header, fr.Tiles, trace)
+	if err != nil {
+		t.Fatalf("decodeTiles: %v", err)
+	}
+	return f
+}
+
+// checkRoundTrip encodes img with p and checks that reading the output
+// back reads every symbol written and reconstructs the same frame.
+func checkRoundTrip(t *testing.T, img image.Image, p encodeParams) *Encoded {
+	t.Helper()
+	var wrote, read []int
+	p.trace = &wrote
+	e, err := encode(img, p)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	f := decodeEncoded(t, e, &read)
+	if !slices.Equal(read, wrote) {
+		t.Fatalf("read %d symbols that differ from the %d written", len(read), len(wrote))
+	}
+	b := img.Bounds()
+	if got := f.image(b.Dx(), b.Dy()); !reflect.DeepEqual(got, e.Reconstruction) {
+		t.Fatal("decoded frame differs from the encoder's reconstruction")
+	}
+	return e
+}
+
+func TestEncodeCorpus(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		for _, mono := range []bool{false, true} {
+			name := c.Name + "/420"
+			var img image.Image = toYCbCr420(c.Image)
+			if mono {
+				name, img = c.Name+"/400", toGray(c.Image)
+			}
+			t.Run(name, func(t *testing.T) { checkRoundTrip(t, img, encodeParams{}) })
+		}
+	}
+}
+
+// randomChooser chooses every partition and mode at random among those
+// the syntax can code, so that every path of the tile syntax is taken.
+type randomChooser struct{ r *rand.Rand }
+
+func (c *randomChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) partition {
+	var ps []partition
+	for p := range numPartitions {
+		if validPartition(p, bSize, hasRows, hasCols) {
+			ps = append(ps, p)
+		}
+	}
+	// Split large blocks more often, so that small blocks are common.
+	if bSize >= block32x32 && c.r.IntN(2) == 0 && validPartition(partitionSplit, bSize, hasRows, hasCols) {
+		return partitionSplit
+	}
+	return ps[c.r.IntN(len(ps))]
+}
+
+func (c *randomChooser) modes(t *tileCoder) {
+	b := &t.b
+	b.skip = true
+	b.yMode = predMode(c.r.IntN(intraModes))
+	b.uvMode = predMode(c.r.IntN(intraModes))
+	b.angleDeltaY = c.r.IntN(2*maxAngleDelta+1) - maxAngleDelta
+	b.angleDeltaUV = c.r.IntN(2*maxAngleDelta+1) - maxAngleDelta
+}
+
+func TestEncodeRandomChoices(t *testing.T) {
+	src := imagetest.Corpus()[1].Image // photo-rgba
+	sub := func(w, h int) image.Image {
+		return src.(interface {
+			SubImage(image.Rectangle) image.Image
+		}).SubImage(image.Rect(0, 0, w, h))
+	}
+	q0 := uint8(0)
+	for _, tc := range []struct {
+		name   string
+		w, h   int
+		params encodeParams
+	}{
+		{name: "1x1", w: 1, h: 1},
+		{name: "3x5", w: 3, h: 5},
+		{name: "17x13", w: 17, h: 13},
+		{name: "70x130", w: 70, h: 130},
+		{name: "256x192", w: 256, h: 192},
+		{name: "tiles", w: 256, h: 192, params: encodeParams{tileColsLog2: 2, tileRowsLog2: 1}},
+		{name: "lossless", w: 100, h: 60, params: encodeParams{baseQIdx: &q0}},
+		{name: "lossless-tiles", w: 200, h: 140, params: encodeParams{baseQIdx: &q0, tileColsLog2: 1, tileRowsLog2: 1}},
+	} {
+		for _, mono := range []bool{false, true} {
+			name := tc.name + "/420"
+			img := image.Image(toYCbCr420(sub(tc.w, tc.h)))
+			if mono {
+				name, img = tc.name+"/400", toGray(sub(tc.w, tc.h))
+			}
+			t.Run(name, func(t *testing.T) {
+				for seed := range uint64(8) {
+					p := tc.params
+					p.choose = func(*source) blockChooser { return &randomChooser{r: rand.New(rand.NewPCG(seed, 1))} }
+					checkRoundTrip(t, img, p)
+				}
+			})
+		}
+	}
+}
+
+// TestEncodeTiles checks a frame wider than MAX_TILE_WIDTH, which needs
+// two tile columns.
+func TestEncodeTiles(t *testing.T) {
+	img := image.NewYCbCr(image.Rect(0, 0, 4160, 24), image.YCbCrSubsampleRatio420)
+	for i := range img.Y {
+		img.Y[i] = uint8(i * 7)
+	}
+	e := checkRoundTrip(t, img, encodeParams{})
+	tu, err := ParseTemporalUnit(e.Data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ti := tu.Frames[0].Header.TileInfo
+	if ti.TileCols != 2 || ti.TileRows != 1 {
+		t.Errorf("%d × %d tiles, want 2 × 1", ti.TileCols, ti.TileRows)
+	}
+}
+
+// TestEncodeBounds checks that an image whose bounds do not start at the
+// origin is encoded as the image at the origin with the same pixels.
+func TestEncodeBounds(t *testing.T) {
+	base := toYCbCr420(imagetest.Corpus()[1].Image)
+	for _, min := range []image.Point{{0, 0}, {6, 4}, {5, 3}} {
+		t.Run(fmt.Sprint(min), func(t *testing.T) {
+			r := image.Rect(min.X, min.Y, min.X+41, min.Y+27)
+			sub := base.SubImage(r).(*image.YCbCr)
+			want := image.NewYCbCr(image.Rect(0, 0, 41, 27), image.YCbCrSubsampleRatio420)
+			for y := range 27 {
+				copy(want.Y[y*want.YStride:], sub.Y[sub.YOffset(min.X, min.Y+y):][:41])
+			}
+			for y := range 14 {
+				// The chroma sample at the luma sample of even offset.
+				copy(want.Cb[y*want.CStride:], sub.Cb[sub.COffset(min.X, min.Y+2*y):][:21])
+				copy(want.Cr[y*want.CStride:], sub.Cr[sub.COffset(min.X, min.Y+2*y):][:21])
+			}
+			e1, err := Encode(sub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e2, err := Encode(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(e1.Data, e2.Data) {
+				t.Error("encoding differs from that of the same pixels at the origin")
+			}
+		})
+	}
+}
+
+func TestEncodeErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		img  image.Image
+	}{
+		{"nil", nil},
+		{"rgba", image.NewRGBA(image.Rect(0, 0, 8, 8))},
+		{"444", image.NewYCbCr(image.Rect(0, 0, 8, 8), image.YCbCrSubsampleRatio444)},
+		{"empty", image.NewGray(image.Rect(0, 0, 0, 8))},
+		{"too wide", &image.Gray{Rect: image.Rect(0, 0, maxEncodeSize+1, 1)}},
+		{"too high", &image.Gray{Rect: image.Rect(0, 0, 1, maxEncodeSize+1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Encode(tc.img)
+			var ue UnsupportedError
+			if !errors.As(err, &ue) {
+				t.Errorf("error %v, want an UnsupportedError", err)
+			}
+		})
+	}
+}
+
+// TestEncodeHeaders checks the headers of the encoder's output against
+// what Encode documents.
+func TestEncodeHeaders(t *testing.T) {
+	e, err := Encode(image.NewGray(image.Rect(0, 0, 300, 2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := e.Sequence
+	if s.Profile != 0 || !s.StillPicture || !s.ReducedStillPictureHeader || s.OperatingPoints[0].SeqLevelIdx != 31 ||
+		s.FrameWidthBits != 9 || s.FrameHeightBits != 1 || !s.ColorConfig.MonoChrome || s.ColorConfig.BitDepth != 8 ||
+		s.EnableFilterIntra || s.EnableIntraEdgeFilter || s.EnableCDEF || s.EnableRestoration || s.EnableSuperres {
+		t.Errorf("sequence header %+v", s)
+	}
+	tu, err := ParseTemporalUnit(e.Data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := tu.Frames[0].Header
+	if h.UpscaledWidth != 300 || h.FrameHeight != 2 || h.LoopFilter.Level != [4]uint8{} || h.TxMode != TxModeLargest ||
+		h.AllowScreenContentTools || h.CodedLossless || h.TileInfo.NumTiles() != 1 {
+		t.Errorf("frame header %+v", h)
+	}
+}
+
+// TestDecodeTilesUnsupported checks that the reading direction rejects
+// the syntax it does not read rather than misreading it.
+func TestDecodeTilesUnsupported(t *testing.T) {
+	src := &source{width: 16, height: 16, numPlanes: 3}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*SequenceHeader, *FrameHeader)
+	}{
+		{"filter intra", func(s *SequenceHeader, _ *FrameHeader) { s.EnableFilterIntra = true }},
+		{"intra edge filter", func(s *SequenceHeader, _ *FrameHeader) { s.EnableIntraEdgeFilter = true }},
+		{"screen content tools", func(_ *SequenceHeader, h *FrameHeader) { h.AllowScreenContentTools = true }},
+		{"intra block copy", func(_ *SequenceHeader, h *FrameHeader) { h.AllowIntraBC = true }},
+		{"segmentation", func(_ *SequenceHeader, h *FrameHeader) { h.Segmentation.Enabled = true }},
+		{"delta q", func(_ *SequenceHeader, h *FrameHeader) { h.DeltaQPresent = true }},
+		{"loop restoration", func(_ *SequenceHeader, h *FrameHeader) { h.LoopRestoration.UsesLr = true }},
+		{"tx mode select", func(_ *SequenceHeader, h *FrameHeader) { h.TxMode = TxModeSelect }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := encoderSequence(src)
+			h := encoderFrameHeader(s, defaultBaseQIdx, 0, 0)
+			tc.mutate(s, h)
+			_, err := decodeTiles(s, h, []Tile{{Data: []byte{0}}}, nil)
+			var ue UnsupportedError
+			if !errors.As(err, &ue) {
+				t.Errorf("error %v, want an UnsupportedError", err)
+			}
+		})
+	}
+	// A block that is not skipped, or uses chroma from luma, is rejected
+	// as it is read.
+	s := encoderSequence(src)
+	h := encoderFrameHeader(s, defaultBaseQIdx, 0, 0)
+	for _, tc := range []struct {
+		name  string
+		write func(e *symbolEncoder, c *cdfs)
+	}{
+		{"residuals", func(e *symbolEncoder, c *cdfs) {
+			e.writeSymbol(int(partitionNone), c.partitionW16[0][:])
+			e.writeSymbol(0, c.skip[0][:])
+		}},
+		{"chroma from luma", func(e *symbolEncoder, c *cdfs) {
+			e.writeSymbol(int(partitionNone), c.partitionW16[0][:])
+			e.writeSymbol(1, c.skip[0][:])
+			e.writeSymbol(int(dcPred), c.intraFrameYMode[0][0][:])
+			e.writeSymbol(int(uvCflPred), c.uvModeCflAllowed[dcPred][:])
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var e symbolEncoder
+			e.init(false)
+			c := defaultCDFs
+			tc.write(&e, &c)
+			_, err := decodeTiles(s, h, []Tile{{Data: e.finish()}}, nil)
+			var ue UnsupportedError
+			if !errors.As(err, &ue) {
+				t.Errorf("error %v, want an UnsupportedError", err)
+			}
+		})
+	}
+}

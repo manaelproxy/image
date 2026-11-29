@@ -1,0 +1,364 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package av1
+
+import "image"
+
+// maxEncodeSize is the largest width and height that Encode accepts, the
+// largest that frame_width_minus_1 and frame_height_minus_1 can code.
+const maxEncodeSize = 1 << 16
+
+// Encoded is an AV1 still picture as Encode returns it.
+type Encoded struct {
+	// Sequence is the sequence header, which an AV1 image item also
+	// carries in its 'av1C' property (AVIF, Section 2.2.1).
+	Sequence *SequenceHeader
+	// Data holds the OBUs of the temporal unit, each with obu_size: the
+	// sequence header and one frame OBU, as an AV1 image item holds them
+	// (AVIF, Section 2.1).
+	Data []byte
+	// Reconstruction is the image that the decoding process outputs for
+	// Data: an *image.YCbCr with 4:2:0 subsampling, or an *image.Gray for
+	// a monochrome image, with bounds at the origin.
+	Reconstruction image.Image
+}
+
+// Encode encodes img as an AV1 still picture: an *image.YCbCr with
+// 4:2:0 subsampling as an 8-bit 4:2:0 frame, or an *image.Gray as an
+// 8-bit monochrome frame. It returns an UnsupportedError for any other
+// image, and for one wider or higher than 65536 samples or empty.
+//
+// Each chroma sample of a 4:2:0 frame covers two by two luma samples of
+// the frame from its top left corner, so the chroma samples of img are
+// read at the luma samples of even offset from img.Bounds().Min.
+//
+// The frame is a shown key frame behind a reduced still picture header
+// (Section 5.5), at the maximum parameters level, seq_level_idx 31,
+// which constrains nothing (Annex A.3). The smaller levels limit the
+// compressed size and the frame dimensions as well as the picture size,
+// which the encoder does not check yet. Every block is intra predicted
+// and skipped: residuals, the loop filter, CDEF, loop restoration,
+// filter intra, the intra edge filter, palette and intra block copy are
+// left off.
+func Encode(img image.Image) (*Encoded, error) {
+	return encode(img, encodeParams{})
+}
+
+// encodeParams are the encoder's choices that tests vary.
+type encodeParams struct {
+	// choose, if not nil, makes the choices of the tile syntax instead of
+	// predChooser.
+	choose func(src *source) blockChooser
+	// baseQIdx is base_q_idx, defaultBaseQIdx when nil.
+	baseQIdx *uint8
+	// tileColsLog2 and tileRowsLog2 add to the smallest TileColsLog2 and
+	// TileRowsLog2 that uniform tile spacing allows.
+	tileColsLog2, tileRowsLog2 int
+	// trace, if not nil, records every symbol written.
+	trace *[]int
+}
+
+// defaultBaseQIdx is the base_q_idx of the frame. No coefficient is
+// coded yet, so it only keeps the frame from being lossless, which
+// would restrict every block to 4 × 4 transforms.
+const defaultBaseQIdx = 128
+
+// source is the image being encoded, as 8-bit planes.
+type source struct {
+	planes        [3]srcPlane
+	numPlanes     int
+	width, height int
+}
+
+// srcPlane is one plane of a source image.
+type srcPlane struct {
+	pix           []uint8
+	stride        int
+	width, height int
+}
+
+func newSource(img image.Image) (*source, error) {
+	var s source
+	switch m := img.(type) {
+	case *image.YCbCr:
+		if m.SubsampleRatio != image.YCbCrSubsampleRatio420 {
+			return nil, UnsupportedError("chroma subsampling other than 4:2:0")
+		}
+		r := m.Rect
+		s.width, s.height = r.Dx(), r.Dy()
+		cw, ch := (s.width+1)>>1, (s.height+1)>>1
+		s.numPlanes = 3
+		s.planes[0] = srcPlane{pix: m.Y[m.YOffset(r.Min.X, r.Min.Y):], stride: m.YStride, width: s.width, height: s.height}
+		co := m.COffset(r.Min.X, r.Min.Y)
+		s.planes[1] = srcPlane{pix: m.Cb[co:], stride: m.CStride, width: cw, height: ch}
+		s.planes[2] = srcPlane{pix: m.Cr[co:], stride: m.CStride, width: cw, height: ch}
+	case *image.Gray:
+		r := m.Rect
+		s.width, s.height = r.Dx(), r.Dy()
+		s.numPlanes = 1
+		s.planes[0] = srcPlane{pix: m.Pix[m.PixOffset(r.Min.X, r.Min.Y):], stride: m.Stride, width: s.width, height: s.height}
+	default:
+		return nil, UnsupportedError("image type other than *image.YCbCr and *image.Gray")
+	}
+	if s.width < 1 || s.height < 1 || s.width > maxEncodeSize || s.height > maxEncodeSize {
+		return nil, UnsupportedError("image size")
+	}
+	return &s, nil
+}
+
+func encode(img image.Image, p encodeParams) (*Encoded, error) {
+	src, err := newSource(img)
+	if err != nil {
+		return nil, err
+	}
+	seq := encoderSequence(src)
+	baseQIdx := uint8(defaultBaseQIdx)
+	if p.baseQIdx != nil {
+		baseQIdx = *p.baseQIdx
+	}
+	hdr := encoderFrameHeader(seq, baseQIdx, p.tileColsLog2, p.tileRowsLog2)
+	f := newFrameState(seq, hdr)
+	var choose blockChooser = &predChooser{src: src, target: block8x8}
+	if p.choose != nil {
+		choose = p.choose(src)
+	}
+	ti := &hdr.TileInfo
+	tiles := make([][]byte, 0, ti.NumTiles())
+	largest := 0
+	for row := range ti.TileRows {
+		for col := range ti.TileCols {
+			t := newTileCoder(f, row, col)
+			t.enc, t.choose, t.trace = &symbolEncoder{}, choose, p.trace
+			t.enc.init(hdr.DisableCDFUpdate)
+			t.tile()
+			data := t.enc.finish()
+			if len(tiles) < ti.NumTiles()-1 {
+				largest = max(largest, len(data))
+			}
+			tiles = append(tiles, data)
+		}
+	}
+	if ti.NumTiles() > 1 {
+		// tile_size_bytes_minus_1 is the fewest bytes that code the size
+		// of every tile but the last.
+		n := 1
+		for n < 4 && uint64(largest-1) >= 1<<(8*n) {
+			n++
+		}
+		if uint64(largest-1) >= 1<<(8*n) {
+			return nil, UnsupportedError("tile larger than 4 GiB")
+		}
+		ti.TileSizeBytes = n
+	}
+	seqPayload, err := AppendSequenceHeader(nil, seq)
+	if err != nil {
+		return nil, err
+	}
+	frameOBU := OBUHeader{Type: OBUFrame}
+	payload, err := AppendFrameHeader(nil, seq, frameOBU, hdr, false)
+	if err != nil {
+		return nil, err
+	}
+	if payload, err = AppendTileGroup(payload, hdr, 0, tiles, true); err != nil {
+		return nil, err
+	}
+	data := AppendOBU(nil, OBUHeader{Type: OBUSequenceHeader}, seqPayload)
+	data = AppendOBU(data, frameOBU, payload)
+	return &Encoded{Sequence: seq, Data: data, Reconstruction: f.image(src.width, src.height)}, nil
+}
+
+// encoderSequence returns the sequence header that Encode writes for
+// src: a reduced still picture header for an 8-bit 4:2:0 or monochrome
+// image in profile 0, with every coding tool that the encoder does not
+// use disabled. The colour description is left unspecified, and the
+// range is the full range of the samples of image.YCbCr and image.Gray.
+func encoderSequence(src *source) *SequenceHeader {
+	return &SequenceHeader{
+		StillPicture:               true,
+		ReducedStillPictureHeader:  true,
+		OperatingPoints:            []OperatingPoint{{SeqLevelIdx: 31}},
+		FrameWidthBits:             max(1, floorLog2(uint32(src.width-1))+1),
+		FrameHeightBits:            max(1, floorLog2(uint32(src.height-1))+1),
+		MaxFrameWidth:              src.width,
+		MaxFrameHeight:             src.height,
+		SeqForceScreenContentTools: selectScreenContentTools,
+		SeqForceIntegerMV:          selectIntegerMV,
+		ColorConfig: ColorConfig{
+			BitDepth: 8, MonoChrome: src.numPlanes == 1,
+			ColorPrimaries: cpUnspec, TransferCharacteristics: tcUnspec, MatrixCoefficients: mcUnspec,
+			ColorRange: true, SubsamplingX: true, SubsamplingY: true,
+		},
+	}
+}
+
+// encoderFrameHeader returns the header of the shown key frame that
+// Encode writes for seq, with base_q_idx baseQIdx, the loop filter, CDEF
+// and loop restoration off, and TX_MODE_LARGEST. Its tiles are uniformly
+// spaced, as few as MAX_TILE_WIDTH and MAX_TILE_AREA allow, and
+// colsLog2 and rowsLog2 more in each direction, as far as the frame has
+// superblocks for them. TileSizeBytes is left for the caller to set.
+func encoderFrameHeader(seq *SequenceHeader, baseQIdx uint8, colsLog2, rowsLog2 int) *FrameHeader {
+	w, h := seq.MaxFrameWidth, seq.MaxFrameHeight
+	f := &FrameHeader{
+		FrameType: KeyFrame, ShowFrame: true, ErrorResilientMode: true, ForceIntegerMV: true,
+		PrimaryRefFrame: primaryRefNone, RefreshFrameFlags: 0xff,
+		UpscaledWidth: w, FrameWidth: w, FrameHeight: h, SuperresDenom: superresNum, RenderWidth: w, RenderHeight: h,
+		MiCols: 2 * ((w + 7) >> 3), MiRows: 2 * ((h + 7) >> 3),
+		DisableFrameEndUpdateCDF: true,
+		Quantization:             QuantizationParams{BaseQIdx: baseQIdx},
+		LoopFilter:               LoopFilterParams{DeltaEnabled: true, RefDeltas: defaultRefDeltas},
+		CDEF:                     CDEFParams{Damping: 3},
+		TxMode:                   TxModeLargest,
+	}
+	f.deriveLossless()
+	if f.CodedLossless {
+		f.TxMode = Only4x4
+	}
+	sbCols, sbRows, sbShift := superblock(seq, f.MiCols, f.MiRows)
+	_, _, minLog2TileCols, maxLog2TileCols, maxLog2TileRows, minLog2Tiles := tileLimits(sbCols, sbRows, sbShift)
+	t := &f.TileInfo
+	t.UniformSpacing = true
+	t.TileColsLog2 = min(minLog2TileCols+colsLog2, maxLog2TileCols)
+	tileWidthSb := (sbCols + 1<<t.TileColsLog2 - 1) >> t.TileColsLog2
+	t.MiColStarts = uniformStarts(sbCols, tileWidthSb, sbShift, f.MiCols)
+	t.TileCols = len(t.MiColStarts) - 1
+	t.TileRowsLog2 = min(max(minLog2Tiles-t.TileColsLog2, 0)+rowsLog2, maxLog2TileRows)
+	tileHeightSb := (sbRows + 1<<t.TileRowsLog2 - 1) >> t.TileRowsLog2
+	t.MiRowStarts = uniformStarts(sbRows, tileHeightSb, sbShift, f.MiRows)
+	t.TileRows = len(t.MiRowStarts) - 1
+	return f
+}
+
+// image returns the frame f cropped to width × height, at 8 bits, as
+// Encoded.Reconstruction holds it.
+func (f *frameState) image(width, height int) image.Image {
+	r := image.Rect(0, 0, width, height)
+	copyPlane := func(dst []uint8, stride int, p *plane, w, h int) {
+		for y := range h {
+			for x := range w {
+				dst[y*stride+x] = uint8(p.pix[y*p.stride+x])
+			}
+		}
+	}
+	if f.numPlanes == 1 {
+		m := image.NewGray(r)
+		copyPlane(m.Pix, m.Stride, &f.cur[0], width, height)
+		return m
+	}
+	m := image.NewYCbCr(r, image.YCbCrSubsampleRatio420)
+	cw, ch := (width+1)>>1, (height+1)>>1
+	copyPlane(m.Y, m.YStride, &f.cur[0], width, height)
+	copyPlane(m.Cb, m.CStride, &f.cur[1], cw, ch)
+	copyPlane(m.Cr, m.CStride, &f.cur[2], cw, ch)
+	return m
+}
+
+// predChooser is the encoder's choice of partitions and modes: it splits
+// every block down to target, and gives each block the modes and angle
+// deltas whose prediction has the least squared error against src. It
+// weighs no bits, and skips every block. Until residuals are coded,
+// every prediction derives from the values of an edge without
+// neighbours (see the package documentation), so the choice has little
+// to choose between; it exercises the syntax with varied modes.
+type predChooser struct {
+	src    *source
+	target blockSize
+}
+
+// partition splits a block larger than the target, and otherwise keeps
+// it whole, or as much of it as the frame holds.
+func (c *predChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) partition {
+	switch {
+	case numW4[bSize] > numW4[c.target]:
+		return partitionSplit
+	case hasRows && hasCols:
+		return partitionNone
+	case hasCols:
+		return partitionHorz
+	case hasRows:
+		return partitionVert
+	}
+	return partitionSplit
+}
+
+func (c *predChooser) modes(t *tileCoder) {
+	b := &t.b
+	b.skip = true
+	b.yMode, b.angleDeltaY = c.bestModes(t, 0, 1)
+	if b.hasChroma {
+		b.uvMode, b.angleDeltaUV = c.bestModes(t, 1, 3)
+	}
+}
+
+// bestModes returns the mode and angle delta of the planes from first
+// to before end of the current block whose prediction has the least
+// squared error, with chroma from luma excluded. The angle deltas are
+// tried where the syntax codes them. It predicts the block with each,
+// and leaves CurrFrame holding one of the predictions and blockDecoded
+// as it was.
+func (c *predChooser) bestModes(t *tileCoder, first, end int) (predMode, int) {
+	b := &t.b
+	saved := t.blockDecoded
+	bestMode, bestDelta, bestSSE := dcPred, 0, uint64(1<<64-1)
+	for m := dcPred; m <= paethPred; m++ {
+		deltas := 0
+		if b.miSize >= block8x8 && isDirectional(m) {
+			deltas = maxAngleDelta
+		}
+		for d := -deltas; d <= deltas; d++ {
+			if first == 0 {
+				b.yMode, b.angleDeltaY = m, d
+			} else {
+				b.uvMode, b.angleDeltaUV = m, d
+			}
+			t.residual(first, end)
+			t.blockDecoded = saved
+			var sse uint64
+			for p := first; p < end; p++ {
+				sse += c.sse(t, p)
+			}
+			if sse < bestSSE {
+				bestMode, bestDelta, bestSSE = m, d, sse
+			}
+		}
+	}
+	return bestMode, bestDelta
+}
+
+// sse returns the squared error of plane p of the current block in
+// CurrFrame against the source, inside the image.
+func (c *predChooser) sse(t *tileCoder, p int) uint64 {
+	b, f := &t.b, t.f
+	subX, subY := f.planeSubsampling(p)
+	sp, cp := &c.src.planes[p], &f.cur[p]
+	planeSz := subsampledSize[b.miSize][subX][subY]
+	x0, y0 := b.miCol>>subX*4, b.miRow>>subY*4
+	x1 := min(x0+blockWidth(planeSz), sp.width)
+	y1 := min(y0+blockHeight(planeSz), sp.height)
+	var sum uint64
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			d := int(cp.pix[y*cp.stride+x]) - int(sp.pix[y*sp.stride+x])
+			sum += uint64(d * d)
+		}
+	}
+	return sum
+}
