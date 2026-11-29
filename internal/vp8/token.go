@@ -292,6 +292,42 @@ func (bc *blockCosts) cost(coeffs *[16]int16, t, first, ctx int) (uint32, bool) 
 	return cost, true
 }
 
+// term returns the cost of the token at position i of a block of type t
+// whose tokens start at position first in context ctx, for a coefficient
+// of magnitude a after one of magnitude prev, which is not used at first:
+// the dct_eob branch unless prev is zero, the branches below it, and the
+// extra bits and sign. The cost of a block is the sum of the terms up to
+// its last non-zero coefficient and eobAfter.
+func (bc *blockCosts) term(t, first, ctx, i int, prev, a int16) uint32 {
+	band := coeffBands[i]
+	more := true
+	if i > first {
+		more = prev != 0
+		ctx = 0
+		if more {
+			ctx = nextContext(int(prev))
+		}
+	}
+	cost := bc.token[t][band][ctx][tokenClass(int(a))]
+	if more {
+		cost += bc.more[t][band][ctx]
+	}
+	if a != 0 {
+		cost += bc.extra[a]
+	}
+	return cost
+}
+
+// eobAfter returns the cost of the dct_eob that ends a block of type t
+// whose last non-zero coefficient, of magnitude a, is at position last:
+// nothing when last is 15, since a full block has none.
+func (bc *blockCosts) eobAfter(t, last int, a int16) uint32 {
+	if last == 15 {
+		return 0
+	}
+	return bc.eob[t][coeffBands[last+1]][nextContext(int(a))]
+}
+
 // tokenize writes the residual of every macroblock to w, tracking the
 // non-zero contexts of RFC 6386, Section 13.3: one per 4x4 column and row
 // of each plane, and one for Y2, cleared outside the frame. A B_PRED
