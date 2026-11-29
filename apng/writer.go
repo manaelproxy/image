@@ -31,6 +31,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"math"
 	"strconv"
 )
 
@@ -47,6 +48,13 @@ type Options struct {
 // however it wishes; this is far below the limit of Section 5.3, so that a
 // decoder that reads a whole chunk at a time needs no more.
 const maxChunkData = 1 << 20
+
+// maxWidth is the widest image that EncodeAll writes, in any format:
+// image/png counts the bits of a row in an int, at up to 64 bits per pixel
+// for 16-bit truecolour with alpha, and EncodeAll counts the bytes of a
+// row of up to 8 bytes per pixel. Where an int is 64 bits it is beyond the
+// widest output buffer, and where it is 32 bits it is 2^25-1.
+const maxWidth = (math.MaxInt - 7) / 64
 
 // EncodeAll writes the animation a to w as an APNG datastream, PNG Third
 // Edition, Section 4.9, as image/gif's EncodeAll does for GIF. A nil o
@@ -112,7 +120,12 @@ const maxChunkData = 1 << 20
 // not cover it when it is the default image, a frame outside it, an
 // undefined blending or disposal method, an image whose palette is empty,
 // and a paletted image with an index beyond its palette all return a
-// FormatError. An error from w is returned as is.
+// FormatError. An image too wide for image/png to count the bits of a row
+// of 64 bits per pixel in an int, and one that EncodeAll would convert
+// into an image too large to be indexed by an int, return an
+// UnsupportedError: where an int is 32 bits, an image more than 2^25-1
+// pixels wide, or one converted into more than 2^31-1 bytes. An error
+// from w is returned as is.
 //
 // EncodeAll holds one image's compressed data in memory at a time, and
 // the image converted from a frame when it converts one; it writes to w as
@@ -242,6 +255,11 @@ func (a *Animation) check() ([]image.Image, error) {
 	}
 	for i := range a.Frames {
 		images = append(images, a.Frames[i].Image)
+	}
+	for i, m := range images {
+		if dx := m.Bounds().Dx(); dx > maxWidth {
+			return nil, UnsupportedError(fmt.Sprintf("%s is %d pixels wide, more than the %d whose rows image/png can count with an int of %d bits", a.imageName(i), dx, maxWidth, strconv.IntSize))
+		}
 	}
 	return images, nil
 }
@@ -506,18 +524,32 @@ func nrgbaOpaque(m image.Image) bool {
 	return true
 }
 
-// prepare returns the image of s that EncodeAll gives png.Encode, for it
-// to write in the format f: the image itself, or the image converted as
-// EncodeAll documents, and, for an opaque image in a format with alpha,
-// one that png.Encode writes with an alpha channel.
-func (f *pngFormat) prepare(s *source) image.Image {
+// prepare returns the image of s, called name, that EncodeAll gives
+// png.Encode, for it to write in the format f: the image itself, or the
+// image converted as EncodeAll documents, and, for an opaque image in a
+// format with alpha, one that png.Encode writes with an alpha channel. It
+// returns an UnsupportedError when the converted image would be too large
+// to be indexed by an int.
+func (f *pngFormat) prepare(s *source, name string) (image.Image, error) {
 	if f.passThrough(s) {
 		if f.colorType == colorRGBA && s.opaque {
-			return withAlpha{s.m}
+			return withAlpha{s.m}, nil
 		}
-		return s.m
+		return s.m, nil
 	}
 	b := s.m.Bounds()
+	// The bytes per pixel of the image that the conversion allocates.
+	bpp := 8
+	switch {
+	case f.colorType == colorGray:
+		bpp = 2
+	case s.kind != kindGray16 && f.depth == 8:
+		bpp = 4
+	}
+	// Both sides are at most 2^31-1, so their product fits in a uint64.
+	if uint64(b.Dx())*uint64(b.Dy()) > math.MaxInt/uint64(bpp) {
+		return nil, UnsupportedError(fmt.Sprintf("%s of %dx%d pixels would be converted at %d bytes per pixel into more bytes than an int of %d bits can index", name, b.Dx(), b.Dy(), bpp, strconv.IntSize))
+	}
 	var m image.Image
 	switch {
 	case f.colorType == colorGray:
@@ -529,7 +561,7 @@ func (f *pngFormat) prepare(s *source) image.Image {
 				g.SetGray16(x, y, color.Gray16{Y: v * 0x101})
 			}
 		}
-		return g
+		return g, nil
 	case s.kind == kindGray16:
 		// A 16-bit greyscale image in 16-bit truecolour.
 		n := image.NewNRGBA64(b)
@@ -565,9 +597,9 @@ func (f *pngFormat) prepare(s *source) image.Image {
 		m = n
 	}
 	if f.colorType == colorRGBA && s.opaque {
-		return withAlpha{m}
+		return withAlpha{m}, nil
 	}
-	return m
+	return m, nil
 }
 
 // withAlpha is an opaque image that png.Encode writes with an alpha
@@ -614,7 +646,10 @@ type encoder struct {
 // png.Encode writes it, and checks that png.Encode wrote it in the format
 // of the datastream.
 func (e *encoder) compress(s source, name string) ([]byte, error) {
-	m := e.f.prepare(&s)
+	m, err := e.f.prepare(&s, name)
+	if err != nil {
+		return nil, err
+	}
 	e.buf.Reset()
 	if err := e.enc.Encode(&e.buf, m); err != nil {
 		return nil, err
