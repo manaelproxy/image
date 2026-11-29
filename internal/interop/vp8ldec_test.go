@@ -38,11 +38,12 @@ import (
 	"manael.org/x/image/internal/vp8l"
 )
 
-// vp8lPayload returns the payload of the first 'VP8L' chunk of a WebP
-// file, RFC 9649, Sections 2.3 and 2.4. A chunk that runs past the end of
-// a truncated file is returned as far as it goes, so that the decoder sees
+// chunkPayload returns the payload of the first chunk of a WebP file with
+// the given FourCC, RFC 9649, Sections 2.3 and 2.4, searching inside
+// neither 'ANMF' nor any other chunk. A chunk that runs past the end of a
+// truncated file is returned as far as it goes, so that the decoder sees
 // the truncation.
-func vp8lPayload(data []byte) ([]byte, error) {
+func chunkPayload(data []byte, fourCC string) ([]byte, error) {
 	if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
 		return nil, errors.New("not a RIFF WEBP file")
 	}
@@ -51,12 +52,18 @@ func vp8lPayload(data []byte) ([]byte, error) {
 		id, n := string(p[:4]), binary.LittleEndian.Uint32(p[4:])
 		p = p[8:]
 		size := int(min(uint64(n), uint64(len(p))))
-		if id == "VP8L" {
+		if id == fourCC {
 			return p[:size], nil
 		}
 		p = p[min(len(p), size+size&1):]
 	}
-	return nil, errors.New("no VP8L chunk")
+	return nil, fmt.Errorf("no %q chunk", fourCC)
+}
+
+// vp8lPayload returns the payload of the first 'VP8L' chunk of a WebP
+// file, as chunkPayload does.
+func vp8lPayload(data []byte) ([]byte, error) {
+	return chunkPayload(data, "VP8L")
 }
 
 // vp8lDecoder decodes the 'VP8L' chunk of a lossless WebP file with

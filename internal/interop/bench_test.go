@@ -243,7 +243,7 @@ func BenchmarkWebPDecode(b *testing.B) {
 					dwebp.run(b, dir, "-quiet", "-o", "out.png", "--", "in.webp")
 				}
 			})
-			decoders := webpDecoders
+			decoders := lossyDecoders
 			if mode.name == "lossless" {
 				decoders = losslessDecoders
 			}
