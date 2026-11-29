@@ -264,19 +264,27 @@ func TestSizeLimits(t *testing.T) {
 	}
 }
 
+// TestParamsForQuality checks the quantizer index at the ends of the range
+// of quality, out of it, at DefaultQuality of package webp, and at every
+// knot, and that the index never grows with quality.
 func TestParamsForQuality(t *testing.T) {
 	for _, tc := range []struct{ quality, qIndex int }{
-		{-5, 127}, {0, 127}, {1, 127}, {50, 64}, {75, 32}, {100, 0}, {101, 0},
+		{-5, 127}, {0, 127}, {1, 127}, {50, 41}, {75, 24}, {100, 0}, {101, 0},
 	} {
 		if p := paramsForQuality(tc.quality); p.qIndex != tc.qIndex {
 			t.Errorf("quality %d: index %d, want %d", tc.quality, p.qIndex, tc.qIndex)
 		}
 	}
+	for _, k := range qualityKnots {
+		if p := paramsForQuality(k.quality); p.qIndex != k.qIndex {
+			t.Errorf("quality %d: index %d, want the knot's %d", k.quality, p.qIndex, k.qIndex)
+		}
+	}
 	prev := -1
 	for q := MinQuality; q <= MaxQuality; q++ {
 		p := paramsForQuality(q)
-		if prev >= 0 && p.qIndex >= prev {
-			t.Errorf("quality %d: index %d, not below %d at quality %d", q, p.qIndex, prev, q-1)
+		if prev >= 0 && p.qIndex > prev {
+			t.Errorf("quality %d: index %d, above %d at quality %d", q, p.qIndex, prev, q-1)
 		}
 		prev = p.qIndex
 		if p.filterLevel < 0 || p.filterLevel > 63 {
@@ -566,6 +574,93 @@ func TestBlockCosts(t *testing.T) {
 					got, gotNZ := defaultBlockCosts.cost(&coeffs, typ, first, ctx)
 					if got != w.cost || gotNZ != wantNZ {
 						t.Fatalf("block %d %v, type %d, first %d, context %d: cost %d, %v, want %d, %v", n, coeffs, typ, first, ctx, got, gotNZ, w.cost, wantNZ)
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestQuantizeBlock checks quantizeBlock on random blocks of every block
+// type, start position and context, at several quantizer indices: that
+// the rate and non-zero flag it reports are what blockCosts.cost gives
+// its levels, that its dequantized values are the levels times the step,
+// that every level lies between zero and the one quantizer.quantize gives,
+// and that its levels cost no more by rdCost than those of
+// quantizer.quantize or any of their truncations.
+func TestQuantizeBlock(t *testing.T) {
+	seed := uint64(7)
+	next := func() uint64 {
+		seed ^= seed << 13
+		seed ^= seed >> 7
+		seed ^= seed << 17
+		return seed
+	}
+	m := image.NewGray(image.Rect(0, 0, 16, 16))
+	for _, qi := range []int{0, 20, 60, 127} {
+		e, err := newEncoder(m, params{qIndex: qi})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := range 500 {
+			var in [16]int32
+			scale := int32(1) << (next() % 11)
+			for i := range in {
+				if next()%3 != 0 {
+					in[i] = int32(next()%uint64(2*scale+1)) - scale
+				}
+			}
+			for _, tc := range []struct {
+				q     *quantizer
+				t     int
+				first int
+				shift uint
+			}{
+				{&e.qY2, blockTypeY2, 0, whtDistShift},
+				{&e.qY, blockTypeYAfterY2, 1, dctDistShift},
+				{&e.qY, blockTypeYWithDC, 0, dctDistShift},
+				{&e.qUV, blockTypeUV, 0, dctDistShift},
+			} {
+				for ctx := range numContexts {
+					var levels [16]int16
+					var deq [16]int32
+					rate, nz := e.quantizeBlock(&in, tc.q, tc.t, tc.first, ctx, tc.shift, &levels, &deq)
+					name := fmt.Sprintf("index %d, block %d %v, type %d, context %d", qi, n, in, tc.t, ctx)
+					wantRate, wantNZ := defaultBlockCosts.cost(&levels, tc.t, tc.first, ctx)
+					if rate != wantRate || nz != wantNZ {
+						t.Fatalf("%s: levels %v cost %d, %v, want %d, %v", name, levels, rate, nz, wantRate, wantNZ)
+					}
+					cost := func(l *[16]int16) int64 {
+						var dist int64
+						for i := tc.first; i < 16; i++ {
+							z := zigzag[i]
+							d := int64(in[z]) - int64(l[i])*int64(tc.q.step[min(z, 1)])
+							dist += d * d << tc.shift
+						}
+						r, _ := defaultBlockCosts.cost(l, tc.t, tc.first, ctx)
+						return dist + e.lambda*int64(r)
+					}
+					var plain [16]int16
+					for i := tc.first; i < 16; i++ {
+						z := zigzag[i]
+						l, _ := tc.q.quantize(in[z], int(z))
+						plain[i] = int16(l)
+						if deq[z] != int32(levels[i])*tc.q.step[min(z, 1)] {
+							t.Fatalf("%s: dequantized %v from levels %v", name, deq, levels)
+						}
+						if lv := int32(levels[i]); lv*int32(l) < 0 || max(lv, -lv) > max(l, -l) {
+							t.Fatalf("%s: level %d at %d, beyond %d", name, lv, i, l)
+						}
+					}
+					got := cost(&levels)
+					for end := 16; end >= tc.first; end-- {
+						trunc := plain
+						for i := end; i < 16; i++ {
+							trunc[i] = 0
+						}
+						if c := cost(&trunc); c < got {
+							t.Fatalf("%s: levels %v cost %d, more than %d of %v", name, levels, got, c, trunc)
+						}
 					}
 				}
 			}

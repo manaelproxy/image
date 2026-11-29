@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"testing"
 
 	xwebp "golang.org/x/image/webp"
@@ -363,20 +364,60 @@ func alphaDisc(c color.NRGBA, hidden func(x, y int) color.NRGBA) *image.NRGBA {
 }
 
 // minAlphaEdgePSNR is the PSNR at quality 75 that the internal/vp8 encoder
-// must reach on a flat disc over a transparent background, as dwebp
-// decodes it, chroma interpolation included. Colour from the hidden side
-// of the edge shows as a fringe around the disc: unless the chroma samples
-// on that side take the disc's colour, the fringe holds the encoder to
-// about 44 dB. cwebp, for comparison, reaches about 39 dB, and the encoder
-// about 58 dB.
-const minAlphaEdgePSNR = 50
+// must reach on the edge of a flat disc over a transparent background, as
+// dwebp decodes it, chroma interpolation included: over the visible pixels
+// within 2 pixels of a hidden one (see edgePSNR). Colour from the hidden
+// side of the edge shows there as a fringe: unless the chroma samples on
+// that side take the disc's colour, the fringe holds the edge to about 32
+// dB at every quantizer index. Without it the edge is about as good as the
+// inside of the disc, 43 dB at quality 75 and at least 40 dB at the
+// quantizer indices around it. The PSNR of the whole image is no measure
+// of the fringe, since the error of quantizing the flat colour alone moves
+// it between about 44 and 58 dB from one quantizer index to the next.
+const minAlphaEdgePSNR = 38
+
+// edgePSNR returns the PSNR of got against m over the pixels of m that
+// are not hidden but lie within 2 pixels, horizontally and vertically, of
+// one that is.
+func edgePSNR(m *image.NRGBA, got image.Image) float64 {
+	b := m.Bounds()
+	hidden := func(x, y int) bool { return image.Pt(x, y).In(b) && m.NRGBAAt(x, y).A == 0 }
+	var sum float64
+	n := 0
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if hidden(x, y) {
+				continue
+			}
+			edge := false
+			for dy := -2; dy <= 2 && !edge; dy++ {
+				for dx := -2; dx <= 2 && !edge; dx++ {
+					edge = hidden(x+dx, y+dy)
+				}
+			}
+			if !edge {
+				continue
+			}
+			r0, g0, b0, _ := m.At(x, y).RGBA()
+			r1, g1, b1, _ := got.At(x, y).RGBA()
+			for _, d := range [3]float64{float64(r0>>8) - float64(r1>>8), float64(g0>>8) - float64(g1>>8), float64(b0>>8) - float64(b1>>8)} {
+				sum += d * d
+			}
+			n += 3
+		}
+	}
+	if sum == 0 {
+		return math.Inf(1)
+	}
+	return 10 * math.Log10(255*255*float64(n)/sum)
+}
 
 // TestVP8AlphaEdgeCases decodes, with dwebp and each Go decoder, lossy
 // output with alpha for images beyond the corpus: sizes at which the raw
 // alpha values are smaller than any compressed stream, all 256 alpha
 // values, a single translucent value, and flat discs over a transparent
 // background in three hidden colours. Alpha must be kept exactly, and the
-// discs must reach minAlphaEdgePSNR.
+// edges of the discs must reach minAlphaEdgePSNR.
 func TestVP8AlphaEdgeCases(t *testing.T) {
 	gradient := func(w, h int, alpha func(x, y int) uint8) *image.NRGBA {
 		m := image.NewNRGBA(image.Rect(0, 0, w, h))
@@ -394,7 +435,7 @@ func TestVP8AlphaEdgeCases(t *testing.T) {
 		"translucent": gradient(33, 17, func(int, int) uint8 { return 0x40 }),
 		"tall":        gradient(1, 300, func(_, y int) uint8 { return uint8(y) }),
 	}
-	discs := map[string]image.Image{
+	discs := map[string]*image.NRGBA{
 		"disc-on-black": alphaDisc(color.NRGBA{230, 20, 40, 0xff}, func(int, int) color.NRGBA { return color.NRGBA{} }),
 		"disc-on-white": alphaDisc(color.NRGBA{230, 20, 40, 0xff}, func(int, int) color.NRGBA { return color.NRGBA{0xff, 0xff, 0xff, 0} }),
 		"disc-on-noise": alphaDisc(color.NRGBA{20, 60, 220, 0xff}, func(x, y int) color.NRGBA {
@@ -416,14 +457,15 @@ func TestVP8AlphaEdgeCases(t *testing.T) {
 			if d.MaxDelta[3] != 0 {
 				t.Errorf("alpha differs from the source by up to %d", d.MaxDelta[3])
 			}
-			if _, ok := discs[name]; ok {
+			if disc, ok := discs[name]; ok {
 				psnr, err := imagetest.PSNR(m, ref)
 				if err != nil {
 					t.Fatal(err)
 				}
-				t.Logf("%d bytes, PSNR %.2f dB", len(data), psnr)
-				if psnr < minAlphaEdgePSNR {
-					t.Errorf("PSNR %.2f dB, want at least %d dB", psnr, minAlphaEdgePSNR)
+				edge := edgePSNR(disc, ref)
+				t.Logf("%d bytes, PSNR %.2f dB, %.2f dB on the edge", len(data), psnr, edge)
+				if edge < minAlphaEdgePSNR {
+					t.Errorf("PSNR %.2f dB on the edge, want at least %d dB", edge, minAlphaEdgePSNR)
 				}
 			}
 			b := m.Bounds()
