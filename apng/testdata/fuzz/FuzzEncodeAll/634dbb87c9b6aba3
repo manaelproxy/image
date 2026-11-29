@@ -1,0 +1,10 @@
+go test fuzz v1
+byte('\x06')
+byte('u')
+uint16(83)
+bool(true)
+bool(true)
+byte('I')
+int8(-1)
+int8(-22)
+[]byte("1000A")

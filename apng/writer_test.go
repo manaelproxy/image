@@ -30,6 +30,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"slices"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -660,13 +661,22 @@ func TestEncodeAllWriterError(t *testing.T) {
 }
 
 // fuzzImage returns an image of kind k from data, which starts with its
-// width and its offset, and data's remainder.
+// width, its offset and its number of pixels, and data's remainder. An
+// offset byte below 0xfc is taken modulo 24 and 0xfc to 0xff are -4 to
+// -1, so that a frame may also fall outside the output buffer to the top
+// or the left.
 func fuzzImage(k uint8, data []byte) (image.Image, []byte) {
 	if len(data) < 4 {
 		return nil, nil
 	}
+	offset := func(b byte) int {
+		if b >= 0xfc {
+			return int(b) - 0x100
+		}
+		return int(b % 24)
+	}
 	w := int(data[0]%16) + 1
-	x, y := int(data[1]%24), int(data[2]%24)
+	x, y := offset(data[1]), offset(data[2])
 	n := int(data[3]%64) + 1
 	data = data[4:]
 	m := fuzzPixels(k, image.Rect(x, y, x+w, y+(n+w-1)/w), data)
@@ -678,9 +688,49 @@ func fuzzImage(k uint8, data []byte) (image.Image, []byte) {
 	return m, data
 }
 
-// fuzzPixels returns an image of kind k and bounds r whose pixels repeat
-// data.
+// fuzzFrame returns the bytes from which FuzzEncodeAll makes a frame of
+// kind k, w × h pixels at (x, y), from 1 to 64 pixels in all at an offset
+// from -4 to 23, with samples repeated over its pixels.
+func fuzzFrame(k uint8, w, h, x, y int, samples ...byte) []byte {
+	n := w * h
+	b := []byte{k, byte(w - 1), byte(x), byte(y), byte(n - 1)}
+	for i := range n {
+		b = append(b, samples[i%len(samples)])
+	}
+	return b
+}
+
+// genericImage has only the methods of image.Image, so that neither
+// EncodeAll nor image/png recognises the type of the image it holds, nor
+// an Opaque or ColorIndexAt method, and both see only its colour model and
+// colours.
+type genericImage struct{ m image.Image }
+
+func (g genericImage) ColorModel() color.Model { return g.m.ColorModel() }
+func (g genericImage) Bounds() image.Rectangle { return g.m.Bounds() }
+func (g genericImage) At(x, y int) color.Color { return g.m.At(x, y) }
+
+// fuzzKinds is the number of kinds of image that fuzzPixels makes.
+const fuzzKinds = 13
+
+// fuzzRatios are the subsample ratios of the *image.YCbCr and
+// *image.NYCbCrA images of fuzzPixels.
+var fuzzRatios = []image.YCbCrSubsampleRatio{
+	image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420,
+	image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410,
+}
+
+// fuzzPixels returns an image of kind k and bounds r whose samples repeat
+// data. k%fuzzKinds selects one of the types of the image package that
+// EncodeAll takes, or a genericImage of one of them; the rest of k selects
+// the size of a palette, a subsample ratio or the type that a genericImage
+// holds, and bit 6 makes an image with alpha opaque. A premultiplied image
+// is made valid, with no colour sample above its alpha.
 func fuzzPixels(k uint8, r image.Rectangle, data []byte) image.Image {
+	return fuzzKind(int(k%fuzzKinds), int(k/fuzzKinds), k&0x40 != 0, r, data)
+}
+
+func fuzzKind(kind, variant int, opaque bool, r image.Rectangle, data []byte) image.Image {
 	px := func(i, size int) []byte {
 		b := make([]byte, size)
 		if len(data) > 0 {
@@ -690,71 +740,184 @@ func fuzzPixels(k uint8, r image.Rectangle, data []byte) image.Image {
 		}
 		return b
 	}
-	var m image.Image
-	switch k % 6 {
+	switch kind {
 	case 0:
-		p := image.NewPaletted(r, testPalette(int(k/6%8)*30+2, k&0x40 != 0))
+		p := image.NewPaletted(r, testPalette(variant%8*30+2, !opaque))
 		for i := range p.Pix {
 			p.Pix[i] = px(i, 1)[0] % uint8(len(p.Palette))
 		}
-		m = p
+		return p
 	case 1:
 		g := image.NewGray(r)
 		for i := range g.Pix {
 			g.Pix[i] = px(i, 1)[0]
 		}
-		m = g
+		return g
 	case 2:
 		g := image.NewGray16(r)
 		for i := 0; i < len(g.Pix); i += 2 {
 			copy(g.Pix[i:], px(i/2, 2))
 		}
-		m = g
+		return g
 	case 3:
 		c := image.NewNRGBA(r)
 		for i := 0; i < len(c.Pix); i += 4 {
 			copy(c.Pix[i:], px(i/4, 4))
-			if k&0x40 != 0 {
+			if opaque {
 				c.Pix[i+3] = 0xff
 			}
 		}
-		m = c
+		return c
 	case 4:
 		c := image.NewNRGBA64(r)
 		for i := 0; i < len(c.Pix); i += 8 {
 			copy(c.Pix[i:], px(i/8, 8))
-			if k&0x40 != 0 {
+			if opaque {
 				c.Pix[i+6], c.Pix[i+7] = 0xff, 0xff
 			}
 		}
-		m = c
-	default:
+		return c
+	case 5:
 		c := image.NewRGBA(r)
 		for i := 0; i < len(c.Pix); i += 4 {
 			b := px(i/4, 4)
 			a := b[3]
-			if k&0x40 != 0 {
+			if opaque {
 				a = 0xff
 			}
 			c.Pix[i], c.Pix[i+1], c.Pix[i+2], c.Pix[i+3] = min(b[0], a), min(b[1], a), min(b[2], a), a
 		}
-		m = c
+		return c
+	case 6:
+		c := image.NewRGBA64(r)
+		for i := 0; i < len(c.Pix); i += 8 {
+			b := px(i/8, 8)
+			a := uint16(b[6])<<8 | uint16(b[7])
+			if opaque {
+				a = 0xffff
+			}
+			for j := range 3 {
+				v := min(uint16(b[2*j])<<8|uint16(b[2*j+1]), a)
+				c.Pix[i+2*j], c.Pix[i+2*j+1] = uint8(v>>8), uint8(v)
+			}
+			c.Pix[i+6], c.Pix[i+7] = uint8(a>>8), uint8(a)
+		}
+		return c
+	case 7:
+		c := image.NewAlpha(r)
+		for i := range c.Pix {
+			c.Pix[i] = px(i, 1)[0]
+			if opaque {
+				c.Pix[i] = 0xff
+			}
+		}
+		return c
+	case 8:
+		c := image.NewAlpha16(r)
+		for i := 0; i < len(c.Pix); i += 2 {
+			copy(c.Pix[i:], px(i/2, 2))
+			if opaque {
+				c.Pix[i], c.Pix[i+1] = 0xff, 0xff
+			}
+		}
+		return c
+	case 9:
+		c := image.NewCMYK(r)
+		for i := 0; i < len(c.Pix); i += 4 {
+			copy(c.Pix[i:], px(i/4, 4))
+		}
+		return c
+	case 10, 11:
+		// image.NewYCbCr halves coordinates by truncating division, which
+		// makes the chroma planes too small for a negative origin, and At
+		// then panics, so the image is moved to a non-negative one.
+		r = r.Sub(image.Pt(min(r.Min.X, 0), min(r.Min.Y, 0)))
+		ratio := fuzzRatios[variant%len(fuzzRatios)]
+		var y *image.YCbCr
+		var m image.Image
+		if kind == 10 {
+			y = image.NewYCbCr(r, ratio)
+			m = y
+		} else {
+			c := image.NewNYCbCrA(r, ratio)
+			for i := range c.A {
+				c.A[i] = px(i, 1)[0] ^ 0x5a
+				if opaque {
+					c.A[i] = 0xff
+				}
+			}
+			y, m = &c.YCbCr, c
+		}
+		for i := range y.Y {
+			y.Y[i] = px(i, 1)[0]
+		}
+		for i := range y.Cb {
+			b := px(i, 2)
+			y.Cb[i], y.Cr[i] = b[0], b[1]
+		}
+		return m
+	default:
+		return genericImage{fuzzKind(variant%(fuzzKinds-1), variant, opaque, r, data)}
 	}
-	return m
 }
 
-// FuzzEncodeAll encodes animations of images of each kind, size and
-// offset, and checks the properties that EncodeAll documents: it succeeds
-// exactly when every frame is inside the output buffer, and then the
-// datastream has the layout of Section 4.9.1, image/png reads its default
-// image, and DecodeAll returns the frames as they were given, each with
-// the colours image/png gives it alone.
+// fuzzLevels are the compression levels of Options that FuzzEncodeAll
+// selects, besides nil Options.
+var fuzzLevels = []png.CompressionLevel{png.DefaultCompression, png.NoCompression, png.BestSpeed, png.BestCompression}
+
+// FuzzEncodeAll encodes animations of images of every type that
+// fuzzPixels makes, of each size and offset, with a default image apart
+// from the animation at an origin of its own and each compression level,
+// and checks the properties that EncodeAll documents: it succeeds exactly
+// when every frame is inside the output buffer, and then the datastream
+// has the layout of Section 4.9.1, image/png reads its default image, and
+// DecodeAll returns the frames as they were given, each with the colours
+// that image/png gives it alone, which is APNG's precision, since the
+// format is lossless. It also checks that Canvases assembles the animation
+// as given, at either bit depth, as checkCanvases does, which takes frames
+// of types that DecodeAll does not return and outside the output buffer.
 func FuzzEncodeAll(f *testing.F) {
-	f.Add(uint8(15), uint8(11), uint16(0), false, []byte{3, 15, 0, 0, 191, 1, 2, 3, 4, 0, 3, 4, 5, 6, 9, 9, 9, 9})
-	f.Add(uint8(9), uint8(9), uint16(2), true, []byte{1, 0, 9, 0, 0, 80, 5, 2, 2, 2, 20, 7, 7, 7, 7, 67, 3, 1, 1, 9})
-	f.Add(uint8(5), uint8(7), uint16(1), true, []byte{6, 4, 0, 0, 34, 1, 2, 3, 2, 1, 1, 5, 10, 200})
-	f.Fuzz(func(t *testing.T, cw, ch uint8, plays uint16, hidden bool, data []byte) {
-		a := &Animation{Config: image.Config{Width: int(cw%32) + 1, Height: int(ch%32) + 1}, LoopCount: int(plays), DefaultIsFrame: !hidden}
+	// An NRGBA frame that does not cover the output buffer as the default
+	// image, an animation of Gray and RGBA frames, and one RGBA64 frame.
+	f.Add(uint8(15), uint8(11), uint16(0), false, false, uint8(0), int8(0), int8(0),
+		[]byte{3, 15, 0, 0, 191, 1, 2, 3, 4, 0, 3, 4, 5, 6, 9, 9, 9, 9})
+	f.Add(uint8(9), uint8(9), uint16(2), true, true, uint8(4), int8(-3), int8(5),
+		[]byte{1, 0, 9, 0, 0, 80, 5, 2, 2, 2, 20, 7, 7, 7, 7, 67, 3, 1, 1, 9})
+	f.Add(uint8(5), uint8(7), uint16(1), true, false, uint8(1), int8(2), int8(-1),
+		[]byte{6, 4, 0, 0, 34, 1, 2, 3, 2, 1, 1, 5, 10, 200})
+	// A YCbCr default image and frames of other subsample ratios, one in
+	// a genericImage blended OVER, at 16 bits and the best compression.
+	f.Add(uint8(7), uint8(5), uint16(0), false, true, uint8(3), int8(0), int8(0), slices.Concat(
+		fuzzFrame(10+2*fuzzKinds, 8, 6, 0, 0, 0x10, 0x80, 0xf0, 0x35, 0x9a),
+		fuzzFrame(10+5*fuzzKinds|0x40, 3, 3, 3, 2, 0x20, 0x40, 0xe0),
+		fuzzFrame(12+10*fuzzKinds, 4, 3, 1, 1, 0x7f, 0x01, 0xc3, 0x66)))
+	// A hidden default image at a negative origin, and NYCbCrA, Alpha16
+	// blended OVER and CMYK frames, at the best speed.
+	f.Add(uint8(6), uint8(6), uint16(3), true, false, uint8(2), int8(-6), int8(-6), slices.Concat(
+		fuzzFrame(11+fuzzKinds, 6, 5, 1, 1, 0x90, 0x20, 0x40, 0x08),
+		fuzzFrame(8+10*fuzzKinds, 3, 3, 4, 4, 0x11, 0x99, 0x33, 0xcc),
+		fuzzFrame(9, 2, 2, 0, 0, 0x05, 0xfa, 0x80, 0x00)))
+	// RGBA64 blended OVER with DisposalPrevious as the first frame, then
+	// Alpha, a palette of 92 translucent colours and the same palette in a
+	// genericImage, with nil Options.
+	f.Add(uint8(4), uint8(4), uint16(0), false, false, uint8(4), int8(0), int8(0), slices.Concat(
+		fuzzFrame(6+10*fuzzKinds, 5, 5, 0, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80),
+		fuzzFrame(7, 2, 2, 3, 3, 0x40, 0x80, 0xff, 0x00),
+		fuzzFrame(3*fuzzKinds, 4, 2, 0, 3, 0x12, 0x34, 0x56),
+		fuzzFrame(12+12*fuzzKinds, 3, 3, 1, 1, 0x05, 0x50, 0x2a)))
+	// A frame left of the output buffer, which EncodeAll rejects.
+	f.Add(uint8(3), uint8(3), uint16(0), false, false, uint8(0), int8(0), int8(0), slices.Concat(
+		fuzzFrame(1, 4, 4, 0, 0, 0x80),
+		fuzzFrame(1, 2, 2, -1, 0, 0x40)))
+	f.Fuzz(func(t *testing.T, cw, ch uint8, plays uint16, hidden, deep bool, level uint8, dx, dy int8, data []byte) {
+		model := color.NRGBAModel
+		if deep {
+			model = color.NRGBA64Model
+		}
+		a := &Animation{
+			Config:    image.Config{ColorModel: model, Width: int(cw%32) + 1, Height: int(ch%32) + 1},
+			LoopCount: int(plays), DefaultIsFrame: !hidden,
+		}
 		canvas := image.Rect(0, 0, a.Config.Width, a.Config.Height)
 		valid := true
 		for len(data) > 0 && len(a.Frames) < 8 {
@@ -764,9 +927,9 @@ func FuzzEncodeAll(f *testing.F) {
 				break
 			}
 			if hidden && a.Default == nil {
-				// The default image is of the kind of the first frame, at
-				// its origin.
-				a.Default = fuzzPixels(k, canvas.Add(m.Bounds().Min), data)
+				// The default image is of the kind of the first frame,
+				// with the size of the output buffer, at any origin.
+				a.Default = fuzzPixels(k, canvas.Add(image.Pt(int(dx), int(dy))), data)
 			}
 			if !hidden && len(a.Frames) == 0 {
 				valid = m.Bounds() == canvas
@@ -776,8 +939,13 @@ func FuzzEncodeAll(f *testing.F) {
 				Blend: BlendMethod(k >> 7), Dispose: DisposalMethod(k % 3)})
 		}
 		valid = valid && len(a.Frames) > 0
+		checkCanvases(t, a)
+		var o *Options
+		if int(level)%(len(fuzzLevels)+1) < len(fuzzLevels) {
+			o = &Options{CompressionLevel: fuzzLevels[int(level)%(len(fuzzLevels)+1)]}
+		}
 		var buf bytes.Buffer
-		err := EncodeAll(&buf, a, nil)
+		err := EncodeAll(&buf, a, o)
 		if !valid {
 			var fe FormatError
 			if !errors.As(err, &fe) || buf.Len() != 0 {
