@@ -94,6 +94,8 @@ func TestCorpusStable(t *testing.T) {
 		"alpha-ramp":             "1fe3d51cd9f3ce4da483a89ae3fcc3754dd462e9c98514fb884e58c9bdd37af6",
 		"alpha-transparent":      "32e1eead181398ee750c03920187b3420266321fe8dda75205c40a5766abe6d9",
 		"alpha-premultiplied":    "5fd3fbf771c24f68ff2e8e1cd2083b3bf2e9efca7b593f68a19ae95b53841be8",
+		"alpha-columns":          "e8f13945c05e22b6476a90187ecf89a4e2a8db355893ff547578d12690403a2b",
+		"alpha-columns-rows":     "3056fad07ed47a16b1123eb2303a3f387587c33de4fd5283c205c6fa05d13072",
 		"odd-1x1":                "9daca6b3a94202fdf96aaec3491cf10727a7a29fcd3ce929ec494147789a25ce",
 		"odd-1x37":               "777becb8668f34ec37dc94af89631a2a83221bf6a6e8073ab40cc5c654d5e4ce",
 		"odd-37x1":               "c3d8256a38e5843ca42f7c907efa96b7723901406de492ec5d873088833273ab",
@@ -164,6 +166,8 @@ func TestCorpusAlpha(t *testing.T) {
 		"alpha-ramp":          false,
 		"alpha-transparent":   false,
 		"alpha-premultiplied": false,
+		"alpha-columns":       false,
+		"alpha-columns-rows":  false,
 	}
 	for _, c := range Corpus() {
 		if c.Kind != Alpha {

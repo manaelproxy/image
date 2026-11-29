@@ -136,6 +136,10 @@ func Corpus() []Case {
 		alphaTransparent(64, 48, 9))
 	add("alpha-premultiplied", Alpha, "photo(128x96, seed 10) with a vertical alpha ramp as *image.RGBA",
 		toRGBA(alphaRampVertical(128, 96, 10)))
+	add("alpha-columns", Alpha, "photo(96x64, seed 19) with random alpha repeated down each column, plus noise",
+		alphaColumns(96, 64, 19))
+	add("alpha-columns-rows", Alpha, "photo(96x64, seed 20) with alpha the sum of random columns and rows, plus noise",
+		alphaColumnsRows(96, 64, 20))
 
 	for i, d := range []image.Point{{1, 1}, {1, 37}, {37, 1}, {3, 5}, {17, 13}, {129, 67}} {
 		seed := uint64(11 + i)
@@ -442,6 +446,48 @@ func alphaTransparent(w, h int, seed uint64) *image.NRGBA {
 	for i := 0; i < len(m.Pix); i += 4 {
 		v := r.next()
 		m.Pix[i], m.Pix[i+1], m.Pix[i+2], m.Pix[i+3] = uint8(v), uint8(v>>8), uint8(v>>16), 0
+	}
+	return m
+}
+
+// alphaColumns gives photo(w, h, seed) an alpha of one random value for
+// each column, with 0 or 1 of noise added at each pixel: alpha that a
+// predictor from the pixel above codes best, for which an encoder of the
+// 'ALPH' chunk of WebP chooses its vertical filter.
+func alphaColumns(w, h int, seed uint64) *image.NRGBA {
+	m := photo(w, h, seed)
+	r := newRNG(seed)
+	cols := make([]int, w)
+	for x := range cols {
+		cols[x] = r.intn(255)
+	}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			m.Pix[m.PixOffset(x, y)+3] = uint8(cols[x] + r.intn(2))
+		}
+	}
+	return m
+}
+
+// alphaColumnsRows gives photo(w, h, seed) an alpha that is the sum of a
+// random value for each column and one for each row, at most 126 each,
+// with 0 to 3 of noise added at each pixel: alpha that the gradient
+// predictor, left plus above less above-left, codes best, for which an
+// encoder of the 'ALPH' chunk of WebP chooses its gradient filter.
+func alphaColumnsRows(w, h int, seed uint64) *image.NRGBA {
+	m := photo(w, h, seed)
+	r := newRNG(seed)
+	cols, rows := make([]int, w), make([]int, h)
+	for x := range cols {
+		cols[x] = r.intn(127)
+	}
+	for y := range rows {
+		rows[y] = r.intn(127)
+	}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			m.Pix[m.PixOffset(x, y)+3] = uint8(cols[x] + rows[y] + r.intn(4))
+		}
 	}
 	return m
 }

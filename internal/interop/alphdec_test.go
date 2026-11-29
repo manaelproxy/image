@@ -28,7 +28,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
 	"io"
 	"path/filepath"
 	"strings"
@@ -84,32 +83,6 @@ func decodeAlpha(t *testing.T, data []byte) ([]uint8, error) {
 	return nycc.A, nil
 }
 
-// filterImages returns two images whose alpha makes cwebp choose the
-// vertical and the gradient filtering method when it compresses alpha,
-// which it chooses for no corpus image: alpha that repeats down columns
-// of random values, and the sum of such columns and rows, each with a
-// little noise. The noise and the values come from a hash of the
-// position, so that the images do not depend on a generator.
-func filterImages() []imagetest.Case {
-	hash := func(x, y, k int) uint8 {
-		h := uint32(x)*0x9e3779b1 ^ uint32(y)*0x85ebca77 ^ uint32(k)*0xc2b2ae3d
-		h ^= h >> 15
-		h *= 0x2c1b3c6d
-		h ^= h >> 12
-		return uint8(h)
-	}
-	columns := image.NewNRGBA(image.Rect(0, 0, 96, 64))
-	sum := image.NewNRGBA(image.Rect(0, 0, 96, 64))
-	for y := range 64 {
-		for x := range 96 {
-			noise := hash(x, y, 0) & 3
-			columns.SetNRGBA(x, y, color.NRGBA{120, 80, 40, hash(x, 0, 1) + noise&1})
-			sum.SetNRGBA(x, y, color.NRGBA{120, 80, 40, hash(x, 0, 2)/2 + hash(0, y, 3)/2 + noise})
-		}
-	}
-	return []imagetest.Case{{Name: "alpha-columns", Image: columns}, {Name: "alpha-columns-rows", Image: sum}}
-}
-
 // alphaReferenceOptions are the cwebp settings whose alpha the ALPH
 // decoder must match dwebp on: raw and compressed alpha with each of
 // cwebp's filter choices, and level reduction, which sets Preprocessing.
@@ -127,18 +100,19 @@ var alphaReferenceOptions = [][]string{
 }
 
 // TestALPHDecodeReference decodes the alpha of cwebp's lossy output for
-// every corpus image with alpha and those of filterImages, with every
-// setting of alphaReferenceOptions, and requires dwebp's alpha plane
-// exactly. It also requires the files together to use every filtering
-// method, both compression methods and level reduction, so that a change
-// to cwebp that stops reaching one shows.
+// every corpus image with alpha and every setting of
+// alphaReferenceOptions, and requires dwebp's alpha plane exactly. It also
+// requires the files together to use every filtering method, which
+// alpha-columns and alpha-columns-rows make cwebp choose, both compression
+// methods and level reduction, so that a change to cwebp or the corpus
+// that stops reaching one shows.
 func TestALPHDecodeReference(t *testing.T) {
 	var filters [4]int
 	var compressions [2]int
 	var reduced int
 	for _, opts := range alphaReferenceOptions {
 		t.Run(strings.Join(opts, ""), func(t *testing.T) {
-			for _, c := range append(alphaCorpus(), filterImages()...) {
+			for _, c := range alphaCorpus() {
 				t.Run(c.Name, func(t *testing.T) {
 					data := cwebpEncode(t, c.Image, append([]string{"-q", "75"}, opts...)...)
 					payload, err := chunkPayload(data, "ALPH")
