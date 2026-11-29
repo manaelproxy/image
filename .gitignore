@@ -7,3 +7,7 @@
 
 # Reference codecs installed by scripts/install-reference-codecs.sh
 /.tools/
+
+# Test binaries that go test writes to the current directory with -c or a
+# profiling flag (-cpuprofile, -memprofile, -blockprofile, -mutexprofile)
+*.test
