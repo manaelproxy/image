@@ -540,3 +540,57 @@ func TestFromPQHLG(t *testing.T) {
 		t.Error("FromHLG accepted a peak of 0")
 	}
 }
+
+// TestEncodeAllAlpha checks that EncodeAll writes the colour of a
+// translucent image unassociated with its alpha, as GenerateGainMap reads
+// it, so that the HDR rendition comes back from a translucent base image,
+// and the samples of a translucent gain map are kept.
+func TestEncodeAllAlpha(t *testing.T) {
+	const w, h = 16, 16
+	r := image.Rect(0, 0, w, h)
+	nrgba := image.NewNRGBA(r)
+	nrgba64 := image.NewNRGBA64(r)
+	for i := range w * h {
+		copy(nrgba.Pix[4*i:], []byte{255, 255, 255, 128})
+		nrgba64.SetNRGBA64(i%w, i/w, color.NRGBA64{0xffff, 0xffff, 0xffff, 0x8000})
+	}
+	hdr := &LinearImage{Pix: make([]float32, 3*w*h), Stride: 3 * w, Rect: r, Primaries: BT709}
+	for i := range hdr.Pix {
+		hdr.Pix[i] = 4
+	}
+	for _, sdr := range []image.Image{nrgba, nrgba64} {
+		m, err := GenerateGainMap(sdr, hdr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := DecodeAll(bytes.NewReader(encodeAll(t, m, &Options{Quality: 100, GainMapQuality: 100})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.HDR(math.Inf(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range got.Pix {
+			if math.Abs(float64(v)-4) > 0.05 {
+				t.Fatalf("%T: sample %d of the HDR rendition is %g, want 4", sdr, i, v)
+			}
+		}
+	}
+
+	gm := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+	for i := range 16 {
+		copy(gm.Pix[4*i:], []byte{200, 200, 200, 64})
+	}
+	d, err := DecodeAll(bytes.NewReader(encodeAll(t, &Image{Base: testRGBA(r), GainMap: gm, Metadata: publicMetadata(&testMetadata)},
+		&Options{Quality: 100, GainMapQuality: 100})))
+	if err != nil || d.GainMap == nil {
+		t.Fatalf("DecodeAll: %v, %v", err, d.GainMapError)
+	}
+	if c := color.GrayModel.Convert(d.GainMap.At(1, 1)).(color.Gray); c.Y < 198 || c.Y > 202 {
+		t.Errorf("gain map sample %d, want 200", c.Y)
+	}
+	if !nrgba.Opaque() && nrgba.Pix[3] != 128 {
+		t.Error("EncodeAll changed its input")
+	}
+}

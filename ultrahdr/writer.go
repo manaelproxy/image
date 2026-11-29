@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"io"
 	"math"
@@ -69,8 +70,11 @@ const maxJPEGSide = 0xffff
 // Both images are encoded by image/jpeg, as baseline JPEG: a gain map that
 // is an *image.Gray as a grayscale JPEG, and any other image, the base
 // image too, in colour with 4:2:0 chroma subsampling, the only kind that
-// image/jpeg writes. Alpha is ignored. EncodeAll then writes the marker
-// segments of Ultra HDR around the coded data that image/jpeg writes:
+// image/jpeg writes. Alpha is ignored: a pixel of an image that is not
+// opaque is written in its colour unassociated with alpha, as
+// GenerateGainMap reads it, not premultiplied by alpha, as image/jpeg
+// alone would write it. EncodeAll then writes the marker segments of
+// Ultra HDR around the coded data that image/jpeg writes:
 //
 //   - In the primary image, after SOI: an APP1 segment with the XMP
 //     packet, which holds hdrgm:Version and the GContainer directory that
@@ -243,7 +247,9 @@ func checkColour(m *Image) error {
 
 // jpegEncode encodes img with image/jpeg at quality q, and checks that the
 // result starts with SOI, as image/jpeg writes it, followed by a marker.
+// An image that is not opaque is made opaque first, by opaque.
 func jpegEncode(img image.Image, q int) ([]byte, error) {
+	img = opaque(img)
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: q}); err != nil {
 		return nil, err
@@ -280,4 +286,43 @@ func appendICC(b []byte, profile []byte) []byte {
 		b = appendSegment(b, markerAPP2, iccSignature, append([]byte{byte(k + 1), byte(n)}, chunk...))
 	}
 	return b
+}
+
+// opaque returns img with its alpha dropped: each pixel keeps its colour
+// unassociated with alpha, as FromSRGB and GenerateGainMap read it, and
+// becomes opaque. image/jpeg would instead write the colour premultiplied
+// by alpha, which RGBA returns, so that a translucent base image would
+// not be the one its gain map was computed from. An image that reports
+// itself opaque, or whose type has no alpha, is returned as it is.
+func opaque(img image.Image) image.Image {
+	switch m := img.(type) {
+	case *image.Gray, *image.Gray16, *image.YCbCr, *image.CMYK:
+		return img
+	case *image.NRGBA:
+		if m.Opaque() {
+			return img
+		}
+		b := m.Rect
+		out := image.NewNRGBA(b)
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			copy(out.Pix[out.PixOffset(b.Min.X, y):], m.Pix[m.PixOffset(b.Min.X, y):m.PixOffset(b.Max.X, y)])
+		}
+		for i := 3; i < len(out.Pix); i += 4 {
+			out.Pix[i] = 0xff
+		}
+		return out
+	}
+	if o, ok := img.(interface{ Opaque() bool }); ok && o.Opaque() {
+		return img
+	}
+	b := img.Bounds()
+	out := image.NewNRGBA64(b)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := color.NRGBA64Model.Convert(img.At(x, y)).(color.NRGBA64)
+			c.A = 0xffff
+			out.SetNRGBA64(x, y, c)
+		}
+	}
+	return out
 }
