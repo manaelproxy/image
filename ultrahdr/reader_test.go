@@ -234,6 +234,20 @@ func TestDecodeAllPrecedence(t *testing.T) {
 			t.Fatalf("GainMapError = %v, GainMap %T: want a FormatError and no gain map", m.GainMapError, m.GainMap)
 		}
 	})
+	t.Run("iso-backward-with-xmp", func(t *testing.T) {
+		// The backward direction is what the preferred metadata says of
+		// the gain map, so the XMP metadata must not be used instead.
+		iso := imagetest.ISO21496(fixture(&testMetadata), true)
+		iso[4] |= isoBackwardDirection
+		m, err := DecodeAll(bytes.NewReader(both(iso).Assemble()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ue UnsupportedError
+		if !errors.As(m.GainMapError, &ue) || m.GainMap != nil || m.Metadata != nil {
+			t.Fatalf("GainMapError = %v, GainMap %T: want an UnsupportedError and no gain map", m.GainMapError, m.GainMap)
+		}
+	})
 	t.Run("iso-unsupported-without-xmp", func(t *testing.T) {
 		u := isoFile(t, &testMetadata)
 		u.GainMapISO[0] = 1

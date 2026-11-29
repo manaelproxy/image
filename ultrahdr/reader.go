@@ -250,7 +250,8 @@ func describesGainMap(img *jpegImage) bool {
 }
 
 // gainMapMetadata reads the metadata of the gain map image, preferring
-// its ISO 21496-1 metadata, and reports whether the gain map is applied
+// its ISO 21496-1 metadata unless it is of a minimum version other than 0,
+// and reports whether the gain map is applied
 // in the colour space of the base image, which XMP metadata always has.
 func gainMapMetadata(img *jpegImage) (gainmap.Metadata, bool, error) {
 	var isoErr error
@@ -259,8 +260,12 @@ func gainMapMetadata(img *jpegImage) (gainmap.Metadata, bool, error) {
 		if err == nil {
 			return m.md, m.useBaseColorSpace, nil
 		}
-		var ue UnsupportedError
-		if !errors.As(err, &ue) || img.xmp == nil {
+		// Only a minimum version that the package does not read falls
+		// back to XMP: that metadata is of a form the package cannot
+		// interpret, whereas any other error, such as the backward
+		// direction, is what the preferred metadata says of this gain
+		// map, which the XMP metadata then must not override.
+		if minVersion, _, _ := isoVersion(img.iso); minVersion == 0 || img.xmp == nil {
 			return m.md, false, publicError(err)
 		}
 		isoErr = err
