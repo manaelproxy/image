@@ -22,14 +22,16 @@
 // & Decoding Process Specification that an AV1 still-image decoder and
 // encoder share: the bit-level descriptors, the OBU framing, the
 // sequence header, the frame header of an intra frame, the tile groups,
-// and the symbol decoder and encoder with the adaptation of their CDFs.
-// On them it builds the tile syntax of an intra frame and the intra
+// the symbol decoder and encoder with the adaptation of their CDFs, and
+// the inverse transforms with forward transforms that match them. On
+// them it builds the tile syntax of an intra frame and the intra
 // prediction process, and the first stage of a still-image encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
 // headers and the OBU framing, which the container code also needs, and
-// keeps the symbol coder, which only the tile syntax uses, unexported.
+// keeps the symbol coder and the transforms, which only the tile syntax
+// and the reconstruction use, unexported.
 //
 // # Bitstream
 //
@@ -117,6 +119,30 @@
 // has the least squared error against the source. A frame wider than
 // MAX_TILE_WIDTH, or larger than MAX_TILE_AREA, is split into the
 // fewest uniformly spaced tiles that the limits allow.
+//
+// # Transforms
+//
+// inverseTransform is the 2D inverse transform process of Section
+// 7.13.3, for every transform size and type and a bit depth of 8 to 12,
+// with the flips that the reconstruct process of Section 7.12.3 applies
+// to a FLIPADST. Its 1D transforms are those of Section 7.13.2: the DCT
+// of 4 to 64 points, the ADST of 4, 8 and 16 points, the identity of 4
+// to 32 points, and the Walsh-Hadamard transform of a lossless block.
+// The butterfly steps of the DCT, the ADST8 and the ADST16 are written
+// once, as lists of the steps B and H in the order the specification
+// invokes them. It computes in int32, with the products in 64 bits; the
+// tests run the same code in int64 and check that the results agree.
+// The dequantization of Section 7.12.2 and the addition to the
+// prediction are left to the decoder.
+//
+// The specification defines no forward transform. forwardTransform runs
+// each list in reverse with each step transposed, which is close to
+// N / 2 times the inverse of a 1D transform of N points; it corrects
+// the gain of each basis function, which the rounding of the constants
+// leaves up to 7e-4 from that, and scales the result so that
+// inverseTransform returns the residual up to rounding. Its
+// Walsh-Hadamard transform undoes the inverse's steps, so that a
+// lossless block returns exactly. Quantization is left to the encoder.
 //
 // # Untrusted input
 //

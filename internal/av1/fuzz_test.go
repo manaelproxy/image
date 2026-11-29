@@ -401,3 +401,37 @@ func FuzzDecodeTiles(f *testing.F) {
 		}
 	})
 }
+
+// FuzzInverseTransform checks that inverseTransform takes any
+// coefficients at any size and type without panicking, and that its
+// int32 arithmetic gives what the same process gives in int64, so that
+// nothing overflows. Each coefficient is three bytes of data, a signed
+// 24-bit value that may lie beyond the range Section 7.12.3 clips to;
+// the coefficients past the end of data are zero.
+func FuzzInverseTransform(f *testing.F) {
+	f.Add(uint16(0), []byte{0x7f, 0xff, 0xff})
+	f.Add(uint16(4), bytes.Repeat([]byte{0x40, 0x00, 0x00, 0xc0, 0x00, 0x00}, 512))
+	f.Add(uint16(19*3+5), bytes.Repeat([]byte{0x01, 0x23, 0x45, 0xfe, 0xdc, 0xba}, 40))
+	f.Add(uint16(19*16*2), bytes.Repeat([]byte{0x00, 0x80, 0x00}, 16))
+	f.Add(uint16(19*16*3), []byte{0x00, 0x10, 0x00, 0xff, 0xf0, 0x00})
+	f.Fuzz(func(t *testing.T, params uint16, data []byte) {
+		txSz := txSize(params % uint16(txSizes))
+		typ := txType(params / uint16(txSizes) % uint16(txTypes))
+		rest := params / uint16(txSizes) / uint16(txTypes)
+		bitDepth := [3]int{8, 10, 12}[rest%3]
+		lossless := rest/3&1 != 0 && txSz == tx4x4
+		if !validTransform(txSz, typ) {
+			typ = dctDCT
+		}
+		_, _, n := transformDims(txSz)
+		dequant := make([]int32, n)
+		for i := range dequant {
+			if 3*i+2 >= len(data) {
+				break
+			}
+			v := int32(data[3*i])<<16 | int32(data[3*i+1])<<8 | int32(data[3*i+2])
+			dequant[i] = v << 8 >> 8
+		}
+		checkNoOverflow(t, dequant, txSz, typ, bitDepth, lossless)
+	})
+}
