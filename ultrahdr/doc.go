@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package ultrahdr implements an Ultra HDR JPEG decoder.
+// Package ultrahdr implements an Ultra HDR JPEG decoder and encoder.
 //
 // An Ultra HDR JPEG file, as the Ultra HDR Image Format v1.1 defines it,
 // is a JPEG file whose primary image is an SDR rendition that any JPEG
@@ -30,10 +30,13 @@
 // to the primary image, in proportion to how much brighter it can go.
 //
 // DecodeAll reads the primary image and, when the file has one, the gain
-// map and its metadata; Image.HDR applies them for a given display. The
-// package reads and checks the container itself, the JPEG marker
-// segments, the MPF segment, the GContainer directory and both kinds of
-// metadata, and decodes both images with image/jpeg, so that the primary
+// map and its metadata; Image.HDR applies them for a given display.
+// GenerateGainMap computes a gain map from an SDR and an HDR rendition,
+// and EncodeAll writes an Image, the one DecodeAll returns or the one
+// GenerateGainMap returns, as an Ultra HDR file. The package reads, checks
+// and writes the container itself, the JPEG marker segments, the MPF
+// segment, the GContainer directory and both kinds of metadata, and
+// decodes and encodes both images with image/jpeg, so that the primary
 // image is exactly what image/jpeg returns for the file. It is written
 // from the Android specification, cited by heading because its headings
 // are not numbered, and from libultrahdr where the specification leaves a
@@ -52,6 +55,50 @@
 // map checks it. HDR returns ErrNoGainMap rather than the SDR rendition
 // for an image without a gain map, so that a missing gain map is never
 // mistaken for one that does nothing.
+//
+// # Encoding
+//
+// GenerateGainMap takes both renditions, an SDR image encoded with the
+// sRGB transfer function and an HDR LinearImage, which FromPQ and FromHLG
+// make from a BT.2100 PQ or HLG image, and makes the gain map that turns
+// one into the other, with the defaults of the specification's tips: a
+// single-channel gain map of a quarter of the base image's width and
+// height, a gamma of 1.0 and offsets of 1/64. It does not invent HDR
+// content: given only an SDR image there is nothing to recover. EncodeAll
+// then compresses the base image and the gain map with image/jpeg, at
+// Options.Quality and Options.GainMapQuality, and writes the hdrgm XMP
+// metadata and the ISO 21496-1 metadata, both, as "ISO 21496-1
+// Compatibility" says an encoder should.
+//
+// The HDR rendition that a decoder reconstructs from the file differs
+// from the one GenerateGainMap was given in four ways:
+//
+//   - The gain map holds 8-bit samples, which moves the log2 gain by up to
+//     (GainMapMax - GainMapMin)/510 at a gamma of 1.0, and its JPEG
+//     compression adds to that, scaled by the same range.
+//   - A gain map smaller than the base image holds the gain averaged over
+//     each of its pixels, which a decoder interpolates, so it cannot
+//     follow a gain that changes within one, at the edge of a highlight.
+//   - A single-channel gain map gives every channel the gain of the
+//     luminance, so the HDR rendition takes the colour of the SDR one;
+//     a multi-channel gain map keeps the colour of the HDR one, but
+//     image/jpeg writes it with its chroma subsampled 4:2:0, which blurs
+//     the differences between the gains of the channels.
+//   - The base image is compressed too, and the gain map, computed from
+//     the SDR rendition before compression, does not correct that.
+//
+// On a smooth image at quality 95 for both, the luminance of the
+// reconstruction is within 0.02 stops of the HDR rendition on average;
+// internal/interop measures the figures on the benchmark corpus, as
+// CONTRIBUTING.md describes.
+//
+// The specification indicates the colour profile of the primary image by
+// an ICC profile ("Color profile"). EncodeAll writes Image.ICCProfile as
+// it is given, so that one DecodeAll returned is kept, but generates none:
+// an Image without a profile is written without one, which a decoder takes
+// as sRGB, so EncodeAll rejects primaries other than BT709 without a
+// profile, and a caller with a Display P3 or BT.2100 SDR rendition gives
+// the profile of that colour space. EXIF metadata is not written.
 //
 // # Registration
 //
@@ -97,10 +144,20 @@
 //     takes no context: a reader that returns an error stops DecodeAll
 //     only while it is still reading, not once it is decoding.
 //
-// The package keeps no mutable state, so DecodeAll may be called from any
-// number of goroutines at once, each with its own reader, and HDR from
-// several goroutines on the same Image, which it only reads, as long as
-// none of them changes it.
+// EncodeAll and GenerateGainMap take their input from the caller, not from
+// untrusted bytes, and check it before they write or allocate: the sizes
+// of the images, the metadata against the constraints of "HDR Gain map
+// metadata", and the samples of the HDR rendition. GenerateGainMap
+// allocates 12 bytes per pixel of the base image for its linear version,
+// and as much again for the HDR rendition when it converts its primaries,
+// besides the gain map and its accumulators; EncodeAll keeps the whole
+// file in memory before writing it.
+//
+// The package keeps no mutable state, so DecodeAll and EncodeAll may be
+// called from any number of goroutines at once, each with its own reader
+// or writer, and HDR, GenerateGainMap and EncodeAll from several
+// goroutines on the same Image or LinearImage, which they only read, as
+// long as none of them changes it.
 //
 // # Patents
 //
@@ -108,5 +165,5 @@
 //
 // The notice is the one that Adobe's Gain Map Specification Patent
 // License requires; PATENTS.md records why the package relies on it, and
-// the other patents that concern decoding Ultra HDR files.
+// the other patents that concern decoding and encoding Ultra HDR files.
 package ultrahdr

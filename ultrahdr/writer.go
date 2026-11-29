@@ -1,0 +1,283 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package ultrahdr
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/jpeg"
+	"io"
+	"math"
+
+	"manael.org/x/image/internal/gainmap"
+)
+
+// The default qualities of EncodeAll. DefaultQuality is that of image/jpeg
+// for the base image, and DefaultGainMapQuality the lower end of the 85 to
+// 90 that Ultra HDR v1.1, "Gain map generation", suggests for the gain map.
+const (
+	DefaultQuality        = jpeg.DefaultQuality
+	DefaultGainMapQuality = 85
+)
+
+// Options are the encoding parameters of EncodeAll. Both qualities range
+// from 1 to 100, higher is better, as in jpeg.Options; a value outside that
+// range is clamped to it, so the zero value means 1.
+type Options struct {
+	// Quality is the quality of the base image, the SDR rendition.
+	Quality int
+	// GainMapQuality is the quality of the gain map image. Its error
+	// is an error in the log2 gain, which the range of the gain map,
+	// GainMapMax - GainMapMin, scales: see the package documentation.
+	GainMapQuality int
+}
+
+// maxSegment is the most payload an application segment holds: its length
+// field counts itself, ITU-T T.81, B.1.1.4.
+const maxSegment = 0xffff - 2
+
+// maxJPEGSide is the widest and tallest image that a JPEG frame header
+// holds, ITU-T T.81, B.2.2, and image/jpeg encodes.
+const maxJPEGSide = 0xffff
+
+// EncodeAll writes m to w as an Ultra HDR JPEG file, Ultra HDR v1.1,
+// "Encode": the base image as the primary image, which every JPEG decoder
+// displays, followed by the gain map image with its metadata. A nil o uses
+// DefaultQuality and DefaultGainMapQuality. EncodeAll writes what DecodeAll
+// reads, so an Image that DecodeAll returns is written again, with both
+// images encoded anew.
+//
+// Both images are encoded by image/jpeg, as baseline JPEG: a gain map that
+// is an *image.Gray as a grayscale JPEG, and any other image, the base
+// image too, in colour with 4:2:0 chroma subsampling, the only kind that
+// image/jpeg writes. Alpha is ignored. EncodeAll then writes the marker
+// segments of Ultra HDR around the coded data that image/jpeg writes:
+//
+//   - In the primary image, after SOI: an APP1 segment with the XMP
+//     packet, which holds hdrgm:Version and the GContainer directory that
+//     locates the gain map image ("Container element"); an APP2 segment
+//     with the ISO 21496-1 version, which the primary image carries for
+//     "ISO 21496-1 Compatibility"; the APP2 segments of m.ICCProfile; and
+//     an APP2 MPF segment that lists both images ("MPF storage of the gain
+//     map").
+//   - In the gain map image, after SOI: an APP1 segment with the hdrgm
+//     metadata in XMP and an APP2 segment with the ISO 21496-1 metadata,
+//     both kinds, as "ISO 21496-1 Compatibility" says an encoder should
+//     write, and the latter immediately after the former, as its figure
+//     places it.
+//
+// The ISO 21496-1 metadata holds each value as a fraction of 32-bit
+// integers, the nearest to it, and the XMP metadata the value of that
+// fraction, so that both kinds say the same and DecodeAll returns it
+// whichever it reads. That is within 2^-33 of a value of m.Metadata of
+// magnitude at most 1, and within 2^-31 of a larger one, relatively.
+//
+// An Image whose GainMap is nil is written as a JPEG file with its ICC
+// profile and no gain map, which DecodeAll reads as such; its Metadata must
+// be nil too. GainMapError is ignored.
+//
+// EncodeAll checks m before writing anything, and returns a FormatError
+// for what the format cannot hold: no base image, an empty one or one
+// larger than 65535 × 65535, an empty gain map or one of another aspect
+// ratio than the base image, metadata that breaks the constraints of "HDR
+// Gain map metadata" or that ISO 21496-1 fractions cannot hold, a gain map
+// without metadata or metadata without one, an ICC profile too large for
+// 255 segments or that names other primaries than m.Primaries, and a file
+// of 4 GiB or more, which MPF cannot locate. It returns an
+// UnsupportedError for what DecodeAll would not read back, a gain map
+// larger than the base image, and for Primaries other than BT709 without
+// an ICC profile, since the package generates none and a JPEG file without
+// one is read as sRGB. Errors from image/jpeg and from w are returned as
+// they are.
+//
+// EncodeAll keeps the whole file in memory before writing it, since the
+// primary image records the size of the gain map image and its own size:
+// the two JPEG images and their segments, besides what image/jpeg
+// allocates.
+func EncodeAll(w io.Writer, m *Image, o *Options) error {
+	b, err := encode(m, o)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(b)
+	return err
+}
+
+// clampQuality clamps q to [1, 100], as jpeg.Encode does.
+func clampQuality(q int) int { return min(max(q, 1), 100) }
+
+func encode(m *Image, o *Options) ([]byte, error) {
+	opts := Options{Quality: DefaultQuality, GainMapQuality: DefaultGainMapQuality}
+	if o != nil {
+		opts = Options{Quality: clampQuality(o.Quality), GainMapQuality: clampQuality(o.GainMapQuality)}
+	}
+	if m == nil || m.Base == nil {
+		return nil, FormatError("no base image")
+	}
+	bb := m.Base.Bounds()
+	if bb.Empty() || bb.Dx() > maxJPEGSide || bb.Dy() > maxJPEGSide {
+		return nil, FormatError(fmt.Sprintf("base image of %dx%d is not from 1x1 to %dx%d", bb.Dx(), bb.Dy(), maxJPEGSide, maxJPEGSide))
+	}
+	if err := checkColour(m); err != nil {
+		return nil, err
+	}
+	var iso isoFractions
+	if m.GainMap == nil {
+		if m.Metadata != nil {
+			return nil, FormatError("metadata without a gain map")
+		}
+	} else {
+		if m.Metadata == nil {
+			return nil, FormatError("gain map without metadata")
+		}
+		gb := m.GainMap.Bounds()
+		if gb.Empty() {
+			return nil, FormatError("empty gain map")
+		}
+		if err := gainmap.CheckDimensions(bb.Dx(), bb.Dy(), gb.Dx(), gb.Dy()); err != nil {
+			return nil, publicError(err)
+		}
+		md := m.Metadata.internal()
+		if err := md.Validate(); err != nil {
+			return nil, publicError(err)
+		}
+		var err error
+		if iso, err = toISO(&md); err != nil {
+			return nil, err
+		}
+		// The rounding to fractions must not make the metadata invalid,
+		// for example by making HDRCapacityMax equal HDRCapacityMin.
+		rounded := iso.metadata()
+		if err := rounded.Validate(); err != nil {
+			return nil, publicError(err)
+		}
+	}
+
+	base, err := jpegEncode(m.Base, opts.Quality)
+	if err != nil {
+		return nil, err
+	}
+	if m.GainMap == nil {
+		out := make([]byte, 0, len(base)+len(m.ICCProfile)+64)
+		out = append(out, base[:2]...)
+		out = appendICC(out, m.ICCProfile)
+		out = append(out, base[2:]...)
+		return out, nil
+	}
+
+	gm, err := jpegEncode(m.GainMap, opts.GainMapQuality)
+	if err != nil {
+		return nil, err
+	}
+	md := iso.metadata()
+	var gainMap []byte
+	gainMap = append(gainMap, gm[:2]...)
+	gainMap = appendSegment(gainMap, markerAPP1, xmpNamespace, gainMapXMP(&md))
+	gainMap = appendSegment(gainMap, markerAPP2, isoNamespace, appendISO(nil, &iso))
+	gainMap = append(gainMap, gm[2:]...)
+
+	var p []byte
+	p = append(p, base[:2]...)
+	p = appendSegment(p, markerAPP1, xmpNamespace, primaryXMP(len(gainMap)))
+	p = appendSegment(p, markerAPP2, isoNamespace, []byte{0, 0, 0, 0})
+	p = appendICC(p, m.ICCProfile)
+	// The MP endian field follows the marker, the length and "MPF\0".
+	mpfPos := len(p) + 4 + len(mpfSignature)
+	primarySize := uint64(mpfPos) + mpfSize + uint64(len(base)-2)
+	total := primarySize + uint64(len(gainMap))
+	if total > math.MaxUint32 {
+		return nil, FormatError(fmt.Sprintf("a file of %d bytes, which MPF cannot locate the gain map in", total))
+	}
+	p = appendSegment(p, markerAPP2, mpfSignature,
+		appendMPF(nil, uint32(primarySize), uint32(primarySize)-uint32(mpfPos), uint32(len(gainMap))))
+	out := make([]byte, 0, total)
+	out = append(out, p...)
+	out = append(out, base[2:]...)
+	out = append(out, gainMap...)
+	return out, nil
+}
+
+// checkColour checks the ICC profile and the primaries of m against each
+// other. Ultra HDR v1.1, "Color profile", indicates the colour profile of
+// the primary image by an ICC profile, which also defines the colour space
+// of the HDR rendition ("Gain map generation"). The package writes the
+// profile it is given, and generates none, so primaries other than those
+// of sRGB, which a JPEG file without a profile is taken to have, need one.
+func checkColour(m *Image) error {
+	if m.Primaries != 0 && !m.Primaries.valid() {
+		return FormatError(fmt.Sprintf("unknown primaries %d", m.Primaries))
+	}
+	if len(m.ICCProfile) == 0 {
+		if m.Primaries != 0 && m.Primaries != BT709 {
+			return UnsupportedError(fmt.Sprintf("%v primaries without an ICC profile, which the package does not generate", m.Primaries))
+		}
+		return nil
+	}
+	if n := (len(m.ICCProfile) + maxICCChunk - 1) / maxICCChunk; n > 255 {
+		return FormatError(fmt.Sprintf("ICC profile of %d bytes takes more than 255 segments", len(m.ICCProfile)))
+	}
+	if p := iccPrimaries(m.ICCProfile); p != 0 && m.Primaries != 0 && p != m.Primaries {
+		return FormatError(fmt.Sprintf("ICC profile names %v primaries, not the %v of the image", p, m.Primaries))
+	}
+	return nil
+}
+
+// jpegEncode encodes img with image/jpeg at quality q, and checks that the
+// result starts with SOI, as image/jpeg writes it, followed by a marker.
+func jpegEncode(img image.Image, q int) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: q}); err != nil {
+		return nil, err
+	}
+	b := buf.Bytes()
+	if len(b) < 4 || b[0] != 0xff || b[1] != markerSOI || b[2] != 0xff {
+		return nil, fmt.Errorf("ultrahdr: image/jpeg wrote no SOI marker")
+	}
+	return b, nil
+}
+
+// appendSegment appends a marker segment with marker m whose payload is id
+// followed by data, ITU-T T.81, B.1.1.4. The callers keep the payload
+// within maxSegment.
+func appendSegment(b []byte, m byte, id string, data []byte) []byte {
+	n := 2 + len(id) + len(data)
+	b = append(b, 0xff, m, byte(n>>8), byte(n))
+	b = append(b, id...)
+	return append(b, data...)
+}
+
+// maxICCChunk is the most of an ICC profile that one APP2 segment holds,
+// after its signature and the sequence number and count that assembleICC
+// reads.
+const maxICCChunk = maxSegment - len(iccSignature) - 2
+
+// appendICC appends the APP2 segments that carry profile, as many as it
+// takes, each with its sequence number from 1 and the count, which
+// assembleICC reads back.
+func appendICC(b []byte, profile []byte) []byte {
+	n := (len(profile) + maxICCChunk - 1) / maxICCChunk
+	for k := range n {
+		chunk := profile[k*maxICCChunk : min((k+1)*maxICCChunk, len(profile))]
+		b = appendSegment(b, markerAPP2, iccSignature, append([]byte{byte(k + 1), byte(n)}, chunk...))
+	}
+	return b
+}

@@ -23,6 +23,8 @@ package ultrahdr_test
 import (
 	"bytes"
 	"fmt"
+	"image"
+	"image/color"
 	"image/jpeg"
 	"io"
 	"log"
@@ -93,4 +95,45 @@ func ExampleDecodeAll() {
 	// base (17,13), gain map (5,4), BT.709 primaries
 	// gain map applied in full from a display boost of 5.7
 	// PQ image (17,13), 0 samples clipped
+}
+
+// GenerateGainMap and EncodeAll write an Ultra HDR file from an SDR
+// rendition and an HDR one, here a BT.2100 PQ image: any JPEG decoder
+// shows the SDR rendition, and an Ultra HDR decoder the HDR one.
+func ExampleEncodeAll() {
+	sdr := image.NewRGBA(image.Rect(0, 0, 64, 32))
+	pq := image.NewRGBA64(sdr.Rect)
+	for y := range 32 {
+		for x := range 64 {
+			v := uint8(x * 4)
+			sdr.SetRGBA(x, y, color.RGBA{v, v, v, 255})
+			// A PQ signal from about 0 to 1000 cd/m².
+			s := uint16(x * 0xbfff / 63)
+			pq.SetRGBA64(x, y, color.RGBA64{s, s, s, 0xffff})
+		}
+	}
+	hdr, err := ultrahdr.FromPQ(pq, ultrahdr.BT2100, ultrahdr.ReferenceWhite)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// The SDR rendition is sRGB, so the HDR rendition is converted to
+	// its BT.709 primaries, the default.
+	m, err := ultrahdr.GenerateGainMap(sdr, hdr, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := ultrahdr.EncodeAll(&buf, m, &ultrahdr.Options{Quality: 90, GainMapQuality: 85}); err != nil {
+		log.Fatal(err)
+	}
+
+	d, err := ultrahdr.DecodeAll(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("base %v, gain map %v\n", d.Base.Bounds().Size(), d.GainMap.Bounds().Size())
+	fmt.Printf("gain map applied in full from a display boost of %.1f\n", math.Exp2(d.Metadata.HDRCapacityMax))
+	// Output:
+	// base (64,32), gain map (16,8)
+	// gain map applied in full from a display boost of 4.4
 }

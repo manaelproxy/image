@@ -32,6 +32,7 @@ import (
 	"reflect"
 	"testing"
 
+	"manael.org/x/image/internal/gainmap"
 	"manael.org/x/image/internal/imagetest"
 )
 
@@ -138,4 +139,113 @@ func checkDecodeAll(t *testing.T, data []byte) {
 			t.Fatalf("HDR(%g) is %v with %d samples for a %v base image", boost, hdr.Rect, len(hdr.Pix), bb)
 		}
 	}
+}
+
+// FuzzEncodeAll checks that EncodeAll returns a documented error for an
+// Image built from arbitrary values, or a file that DecodeAll reads back
+// with the images' sizes and the metadata, within the rounding to ISO
+// 21496-1 fractions, that both kinds of metadata in it agree on, and that
+// libultrahdr's and the decoder's way of locating the gain map agree on.
+func FuzzEncodeAll(f *testing.F) {
+	f.Add(uint8(64), uint8(48), uint8(16), uint8(12), uint8(0), 75, 85, int16(-32), int16(160), int16(128), int16(1), int16(1), int16(0), int16(160), 0.0)
+	f.Add(uint8(9), uint8(7), uint8(3), uint8(3), uint8(0x0f), 0, 101, int16(0), int16(0), int16(64), int16(0), int16(0), int16(0), int16(1), 1.0/3)
+	f.Add(uint8(5), uint8(5), uint8(6), uint8(6), uint8(0x02), 50, 50, int16(10), int16(5), int16(64), int16(1), int16(1), int16(0), int16(64), math.Pi)
+	f.Fuzz(func(t *testing.T, w, h, mw, mh, flags uint8, q, gq int, lo, hi, gamma, osdr, ohdr, cmin, cmax int16, extra float64) {
+		base := testRGBA(image.Rect(0, 0, int(w), int(h)))
+		var gm image.Image
+		if flags&1 != 0 {
+			gm = testRGBA(image.Rect(0, 0, int(mw), int(mh)))
+		} else {
+			gm = testGray(int(mw), int(mh))
+		}
+		md := gainmap.Uniform(float64(hi) / 64)
+		for c := range 3 {
+			md.GainMapMin[c] = float64(lo) / 64
+			md.Gamma[c] = float64(gamma) / 64
+			md.OffsetSDR[c], md.OffsetHDR[c] = float64(osdr)/64, float64(ohdr)/64
+		}
+		md.HDRCapacityMin, md.HDRCapacityMax = float64(cmin)/64, float64(cmax)/64
+		// One field of one channel takes an arbitrary value.
+		switch flags >> 4 & 7 {
+		case 1:
+			md.GainMapMax[1] = extra
+		case 2:
+			md.Gamma[2] = extra
+		case 3:
+			md.OffsetHDR[0] = extra
+		case 4:
+			md.HDRCapacityMax = extra
+		}
+		m := &Image{Base: base, GainMap: gm, Metadata: publicMetadata(&md)}
+		if flags&2 != 0 {
+			m.ICCProfile = testICC(map[string][]byte{"cicp": cicpTag(12)})
+			m.Primaries = Primaries(flags >> 2 & 3)
+		}
+		if flags&0x80 != 0 {
+			m.GainMap, m.Metadata = nil, nil
+		}
+		var buf bytes.Buffer
+		if err := EncodeAll(&buf, m, &Options{Quality: q, GainMapQuality: gq}); err != nil {
+			var fe FormatError
+			var ue UnsupportedError
+			if !errors.As(err, &fe) && !errors.As(err, &ue) {
+				t.Fatalf("EncodeAll: undocumented error %v (%T)", err, err)
+			}
+			if buf.Len() != 0 {
+				t.Fatal("EncodeAll wrote before returning an error")
+			}
+			return
+		}
+		file := buf.Bytes()
+		d, err := DecodeAll(bytes.NewReader(file))
+		if err != nil {
+			t.Fatalf("DecodeAll: %v", err)
+		}
+		if d.Base.Bounds().Size() != base.Bounds().Size() || !bytes.Equal(d.ICCProfile, m.ICCProfile) {
+			t.Fatalf("base image %v and ICC profile of %d bytes", d.Base.Bounds(), len(d.ICCProfile))
+		}
+		if m.GainMap == nil {
+			if d.GainMap != nil || d.GainMapError != nil {
+				t.Fatalf("gain map %v, %v in a file written without one", d.GainMap, d.GainMapError)
+			}
+			return
+		}
+		if d.GainMapError != nil || d.GainMap.Bounds().Size() != gm.Bounds().Size() {
+			t.Fatalf("gain map %v: %v", d.GainMap, d.GainMapError)
+		}
+		got, want := d.Metadata.internal(), md
+		near := func(a, b float64) bool { return math.Abs(a-b) <= 1e-9*max(1, math.Abs(b)) }
+		ok := near(got.HDRCapacityMin, want.HDRCapacityMin) && near(got.HDRCapacityMax, want.HDRCapacityMax)
+		for c := range 3 {
+			ok = ok && near(got.GainMapMin[c], want.GainMapMin[c]) && near(got.GainMapMax[c], want.GainMapMax[c]) &&
+				near(got.Gamma[c], want.Gamma[c]) && near(got.OffsetSDR[c], want.OffsetSDR[c]) && near(got.OffsetHDR[c], want.OffsetHDR[c])
+		}
+		if !ok {
+			t.Fatalf("Metadata %+v, want %+v", got, want)
+		}
+		primary, err := scanJPEG(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := scanJPEG(file[primary.size:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		px, err := parseXMP(img.xmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fromXMP, err := px.metadata()
+		if err != nil || fromXMP != got {
+			t.Fatalf("XMP metadata %+v (%v), ISO 21496-1 metadata %+v", fromXMP, err, got)
+		}
+		entries, err := parseMPF(primary.mpf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if spans, err := mpfCandidates(entries, primary.mpfPos, primary.size, len(file)); err != nil ||
+			len(spans) != 1 || spans[0] != (span{primary.size, len(file) - primary.size}) {
+			t.Fatalf("MPF lists %v: %v", spans, err)
+		}
+	})
 }

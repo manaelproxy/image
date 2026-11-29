@@ -5,7 +5,7 @@
 
 Pure Go image codecs for WebP, AVIF, animated PNG and Ultra HDR JPEG, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, and the `ultrahdr` package decodes Ultra HDR JPEG images. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, and the `ultrahdr` package decodes and encodes Ultra HDR JPEG images. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
@@ -20,13 +20,13 @@ All live in a single module, `manael.org/x/image`, and are versioned together. C
 
 ## Design principles
 
-- **Specification first.** Each codec is developed from its specification. Existing codecs may be consulted to understand behaviour or to cross-check output, but are not translated wholesale; see [CONTRIBUTING.md](CONTRIBUTING.md). JPEG XL, which is being written under `internal/` and has no package yet, is the exception: the licence terms of its specification, ISO/IEC 18181, forbid using it with AI models, so it is written from [an article describing the format](https://arxiv.org/abs/2506.05987) and from [libjxl](https://github.com/libjxl/libjxl), and checked against libjxl and its [conformance suite](https://github.com/libjxl/conformance) rather than against the specification. HDR gain maps, which the `ultrahdr` package applies, are an exception for the same reason: ISO's licence terms forbid using ISO 21496-1 with AI models, so they are written from the [Ultra HDR Image Format](https://developer.android.com/media/platform/hdr-image-format) and from [libultrahdr](https://github.com/google/libultrahdr), and checked against libultrahdr rather than against ISO 21496-1.
+- **Specification first.** Each codec is developed from its specification. Existing codecs may be consulted to understand behaviour or to cross-check output, but are not translated wholesale; see [CONTRIBUTING.md](CONTRIBUTING.md). JPEG XL, which is being written under `internal/` and has no package yet, is the exception: the licence terms of its specification, ISO/IEC 18181, forbid using it with AI models, so it is written from [an article describing the format](https://arxiv.org/abs/2506.05987) and from [libjxl](https://github.com/libjxl/libjxl), and checked against libjxl and its [conformance suite](https://github.com/libjxl/conformance) rather than against the specification. HDR gain maps, which the `ultrahdr` package applies and generates, are an exception for the same reason: ISO's licence terms forbid using ISO 21496-1 with AI models, so they are written from the [Ultra HDR Image Format](https://developer.android.com/media/platform/hdr-image-format) and from [libultrahdr](https://github.com/google/libultrahdr), and checked against libultrahdr rather than against ISO 21496-1.
 - **Portable Go.** Production code builds with `CGO_ENABLED=0` on every platform Go supports: no cgo, WASM runtimes, external executables, handwritten assembly, or experimental SIMD packages. Dependencies are limited to the standard library and maintained `golang.org/x` packages.
 - **Untrusted input.** Decoders are written to be fed arbitrary bytes. Malformed input returns an error; it does not panic, loop, or allocate without bound.
 
 ## Initial scope
 
-The first releases cover **still images**, animated WebP, animated PNG, and the decoding of Ultra HDR JPEG.
+The first releases cover **still images**, animated WebP, animated PNG, and the decoding and encoding of Ultra HDR JPEG.
 
 ### WebP
 
@@ -91,19 +91,25 @@ The decoder reads and checks the chunks itself, from the specification, and deco
 
 ### Ultra HDR
 
-| Feature                                                                       | Decode                                    | Encode  |
-| ----------------------------------------------------------------------------- | ----------------------------------------- | ------- |
-| SDR primary image, as `image/jpeg` decodes it                                 | Supported                                 | Planned |
-| Gain map image, single- and multi-channel, located by GContainer XMP or MPF   | Supported                                 | Planned |
-| hdrgm XMP metadata, single values and per-channel arrays                      | Supported                                 | Planned |
-| ISO 21496-1 metadata, preferred when both are present                         | Supported, minimum version 0              | Planned |
-| HDR rendition for a given display boost                                       | Supported, in linear light                | —       |
-| Colour profile of the primary image                                           | Kept; BT.709, Display P3, BT.2100 named   | Planned |
-| ISO 21496-1 metadata whose base image is the HDR rendition                    | Unsupported                               | —       |
-| Gain map applied in the colour space of the alternate rendition               | Unsupported unless it is the base image's | —       |
-| JPEG encodings that `image/jpeg` does not read (arithmetic, 12-bit, lossless) | Unsupported                               | —       |
+| Feature                                                                       | Decode                                    | Encode                                               |
+| ----------------------------------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------- |
+| SDR primary image, as `image/jpeg` decodes it                                 | Supported                                 | Supported, as `image/jpeg` encodes it                |
+| Gain map image, single- and multi-channel, located by GContainer XMP or MPF   | Supported                                 | Supported, located by both                           |
+| Gain map generated from SDR and HDR renditions                                | —                                         | Supported, from linear, PQ or HLG HDR                |
+| hdrgm XMP metadata, single values and per-channel arrays                      | Supported                                 | Supported, written with ISO 21496-1                  |
+| ISO 21496-1 metadata, preferred when both are present                         | Supported, minimum version 0              | Supported, version 0                                 |
+| HDR rendition for a given display boost                                       | Supported, in linear light                | —                                                    |
+| Colour profile of the primary image                                           | Kept; BT.709, Display P3, BT.2100 named   | Written as given; none generated                     |
+| ISO 21496-1 metadata whose base image is the HDR rendition                    | Unsupported                               | Not written                                          |
+| Gain map applied in the colour space of the alternate rendition               | Unsupported unless it is the base image's | Not written                                          |
+| JPEG encodings that `image/jpeg` does not read (arithmetic, 12-bit, lossless) | Unsupported                               | Not written; baseline, chroma 4:2:0, as `image/jpeg` |
+| EXIF metadata                                                                 | Skipped                                   | Not written                                          |
 
 The decoder reads and checks the container itself, from the specification and, for what the specification leaves to ISO 21496-1 or to the Multi-Picture Format, from libultrahdr: the JPEG marker segments, the MPF segment, the GContainer directory of the primary image's XMP packet, and the hdrgm XMP and ISO 21496-1 metadata of the gain map image. Both images are decoded by `image/jpeg`, so the primary image is exactly what `jpeg.Decode` returns for the file, and the gain map is applied by the formulas of the specification, sampled bilinearly. Its result is checked against `ultrahdr_app` from libultrahdr, as [CONTRIBUTING.md](CONTRIBUTING.md) describes; conformance to ISO 21496-1 is not claimed.
+
+The encoder generates the gain map from an SDR and an HDR rendition by the formulas of the specification, with the defaults of its tips: a single-channel gain map of a quarter of the base image's width and height, a gamma of 1.0 and offsets of 1/64. It compresses both images with `image/jpeg` and writes the container itself: the GContainer directory and an MPF segment that both locate the gain map, and the gain map metadata as hdrgm XMP and as ISO 21496-1, both, as the specification says an encoder should, holding the same values. `ultrahdr_app` reads the files it writes, and reconstructs from them the HDR rendition that the specification's formula gives, as [CONTRIBUTING.md](CONTRIBUTING.md) describes. The encoder writes the ICC profile it is given and generates none, so an SDR rendition in Display P3 or BT.2100 primaries needs the caller's profile; the ICC specification is not among the sources yet.
+
+Measured on 29 November 2026 with `BenchmarkUltraHDREncode` over the 11 opaque images of the benchmark corpus, single-channel gain maps of a quarter size, against `ultrahdr_app` from libultrahdr 2.0.2 at the same qualities, `-q 75 -Q 85`: the files are 14% smaller, the HDR rendition reconstructed at full weight is 0.073 stops from the one it was generated from in luminance on average, against 0.079, and generation and encoding take 0.96 times as long over the corpus and 1.3 times on the photograph, `ultrahdr_app`'s time including its process. The two are not compared at equal quality: `ultrahdr_app` writes the base image of RGBA input with full-resolution chroma, and `image/jpeg` always subsamples it 4:2:0, so on the colourful illustrations the base image is 7 to 8 dB lower in PSNR. The photograph of 750 × 562 pixels allocates 12 MiB per encode, mostly the linear renditions of 12 bytes per pixel that generation works on.
 
 ### Limitations
 
@@ -207,7 +213,7 @@ An image that `png.Encode` would write otherwise is converted without changing i
 
 ### Ultra HDR
 
-The `ultrahdr` package has no `Decode`, `DecodeConfig` or `Encode` of its own, since `image/jpeg` already decodes the SDR primary image of an Ultra HDR file. It has a `DecodeAll`, modelled on `image/gif`'s for a file that holds several images, which returns the primary image and the gain map:
+The `ultrahdr` package has no `Decode`, `DecodeConfig` or `Encode` of its own, since `image/jpeg` already decodes and encodes the SDR primary image of an Ultra HDR file. It has a `DecodeAll` and an `EncodeAll`, modelled on `image/gif`'s for a file that holds several images, which read and write the primary image and the gain map:
 
 ```go
 func DecodeAll(r io.Reader) (*Image, error)
@@ -216,6 +222,11 @@ func (m *LinearImage) ConvertPrimaries(p Primaries) error
 func (m *LinearImage) PQ(white float64) (*image.RGBA64, int, error)
 func (m *LinearImage) HLG(white, peak float64) (*image.RGBA64, int, error)
 func (m *LinearImage) SRGB() (*image.RGBA64, int, error)
+
+func EncodeAll(w io.Writer, m *Image, o *Options) error
+func GenerateGainMap(sdr image.Image, hdr *LinearImage, o *GainMapOptions) (*Image, error)
+func FromPQ(m image.Image, p Primaries, white float64) (*LinearImage, error)
+func FromHLG(m image.Image, p Primaries, white, peak float64) (*LinearImage, error)
 ```
 
 `Image.Base` is the primary image as `jpeg.Decode` returns it, `Image.GainMap` the gain map image, an `*image.Gray` or an `*image.YCbCr`, and `Image.Metadata` the metadata with the fields and units of the hdrgm XMP metadata, whichever kind the file holds. `DecodeAll` reads every JPEG file: one that signals no gain map is returned with a nil `GainMap`.
@@ -223,6 +234,8 @@ func (m *LinearImage) SRGB() (*image.RGBA64, int, error)
 The SDR fallback that the specification asks for is explicit, and departs from the error convention below. A gain map or metadata that is invalid or unsupported makes the specification display the SDR image, so `DecodeAll` returns the primary image with a nil error and a nil `GainMap`, and the reason in `Image.GainMapError`, a `FormatError`, an `UnsupportedError` or `io.ErrUnexpectedEOF`. Only an error in the primary image, or from the reader, is returned as the error. `Image.HDR` returns `ErrNoGainMap` for an image without a gain map rather than the SDR rendition, so that a missing gain map is not mistaken for one that does nothing.
 
 `Image.HDR` returns a `LinearImage` of float32 linear-light samples, with 1.0 at SDR white, since the HDR rendition has no standard library type. It is not clipped or tone-mapped; `PQ`, `HLG` and `SRGB` encode it as an `*image.RGBA64` and report how many samples they clipped.
+
+`EncodeAll` writes an `Image`, the one that `DecodeAll` returns or the one that `GenerateGainMap` returns, so that a file read is written again with its metadata and ICC profile, both images encoded anew. `GenerateGainMap` takes the SDR rendition as an `image.Image` and the HDR one as a `LinearImage`, which `FromPQ` and `FromHLG` make from a BT.2100 PQ or HLG image, the inverses of `PQ` and `HLG`; it returns an `Image` with the gain map and the metadata that the specification derives from the two renditions. `GainMapOptions` holds the choices the specification leaves to the encoder, and a nil `*GainMapOptions` means `DefaultGainMapOptions`, the specification's tips. `Options` follows the convention below with two qualities, `Quality` for the base image and `GainMapQuality` for the gain map, and a nil `*Options` means `DefaultQuality`, 75, and `DefaultGainMapQuality`, 85, the lower end of the 85 to 90 that the specification suggests for the gain map. An `Image` without a gain map is written as a JPEG file with its ICC profile. `EncodeAll` returns a `FormatError`, before writing anything, for what the format cannot hold, such as invalid metadata or a gain map of another aspect ratio than the base image, and an `UnsupportedError` for a gain map larger than the base image, which `DecodeAll` would not read, or for primaries other than BT.709 without an ICC profile.
 
 ### Resource limits
 
@@ -240,11 +253,11 @@ Those limits remain a ceiling for a caller that checks nothing. A caller with a 
 
 In both packages `Canvases` draws each frame in time proportional to its region, but what it yields for each frame is the whole canvas. A caller that reads, copies or encodes each one therefore does work in proportion to the number of frames times the canvas size, which the pixel counts do not bound: an APNG file of a few megabytes can hold 65536 one-pixel frames on a canvas of nearly 2<sup>28</sup> pixels. Such a caller also checks the frame count times the canvas size from `DecodeAllConfig` against its budget, as the `apng` example shows.
 
-`ultrahdr.DecodeAll` reads its input to the end and keeps it in memory. It reads the container in time linear in the size of the file, and the images that an MPF segment lists may not overlap, so that searching them for the gain map reads each byte at most once more. `image/jpeg` allocates the primary image from its frame header, as `jpeg.Decode` does, and the gain map image is decoded only once its frame header shows that it is no larger than the primary image and has its aspect ratio, so the gain map at most doubles the memory of the primary image. `Image.HDR` adds 24 bytes per pixel of the primary image and up to 12 per pixel of the gain map. A caller with a budget reads the size of the primary image with `jpeg.DecodeConfig` first, as the package example shows.
+`ultrahdr.DecodeAll` reads its input to the end and keeps it in memory. It reads the container in time linear in the size of the file, and the images that an MPF segment lists may not overlap, so that searching them for the gain map reads each byte at most once more. `image/jpeg` allocates the primary image from its frame header, as `jpeg.Decode` does, and the gain map image is decoded only once its frame header shows that it is no larger than the primary image and has its aspect ratio, so the gain map at most doubles the memory of the primary image. `Image.HDR` adds 24 bytes per pixel of the primary image and up to 12 per pixel of the gain map. A caller with a budget reads the size of the primary image with `jpeg.DecodeConfig` first, as the package example shows. `ultrahdr.GenerateGainMap` allocates 12 bytes per pixel of the base image, twice when it converts the primaries of the HDR rendition, and `ultrahdr.EncodeAll` keeps the whole file in memory before writing it.
 
 ### Concurrency and cancellation
 
-The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, may run in any number of goroutines at once, each with its own reader or writer. `ultrahdr.Image.HDR` only reads the `Image`, so several goroutines may call it on the same `Image` as long as none of them changes it.
+The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, may run in any number of goroutines at once, each with its own reader or writer. `ultrahdr.Image.HDR`, `ultrahdr.GenerateGainMap` and `ultrahdr.EncodeAll` only read the `Image` and `LinearImage` they are given, so several goroutines may call them on the same ones as long as none of them changes them.
 
 As in `image/jpeg` and `image/png`, they take no context. A reader that returns an error stops `Decode` or `DecodeAll` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation.
 

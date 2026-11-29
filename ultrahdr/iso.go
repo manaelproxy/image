@@ -23,6 +23,8 @@ package ultrahdr
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
+	"math/big"
 
 	"manael.org/x/image/internal/gainmap"
 )
@@ -173,4 +175,168 @@ func parseISO(b []byte) (isoMetadata, error) {
 		return m, err
 	}
 	return m, nil
+}
+
+// fraction is a value of ISO 21496-1 metadata as libultrahdr stores it: a
+// 32-bit numerator, signed or unsigned by field, over a 32-bit unsigned
+// denominator.
+type fraction struct {
+	n int64
+	d uint32
+}
+
+func (f fraction) float() float64 { return float64(f.n) / float64(f.d) }
+
+// toFraction returns the fraction nearest to v whose numerator and
+// denominator fit their fields: |n| ≤ 2^31-1 for a signed field, and
+// 0 ≤ n ≤ 2^32-1 for an unsigned one. It is found among the convergents
+// and semiconvergents of the continued fraction of v, computed exactly
+// from the float64, which hold the best rational approximation for each
+// bound on the denominator. A value that no fraction of the field can hold
+// within 1 returns false.
+func toFraction(v float64, signed bool) (fraction, bool) {
+	maxN := uint64(math.MaxUint32)
+	if signed {
+		maxN = math.MaxInt32
+	}
+	neg := v < 0
+	if neg && !signed || math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > float64(maxN) {
+		return fraction{}, false
+	}
+	x := new(big.Rat).SetFloat64(math.Abs(v))
+	// The convergents h/k, with the two before them.
+	h0, h1 := big.NewInt(0), big.NewInt(1) // h_{-2}, h_{-1}
+	k0, k1 := big.NewInt(1), big.NewInt(0) // k_{-2}, k_{-1}
+	bn, bd := new(big.Int).SetUint64(maxN), new(big.Int).SetUint64(math.MaxUint32)
+	num, den := new(big.Int).Set(x.Num()), new(big.Int).Set(x.Denom())
+	best := fraction{d: 1}
+	bestErr := new(big.Rat).Set(x)
+	try := func(h, k *big.Int) {
+		if k.Sign() == 0 {
+			return
+		}
+		e := new(big.Rat).Sub(x, new(big.Rat).SetFrac(h, k))
+		e.Abs(e)
+		if e.Cmp(bestErr) < 0 {
+			best, bestErr = fraction{n: h.Int64(), d: uint32(k.Uint64())}, e
+		}
+	}
+	for den.Sign() != 0 {
+		a, r := new(big.Int).QuoRem(num, den, new(big.Int))
+		h := new(big.Int).Add(new(big.Int).Mul(a, h1), h0)
+		k := new(big.Int).Add(new(big.Int).Mul(a, k1), k0)
+		if h.Cmp(bn) > 0 || k.Cmp(bd) > 0 {
+			// The largest semiconvergent (t·h1 + h0)/(t·k1 + k0), t < a,
+			// that fits.
+			t := new(big.Int).Set(a)
+			if h1.Sign() != 0 {
+				t = minInt(t, new(big.Int).Quo(new(big.Int).Sub(bn, h0), h1))
+			}
+			if k1.Sign() != 0 {
+				t = minInt(t, new(big.Int).Quo(new(big.Int).Sub(bd, k0), k1))
+			}
+			if t.Sign() > 0 {
+				try(new(big.Int).Add(new(big.Int).Mul(t, h1), h0), new(big.Int).Add(new(big.Int).Mul(t, k1), k0))
+			}
+			break
+		}
+		try(h, k)
+		h0, h1, k0, k1 = h1, h, k1, k
+		num, den = den, r
+	}
+	if neg {
+		best.n = -best.n
+	}
+	return best, true
+}
+
+func minInt(a, b *big.Int) *big.Int {
+	if a.Cmp(b) < 0 {
+		return a
+	}
+	return b
+}
+
+// isoFractions holds the values of metadata as the fractions that
+// appendISO writes, in the order of the payload.
+type isoFractions struct {
+	baseHeadroom, altHeadroom fraction
+	// min, max, gamma, base offset and alternate offset, per channel.
+	channel [3][5]fraction
+}
+
+// toISO converts md to the fractions of ISO 21496-1 metadata, the gain map
+// min and max and the offsets as signed fractions and the headrooms and
+// gamma as unsigned ones, as parseISO reads them. It returns a FormatError
+// for a value that no fraction of its field can hold.
+func toISO(md *gainmap.Metadata) (isoFractions, error) {
+	var f isoFractions
+	var err error
+	conv := func(name string, v float64, signed bool) fraction {
+		fr, ok := toFraction(v, signed)
+		if !ok && err == nil {
+			err = FormatError(fmt.Sprintf("%s %g cannot be held by ISO 21496-1 metadata", name, v))
+		}
+		return fr
+	}
+	f.baseHeadroom = conv("HDRCapacityMin", md.HDRCapacityMin, false)
+	f.altHeadroom = conv("HDRCapacityMax", md.HDRCapacityMax, false)
+	for c := range 3 {
+		f.channel[c] = [5]fraction{
+			conv("GainMapMin", md.GainMapMin[c], true),
+			conv("GainMapMax", md.GainMapMax[c], true),
+			conv("Gamma", md.Gamma[c], false),
+			conv("OffsetSDR", md.OffsetSDR[c], true),
+			conv("OffsetHDR", md.OffsetHDR[c], true),
+		}
+	}
+	return f, err
+}
+
+// metadata returns the values of f as parseISO reads them.
+func (f *isoFractions) metadata() gainmap.Metadata {
+	var md gainmap.Metadata
+	md.HDRCapacityMin, md.HDRCapacityMax = f.baseHeadroom.float(), f.altHeadroom.float()
+	for c := range 3 {
+		v := f.channel[c]
+		md.GainMapMin[c], md.GainMapMax[c], md.Gamma[c] = v[0].float(), v[1].float(), v[2].float()
+		md.OffsetSDR[c], md.OffsetHDR[c] = v[3].float(), v[4].float()
+	}
+	return md
+}
+
+// multiChannel reports whether the channels have different values, which
+// takes three channels in ISO 21496-1 metadata.
+func (f *isoFractions) multiChannel() bool {
+	return f.channel[1] != f.channel[0] || f.channel[2] != f.channel[0]
+}
+
+// appendISO appends the ISO 21496-1 metadata of a gain map image, after
+// its namespace, in the layout that parseISO reads and libultrahdr writes
+// (encodeGainmapMetadata in gainmapmetadata.cpp): minimum and writer
+// versions 0, the flags, then every value as a numerator and its own
+// denominator, for one channel or three. The use base colour space flag is
+// always set, since the gain map is applied in the colour space of the
+// base image, as XMP metadata always has it.
+func appendISO(b []byte, f *isoFractions) []byte {
+	b = append(b, 0, 0, 0, 0)
+	flags := byte(isoUseBaseColorSpace)
+	channels := 1
+	if f.multiChannel() {
+		flags |= isoMultiChannel
+		channels = 3
+	}
+	b = append(b, flags)
+	put := func(v fraction) {
+		b = binary.BigEndian.AppendUint32(b, uint32(v.n))
+		b = binary.BigEndian.AppendUint32(b, v.d)
+	}
+	put(f.baseHeadroom)
+	put(f.altHeadroom)
+	for c := range channels {
+		for _, v := range f.channel[c] {
+			put(v)
+		}
+	}
+	return b
 }
