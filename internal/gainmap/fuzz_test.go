@@ -231,7 +231,7 @@ func FuzzGenerate(f *testing.F) {
 		default:
 			t.Fatalf("gain map of type %T", gm)
 		}
-		if err := checkDimensions(w, h, mw, mh); err != nil {
+		if err := CheckDimensions(w, h, mw, mh); err != nil {
 			t.Fatalf("gain map size: %v", err)
 		}
 		if err := md.Validate(); err != nil {

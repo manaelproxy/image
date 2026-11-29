@@ -1,0 +1,587 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package ultrahdr
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+	"math"
+	"strings"
+	"testing"
+
+	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/internal/imagetest"
+)
+
+// encodeJPEG encodes m with image/jpeg at quality 90.
+func encodeJPEG(t testing.TB, m image.Image) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, m, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// testBase returns a w × h colour gradient as a JPEG.
+func testBase(t testing.TB, w, h int) []byte {
+	m := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			m.SetRGBA(x, y, color.RGBA{uint8(x * 255 / w), uint8(y * 255 / h), 128, 255})
+		}
+	}
+	return encodeJPEG(t, m)
+}
+
+// testGainMap returns a w × h gain map JPEG, grayscale or in colour.
+func testGainMap(t testing.TB, w, h int, colour bool) []byte {
+	if colour {
+		m := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			for x := range w {
+				m.SetRGBA(x, y, color.RGBA{uint8(x * 255 / w), 200, uint8(y * 255 / h), 255})
+			}
+		}
+		return encodeJPEG(t, m)
+	}
+	m := image.NewGray(image.Rect(0, 0, w, h))
+	for i := range m.Pix {
+		m.Pix[i] = uint8(i * 7)
+	}
+	return encodeJPEG(t, m)
+}
+
+// testMetadata are metadata of short binary fractions, which both XMP and
+// ISO 21496-1 metadata hold exactly.
+var testMetadata = func() gainmap.Metadata {
+	md := gainmap.Uniform(2.5)
+	md.GainMapMin = [3]float64{-0.5, -0.5, -0.5}
+	md.Gamma = [3]float64{2, 2, 2}
+	md.HDRCapacityMin = 0.25
+	return md
+}()
+
+var perChannelMetadata = func() gainmap.Metadata {
+	md := gainmap.Uniform(3)
+	md.GainMapMin = [3]float64{-0.5, 0, -0.25}
+	md.GainMapMax = [3]float64{2, 3, 2.5}
+	md.Gamma = [3]float64{1, 2, 0.5}
+	md.OffsetSDR = [3]float64{0, 1.0 / 64, 1.0 / 32}
+	md.OffsetHDR = [3]float64{1.0 / 64, 0, 1.0 / 16}
+	return md
+}()
+
+// xmpFile returns an Ultra HDR file with XMP metadata only, as Ultra HDR
+// v1.0 defines it.
+func xmpFile(t testing.TB, md *gainmap.Metadata, mpf bool) *imagetest.UltraHDR {
+	return &imagetest.UltraHDR{
+		Base:       testBase(t, 64, 48),
+		GainMap:    testGainMap(t, 16, 12, false),
+		PrimaryXMP: imagetest.PrimaryXMP,
+		GainMapXMP: imagetest.GainMapXMP(fixture(md)),
+		MPF:        mpf,
+	}
+}
+
+// isoFile returns an Ultra HDR file with ISO 21496-1 metadata only, as
+// libultrahdr writes it by default.
+func isoFile(t testing.TB, md *gainmap.Metadata) *imagetest.UltraHDR {
+	return &imagetest.UltraHDR{
+		Base:       testBase(t, 64, 48),
+		GainMap:    testGainMap(t, 16, 12, false),
+		PrimaryISO: []byte{0, 0, 0, 0},
+		GainMapISO: imagetest.ISO21496(fixture(md), true),
+		MPF:        true,
+	}
+}
+
+func publicOf(md gainmap.Metadata) Metadata { return *publicMetadata(&md) }
+
+// fixture returns md in the form imagetest takes.
+func fixture(md *gainmap.Metadata) imagetest.GainMapMetadata {
+	return imagetest.GainMapMetadata(publicOf(*md))
+}
+
+// checkDecoded checks that m holds the base and gain map images of u, as
+// image/jpeg decodes them, and the metadata want.
+func checkDecoded(t *testing.T, m *Image, u *imagetest.UltraHDR, want gainmap.Metadata) {
+	t.Helper()
+	if m.GainMapError != nil {
+		t.Fatalf("GainMapError: %v", m.GainMapError)
+	}
+	if m.GainMap == nil || m.Metadata == nil {
+		t.Fatal("no gain map")
+	}
+	if *m.Metadata != publicOf(want) {
+		t.Errorf("Metadata = %+v, want %+v", *m.Metadata, publicOf(want))
+	}
+	for _, c := range []struct {
+		name string
+		got  image.Image
+		file []byte
+	}{{"base", m.Base, u.Base}, {"gain map", m.GainMap, u.GainMap}} {
+		want, err := jpeg.Decode(bytes.NewReader(c.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := imagetest.Compare(c.got, want, imagetest.CompareOptions{})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if d.Mismatched != 0 {
+			t.Errorf("%s differs from image/jpeg's decoding: %v", c.name, d)
+		}
+	}
+}
+
+func TestDecodeAll(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		u    *imagetest.UltraHDR
+		want gainmap.Metadata
+	}{
+		{"xmp/container", xmpFile(t, &testMetadata, false), testMetadata},
+		{"xmp/container-and-mpf", xmpFile(t, &testMetadata, true), testMetadata},
+		{"xmp/per-channel", xmpFile(t, &perChannelMetadata, true), perChannelMetadata},
+		{"iso/mpf", isoFile(t, &testMetadata), testMetadata},
+		{"iso/per-channel", isoFile(t, &perChannelMetadata), perChannelMetadata},
+		{"xmp/mpf-only", func() *imagetest.UltraHDR {
+			// hdrgm:Version without a directory: the gain map is found by
+			// MPF and the XMP of the gain map image.
+			u := xmpFile(t, &testMetadata, true)
+			u.PrimaryXMP = func(int) string {
+				return `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` +
+					`<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"><hdrgm:Version>1.0</hdrgm:Version></rdf:Description>` +
+					`</rdf:RDF></x:xmpmeta>`
+			}
+			return u
+		}(), testMetadata},
+		{"colour-gain-map", func() *imagetest.UltraHDR {
+			u := isoFile(t, &perChannelMetadata)
+			u.GainMap = testGainMap(t, 16, 12, true)
+			return u
+		}(), perChannelMetadata},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := DecodeAll(bytes.NewReader(tc.u.Assemble()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkDecoded(t, m, tc.u, tc.want)
+		})
+	}
+}
+
+// TestDecodeAllPrecedence checks which metadata DecodeAll takes from a
+// gain map image that has both.
+func TestDecodeAllPrecedence(t *testing.T) {
+	both := func(iso []byte) *imagetest.UltraHDR {
+		u := xmpFile(t, &perChannelMetadata, true)
+		u.PrimaryISO, u.GainMapISO = []byte{0, 0, 0, 0}, iso
+		return u
+	}
+	t.Run("iso-preferred", func(t *testing.T) {
+		u := both(imagetest.ISO21496(fixture(&testMetadata), true))
+		m, err := DecodeAll(bytes.NewReader(u.Assemble()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDecoded(t, m, u, testMetadata)
+	})
+	t.Run("iso-version-unsupported", func(t *testing.T) {
+		iso := imagetest.ISO21496(fixture(&testMetadata), true)
+		iso[1] = 1 // minimum version 1
+		u := both(iso)
+		m, err := DecodeAll(bytes.NewReader(u.Assemble()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDecoded(t, m, u, perChannelMetadata)
+	})
+	t.Run("iso-invalid", func(t *testing.T) {
+		md := testMetadata
+		md.HDRCapacityMax = md.HDRCapacityMin // invalid
+		m, err := DecodeAll(bytes.NewReader(both(imagetest.ISO21496(fixture(&md), true)).Assemble()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fe FormatError
+		if !errors.As(m.GainMapError, &fe) || m.GainMap != nil || m.Metadata != nil {
+			t.Fatalf("GainMapError = %v, GainMap %T: want a FormatError and no gain map", m.GainMapError, m.GainMap)
+		}
+	})
+	t.Run("iso-unsupported-without-xmp", func(t *testing.T) {
+		u := isoFile(t, &testMetadata)
+		u.GainMapISO[0] = 1
+		m, err := DecodeAll(bytes.NewReader(u.Assemble()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ue UnsupportedError
+		if !errors.As(m.GainMapError, &ue) {
+			t.Fatalf("GainMapError = %v, want an UnsupportedError", m.GainMapError)
+		}
+	})
+}
+
+func TestDecodeAllPlainJPEG(t *testing.T) {
+	plain := testBase(t, 33, 17)
+	withXMP := (&imagetest.UltraHDR{
+		Base: plain, GainMap: testGainMap(t, 8, 4, false),
+		PrimaryXMP: func(int) string { return "<not xml" },
+	}).Assemble()
+	for name, b := range map[string][]byte{"plain": plain, "unrelated-xmp": withXMP} {
+		t.Run(name, func(t *testing.T) {
+			m, err := DecodeAll(bytes.NewReader(b))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.GainMap != nil || m.Metadata != nil || m.GainMapError != nil {
+				t.Errorf("GainMap %T, Metadata %v, GainMapError %v: want none", m.GainMap, m.Metadata, m.GainMapError)
+			}
+			if got := m.Base.Bounds(); got != image.Rect(0, 0, 33, 17) {
+				t.Errorf("Base bounds %v", got)
+			}
+			if _, err := m.HDR(4); !errors.Is(err, ErrNoGainMap) {
+				t.Errorf("HDR: %v, want ErrNoGainMap", err)
+			}
+		})
+	}
+}
+
+// TestDecodeAllGainMapErrors checks that a file whose gain map cannot be
+// used still decodes, with GainMapError saying why.
+func TestDecodeAllGainMapErrors(t *testing.T) {
+	type kind int
+	const (
+		format kind = iota
+		unsupported
+		eof
+	)
+	xmpWith := func(edit func(string) string) []byte {
+		u := xmpFile(t, &testMetadata, false)
+		u.GainMapXMP = edit(u.GainMapXMP)
+		return u.Assemble()
+	}
+	for _, tc := range []struct {
+		name string
+		file []byte
+		want kind
+	}{
+		{"no-location", func() []byte {
+			u := xmpFile(t, &testMetadata, false)
+			u.PrimaryXMP = func(int) string { return imagetest.GainMapXMP(fixture(&testMetadata)) }
+			return u.Assemble()
+		}(), format},
+		{"length-past-end", func() []byte {
+			u := xmpFile(t, &testMetadata, false)
+			u.PrimaryXMP = func(n int) string { return imagetest.PrimaryXMP(n + 1) }
+			return u.Assemble()
+		}(), format},
+		{"length-short", func() []byte {
+			u := xmpFile(t, &testMetadata, false)
+			u.PrimaryXMP = func(n int) string { return imagetest.PrimaryXMP(n - 10) }
+			return append(u.Assemble(), make([]byte, 10)...)
+		}(), format},
+		{"truncated", func() []byte {
+			b := xmpFile(t, &testMetadata, false).Assemble()
+			return b[:len(b)-20]
+		}(), format},
+		{"truncated-within-length", func() []byte {
+			// The file ends where the GContainer item does, inside the
+			// gain map image.
+			u := xmpFile(t, &testMetadata, false)
+			u.PrimaryXMP = func(n int) string { return imagetest.PrimaryXMP(n - 20) }
+			b := u.Assemble()
+			return b[:len(b)-20]
+		}(), eof},
+		{"truncated-mpf", func() []byte {
+			b := isoFile(t, &testMetadata).Assemble()
+			return b[:len(b)-20]
+		}(), format},
+		{"larger-than-base", func() []byte {
+			u := xmpFile(t, &testMetadata, false)
+			u.GainMap = testGainMap(t, 128, 96, false)
+			return u.Assemble()
+		}(), unsupported},
+		{"aspect-ratio", func() []byte {
+			u := xmpFile(t, &testMetadata, false)
+			u.GainMap = testGainMap(t, 16, 4, false)
+			return u.Assemble()
+		}(), format},
+		{"no-gain-map-max", xmpWith(func(s string) string {
+			return strings.Replace(s, ` hdrgm:GainMapMax="2.5"`, "", 1)
+		}), format},
+		{"version", xmpWith(func(s string) string {
+			return strings.Replace(s, `hdrgm:Version="1.0"`, `hdrgm:Version="2.0"`, 1)
+		}), unsupported},
+		{"base-rendition-hdr", xmpWith(func(s string) string {
+			return strings.Replace(s, `hdrgm:BaseRenditionIsHDR="False"`, `hdrgm:BaseRenditionIsHDR="True"`, 1)
+		}), format},
+		{"gamma-zero", xmpWith(func(s string) string {
+			return strings.Replace(s, `hdrgm:Gamma="2"`, `hdrgm:Gamma="0"`, 1)
+		}), format},
+		{"not-a-real", xmpWith(func(s string) string {
+			return strings.Replace(s, `hdrgm:Gamma="2"`, `hdrgm:Gamma="two"`, 1)
+		}), format},
+		{"duplicate", xmpWith(func(s string) string {
+			return strings.Replace(s, "  </rdf:Description>", "<hdrgm:Gamma>2</hdrgm:Gamma></rdf:Description>", 1)
+		}), format},
+		{"two-values", xmpWith(func(s string) string {
+			return strings.Replace(strings.Replace(s, ` hdrgm:Gamma="2"`, "", 1), "  </rdf:Description>",
+				"<hdrgm:Gamma><rdf:Seq><rdf:li>1</rdf:li><rdf:li>2</rdf:li></rdf:Seq></hdrgm:Gamma></rdf:Description>", 1)
+		}), format},
+		{"malformed-xml", xmpWith(func(s string) string { return s[:len(s)/2] }), format},
+		{"iso-backward", func() []byte {
+			u := isoFile(t, &testMetadata)
+			u.GainMapISO[4] |= isoBackwardDirection
+			return u.Assemble()
+		}(), unsupported},
+		{"iso-zero-denominator", func() []byte {
+			u := isoFile(t, &testMetadata)
+			binary.BigEndian.PutUint32(u.GainMapISO[9:], 0)
+			return u.Assemble()
+		}(), format},
+		{"iso-truncated", func() []byte {
+			u := isoFile(t, &testMetadata)
+			u.GainMapISO = u.GainMapISO[:20]
+			return u.Assemble()
+		}(), format},
+		{"iso-alternate-colour-space", func() []byte {
+			u := isoFile(t, &testMetadata)
+			u.GainMapISO = imagetest.ISO21496(fixture(&testMetadata), false)
+			u.GainMapICC = testICC(map[string][]byte{"cicp": cicpTag(12)})
+			return u.Assemble()
+		}(), unsupported},
+		{"cmyk-gain-map", func() []byte {
+			u := xmpFile(t, &testMetadata, false)
+			u.GainMap = cmykJPEG(t, u.GainMap)
+			return u.Assemble()
+		}(), unsupported},
+		{"no-metadata", func() []byte {
+			u := xmpFile(t, &testMetadata, false)
+			u.GainMapXMP = ""
+			return u.Assemble()
+		}(), format},
+		{"second-primary", func() []byte {
+			u := xmpFile(t, &testMetadata, false)
+			u.PrimaryXMP = func(n int) string {
+				return strings.Replace(imagetest.PrimaryXMP(n), `Item:Semantic="GainMap"`, `Item:Semantic="Primary"`, 1)
+			}
+			return u.Assemble()
+		}(), format},
+		{"gain-map-not-jpeg", func() []byte {
+			u := xmpFile(t, &testMetadata, false)
+			u.PrimaryXMP = func(n int) string {
+				return strings.Replace(imagetest.PrimaryXMP(n), `Item:Mime="image/jpeg" Item:Length`, `Item:Mime="image/png" Item:Length`, 1)
+			}
+			return u.Assemble()
+		}(), unsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := DecodeAll(bytes.NewReader(tc.file))
+			if err != nil {
+				t.Fatalf("DecodeAll: %v", err)
+			}
+			if m.Base == nil || m.GainMap != nil || m.Metadata != nil {
+				t.Fatalf("Base %T, GainMap %T, Metadata %v: want only the base image", m.Base, m.GainMap, m.Metadata)
+			}
+			var fe FormatError
+			var ue UnsupportedError
+			ok := false
+			switch tc.want {
+			case format:
+				ok = errors.As(m.GainMapError, &fe)
+			case unsupported:
+				ok = errors.As(m.GainMapError, &ue)
+			case eof:
+				ok = errors.Is(m.GainMapError, io.ErrUnexpectedEOF)
+			}
+			if !ok {
+				t.Errorf("GainMapError = %v (%T)", m.GainMapError, m.GainMapError)
+			}
+		})
+	}
+}
+
+// cmykJPEG returns a 16 × 12 baseline JPEG of four components, which
+// image/jpeg decodes as *image.CMYK, since image/jpeg writes none: one
+// quantisation table, an Adobe segment that marks it CMYK, a DC and an AC Huffman table of one code each, and
+// blocks whose DC difference and AC coefficients are all 0.
+func cmykJPEG(t *testing.T, _ []byte) []byte {
+	t.Helper()
+	b := []byte{0xff, 0xd8}
+	seg := func(m byte, p ...byte) {
+		b = append(b, 0xff, m, byte((len(p)+2)>>8), byte(len(p)+2))
+		b = append(b, p...)
+	}
+	seg(0xee, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0) // transform 0: CMYK
+	seg(0xdb, append([]byte{0}, bytes.Repeat([]byte{1}, 64)...)...)
+	seg(0xc0, 8, 0, 12, 0, 16, 4, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0)
+	one := append([]byte{1}, make([]byte, 15)...) // one code of length 1
+	seg(0xc4, append(append([]byte{0x00}, one...), 0)...)
+	seg(0xc4, append(append([]byte{0x10}, one...), 0)...)
+	seg(0xda, 4, 1, 0, 2, 0, 3, 0, 4, 0, 0, 63, 0)
+	// 2 × 2 blocks of four components, two bits each: 32 bits.
+	b = append(b, 0, 0, 0, 0)
+	b = append(b, 0xff, 0xd9)
+	m, err := jpeg.Decode(bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("CMYK fixture: %v", err)
+	}
+	if _, ok := m.(*image.CMYK); !ok {
+		t.Fatalf("CMYK fixture decodes as %T", m)
+	}
+	return b
+}
+
+// TestDecodeAllPrimaryErrors checks the errors of a file whose primary
+// image cannot be decoded.
+func TestDecodeAllPrimaryErrors(t *testing.T) {
+	b := xmpFile(t, &testMetadata, true).Assemble()
+	primary, err := scanJPEG(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range imagetest.Truncations(b[:primary.size]) {
+		if _, err := DecodeAll(bytes.NewReader(p)); !errors.Is(err, io.ErrUnexpectedEOF) {
+			var fe FormatError
+			if len(p) >= 2 || !errors.As(err, &fe) {
+				if len(p) >= 2 {
+					t.Errorf("%d bytes: %v, want io.ErrUnexpectedEOF", len(p), err)
+				}
+			}
+		}
+	}
+	var fe FormatError
+	if _, err := DecodeAll(strings.NewReader("GIF89a....")); !errors.As(err, &fe) {
+		t.Errorf("GIF: %v, want a FormatError", err)
+	}
+	readErr := errors.New("read error")
+	if _, err := DecodeAll(io.MultiReader(bytes.NewReader(b[:100]), errReader{readErr})); !errors.Is(err, readErr) {
+		t.Errorf("reader error: %v", err)
+	}
+}
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
+// TestGContainerPadding checks the location of a gain map after an
+// Item:Padding and an item before it, Ultra HDR v1.1, "Item element".
+func TestGContainerPadding(t *testing.T) {
+	u := xmpFile(t, &testMetadata, false)
+	filler := bytes.Repeat([]byte{0x55}, 37)
+	u.PrimaryXMP = func(n int) string {
+		x := imagetest.PrimaryXMP(n)
+		x = strings.Replace(x, `Item:Semantic="Primary" Item:Mime="image/jpeg"`, `Item:Semantic="Primary" Item:Mime="image/jpeg" Item:Padding="5"`, 1)
+		return strings.Replace(x, `     <rdf:li rdf:parseType="Resource">
+      <Container:Item Item:Semantic="GainMap"`, `     <rdf:li rdf:parseType="Resource">
+      <Container:Item Item:Semantic="Depth" Item:Mime="image/jpeg"><Item:Length>30</Item:Length><Item:Padding>2</Item:Padding></Container:Item>
+     </rdf:li>
+     <rdf:li rdf:parseType="Resource">
+      <Container:Item Item:Semantic="GainMap"`, 1)
+	}
+	b := u.Assemble()
+	primary, err := scanJPEG(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Insert the primary's padding, the 30-byte item and its padding.
+	var f []byte
+	f = append(f, b[:primary.size]...)
+	f = append(f, filler...)
+	f = append(f, b[primary.size:]...)
+	m, err := DecodeAll(bytes.NewReader(f))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDecoded(t, m, u, testMetadata)
+}
+
+func TestHDR(t *testing.T) {
+	u := xmpFile(t, &testMetadata, false)
+	m, err := DecodeAll(bytes.NewReader(u.Assemble()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := gainmap.FromSRGB(m.Base, gainmap.BT709)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, boost := range []float64{1, 2, 4, math.Inf(1)} {
+		got, err := m.HDR(boost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		md := testMetadata
+		want, err := gainmap.Apply(base, m.GainMap, &md, boost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Primaries != BT709 || got.Rect != want.Rect || !slicesEqual(got.Pix, want.Pix) {
+			t.Errorf("boost %g: HDR differs from gainmap.Apply", boost)
+		}
+		if boost == 1 {
+			// At or below HDRCapacityMin the SDR rendition is shown.
+			if !slicesEqual(got.Pix, base.Pix) {
+				t.Errorf("boost 1: HDR is not the linear base image")
+			}
+		}
+	}
+	if _, err := m.HDR(0.5); err == nil || !strings.HasPrefix(err.Error(), "ultrahdr: ") {
+		t.Errorf("HDR(0.5): %v, want an ultrahdr error", err)
+	}
+	hdr, _ := m.HDR(math.Inf(1))
+	if err := hdr.ConvertPrimaries(BT2100); err != nil || hdr.Primaries != BT2100 {
+		t.Fatalf("ConvertPrimaries: %v, %v", err, hdr.Primaries)
+	}
+	if _, _, err := hdr.PQ(ReferenceWhite); err != nil {
+		t.Error(err)
+	}
+	if _, _, err := hdr.HLG(ReferenceWhite, 1000); err != nil {
+		t.Error(err)
+	}
+	if _, n, err := hdr.SRGB(); err != nil || n == 0 {
+		t.Errorf("SRGB: %d clipped, %v; want some clipped", n, err)
+	}
+	if _, _, err := hdr.PQ(0); err == nil || !strings.HasPrefix(err.Error(), "ultrahdr: ") {
+		t.Errorf("PQ(0): %v", err)
+	}
+}
+
+func slicesEqual(a, b []float32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

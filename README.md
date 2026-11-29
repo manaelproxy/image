@@ -3,29 +3,30 @@
 [![Go Reference](https://pkg.go.dev/badge/manael.org/x/image.svg)](https://pkg.go.dev/manael.org/x/image)
 [![CI](https://github.com/manaelproxy/image/actions/workflows/ci.yml/badge.svg)](https://github.com/manaelproxy/image/actions/workflows/ci.yml)
 
-Pure Go image codecs for WebP, AVIF and animated PNG, written from the format specifications.
+Pure Go image codecs for WebP, AVIF, animated PNG and Ultra HDR JPEG, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still and animated WebP images, and the `apng` package decodes and encodes animated PNG images. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, and the `ultrahdr` package decodes Ultra HDR JPEG images. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
-| Package                   | Format | Specification                                                                                                                |
-| ------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| `manael.org/x/image/webp` | WebP   | [RFC 9649](https://www.rfc-editor.org/rfc/rfc9649.html)                                                                      |
-| `manael.org/x/image/avif` | AVIF   | [AV1 Image File Format](https://aomediacodec.github.io/av1-avif/), [AV1 Bitstream](https://aomediacodec.github.io/av1-spec/) |
-| `manael.org/x/image/apng` | APNG   | [PNG Specification (Third Edition)](https://www.w3.org/TR/png-3/)                                                            |
+| Package                       | Format         | Specification                                                                                                                                  |
+| ----------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `manael.org/x/image/webp`     | WebP           | [RFC 9649](https://www.rfc-editor.org/rfc/rfc9649.html)                                                                                        |
+| `manael.org/x/image/avif`     | AVIF           | [AV1 Image File Format](https://aomediacodec.github.io/av1-avif/), [AV1 Bitstream](https://aomediacodec.github.io/av1-spec/)                   |
+| `manael.org/x/image/apng`     | APNG           | [PNG Specification (Third Edition)](https://www.w3.org/TR/png-3/)                                                                              |
+| `manael.org/x/image/ultrahdr` | Ultra HDR JPEG | [Ultra HDR Image Format v1.1](https://developer.android.com/media/platform/hdr-image-format), [ITU-T T.81](https://www.itu.int/rec/T-REC-T.81) |
 
 All live in a single module, `manael.org/x/image`, and are versioned together. Code shared between them, or too specific to export, goes under `internal/`.
 
 ## Design principles
 
-- **Specification first.** Each codec is developed from its specification. Existing codecs may be consulted to understand behaviour or to cross-check output, but are not translated wholesale; see [CONTRIBUTING.md](CONTRIBUTING.md). JPEG XL, which is being written under `internal/` and has no package yet, is the exception: the licence terms of its specification, ISO/IEC 18181, forbid using it with AI models, so it is written from [an article describing the format](https://arxiv.org/abs/2506.05987) and from [libjxl](https://github.com/libjxl/libjxl), and checked against libjxl and its [conformance suite](https://github.com/libjxl/conformance) rather than against the specification. HDR gain maps, planned for Ultra HDR JPEG, are an exception for the same reason: ISO's licence terms forbid using ISO 21496-1 with AI models, so they are written from the [Ultra HDR Image Format](https://developer.android.com/media/platform/hdr-image-format) and from [libultrahdr](https://github.com/google/libultrahdr), and checked against libultrahdr rather than against ISO 21496-1.
+- **Specification first.** Each codec is developed from its specification. Existing codecs may be consulted to understand behaviour or to cross-check output, but are not translated wholesale; see [CONTRIBUTING.md](CONTRIBUTING.md). JPEG XL, which is being written under `internal/` and has no package yet, is the exception: the licence terms of its specification, ISO/IEC 18181, forbid using it with AI models, so it is written from [an article describing the format](https://arxiv.org/abs/2506.05987) and from [libjxl](https://github.com/libjxl/libjxl), and checked against libjxl and its [conformance suite](https://github.com/libjxl/conformance) rather than against the specification. HDR gain maps, which the `ultrahdr` package applies, are an exception for the same reason: ISO's licence terms forbid using ISO 21496-1 with AI models, so they are written from the [Ultra HDR Image Format](https://developer.android.com/media/platform/hdr-image-format) and from [libultrahdr](https://github.com/google/libultrahdr), and checked against libultrahdr rather than against ISO 21496-1.
 - **Portable Go.** Production code builds with `CGO_ENABLED=0` on every platform Go supports: no cgo, WASM runtimes, external executables, handwritten assembly, or experimental SIMD packages. Dependencies are limited to the standard library and maintained `golang.org/x` packages.
 - **Untrusted input.** Decoders are written to be fed arbitrary bytes. Malformed input returns an error; it does not panic, loop, or allocate without bound.
 
 ## Initial scope
 
-The first releases cover **still images**, animated WebP, and the decoding of animated PNG.
+The first releases cover **still images**, animated WebP, animated PNG, and the decoding of Ultra HDR JPEG.
 
 ### WebP
 
@@ -88,11 +89,27 @@ The decoder is an AV1 Main profile decoder, because the AOMedia Patent License c
 
 The decoder reads and checks the chunks itself, from the specification, and decodes the default image and each frame with `image/png`, from a datastream that carries the frame's size and the `IHDR`, `PLTE` and `tRNS` chunks that every frame inherits, so the zlib decompression, filtering and interlacing are the standard library's. A PNG file without an `acTL` chunk is read as an animation of one frame. The encoder likewise writes the chunks itself and compresses the default image and each frame with `png.Encoder`, so the filtering and zlib compression are the standard library's too; it writes indexed colour, greyscale and truecolour, with or without alpha, at the bit depths that `png.Encode` chooses.
 
+### Ultra HDR
+
+| Feature                                                                       | Decode                                    | Encode  |
+| ----------------------------------------------------------------------------- | ----------------------------------------- | ------- |
+| SDR primary image, as `image/jpeg` decodes it                                 | Supported                                 | Planned |
+| Gain map image, single- and multi-channel, located by GContainer XMP or MPF   | Supported                                 | Planned |
+| hdrgm XMP metadata, single values and per-channel arrays                      | Supported                                 | Planned |
+| ISO 21496-1 metadata, preferred when both are present                         | Supported, minimum version 0              | Planned |
+| HDR rendition for a given display boost                                       | Supported, in linear light                | —       |
+| Colour profile of the primary image                                           | Kept; BT.709, Display P3, BT.2100 named   | Planned |
+| ISO 21496-1 metadata whose base image is the HDR rendition                    | Unsupported                               | —       |
+| Gain map applied in the colour space of the alternate rendition               | Unsupported unless it is the base image's | —       |
+| JPEG encodings that `image/jpeg` does not read (arithmetic, 12-bit, lossless) | Unsupported                               | —       |
+
+The decoder reads and checks the container itself, from the specification and, for what the specification leaves to ISO 21496-1 or to the Multi-Picture Format, from libultrahdr: the JPEG marker segments, the MPF segment, the GContainer directory of the primary image's XMP packet, and the hdrgm XMP and ISO 21496-1 metadata of the gain map image. Both images are decoded by `image/jpeg`, so the primary image is exactly what `jpeg.Decode` returns for the file, and the gain map is applied by the formulas of the specification, sampled bilinearly. Its result is checked against `ultrahdr_app` from libultrahdr, as [CONTRIBUTING.md](CONTRIBUTING.md) describes; conformance to ISO 21496-1 is not claimed.
+
 ### Limitations
 
 - `Decode` and `DecodeConfig` reject animated WebP and AVIF image sequences with an unsupported-feature error rather than decode them as their first frame, so callers can tell them apart from a still image. Animated WebP is decoded by `webp.DecodeAll` instead.
 - A binary that includes the `avif` package must carry [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE) in its legal notices, as Section 1.2.1 of that licence requires.
-- Colour management is out of scope: ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space.
+- Colour management is out of scope: ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space. The `ultrahdr` package returns the primary image's ICC profile and the primaries it names, which an HDR rendition shares, and converts between BT.709, Display P3 and BT.2100 primaries on request, but applies no profile.
 - The WebP encoders' size, speed and memory against `cwebp`, and the trade-offs behind them, are described under [Compression](#compression). The AVIF encoder targets correct, conformant output first; compression efficiency and speed come after.
 
 ## API conventions
@@ -111,7 +128,7 @@ Importing `webp` or `avif` registers its format with `image.RegisterFormat`, so 
 
 `golang.org/x/image/webp` registers the same name and magic, and `image.Decode` uses the first registered format whose magic matches. A program that links both therefore gets whichever registration comes first, which by the Go specification's initialization order is that of `golang.org/x/image/webp`. Such a program calls `webp.Decode` directly where the checks matter.
 
-The `apng` package registers nothing: an APNG file starts with the PNG signature, which `image/png` registers as `"png"`, and `image.Decode` reads its default image, which is what a caller that asks for one image should get.
+The `apng` package registers nothing: an APNG file starts with the PNG signature, which `image/png` registers as `"png"`, and `image.Decode` reads its default image, which is what a caller that asks for one image should get. Nor does the `ultrahdr` package, for the same reason: an Ultra HDR file starts with the JPEG signature, which `image/jpeg` registers as `"jpeg"`, and `image.Decode` reads its primary image, the SDR rendition.
 
 ### Image types
 
@@ -188,6 +205,25 @@ An image that `png.Encode` would write otherwise is converted without changing i
 
 `EncodeAll` returns a `FormatError`, before writing anything, for an animation without frames, a frame outside the output buffer, a field its chunk cannot hold, or a paletted image with an empty palette or an index beyond it. Like `webp.EncodeAll`, it makes no choice of its own: it does not compare frames, reduce them to the region that changes, or choose their blending or disposal.
 
+### Ultra HDR
+
+The `ultrahdr` package has no `Decode`, `DecodeConfig` or `Encode` of its own, since `image/jpeg` already decodes the SDR primary image of an Ultra HDR file. It has a `DecodeAll`, modelled on `image/gif`'s for a file that holds several images, which returns the primary image and the gain map:
+
+```go
+func DecodeAll(r io.Reader) (*Image, error)
+func (m *Image) HDR(maxDisplayBoost float64) (*LinearImage, error)
+func (m *LinearImage) ConvertPrimaries(p Primaries) error
+func (m *LinearImage) PQ(white float64) (*image.RGBA64, int, error)
+func (m *LinearImage) HLG(white, peak float64) (*image.RGBA64, int, error)
+func (m *LinearImage) SRGB() (*image.RGBA64, int, error)
+```
+
+`Image.Base` is the primary image as `jpeg.Decode` returns it, `Image.GainMap` the gain map image, an `*image.Gray` or an `*image.YCbCr`, and `Image.Metadata` the metadata with the fields and units of the hdrgm XMP metadata, whichever kind the file holds. `DecodeAll` reads every JPEG file: one that signals no gain map is returned with a nil `GainMap`.
+
+The SDR fallback that the specification asks for is explicit, and departs from the error convention below. A gain map or metadata that is invalid or unsupported makes the specification display the SDR image, so `DecodeAll` returns the primary image with a nil error and a nil `GainMap`, and the reason in `Image.GainMapError`, a `FormatError`, an `UnsupportedError` or `io.ErrUnexpectedEOF`. Only an error in the primary image, or from the reader, is returned as the error. `Image.HDR` returns `ErrNoGainMap` for an image without a gain map rather than the SDR rendition, so that a missing gain map is not mistaken for one that does nothing.
+
+`Image.HDR` returns a `LinearImage` of float32 linear-light samples, with 1.0 at SDR white, since the HDR rendition has no standard library type. It is not clipped or tone-mapped; `PQ`, `HLG` and `SRGB` encode it as an `*image.RGBA64` and report how many samples they clipped.
+
 ### Resource limits
 
 `DecodeConfig` reads only the headers; for WebP it reads past, without keeping, the chunks that precede the bitstream. `Decode` checks the dimensions from the headers before allocating the image, and rejects ones that would overflow or exceed the format's maximum: 16383 × 16383 for WebP, with an `UnsupportedError` for a larger `VP8X` canvas or `VP8L` image. The limit for AVIF is documented with the decoder.
@@ -204,9 +240,11 @@ Those limits remain a ceiling for a caller that checks nothing. A caller with a 
 
 In both packages `Canvases` draws each frame in time proportional to its region, but what it yields for each frame is the whole canvas. A caller that reads, copies or encodes each one therefore does work in proportion to the number of frames times the canvas size, which the pixel counts do not bound: an APNG file of a few megabytes can hold 65536 one-pixel frames on a canvas of nearly 2<sup>28</sup> pixels. Such a caller also checks the frame count times the canvas size from `DecodeAllConfig` against its budget, as the `apng` example shows.
 
+`ultrahdr.DecodeAll` reads its input to the end and keeps it in memory. It reads the container in time linear in the size of the file, and the images that an MPF segment lists may not overlap, so that searching them for the gain map reads each byte at most once more. `image/jpeg` allocates the primary image from its frame header, as `jpeg.Decode` does, and the gain map image is decoded only once its frame header shows that it is no larger than the primary image and has its aspect ratio, so the gain map at most doubles the memory of the primary image. `Image.HDR` adds 24 bytes per pixel of the primary image and up to 12 per pixel of the gain map. A caller with a budget reads the size of the primary image with `jpeg.DecodeConfig` first, as the package example shows.
+
 ### Concurrency and cancellation
 
-The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, may run in any number of goroutines at once, each with its own reader or writer.
+The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, may run in any number of goroutines at once, each with its own reader or writer. `ultrahdr.Image.HDR` only reads the `Image`, so several goroutines may call it on the same `Image` as long as none of them changes it.
 
 As in `image/jpeg` and `image/png`, they take no context. A reader that returns an error stops `Decode` or `DecodeAll` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation.
 
@@ -214,6 +252,6 @@ As in `image/jpeg` and `image/png`, they take no context. A reader that returns 
 
 ## License
 
-[MIT](LICENSE). The MIT License grants no patent rights; see [PATENTS.md](PATENTS.md) for the patent terms that apply to WebP, AV1, APNG and HDR gain maps, and [THIRD_PARTY.md](THIRD_PARTY.md) for the provenance of third-party code and assets.
+[MIT](LICENSE). The MIT License grants no patent rights; see [PATENTS.md](PATENTS.md) for the patent terms that apply to WebP, AV1, APNG, HDR gain maps and Ultra HDR, and [THIRD_PARTY.md](THIRD_PARTY.md) for the provenance of third-party code and assets.
 
-This product includes Gain Map technology under license by Adobe. The HDR gain map code under `internal/gainmap`, written for Ultra HDR JPEG, carries the notice that Adobe's Gain Map Specification Patent License requires.
+This product includes Gain Map technology under license by Adobe. The `ultrahdr` package and the HDR gain map code under `internal/gainmap` that it uses carry the notice that Adobe's Gain Map Specification Patent License requires.

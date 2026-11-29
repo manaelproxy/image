@@ -1,0 +1,284 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package ultrahdr
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+
+	"manael.org/x/image/internal/gainmap"
+)
+
+// DecodeAll reads an Ultra HDR JPEG file from r: the primary image, which
+// is the SDR rendition, and, when the file signals one, the gain map and
+// its metadata. A JPEG file without a gain map is read too, as an Image
+// whose GainMap is nil, so that DecodeAll reads every JPEG file that
+// image/jpeg reads.
+//
+// The primary image signals a gain map with hdrgm:Version in its XMP
+// packet, Ultra HDR v1.1, "Signal of the format", or with an ISO 21496-1
+// segment, which "ISO 21496-1 Compatibility" places in both images.
+// DecodeAll locates the gain map image as "Locate the gain map image"
+// describes: by the GainMap item of the GContainer directory in the
+// primary image's XMP packet when there is one, and otherwise by the
+// images that its MPF segment lists, taking the first whose own metadata
+// describes a gain map.
+//
+// The metadata comes from the gain map image. Its ISO 21496-1 metadata is
+// preferred when both are present, as "ISO 21496-1 Compatibility" says,
+// and the XMP metadata is then not read, so that values on which the two
+// disagree are taken from the ISO 21496-1 metadata. When the ISO 21496-1
+// metadata is of a version that the package does not read, the XMP
+// metadata is used instead, if there is any; when it is invalid, the gain
+// map is not used, whatever the XMP metadata holds.
+//
+// Errors in the primary image are returned as the error: a FormatError for
+// a malformed one, an UnsupportedError for an encoding that image/jpeg
+// does not decode, such as arithmetic coding, and io.ErrUnexpectedEOF for
+// a truncated one. Errors in the gain map, its location or its metadata
+// leave the base image usable, as "Handle invalid metadata" says, so they
+// are returned in Image.GainMapError instead, with a nil error. Errors
+// from r are returned as they are.
+//
+// DecodeAll reads r to its end, keeping the whole file in memory. Besides
+// the file, it allocates the two images that image/jpeg decodes, and the
+// gain map, whose size it checks before decoding it, is no larger than the
+// base image, so its memory use is at most that of decoding the primary
+// image twice; see the package documentation.
+func DecodeAll(r io.Reader) (*Image, error) {
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	return decode(b)
+}
+
+func decode(b []byte) (*Image, error) {
+	primary, err := scanJPEG(b)
+	if err != nil {
+		return nil, err
+	}
+	base, err := jpeg.Decode(bytes.NewReader(b[:primary.size]))
+	if err != nil {
+		return nil, jpegError(err)
+	}
+	m := &Image{Base: base}
+	if icc := assembleICC(primary.icc); icc != nil {
+		m.ICCProfile = icc
+		m.Primaries = iccPrimaries(icc)
+	}
+	gm, md, err := readGainMap(b, primary, m)
+	if err != nil {
+		m.GainMapError = err
+	} else if gm != nil {
+		m.GainMap, m.Metadata = gm, publicMetadata(md)
+	}
+	return m, nil
+}
+
+// jpegError returns an error of image/jpeg as one of the package.
+func jpegError(err error) error {
+	var fe jpeg.FormatError
+	var ue jpeg.UnsupportedError
+	switch {
+	case errors.As(err, &fe):
+		return FormatError("JPEG: " + string(fe))
+	case errors.As(err, &ue):
+		return UnsupportedError("JPEG: " + string(ue))
+	case errors.Is(err, io.EOF):
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// signalled reports whether the primary image signals a gain map, and
+// returns its XMP packet, if it has one that names the hdrgm namespace.
+// An XMP packet that does not name it is not read, so that a malformed
+// packet in a JPEG file that is not an Ultra HDR file is no error.
+func signalled(primary *jpegImage) (*xmpPacket, bool, error) {
+	var p *xmpPacket
+	ok := primary.iso != nil
+	if primary.xmp != nil && bytes.Contains(primary.xmp, []byte(nsHDRGM)) {
+		var err error
+		if p, err = parseXMP(primary.xmp); err != nil {
+			return nil, false, err
+		}
+		if v, has := p.version(); has {
+			if v != "1.0" && primary.iso == nil {
+				return nil, false, UnsupportedError(fmt.Sprintf("hdrgm:Version %q", v))
+			}
+			ok = true
+		}
+	}
+	return p, ok, nil
+}
+
+// readGainMap returns the gain map image of the file b and its metadata,
+// or nil without an error for a file that signals none. m holds the base
+// image already decoded.
+func readGainMap(b []byte, primary *jpegImage, m *Image) (image.Image, *gainmap.Metadata, error) {
+	px, ok, err := signalled(primary)
+	if err != nil || !ok {
+		return nil, nil, err
+	}
+	// Locate the gain map image: Ultra HDR v1.1, "Locate the gain map
+	// image".
+	var spans []span
+	byContainer := false
+	if px != nil {
+		s, found, err := px.gainMapSpan(primary.size, len(b))
+		if err != nil {
+			return nil, nil, err
+		}
+		if found {
+			spans, byContainer = []span{s}, true
+		}
+	}
+	if spans == nil && primary.mpf != nil {
+		entries, err := parseMPF(primary.mpf)
+		if err != nil {
+			return nil, nil, err
+		}
+		if spans, err = mpfCandidates(entries, primary.mpfPos, primary.size, len(b)); err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(spans) == 0 {
+		return nil, nil, FormatError("the primary image signals a gain map, but neither a GContainer directory nor an MPF segment locates one")
+	}
+	var gm *jpegImage
+	var data []byte
+	for _, s := range spans {
+		img, err := scanJPEG(b[s.off : s.off+s.size])
+		if errors.Is(err, io.ErrUnexpectedEOF) && s.off+s.size < len(b) {
+			err = FormatError(fmt.Sprintf("the image at offset %d does not end within its %d bytes", s.off, s.size))
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if byContainer || describesGainMap(img) {
+			gm, data = img, b[s.off:s.off+img.size]
+			break
+		}
+	}
+	if gm == nil {
+		return nil, nil, FormatError("no image that the MPF segment lists has gain map metadata")
+	}
+	md, useBase, err := gainMapMetadata(gm)
+	if err != nil {
+		return nil, nil, err
+	}
+	basePrimaries := m.Primaries
+	if basePrimaries == 0 {
+		basePrimaries = BT709
+	}
+	if !useBase {
+		// The gain map is applied in the colour space of the alternate
+		// rendition, which libultrahdr takes from the gain map image's
+		// ICC profile, or from the base image when it has none that
+		// libultrahdr recognises (applyGainMap in jpegr.cpp).
+		if alt := iccPrimaries(assembleICC(gm.icc)); alt != 0 && alt != basePrimaries {
+			return nil, nil, UnsupportedError(fmt.Sprintf(
+				"ISO 21496-1 metadata that applies the gain map in the %v colour space of the alternate rendition, not the %v of the base image",
+				alt, basePrimaries))
+		}
+	}
+	switch m.Base.(type) {
+	case *image.YCbCr, *image.Gray:
+	default:
+		return nil, nil, UnsupportedError(fmt.Sprintf("base image of type %T", m.Base))
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, nil, jpegError(err)
+	}
+	if cfg.ColorModel != color.GrayModel && cfg.ColorModel != color.YCbCrModel {
+		return nil, nil, UnsupportedError("gain map image that is neither grayscale nor YCbCr")
+	}
+	bb := m.Base.Bounds()
+	if err := gainmap.CheckDimensions(bb.Dx(), bb.Dy(), cfg.Width, cfg.Height); err != nil {
+		return nil, nil, publicError(err)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, nil, jpegError(err)
+	}
+	return img, &md, nil
+}
+
+// describesGainMap reports whether a JPEG image that an MPF segment lists
+// carries gain map metadata, which Ultra HDR v1.1, "Locate the gain map
+// image", has a decoder look for in "scanning images' XMP": an ISO 21496-1
+// segment longer than the version that the primary image holds, or an XMP
+// packet with hdrgm:Version.
+func describesGainMap(img *jpegImage) bool {
+	if len(img.iso) > 4 {
+		return true
+	}
+	if img.xmp == nil || !bytes.Contains(img.xmp, []byte(nsHDRGM)) {
+		return false
+	}
+	p, err := parseXMP(img.xmp)
+	if err != nil {
+		return true // the metadata is there, and invalid
+	}
+	_, ok := p.version()
+	return ok
+}
+
+// gainMapMetadata reads the metadata of the gain map image, preferring
+// its ISO 21496-1 metadata, and reports whether the gain map is applied
+// in the colour space of the base image, which XMP metadata always has.
+func gainMapMetadata(img *jpegImage) (gainmap.Metadata, bool, error) {
+	var isoErr error
+	if img.iso != nil {
+		m, err := parseISO(img.iso)
+		if err == nil {
+			return m.md, m.useBaseColorSpace, nil
+		}
+		var ue UnsupportedError
+		if !errors.As(err, &ue) || img.xmp == nil {
+			return m.md, false, publicError(err)
+		}
+		isoErr = err
+	}
+	if img.xmp == nil {
+		return gainmap.Metadata{}, false, FormatError("the gain map image has no gain map metadata")
+	}
+	p, err := parseXMP(img.xmp)
+	if err == nil {
+		var md gainmap.Metadata
+		if md, err = p.metadata(); err == nil {
+			return md, true, nil
+		}
+	}
+	if isoErr != nil {
+		// The XMP packet holds no usable metadata either; the ISO 21496-1
+		// metadata was the gain map's.
+		return gainmap.Metadata{}, false, isoErr
+	}
+	return gainmap.Metadata{}, false, publicError(err)
+}
