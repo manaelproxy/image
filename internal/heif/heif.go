@@ -1,0 +1,304 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package heif
+
+// FormatError reports that the input is not a valid AVIF file, or that a
+// File given to Write could not be read back.
+type FormatError string
+
+func (e FormatError) Error() string { return "heif: invalid format: " + string(e) }
+
+// UnsupportedError reports that the input is a valid file that uses a
+// feature outside the package's scope.
+type UnsupportedError string
+
+func (e UnsupportedError) Error() string { return "heif: unsupported feature: " + string(e) }
+
+// fourCC is a box type, item type, brand or other four-character code.
+type fourCC [4]byte
+
+func (c fourCC) String() string { return "'" + string(c[:]) + "'" }
+
+func cc(s string) fourCC { return fourCC([]byte(s)) }
+
+// AlphaAuxType is the aux_type of an alpha auxiliary image, AVIF Section
+// 4.1.
+const AlphaAuxType = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+
+// File is a still AVIF image: its primary item and, if it has one, the
+// alpha auxiliary image of that item.
+type File struct {
+	Primary Image
+	Alpha   *Image
+	// Premultiplied reports a 'prem' item reference from the primary
+	// item to the alpha image: the colour values have been multiplied
+	// by alpha. It is false when there is no alpha image.
+	Premultiplied bool
+}
+
+// Image is an AV1 image item (AVIF Section 2.1) and the properties
+// associated with it that the package processes.
+type Image struct {
+	// Width and Height are from the 'ispe' property, before any
+	// transformative property is applied.
+	Width, Height uint32
+	Config        AV1Config
+	// Color is the 'nclx' colour information, or nil if there is none.
+	// It is always nil for an alpha image.
+	Color *NCLX
+	// Transforms are the transformative properties in the order of
+	// their association, which is the order they are applied in.
+	Transforms []Transform
+	// Data is the AV1 image item data, or nil when Read was told not to
+	// read it.
+	Data []byte
+}
+
+// AV1Config is an AV1CodecConfigurationRecord (AV1-ISOBMFF, Section 2.3),
+// the payload of an 'av1C' property (AVIF Section 2.2.1). Its fields
+// match those of the sequence header OBU in the item data.
+type AV1Config struct {
+	SeqProfile                       uint8 // 0 to 2
+	SeqLevelIdx0                     uint8 // 0 to 31
+	SeqTier0                         bool
+	HighBitdepth                     bool
+	TwelveBit                        bool
+	Monochrome                       bool
+	ChromaSubsamplingX               bool
+	ChromaSubsamplingY               bool
+	ChromaSamplePosition             uint8 // 0 to 3
+	InitialPresentationDelayPresent  bool
+	InitialPresentationDelayMinusOne uint8 // 0 to 15
+	// ConfigOBUs are the OBUs that follow the record, which AVIF Section
+	// 2.2.1 says should be absent.
+	ConfigOBUs []byte
+}
+
+// BitDepth returns the bit depth of the samples, as the AV1 color_config
+// syntax derives it (AV1 specification, Section 5.5.2).
+func (c *AV1Config) BitDepth() int {
+	switch {
+	case c.TwelveBit:
+		return 12
+	case c.HighBitdepth:
+		return 10
+	}
+	return 8
+}
+
+// NumPlanes returns the number of colour planes, 1 for a monochrome image
+// and 3 otherwise (AV1 specification, Section 5.5.2).
+func (c *AV1Config) NumPlanes() int {
+	if c.Monochrome {
+		return 1
+	}
+	return 3
+}
+
+// check reports a combination of fields that no sequence header can
+// have. The fields follow from the color_config syntax of the AV1
+// specification, Section 5.5.2: twelve_bit is read only for seq_profile 2
+// with high_bitdepth, mono_chrome only outside seq_profile 1, and
+// chroma_sample_position only for subsampling in both directions. A
+// monochrome image is subsampled in both directions, and otherwise the
+// subsampling is 0 and 0 for the identity matrix with sRGB, or as the
+// profile sets it: both for seq_profile 0, neither for 1, and for 2 only
+// horizontally, or, at 12 bits, as coded, with subsampling_y read only
+// when subsampling_x is 1.
+func (c *AV1Config) check() error {
+	if c.SeqProfile > 2 {
+		return UnsupportedError("reserved AV1 seq_profile")
+	}
+	if c.SeqLevelIdx0 > 31 || c.ChromaSamplePosition > 3 || c.InitialPresentationDelayMinusOne > 15 {
+		return FormatError("'av1C' field out of range")
+	}
+	if !c.InitialPresentationDelayPresent && c.InitialPresentationDelayMinusOne != 0 {
+		return FormatError("'av1C' presentation delay without initial_presentation_delay_present")
+	}
+	if c.TwelveBit && (c.SeqProfile != 2 || !c.HighBitdepth) {
+		return FormatError("'av1C' twelve_bit outside seq_profile 2 with high_bitdepth")
+	}
+	x, y := c.ChromaSubsamplingX, c.ChromaSubsamplingY
+	if c.Monochrome {
+		if c.SeqProfile == 1 {
+			return FormatError("'av1C' monochrome in seq_profile 1")
+		}
+		if !x || !y || c.ChromaSamplePosition != 0 {
+			return FormatError("'av1C' monochrome with chroma subsampling or sample position")
+		}
+		return nil
+	}
+	var valid bool
+	switch {
+	case !x && !y:
+		valid = true
+	case c.SeqProfile == 0:
+		valid = x && y
+	case c.SeqProfile == 2:
+		valid = x && (!y || c.TwelveBit)
+	}
+	if !valid {
+		return FormatError("'av1C' chroma subsampling not allowed by seq_profile")
+	}
+	if c.ChromaSamplePosition != 0 && (!x || !y) {
+		return FormatError("'av1C' chroma_sample_position without 4:2:0 subsampling")
+	}
+	return nil
+}
+
+// NCLX is the colour information of a 'colr' box of colour_type 'nclx'
+// (ISO/IEC 14496-12, ColourInformationBox): the code points of
+// Recommendation ITU-T H.273.
+type NCLX struct {
+	ColourPrimaries         uint16
+	TransferCharacteristics uint16
+	MatrixCoefficients      uint16
+	FullRange               bool
+}
+
+// TransformKind identifies a transformative property.
+type TransformKind uint8
+
+const (
+	// CleanApertureTransform is a 'clap' property (ISO/IEC 14496-12,
+	// CleanApertureBox), which crops the image.
+	CleanApertureTransform TransformKind = iota + 1
+	// RotationTransform is an 'irot' property (ISO/IEC 23008-12,
+	// ImageRotation).
+	RotationTransform
+	// MirrorTransform is an 'imir' property (ISO/IEC 23008-12,
+	// ImageMirror).
+	MirrorTransform
+)
+
+// Transform is a transformative property. Only the fields of its Kind
+// are set.
+type Transform struct {
+	Kind TransformKind
+	// Aperture is the clean aperture of a CleanApertureTransform.
+	Aperture CleanAperture
+	// Angle is the anticlockwise rotation of a RotationTransform, in
+	// units of 90 degrees, 0 to 3.
+	Angle uint8
+	// Axis is the axis of a MirrorTransform: 0 for a vertical axis,
+	// which mirrors left and right, and 1 for a horizontal axis.
+	Axis uint8
+}
+
+// CleanAperture is the payload of a 'clap' property: the width and
+// height of the clean aperture and the offset of its centre from the
+// centre of the image, as fractions. The offsets are signed, as
+// readers commonly interpret them.
+type CleanAperture struct {
+	WidthN, WidthD   uint32
+	HeightN, HeightD uint32
+	HorizOffN        int32
+	HorizOffD        uint32
+	VertOffN         int32
+	VertOffD         uint32
+}
+
+// check reports a clean aperture whose fractions are undefined or empty.
+// Whether it lies inside the image is left to the code that applies it.
+func (a *CleanAperture) check() error {
+	if a.WidthD == 0 || a.HeightD == 0 || a.HorizOffD == 0 || a.VertOffD == 0 {
+		return FormatError("'clap' with a zero denominator")
+	}
+	if a.WidthN == 0 || a.HeightN == 0 {
+		return FormatError("'clap' with an empty aperture")
+	}
+	return nil
+}
+
+// check reports a transform whose fields are out of range.
+func (t *Transform) check() error {
+	switch t.Kind {
+	case CleanApertureTransform:
+		return t.Aperture.check()
+	case RotationTransform:
+		if t.Angle > 3 {
+			return FormatError("'irot' angle out of range")
+		}
+	case MirrorTransform:
+		if t.Axis > 1 {
+			return FormatError("'imir' axis out of range")
+		}
+	default:
+		return FormatError("unknown transform")
+	}
+	return nil
+}
+
+// checkImage reports an Image that Read would not return: one without
+// size, with a configuration no sequence header can have, or with more
+// than one transform of a kind. alpha checks it as an alpha image.
+func checkImage(m *Image, alpha bool) error {
+	if m.Width == 0 || m.Height == 0 {
+		return FormatError("'ispe' with a zero dimension")
+	}
+	if err := m.Config.check(); err != nil {
+		return err
+	}
+	var seen [MirrorTransform + 1]bool
+	for i := range m.Transforms {
+		t := &m.Transforms[i]
+		if err := t.check(); err != nil {
+			return err
+		}
+		if seen[t.Kind] {
+			return FormatError("more than one transformative property of a kind")
+		}
+		seen[t.Kind] = true
+	}
+	if alpha {
+		if !m.Config.Monochrome {
+			return FormatError("alpha image is not monochrome")
+		}
+		if m.Color != nil {
+			return FormatError("alpha image with colour information")
+		}
+	}
+	return nil
+}
+
+// checkFile reports a File that Read would not return.
+func checkFile(f *File) error {
+	if err := checkImage(&f.Primary, false); err != nil {
+		return err
+	}
+	if f.Alpha == nil {
+		if f.Premultiplied {
+			return FormatError("premultiplied without an alpha image")
+		}
+		return nil
+	}
+	a := f.Alpha
+	if err := checkImage(a, true); err != nil {
+		return err
+	}
+	if a.Config.BitDepth() != f.Primary.Config.BitDepth() {
+		return FormatError("alpha image bit depth differs from the primary item's")
+	}
+	if a.Width != f.Primary.Width || a.Height != f.Primary.Height {
+		return UnsupportedError("alpha image size differs from the primary item's")
+	}
+	return nil
+}

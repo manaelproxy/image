@@ -1,0 +1,97 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+// Package heif reads and writes the HEIF (ISO/IEC 23008-12) structure of
+// a still AVIF image: the ISO base media file format (ISO/IEC 14496-12)
+// boxes that locate an AV1 image item, its alpha auxiliary image and their
+// properties, as the AV1 Image File Format v1.2.0 (AVIF) requires them.
+// It does not read or write the AV1 bitstream inside the items.
+//
+// # Reading
+//
+// Read parses the boxes AVIF Section 9.1.1 requires, 'ftyp', 'meta' with
+// 'hdlr', 'pitm', 'iloc', 'iinf', 'iprp', and optionally 'iref' and
+// 'idat', and resolves from them the primary item and the alpha auxiliary
+// image that refers to it (Section 4.1). It returns, for each, the
+// dimensions from 'ispe', the AV1 configuration from 'av1C', the colour
+// description from an 'nclx' 'colr' box, the transformative properties
+// 'clap', 'irot' and 'imir' in their order of association, and the item
+// data, which is the AV1 image item data of Section 2.1.
+//
+// Read takes untrusted input. A malformed file returns a FormatError, a
+// truncated one io.ErrUnexpectedEOF, and a valid file that uses a feature
+// outside the scope below an UnsupportedError. Read keeps the 'meta' box,
+// and with data the whole file, in memory as it arrives, so no allocation
+// is sized from a field before the bytes it describes have been read:
+//
+//   - Entry counts are checked against the bytes left in their box before
+//     anything is built from them, and the extents of an item are parsed
+//     only for the items Read returns.
+//   - Offsets and lengths are added in 64 bits and checked against the
+//     data they address. The extents of one item may not add up to more
+//     than that data, so overlapping extents cannot multiply its size.
+//   - Boxes nest only where the syntax says they do, so the depth of the
+//     parse is fixed.
+//
+// Properties that Read does not process are skipped unless the item marks
+// them essential, in which case it returns an UnsupportedError, as HEIF
+// requires of a reader that does not understand an essential property.
+// Descriptive properties that AVIF Section 9.1.2 lists and that change no
+// pixel, such as the HDR metadata 'clli' and 'mdcv', are understood to
+// need no processing, and are skipped even when essential. A colour
+// description of the alpha image is ignored, as Section 4.1 requires. A
+// 'pixi' property, which Section 9.1.1 requires but earlier writers
+// omitted, is checked against 'av1C' when it is present.
+//
+// Read does not apply the transformative properties, does not check the
+// AV1 configuration against the sequence header in the item data, and
+// does not decode ICC profiles, which it checks for duplicates only;
+// those are left to the AV1 decoder and its caller.
+//
+// # Scope
+//
+// The following return an UnsupportedError:
+//
+//   - A file without the 'avif' brand (Section 6.2), such as a HEIF file
+//     of another codec.
+//   - Image sequences: a file with the 'avis' brand or a 'moov' box, so
+//     that it is not mistaken for its first frame.
+//   - A primary item that is not an AV1 image item, such as a grid
+//     ('grid') or other derived image, and an alpha image that is not one.
+//   - Layered images, whose 'a1op' and 'lsel' properties are essential.
+//   - Item data in another file (a 'dref' entry other than the file
+//     itself), at an item offset (construction_method 2), of zero length,
+//     or protected ('ipro').
+//   - An alpha image whose size differs from the primary item's.
+//   - Versions of the boxes above other than those Section 9.1.1 lists.
+//
+// Other auxiliary images, such as depth maps, thumbnails, metadata items
+// and entity groups are ignored.
+//
+// # Writing
+//
+// Write writes a File as a single primary AV1 image item and an optional
+// alpha auxiliary image, with the minimum set of boxes of Section 9.1.1
+// and a 'colr' box when the File has a colour description. Each item's
+// data is written to one extent of an 'mdat' box after the 'meta' box.
+// Write checks the File as Read would, and returns a FormatError or an
+// UnsupportedError before writing anything if Read would not return it
+// again.
+package heif
