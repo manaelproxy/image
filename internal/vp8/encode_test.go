@@ -82,21 +82,77 @@ func (e *encoder) reconstruction() *image.YCbCr {
 }
 
 // TestReconstruction checks that a frame decodes to exactly the encoder's
-// own reconstruction, over the corpus and a range of quantizer indices,
-// with the loop filter off so that the planes are comparable. This holds
-// only if the frame header, the modes, the tokens and the probability
-// updates are coded as the decoder reads them, and if the encoder's
-// prediction, dequantization and inverse transforms match the decoder's.
+// own reconstruction, with golang.org/x/image/vp8 and with Decode, over
+// the corpus and a range of quantizer indices, with the loop filter off so
+// that the planes are comparable. This holds only if the frame header, the
+// modes, the tokens and the probability updates are coded as the decoder
+// reads them, and if the encoder's prediction, dequantization and inverse
+// transforms match the decoder's.
 func TestReconstruction(t *testing.T) {
 	for _, c := range imagetest.Corpus() {
 		for _, q := range []int{0, 10, 40, 80, 127} {
 			t.Run(fmt.Sprintf("%s/q%d", c.Name, q), func(t *testing.T) {
 				frame, e := encodeWith(t, c.Image, params{qIndex: q})
-				got := decode(t, frame)
-				if err := imagetest.CompareYCbCr(got, e.reconstruction()); err != nil {
-					t.Error(err)
+				want := e.reconstruction()
+				if err := imagetest.CompareYCbCr(decode(t, frame), want); err != nil {
+					t.Errorf("golang.org/x/image/vp8: %v", err)
+				}
+				got, err := Decode(frame)
+				if err != nil {
+					t.Fatalf("Decode: %v", err)
+				}
+				if err := imagetest.CompareYCbCr(got, want); err != nil {
+					t.Errorf("Decode: %v", err)
 				}
 			})
+		}
+	}
+}
+
+// TestSubblockModes checks that the encoder codes macroblocks both ways,
+// with a 16x16 luma mode and with B_PRED, and every subblock mode, over
+// the opaque corpus at the quantizer indices of TestReconstruction, so that
+// the round trip there covers all of them. A flat image, which every
+// 16x16 mode predicts exactly after the first macroblock, is coded with
+// no B_PRED macroblock at all, since its subblock modes cost bits that buy
+// nothing.
+func TestSubblockModes(t *testing.T) {
+	var yModes [numPredModes + 1]int
+	var bModes [numBModes]int
+	for _, c := range imagetest.Corpus() {
+		if !imagetest.Opaque(c.Image) {
+			continue
+		}
+		for _, q := range []int{0, 10, 40, 80, 127} {
+			_, e := encodeWith(t, c.Image, params{qIndex: q})
+			for _, mb := range e.mbs {
+				yModes[mb.yMode]++
+				if mb.yMode == predB {
+					for _, m := range mb.bModes {
+						bModes[m]++
+					}
+				}
+			}
+		}
+	}
+	t.Logf("luma modes %v, subblock modes %v", yModes, bModes)
+	if yModes[predB] == 0 || yModes[predB] == yModes[predDC]+yModes[predV]+yModes[predH]+yModes[predTM]+yModes[predB] {
+		t.Errorf("luma modes %v, want both B_PRED and 16x16 modes", yModes)
+	}
+	for m, n := range bModes {
+		if n == 0 {
+			t.Errorf("subblock mode %d never chosen", m)
+		}
+	}
+
+	flat := image.NewGray(image.Rect(0, 0, 64, 48))
+	for i := range flat.Pix {
+		flat.Pix[i] = 0x60
+	}
+	_, e := encodeWith(t, flat, params{qIndex: 40})
+	for i, mb := range e.mbs {
+		if mb.yMode == predB {
+			t.Errorf("flat image: macroblock %d is B_PRED", i)
 		}
 	}
 }

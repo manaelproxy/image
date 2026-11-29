@@ -272,37 +272,3 @@ func putOptionalSigned(e *boolEncoder, v int, n uint) {
 		e.putSigned(v, n)
 	}
 }
-
-// putBMode writes a subblock mode with bmode_tree, RFC 6386, Section 11.2.
-func putBMode(e *boolEncoder, p *[numBModes - 1]uint8, m uint8) {
-	e.putBool(m != bDC, p[0])
-	if m == bDC {
-		return
-	}
-	e.putBool(m != bTM, p[1])
-	if m == bTM {
-		return
-	}
-	e.putBool(m != bVE, p[2])
-	if m == bVE {
-		return
-	}
-	right := m == bLD || m == bVL || m == bHD || m == bHU
-	e.putBool(right, p[3])
-	if !right {
-		e.putBool(m != bHE, p[4])
-		if m != bHE {
-			e.putBool(m == bVR, p[5])
-		}
-		return
-	}
-	e.putBool(m != bLD, p[6])
-	if m == bLD {
-		return
-	}
-	e.putBool(m != bVL, p[7])
-	if m == bVL {
-		return
-	}
-	e.putBool(m == bHU, p[8])
-}

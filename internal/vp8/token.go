@@ -31,33 +31,38 @@ type tokenProbTable = [numBlockTypes][numBands][numContexts][numTokenProbs]uint8
 type tokenCounts = [numBlockTypes][numBands][numContexts][numTokenProbs][2]uint32
 
 // tokenWriter receives the tree-coded decisions of the token partition.
-// With enc set it writes them; otherwise it counts them in counts, for
-// choosing the probabilities they are written with.
+// With enc set it writes them with probs; with counts set it counts them,
+// for choosing the probabilities they are written with; and with neither
+// it adds what writing them with probs would cost to cost.
 type tokenWriter struct {
 	enc    *boolEncoder
 	probs  *tokenProbTable
 	counts *tokenCounts
+	// cost is in 1/256 bit, as bitCost returns it.
+	cost uint32
 }
 
 // put codes branch node of the token tree, the probability
 // probs[t][band][ctx][node].
 func (w *tokenWriter) put(b bool, t, band, ctx, node int) {
-	if w.enc != nil {
+	switch {
+	case w.enc != nil:
 		w.enc.putBool(b, w.probs[t][band][ctx][node])
-		return
-	}
-	if b {
-		w.counts[t][band][ctx][node][1]++
-	} else {
-		w.counts[t][band][ctx][node][0]++
+	case w.counts != nil:
+		w.counts[t][band][ctx][node][btoi(b)]++
+	default:
+		w.cost += bitCost(b, w.probs[t][band][ctx][node])
 	}
 }
 
 // putFixed codes a decision with a fixed probability: the extra bits and
 // signs of the coefficients, which have no adaptive probability.
 func (w *tokenWriter) putFixed(b bool, prob uint8) {
-	if w.enc != nil {
+	switch {
+	case w.enc != nil:
 		w.enc.putBool(b, prob)
+	case w.counts == nil:
+		w.cost += bitCost(b, prob)
 	}
 }
 
@@ -154,9 +159,11 @@ func (w *tokenWriter) putBlock(coeffs *[16]int16, t, first, ctx int) bool {
 
 // tokenize writes the residual of every macroblock to w, tracking the
 // non-zero contexts of RFC 6386, Section 13.3: one per 4x4 column and row
-// of each plane, and one for Y2, cleared outside the frame. A skipped
-// macroblock has no residual, and clears the contexts it covers, Y2
-// included, since it has a Y2 block.
+// of each plane, and one for Y2, cleared outside the frame. A B_PRED
+// macroblock has no Y2 block, so its Y blocks begin at the DC coefficient
+// and it leaves the Y2 contexts as they are, Section 13. A skipped
+// macroblock has no residual, and clears the contexts of the blocks it
+// has.
 func (e *encoder) tokenize(w *tokenWriter, skipEnabled bool) {
 	aboveY := make([]bool, 4*e.mbw)
 	aboveU := make([]bool, 2*e.mbw)
@@ -168,20 +175,27 @@ func (e *encoder) tokenize(w *tokenWriter, skipEnabled bool) {
 		var leftY2 bool
 		for mbx := range e.mbw {
 			mb := &e.mbs[mby*e.mbw+mbx]
+			hasY2 := mb.yMode != predB
 			if skipEnabled && mb.skip {
 				clear(aboveY[4*mbx : 4*mbx+4])
 				clear(aboveU[2*mbx : 2*mbx+2])
 				clear(aboveV[2*mbx : 2*mbx+2])
-				aboveY2[mbx] = false
-				leftY, leftU, leftV, leftY2 = [4]bool{}, [2]bool{}, [2]bool{}, false
+				leftY, leftU, leftV = [4]bool{}, [2]bool{}, [2]bool{}
+				if hasY2 {
+					aboveY2[mbx], leftY2 = false, false
+				}
 				continue
 			}
-			nz := w.putBlock(&mb.coeffs[blockY2], blockTypeY2, 0, btoi(aboveY2[mbx])+btoi(leftY2))
-			aboveY2[mbx], leftY2 = nz, nz
+			yType, first := blockTypeYWithDC, 0
+			if hasY2 {
+				nz := w.putBlock(&mb.coeffs[blockY2], blockTypeY2, 0, btoi(aboveY2[mbx])+btoi(leftY2))
+				aboveY2[mbx], leftY2 = nz, nz
+				yType, first = blockTypeYAfterY2, 1
+			}
 			for b := range 16 {
 				c, r := b%4, b/4
 				a, l := &aboveY[4*mbx+c], &leftY[r]
-				nz := w.putBlock(&mb.coeffs[blockY+b], blockTypeYAfterY2, 1, btoi(*a)+btoi(*l))
+				nz := w.putBlock(&mb.coeffs[blockY+b], yType, first, btoi(*a)+btoi(*l))
 				*a, *l = nz, nz
 			}
 			for p, planes := range [2]struct {
