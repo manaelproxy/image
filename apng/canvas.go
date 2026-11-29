@@ -45,7 +45,11 @@ import (
 // 4 bytes per pixel of a.Config, or 8 for a bit depth of 16, which a small
 // file with small frames can declare, so a program that assembles
 // untrusted animations checks a.Config.Width times a.Config.Height against
-// its budget before calling Canvases.
+// its budget before calling Canvases. Drawing a frame takes time in
+// proportion to its region, but each canvas is the whole buffer, so a
+// program that reads, copies or encodes every canvas checks that size
+// times len(a.Frames) too, and one that must stop early leaves the loop
+// between frames.
 //
 // BlendOver is the OVER operation that Section 11.3.6.2 refers to,
 // Section 13.16: on non-premultiplied values with alpha as a fraction,

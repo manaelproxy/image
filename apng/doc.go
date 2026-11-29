@@ -79,24 +79,39 @@
 //     memory until the datastream is complete.
 //   - It calls DecodeAllConfig first, which reads the chunks without
 //     keeping or decompressing their image data, and rejects a datastream
-//     whose number of frames, or whose pixels together with the output
-//     buffer that Canvases adds, exceed its budget before calling
-//     DecodeAll. DecodeAllConfig reads to the end of the IEND chunk, so
-//     the program keeps the bytes it reads and gives them to DecodeAll
-//     rather than reading the input twice.
+//     over its budget before calling DecodeAll: one whose number of
+//     frames, or whose pixels together with the output buffer that
+//     Canvases adds, are too many for its memory, or whose number of
+//     frames times the size of the output buffer is too many for its
+//     time, if it reads every canvas. DecodeAllConfig reads to the end of
+//     the IEND chunk, so the program keeps the bytes it reads and gives
+//     them to DecodeAll rather than reading the input twice.
 //   - It bounds how many decodes run at once. Like image/png, DecodeAll
 //     takes no context: a reader that returns an error, such as one that
 //     checks a context, stops DecodeAll only while it is still reading,
-//     not once it is decoding.
+//     not once it is decoding. Canvases is an iterator, so a program
+//     that assembles the frames stops it between frames by leaving its
+//     loop, for example once a context is done.
 //
 // DecodeAll reads a datastream to its end and checks every chunk before
 // it decodes any image. The images it decodes may hold at most 2^28 pixels
 // together and there may be at most 65536 frames, so that its memory use
 // is bounded whatever a datastream declares, and Canvases then allocates
 // an output buffer, however many frames there are, of up to 2^28 pixels,
-// whatever the size of the frames.
+// whatever the size of the frames. Canvases takes time in proportion to
+// the frames' regions, but every canvas it yields is the whole output
+// buffer, so a program that reads, copies or encodes each one does work
+// in proportion to the number of frames times the buffer's size, which
+// the number of pixels does not bound: a datastream of a few megabytes
+// can hold 65536 frames of one pixel each on an output buffer of nearly
+// 2^28 pixels.
 //
 // The package keeps no mutable state, so DecodeAll, DecodeAllConfig and
 // EncodeAll may be called from any number of goroutines at once, each with
-// its own reader or writer.
+// its own reader or writer. Canvases only reads the Animation and
+// allocates its own output buffer, so it too may be called from several
+// goroutines at once on the same Animation, as long as none of them
+// changes it. EncodeAll stops before the next image once its writer has
+// returned an error, so a writer that checks a context stops it between
+// images.
 package apng

@@ -411,6 +411,52 @@ func TestDecodeAllConfigAllocs(t *testing.T) {
 	}
 }
 
+// TestDecodeAllConfigLargestImage checks that DecodeAllConfig reports the
+// largest datastreams that DecodeAll accepts without allocating for their
+// images or frames: a default image of 2^28 pixels at 8 bytes per pixel,
+// and 65536 frames of one pixel each on an output buffer that brings the
+// pixels to 2^28 together, nearly the most frames times canvas there can
+// be.
+// Neither carries real image data, which DecodeAllConfig does not
+// decompress.
+func TestDecodeAllConfigLargestImage(t *testing.T) {
+	const side = 1 << 14
+	rgba16 := format{colorType: 6, depth: 16}
+	frames := []chunk{ihdr(side, side-maxFrames/side, rgba8), actl(maxFrames, 0), idat(nil)}
+	for i := range uint32(maxFrames) {
+		frames = append(frames, fctl(2*i, control{w: 1, h: 1, x: i % side, y: i / side}), fdat(2*i+1, nil))
+	}
+	for name, tc := range map[string]struct {
+		data []byte
+		want AnimationConfig
+	}{
+		"default image": {
+			pngFile(ihdr(side, side, rgba16), idat(nil), iend()),
+			AnimationConfig{Config: image.Config{ColorModel: color.NRGBA64Model, Width: side, Height: side}, Frames: 1, FramePixels: maxPixels},
+		},
+		"frames": {
+			pngFile(append(frames, iend())...),
+			AnimationConfig{Config: image.Config{ColorModel: color.NRGBAModel, Width: side, Height: side - maxFrames/side}, Frames: maxFrames, FramePixels: maxPixels},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			c, err := DecodeAllConfig(bytes.NewReader(tc.data))
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatalf("DecodeAllConfig of %d bytes: %v", len(tc.data), err)
+			}
+			if c != tc.want {
+				t.Errorf("DecodeAllConfig = %+v, want %+v", c, tc.want)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; n > 1<<16 {
+				t.Errorf("DecodeAllConfig allocated %d bytes for a %d-byte datastream", n, len(tc.data))
+			}
+		})
+	}
+}
+
 // fuzzMaxPixels is the pixel budget of the decoding fuzz targets: the
 // pixels of the images that DecodeAll decodes together with the output
 // buffer that Canvases adds, which DecodeAllConfig reports before
