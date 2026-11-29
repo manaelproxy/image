@@ -65,6 +65,17 @@ $ benchstat old.txt new.txt
 
 Benchmarks that run a reference tool measure the whole process, so their time is an upper bound for comparison.
 
+`BenchmarkWebPSize` reports the size of `webp.Encode` output relative to `cwebp` for each image, lossy as `lossy-size/cwebp` and lossless as `lossless-size/cwebp`, where 1.25 means 25% larger. The lossy ratio is taken at equal SSIM rather than at equal quality setting: both encoders are run over a range of settings, and the ratio is the mean of the difference of their logarithmic sizes over the range of SSIM both reach, which `SSIM-min` and `SSIM-max` report (the Bjøntegaard delta rate with SSIM as the quality axis). The lossless ratio is against `cwebp -lossless -exact`, which keeps the colour under alpha 0 as `webp.Encode` does. The figures depend only on the encoders and the corpus, so one iteration is enough, and benchstat's geomean of each is the ratio over the corpus.
+
+A pull request that changes what an encoder produces reports, from runs before and after the change, the size relative to `cwebp` and the time and allocations of `BenchmarkWebPEncode`, so that a gain in size is weighed against what it costs in speed and memory:
+
+```console
+$ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -run '^$' -bench WebPSize -benchtime 1x ./internal/interop/ | tee size-new.txt
+$ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -run '^$' -bench 'WebPEncode$/^webp-' -count 6 ./internal/interop/ | tee encode-new.txt
+$ benchstat size-old.txt size-new.txt
+$ benchstat encode-old.txt encode-new.txt
+```
+
 ## Working from specifications
 
 Codecs are implemented from their specifications, listed in the [README](README.md). When code is written, cite the section it implements in a comment (for example `// RFC 9649, Section 3.7`), so that a reviewer can check it against the text.
