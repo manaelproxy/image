@@ -31,4 +31,4 @@ The licences of libavif and aom apply to their source code, which is not part of
 
 ## Reference codecs
 
-The reference codecs that the interoperability tests run are downloaded by `scripts/install-reference-codecs.sh`, which pins each release by version and SHA-256, and are not part of the repository.
+The reference codecs that the interoperability tests run are downloaded, and in the case of libultrahdr built from source, by `scripts/install-reference-codecs.sh`, which pins each release by version and SHA-256, and are not part of the repository.
