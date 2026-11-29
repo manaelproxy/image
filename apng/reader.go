@@ -21,12 +21,16 @@
 package apng
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
 	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"slices"
+	"strconv"
 )
 
 // signature is the PNG signature, Section 5.2.
@@ -143,6 +147,100 @@ type scanner struct {
 	pixels uint64
 	// frames holds the frames when the scanner keeps the image data.
 	frames []codedFrame
+}
+
+// DecodeAll reads a PNG datastream from r and returns its default image
+// and frames. An APNG datastream, PNG Third Edition, Section 4.9, returns
+// each frame as it is coded: Canvases assembles them into what a viewer
+// displays. A datastream without an acTL chunk returns its image as the
+// default image and as one frame, displayed for 0 seconds and played once.
+//
+// DecodeAll reads r to the end of the IEND chunk, and checks every chunk
+// before it decodes any image: the signature, the CRCs, the order of the
+// chunks, the sequence numbers, and the fields of IHDR, PLTE, tRNS, acTL
+// and fcTL. Each image is then decoded by image/png from a datastream that
+// carries the frame's width and height and every chunk that image/png
+// reads from the original: the rest of IHDR, PLTE and tRNS, which Section
+// 11.3.6.3 has every frame inherit. Other chunks do not change the pixels
+// that image/png returns, and are read past.
+//
+// The default image may be at most 2^28 pixels, and the images that
+// DecodeAll decodes, the default image and the frames from fdAT chunks,
+// may hold at most 2^28 pixels together; there may be at most 65536
+// frames. A larger datastream returns an UnsupportedError before anything
+// is decoded. Memory use is thus bounded by the size of the input and of
+// the images. DecodeAllConfig reports the number and the pixels of the
+// frames, so that a caller can check them against a smaller budget first.
+//
+// A truncated datastream returns io.ErrUnexpectedEOF and a malformed one a
+// FormatError; Section 13.1 makes an out-of-order APNG chunk an error. An
+// unknown critical chunk returns an UnsupportedError. A viewer that falls
+// back to the default image on such an error, as Section 13.1 recommends,
+// reads it with image/png's Decode. An error from r is returned as is.
+func DecodeAll(r io.Reader) (*Animation, error) {
+	s, err := scan(r, true)
+	if err != nil {
+		return nil, err
+	}
+	a := &Animation{Config: s.config(), LoopCount: 1}
+	a.Default, err = s.decodeImage(s.defaultData, image.Rect(0, 0, s.width, s.height))
+	if err != nil {
+		return nil, wrapError("default image", err)
+	}
+	s.defaultData = nil
+	if !s.animated {
+		a.DefaultIsFrame = true
+		a.Frames = []Frame{{Image: a.Default}}
+		return a, nil
+	}
+	a.LoopCount = s.numPlays
+	a.DefaultIsFrame = s.defaultIsFrame
+	a.Frames = make([]Frame, len(s.frames))
+	for i := range s.frames {
+		f := &s.frames[i]
+		m := a.Default
+		if i > 0 || !s.defaultIsFrame {
+			m, err = s.decodeImage(f.data, f.rect)
+			if err != nil {
+				return nil, wrapError("frame "+strconv.Itoa(i), err)
+			}
+			// The data is no longer needed once the frame is decoded.
+			f.data = nil
+		}
+		a.Frames[i] = Frame{Image: m, DelayNum: f.delayNum, DelayDen: f.delayDen, Blend: f.blend, Dispose: f.dispose}
+	}
+	return a, nil
+}
+
+// DecodeAllConfig returns the output buffer, the number of frames and the
+// number of pixels of the images of a PNG datastream without decoding any
+// of them, so that a caller can check them against its budget before
+// calling DecodeAll, as png.DecodeConfig lets it before png.Decode. It
+// reads r to the end of the IEND chunk and checks every chunk as DecodeAll
+// does, returning the same errors for them, including the UnsupportedError
+// for a datastream beyond DecodeAll's limits, but keeps none of the image
+// data: it reads as many bytes as DecodeAll and allocates a fixed amount,
+// whatever the input. It does not decompress the image data, whose errors
+// only DecodeAll finds.
+func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
+	s, err := scan(r, false)
+	if err != nil {
+		return AnimationConfig{}, err
+	}
+	c := AnimationConfig{Config: s.config(), Frames: 1, FramePixels: int(s.pixels)}
+	if s.animated {
+		c.Frames = s.count
+	}
+	return c, nil
+}
+
+// config returns the output buffer that the IHDR chunk declares.
+func (s *scanner) config() image.Config {
+	m := color.NRGBAModel
+	if s.depth == 16 {
+		m = color.NRGBA64Model
+	}
+	return image.Config{ColorModel: m, Width: s.width, Height: s.height}
 }
 
 // eof turns the io.EOF of a stream that ends before its IEND chunk into
@@ -625,4 +723,104 @@ func (s *scanner) end(n uint32) error {
 		return FormatError(fmt.Sprintf("acTL chunk declares %d frames, found %d", s.numFrames, s.count))
 	}
 	return nil
+}
+
+// maxIDATLength is the most data decodeImage puts in one IDAT chunk of
+// the datastream it builds, below the limit of Section 5.3.
+const maxIDATLength = 1 << 30
+
+// appendChunk appends a chunk of type t and data b, with its Length and
+// CRC, Section 5.3, to dst.
+func appendChunk(dst []byte, t chunkType, b []byte) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(b)))
+	dst = append(dst, t[:]...)
+	dst = append(dst, b...)
+	crc := crc32.Update(crc32.Update(0, crc32.IEEETable, t[:]), crc32.IEEETable, b)
+	return binary.BigEndian.AppendUint32(dst, crc)
+}
+
+// stream returns a PNG datastream of the image whose zlib datastream is
+// data and whose region of the output buffer is r. The datastream holds
+// the chunks that image/png reads: an IHDR chunk with r's size and the
+// other fields of the original IHDR chunk, the original PLTE and tRNS
+// chunks, which every frame inherits, Section 11.3.6.3, IDAT chunks of
+// data, and IEND. It reads data in place, without copying it.
+func (s *scanner) stream(data []byte, r image.Rectangle) io.Reader {
+	head := make([]byte, 0, len(signature)+3*12+ihdrLength+s.plteLen+s.trnsLen)
+	head = append(head, signature...)
+	ihdr := s.ihdr
+	binary.BigEndian.PutUint32(ihdr[0:], uint32(r.Dx()))
+	binary.BigEndian.PutUint32(ihdr[4:], uint32(r.Dy()))
+	head = appendChunk(head, typeIHDR, ihdr[:])
+	if s.plteLen > 0 {
+		head = appendChunk(head, typePLTE, s.plte[:s.plteLen])
+	}
+	if s.trnsLen > 0 {
+		head = appendChunk(head, typeTRNS, s.trns[:s.trnsLen])
+	}
+	parts := []io.Reader{bytes.NewReader(head)}
+	for first := true; first || len(data) > 0; first = false {
+		b := data[:min(len(data), maxIDATLength)]
+		data = data[len(b):]
+		// The Length and Chunk Type come before the data, and the CRC
+		// after it.
+		frame := make([]byte, 0, 12)
+		frame = binary.BigEndian.AppendUint32(frame, uint32(len(b)))
+		frame = append(frame, typeIDAT[:]...)
+		crc := crc32.Update(crc32.Update(0, crc32.IEEETable, typeIDAT[:]), crc32.IEEETable, b)
+		frame = binary.BigEndian.AppendUint32(frame, crc)
+		parts = append(parts, bytes.NewReader(frame[:8]), bytes.NewReader(b), bytes.NewReader(frame[8:]))
+	}
+	parts = append(parts, bytes.NewReader(appendChunk(nil, typeIEND, nil)))
+	return io.MultiReader(parts...)
+}
+
+// decodeImage decodes with image/png the image whose zlib datastream is
+// data and whose region of the output buffer is r, and returns it with
+// r as its bounds.
+func (s *scanner) decodeImage(data []byte, r image.Rectangle) (image.Image, error) {
+	m, err := png.Decode(s.stream(data, r))
+	if err != nil {
+		return nil, err
+	}
+	if m.Bounds() != image.Rect(0, 0, r.Dx(), r.Dy()) {
+		return nil, FormatError(fmt.Sprintf("image/png decoded a %v image for a %dx%d frame", m.Bounds(), r.Dx(), r.Dy()))
+	}
+	p := r.Min
+	switch m := m.(type) {
+	case *image.Gray:
+		m.Rect = m.Rect.Add(p)
+	case *image.Gray16:
+		m.Rect = m.Rect.Add(p)
+	case *image.NRGBA:
+		m.Rect = m.Rect.Add(p)
+	case *image.NRGBA64:
+		m.Rect = m.Rect.Add(p)
+	case *image.RGBA:
+		m.Rect = m.Rect.Add(p)
+	case *image.RGBA64:
+		m.Rect = m.Rect.Add(p)
+	case *image.Paletted:
+		m.Rect = m.Rect.Add(p)
+	default:
+		return nil, FormatError(fmt.Sprintf("image/png decoded an image of type %T", m))
+	}
+	return m, nil
+}
+
+// wrapError returns the error that image/png returned for the image name,
+// a well-formed datastream built from checked chunks, as an error of the
+// package. image/png's FormatError and UnsupportedError keep their kind;
+// anything else, such as a zlib error, or image data that ends before the
+// image does, is in the image data and is a FormatError.
+func wrapError(name string, err error) error {
+	switch e := err.(type) {
+	case FormatError, UnsupportedError:
+		return e
+	case png.FormatError:
+		return FormatError(name + ": " + string(e))
+	case png.UnsupportedError:
+		return UnsupportedError(name + ": " + string(e))
+	}
+	return FormatError(name + ": " + err.Error())
 }

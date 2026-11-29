@@ -22,9 +22,6 @@ package apng
 
 import (
 	"image"
-	"image/color"
-	"io"
-	"strconv"
 	"time"
 )
 
@@ -131,69 +128,6 @@ func (f *Frame) Duration() time.Duration {
 	return time.Duration((uint64(f.DelayNum)*uint64(time.Second) + den/2) / den)
 }
 
-// DecodeAll reads a PNG datastream from r and returns its default image
-// and frames. An APNG datastream, PNG Third Edition, Section 4.9, returns
-// each frame as it is coded: Canvases assembles them into what a viewer
-// displays. A datastream without an acTL chunk returns its image as the
-// default image and as one frame, displayed for 0 seconds and played once.
-//
-// DecodeAll reads r to the end of the IEND chunk, and checks every chunk
-// before it decodes any image: the signature, the CRCs, the order of the
-// chunks, the sequence numbers, and the fields of IHDR, PLTE, tRNS, acTL
-// and fcTL. Each image is then decoded by image/png from a datastream that
-// carries the frame's width and height and every chunk that image/png
-// reads from the original: the rest of IHDR, PLTE and tRNS, which Section
-// 11.3.6.3 has every frame inherit. Other chunks do not change the pixels
-// that image/png returns, and are read past.
-//
-// The default image may be at most 2^28 pixels, and the images that
-// DecodeAll decodes, the default image and the frames from fdAT chunks,
-// may hold at most 2^28 pixels together; there may be at most 65536
-// frames. A larger datastream returns an UnsupportedError before anything
-// is decoded. Memory use is thus bounded by the size of the input and of
-// the images. DecodeAllConfig reports the number and the pixels of the
-// frames, so that a caller can check them against a smaller budget first.
-//
-// A truncated datastream returns io.ErrUnexpectedEOF and a malformed one a
-// FormatError; Section 13.1 makes an out-of-order APNG chunk an error. An
-// unknown critical chunk returns an UnsupportedError. A viewer that falls
-// back to the default image on such an error, as Section 13.1 recommends,
-// reads it with image/png's Decode. An error from r is returned as is.
-func DecodeAll(r io.Reader) (*Animation, error) {
-	s, err := scan(r, true)
-	if err != nil {
-		return nil, err
-	}
-	a := &Animation{Config: s.config(), LoopCount: 1}
-	a.Default, err = s.decodeImage(s.defaultData, image.Rect(0, 0, s.width, s.height))
-	if err != nil {
-		return nil, wrapError("default image", err)
-	}
-	s.defaultData = nil
-	if !s.animated {
-		a.DefaultIsFrame = true
-		a.Frames = []Frame{{Image: a.Default}}
-		return a, nil
-	}
-	a.LoopCount = s.numPlays
-	a.DefaultIsFrame = s.defaultIsFrame
-	a.Frames = make([]Frame, len(s.frames))
-	for i := range s.frames {
-		f := &s.frames[i]
-		m := a.Default
-		if i > 0 || !s.defaultIsFrame {
-			m, err = s.decodeImage(f.data, f.rect)
-			if err != nil {
-				return nil, wrapError("frame "+strconv.Itoa(i), err)
-			}
-			// The data is no longer needed once the frame is decoded.
-			f.data = nil
-		}
-		a.Frames[i] = Frame{Image: m, DelayNum: f.delayNum, DelayDen: f.delayDen, Blend: f.blend, Dispose: f.dispose}
-	}
-	return a, nil
-}
-
 // AnimationConfig is what the chunks of a PNG datastream say about the
 // Animation that DecodeAll returns for it. DecodeAllConfig returns one.
 type AnimationConfig struct {
@@ -208,35 +142,4 @@ type AnimationConfig struct {
 	// at most 2^28 together. DecodeAll holds each in up to 8 bytes per
 	// pixel.
 	FramePixels int
-}
-
-// DecodeAllConfig returns the output buffer, the number of frames and the
-// number of pixels of the images of a PNG datastream without decoding any
-// of them, so that a caller can check them against its budget before
-// calling DecodeAll, as png.DecodeConfig lets it before png.Decode. It
-// reads r to the end of the IEND chunk and checks every chunk as DecodeAll
-// does, returning the same errors for them, including the UnsupportedError
-// for a datastream beyond DecodeAll's limits, but keeps none of the image
-// data: it reads as many bytes as DecodeAll and allocates a fixed amount,
-// whatever the input. It does not decompress the image data, whose errors
-// only DecodeAll finds.
-func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
-	s, err := scan(r, false)
-	if err != nil {
-		return AnimationConfig{}, err
-	}
-	c := AnimationConfig{Config: s.config(), Frames: 1, FramePixels: int(s.pixels)}
-	if s.animated {
-		c.Frames = s.count
-	}
-	return c, nil
-}
-
-// config returns the output buffer that the IHDR chunk declares.
-func (s *scanner) config() image.Config {
-	m := color.NRGBAModel
-	if s.depth == 16 {
-		m = color.NRGBA64Model
-	}
-	return image.Config{ColorModel: m, Width: s.width, Height: s.height}
 }
