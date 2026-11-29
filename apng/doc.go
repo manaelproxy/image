@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package apng implements an animated PNG (APNG) decoder.
+// Package apng implements an animated PNG (APNG) decoder and encoder.
 //
 // APNG is specified by the PNG Specification, Third Edition, Section 4.9
 // and the acTL, fcTL and fdAT chunks of Section 11.3.6. An APNG datastream
@@ -27,8 +27,9 @@
 // colour type, bit depth, interlace method and palette. The package reads
 // and checks the chunks itself and decodes each image with image/png,
 // from a datastream that carries the chunks image/png reads, so that every
-// frame is decoded exactly as image/png decodes a still image. It imports
-// nothing outside the standard library.
+// frame is decoded exactly as image/png decodes a still image. It writes
+// the chunks itself too, around the image data that image/png compresses
+// for each image. It imports nothing outside the standard library.
 //
 // # Animation
 //
@@ -40,6 +41,18 @@
 // and the frames, while whole canvases would take the output buffer's size
 // for every frame. A datastream without an acTL chunk is returned as one
 // frame, its default image, so that DecodeAll reads every PNG file.
+//
+// # Encoding
+//
+// EncodeAll writes an Animation of the same form, as image/gif's
+// EncodeAll does, with each frame as it is given: its region, its delay
+// fraction, and its blending and disposal methods. It makes no choice of
+// its own, such as reducing a frame to the region that changes. Every
+// frame of an APNG datastream shares one colour type, bit depth and
+// palette, so EncodeAll chooses them from what png.Encode writes for each
+// image alone, and converts an image that png.Encode would write
+// otherwise without changing its colours. Each image is then compressed by
+// png.Encoder, at the compression level of Options.
 //
 // # Registration
 //
@@ -83,7 +96,7 @@
 // an output buffer, however many frames there are, of up to 2^28 pixels,
 // whatever the size of the frames.
 //
-// The package keeps no mutable state, so DecodeAll and DecodeAllConfig may
-// be called from any number of goroutines at once, each with its own
-// reader.
+// The package keeps no mutable state, so DecodeAll, DecodeAllConfig and
+// EncodeAll may be called from any number of goroutines at once, each with
+// its own reader or writer.
 package apng

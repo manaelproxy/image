@@ -22,9 +22,7 @@ package apng_test
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -50,62 +48,75 @@ func fill(r image.Rectangle, i uint8) *image.Paletted {
 	return m
 }
 
-// appendChunk appends a PNG chunk of type t and data b to dst.
-func appendChunk(dst []byte, t string, b []byte) []byte {
-	dst = binary.BigEndian.AppendUint32(dst, uint32(len(b)))
-	dst = append(dst, t...)
-	dst = append(dst, b...)
-	return binary.BigEndian.AppendUint32(dst, crc32.ChecksumIEEE(append([]byte(t), b...)))
-}
-
 // animation returns an APNG datastream whose default image is the first
 // frame, with every frame displayed for a tenth of a second and blended
-// with APNG_BLEND_OP_OVER, played without end. Each frame is encoded by
-// image/png, which writes the same palette and bit depth for every frame,
-// and its image data is moved into fdAT chunks.
+// with BlendOver, played without end.
 func animation(frames ...*image.Paletted) []byte {
-	var out []byte
-	var seq uint32
-	for i, m := range frames {
-		var buf bytes.Buffer
-		if err := png.Encode(&buf, m); err != nil {
-			log.Fatal(err)
-		}
-		b := buf.Bytes()
-		if i == 0 {
-			out = append(out, b[:8]...)
-		}
-		var data []byte
-		for p := b[8:]; len(p) > 0; {
-			n := binary.BigEndian.Uint32(p)
-			t, body := string(p[4:8]), p[8:8+n]
-			p = p[12+n:]
-			switch {
-			case t == "IDAT":
-				data = append(data, body...)
-			case i == 0 && t != "IEND":
-				out = appendChunk(out, t, body)
-				if t == "IHDR" {
-					out = appendChunk(out, "acTL", binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, uint32(len(frames))), 0))
-				}
-			}
-		}
-		r := m.Bounds()
-		fctl := binary.BigEndian.AppendUint32(nil, seq)
-		for _, v := range []int{r.Dx(), r.Dy(), r.Min.X, r.Min.Y} {
-			fctl = binary.BigEndian.AppendUint32(fctl, uint32(v))
-		}
-		fctl = append(fctl, 0, 1, 0, 10, 0, 1) // 1/10 s, NONE, OVER
-		out = appendChunk(out, "fcTL", fctl)
-		seq++
-		if i == 0 {
-			out = appendChunk(out, "IDAT", data)
-			continue
-		}
-		out = appendChunk(out, "fdAT", append(binary.BigEndian.AppendUint32(nil, seq), data...))
-		seq++
+	a := &apng.Animation{
+		Config:         image.Config{Width: frames[0].Rect.Dx(), Height: frames[0].Rect.Dy()},
+		DefaultIsFrame: true,
 	}
-	return appendChunk(out, "IEND", nil)
+	for _, m := range frames {
+		a.Frames = append(a.Frames, apng.Frame{Image: m, DelayNum: 1, DelayDen: 10, Blend: apng.BlendOver})
+	}
+	var buf bytes.Buffer
+	if err := apng.EncodeAll(&buf, a, nil); err != nil {
+		log.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// EncodeAll writes each frame with its region, delay, blending and
+// disposal as it is given. Here the default image is a still poster that
+// a viewer without APNG support shows, outside the animation, and the
+// animation draws a dot that moves across an opaque blue background, each
+// dot removed again by DisposalPrevious. Every frame is compressed by
+// image/png, so image/png reads the poster as an ordinary PNG file.
+func ExampleEncodeAll() {
+	bounds := image.Rect(0, 0, 6, 2)
+	poster := image.NewGray(bounds)
+	background := image.NewNRGBA(bounds)
+	for i := range background.Pix {
+		if i%4 == 2 || i%4 == 3 {
+			background.Pix[i] = 0xff
+		}
+	}
+	a := &apng.Animation{
+		Config:  image.Config{Width: bounds.Dx(), Height: bounds.Dy()},
+		Default: poster,
+		Frames:  []apng.Frame{{Image: background, DelayNum: 1, DelayDen: 2}},
+	}
+	for x := range 3 {
+		dot := image.NewNRGBA(image.Rect(2*x, 0, 2*x+2, 2))
+		for i := range dot.Pix {
+			dot.Pix[i] = []uint8{0xff, 0, 0, 0x80}[i%4]
+		}
+		a.Frames = append(a.Frames, apng.Frame{Image: dot, DelayNum: 1, DelayDen: 4, Blend: apng.BlendOver, Dispose: apng.DisposalPrevious})
+	}
+	var buf bytes.Buffer
+	if err := apng.EncodeAll(&buf, a, nil); err != nil {
+		log.Fatal(err)
+	}
+
+	still, err := png.Decode(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("image/png reads the %v poster\n", still.Bounds())
+	b, err := apng.DecodeAll(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		log.Fatal(err)
+	}
+	for i, c := range b.Canvases() {
+		m := c.(*image.NRGBA)
+		fmt.Printf("%v for %v: %v %v %v\n", b.Frames[i].Image.Bounds(), b.Frames[i].Duration(), m.NRGBAAt(0, 0), m.NRGBAAt(2, 0), m.NRGBAAt(4, 0))
+	}
+	// Output:
+	// image/png reads the (0,0)-(6,2) poster
+	// (0,0)-(6,2) for 500ms: {0 0 255 255} {0 0 255 255} {0 0 255 255}
+	// (0,0)-(2,2) for 250ms: {128 0 127 255} {0 0 255 255} {0 0 255 255}
+	// (2,0)-(4,2) for 250ms: {0 0 255 255} {128 0 127 255} {0 0 255 255}
+	// (4,0)-(6,2) for 250ms: {0 0 255 255} {0 0 255 255} {128 0 127 255}
 }
 
 // DecodeAll returns the frames as they are coded, each with its region of

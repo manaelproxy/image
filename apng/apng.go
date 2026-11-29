@@ -26,7 +26,8 @@ import (
 )
 
 // FormatError reports that the input is not a valid PNG or APNG
-// datastream.
+// datastream, or that EncodeAll was given an animation that APNG cannot
+// hold.
 type FormatError string
 
 func (e FormatError) Error() string { return "apng: invalid format: " + string(e) }
@@ -70,12 +71,12 @@ const (
 
 // Animation is an animated PNG image, with its default image and its
 // frames as they are coded, as image/gif's GIF holds them. DecodeAll
-// returns one.
+// returns one, and EncodeAll writes one.
 type Animation struct {
 	// Config is the size of the output buffer, the width and height of
 	// the IHDR chunk, with the colour model of the canvases that Canvases
 	// assembles: color.NRGBA64Model for a bit depth of 16 and
-	// color.NRGBAModel otherwise.
+	// color.NRGBAModel otherwise. EncodeAll ignores the colour model.
 	Config image.Config
 	// LoopCount is the num_plays field of the acTL chunk: the number of
 	// times the animation is played, 0 meaning without end. It is 1 for a
@@ -101,7 +102,7 @@ type Frame struct {
 	// *image.Gray16, *image.NRGBA, *image.NRGBA64, *image.RGBA,
 	// *image.RGBA64 or *image.Paletted. Its bounds are the frame's region
 	// of the output buffer, the width, height, x_offset and y_offset of
-	// its fcTL chunk.
+	// its fcTL chunk. EncodeAll takes an image of any type.
 	Image image.Image
 	// DelayNum and DelayDen are the delay_num and delay_den fields of the
 	// fcTL chunk, the fraction of a second for which the frame is
