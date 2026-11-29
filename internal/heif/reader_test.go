@@ -1,0 +1,837 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package heif
+
+import (
+	"bytes"
+	"encoding/binary"
+	"io"
+	"reflect"
+	"runtime"
+	"testing"
+)
+
+// testTree is a file written by Write, as a tree of boxes that a test
+// changes. Writing it again moves the offsets in the 'iloc' box with the
+// 'mdat' box, as long as the 'iloc' box keeps the layout Write gives it.
+type testTree struct {
+	nodes     []*node
+	dataStart int
+	// relocate, if set, is called with the offset of the payload of
+	// the 'mdat' box, to set offsets that Write did not lay out.
+	relocate func(dataStart int)
+}
+
+func newTree(t *testing.T, f *File) *testTree {
+	t.Helper()
+	b := mustWrite(t, f)
+	return &testTree{nodes: parseTree(t, b), dataStart: mdatStart(t, b)}
+}
+
+// mdatStart returns the offset of the payload of the 'mdat' box in b.
+func mdatStart(t *testing.T, b []byte) int {
+	t.Helper()
+	off := 0
+	for rest := b; len(rest) > 0; {
+		if len(rest) >= 8 && binary.BigEndian.Uint32(rest) == 0 && string(rest[4:8]) == "mdat" {
+			return off + 8
+		}
+		bx, next, err := nextBox(rest)
+		if err != nil {
+			return -1
+		}
+		if bx.typ == cc("mdat") {
+			return off + len(rest) - len(next) - len(bx.payload)
+		}
+		off += len(rest) - len(next)
+		rest = next
+	}
+	return -1
+}
+
+func (tr *testTree) find(t *testing.T, path ...string) *node {
+	t.Helper()
+	return find(t, tr.nodes, path...)
+}
+
+// bytes writes the tree, moving the item offsets with the 'mdat' box.
+func (tr *testTree) bytes(t *testing.T) []byte {
+	t.Helper()
+	b := treeBytes(tr.nodes)
+	if tr.relocate != nil {
+		tr.relocate(mdatStart(t, b))
+		return treeBytes(tr.nodes)
+	}
+	delta := mdatStart(t, b) - tr.dataStart
+	meta := findOptional(tr.nodes, "meta", "iloc")
+	if delta == 0 || meta == nil || meta.raw != nil || len(meta.data) < 8 || meta.data[0] != 0 || meta.data[4] != 0x44 || meta.data[5] != 0 {
+		return b
+	}
+	p := meta.data
+	n := int(binary.BigEndian.Uint16(p[6:]))
+	if len(p) != 8+14*n {
+		return b
+	}
+	p = append([]byte(nil), p...)
+	for i := range n {
+		o := p[8+14*i+6:]
+		binary.BigEndian.PutUint32(o, uint32(int(binary.BigEndian.Uint32(o))+delta))
+	}
+	meta.data = p
+	tr.dataStart += delta
+	return treeBytes(tr.nodes)
+}
+
+func findOptional(ns []*node, path ...string) *node {
+	for _, n := range ns {
+		if n.typ == path[0] {
+			if len(path) == 1 {
+				return n
+			}
+			return findOptional(n.kids, path[1:]...)
+		}
+	}
+	return nil
+}
+
+// remove removes the first box of type typ from ns.
+func remove(t *testing.T, ns *[]*node, typ string) {
+	t.Helper()
+	for i, n := range *ns {
+		if n.typ == typ {
+			*ns = append((*ns)[:i], (*ns)[i+1:]...)
+			return
+		}
+	}
+	t.Fatalf("no box %q to remove", typ)
+}
+
+// leaf returns a box that is not a container.
+func leaf(typ string, parts ...[]byte) *node { return &node{typ: typ, data: cat(parts...)} }
+
+// addProperty appends a property to 'ipco' and associates it with the
+// item with ID id, marked essential if essential is set.
+func (tr *testTree) addProperty(t *testing.T, id uint16, essential bool, prop *node) {
+	t.Helper()
+	ipco := tr.find(t, "meta", "iprp", "ipco")
+	ipco.kids = append(ipco.kids, prop)
+	tr.associate(t, id, len(ipco.kids), essential)
+}
+
+// associate adds an association to the 'ipma' box Write wrote.
+func (tr *testTree) associate(t *testing.T, id uint16, index int, essential bool) {
+	t.Helper()
+	ipma := tr.find(t, "meta", "iprp", "ipma")
+	p := ipma.data
+	var out []byte
+	out = append(out, p[:8]...)
+	c := cursor{b: p[8:]}
+	for !c.short && len(c.b) > 0 {
+		item := c.u16()
+		n := c.u8()
+		as := c.take(int(n))
+		out = append(out, u16(item)...)
+		if item == id {
+			x := byte(index)
+			if essential {
+				x |= 0x80
+			}
+			out = append(append(append(out, n+1), as...), x)
+		} else {
+			out = append(append(out, n), as...)
+		}
+	}
+	ipma.data = out
+}
+
+// setInfe replaces the 'infe' box of an item.
+func (tr *testTree) setInfe(t *testing.T, id uint16, version uint8, flags uint32, protection uint16, typ string) {
+	t.Helper()
+	for _, n := range tr.find(t, "meta", "iinf").kids {
+		if binary.BigEndian.Uint16(n.data[4:]) == id {
+			n.data = cat(fullBox(version, flags), u16(id), u16(protection), []byte(typ), []byte{0})
+			return
+		}
+	}
+	t.Fatalf("no 'infe' box for item %d", id)
+}
+
+// property returns the first property of type typ in 'ipco'.
+func (tr *testTree) property(t *testing.T, typ string) *node {
+	t.Helper()
+	return tr.find(t, "meta", "iprp", "ipco", typ)
+}
+
+// iloc returns an 'iloc' box of version 1 that places the items with
+// IDs 1 and 2 by construction_method method at the given extents, as
+// pairs of offset and length.
+func iloc(method uint8, base uint32, extents ...[][2]uint32) *node {
+	p := cat(fullBox(1, 0), []byte{0x44, 0x40}, u16(uint16(len(extents))))
+	for i, es := range extents {
+		p = cat(p, u16(uint16(i+1)), u16(uint16(method)), u16(0), u32(base), u16(uint16(len(es))))
+		for _, e := range es {
+			p = cat(p, u32(e[0]), u32(e[1]))
+		}
+	}
+	return leaf("iloc", p)
+}
+
+func TestReadErrors(t *testing.T) {
+	type edit func(t *testing.T, tr *testTree)
+	meta := func(tr *testTree) *[]*node { return &findOptional(tr.nodes, "meta").kids }
+	tests := []struct {
+		name string
+		edit edit
+		kind string
+		// head is the kind without data, if it differs.
+		head string
+	}{
+		// File level.
+		{"no 'ftyp' first", func(t *testing.T, tr *testTree) { tr.nodes = tr.nodes[1:] }, "format", ""},
+		{"two 'ftyp' boxes", func(t *testing.T, tr *testTree) { tr.nodes = append(tr.nodes[:1], tr.nodes...) }, "format", ""},
+		{"'ftyp' size", func(t *testing.T, tr *testTree) { tr.nodes[0].data = append(tr.nodes[0].data, 0) }, "format", ""},
+		{"'ftyp' too short", func(t *testing.T, tr *testTree) { tr.nodes[0].data = []byte("avif") }, "format", ""},
+		{"no 'avif' brand", func(t *testing.T, tr *testTree) { tr.nodes[0].data = []byte("mif1\x00\x00\x00\x00mif1miaf") }, "unsupported", ""},
+		{"'avif' only as minor_version", func(t *testing.T, tr *testTree) { tr.nodes[0].data = []byte("mif1avifmif1") }, "unsupported", ""},
+		{"'avis' brand", func(t *testing.T, tr *testTree) { tr.nodes[0].data = []byte("avis\x00\x00\x00\x00avifavis") }, "unsupported", ""},
+		{"'moov' before 'meta'", func(t *testing.T, tr *testTree) {
+			tr.nodes = append(tr.nodes[:1], append([]*node{leaf("moov")}, tr.nodes[1:]...)...)
+		}, "unsupported", ""},
+		{"'moov' after 'meta'", func(t *testing.T, tr *testTree) { tr.nodes = append(tr.nodes, leaf("moov")) }, "unsupported", "nil"},
+		{"no 'meta'", func(t *testing.T, tr *testTree) { remove(t, &tr.nodes, "meta") }, "eof", ""},
+		{"two 'meta' boxes", func(t *testing.T, tr *testTree) { tr.nodes = append(tr.nodes, tr.nodes[1]) }, "format", "nil"},
+		{"box smaller than its header", func(t *testing.T, tr *testTree) {
+			tr.nodes = append(tr.nodes[:1], append([]*node{{raw: cat(u32(7), []byte("free"))}}, tr.nodes[1:]...)...)
+		}, "format", ""},
+		{"64-bit size smaller than its header", func(t *testing.T, tr *testTree) {
+			tr.nodes = append(tr.nodes[:1], append([]*node{{raw: cat(u32(1), []byte("free"), u32(0), u32(15))}}, tr.nodes[1:]...)...)
+		}, "format", ""},
+
+		// The 'meta' box and the boxes in it.
+		{"'meta' version", func(t *testing.T, tr *testTree) { tr.find(t, "meta").prefix = fullBox(1, 0) }, "unsupported", ""},
+		{"'meta' too short", func(t *testing.T, tr *testTree) { tr.nodes[1] = &node{raw: testBox("meta", []byte{0})} }, "format", ""},
+		{"box past the end of 'meta'", func(t *testing.T, tr *testTree) {
+			*meta(tr) = append(*meta(tr), &node{raw: cat(u32(100), []byte("free"))})
+		}, "format", ""},
+		{"box size 0 in 'meta'", func(t *testing.T, tr *testTree) {
+			*meta(tr) = append(*meta(tr), &node{raw: cat(u32(0), []byte("free"))})
+		}, "format", ""},
+		{"truncated box header in 'meta'", func(t *testing.T, tr *testTree) {
+			*meta(tr) = append(*meta(tr), &node{raw: []byte{0, 0, 0}})
+		}, "format", ""},
+		{"no 'hdlr'", func(t *testing.T, tr *testTree) { remove(t, meta(tr), "hdlr") }, "format", ""},
+		{"no 'pitm'", func(t *testing.T, tr *testTree) { remove(t, meta(tr), "pitm") }, "format", ""},
+		{"no 'iloc'", func(t *testing.T, tr *testTree) { remove(t, meta(tr), "iloc") }, "format", ""},
+		{"no 'iinf'", func(t *testing.T, tr *testTree) { remove(t, meta(tr), "iinf") }, "format", ""},
+		{"no 'iprp'", func(t *testing.T, tr *testTree) { remove(t, meta(tr), "iprp") }, "format", ""},
+		{"two 'iloc' boxes", func(t *testing.T, tr *testTree) {
+			*meta(tr) = append(*meta(tr), tr.find(t, "meta", "iloc"))
+		}, "format", ""},
+		{"'hdlr' handler", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "hdlr").data = cat(fullBox(0, 0), u32(0), []byte("vide"), make([]byte, 13))
+		}, "format", ""},
+		{"'hdlr' version", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "hdlr").data = cat(fullBox(1, 0), u32(0), []byte("pict"), make([]byte, 13))
+		}, "unsupported", ""},
+		{"'hdlr' too short", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "hdlr").data = fullBox(0, 0) }, "format", ""},
+		{"'pitm' version", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "pitm").data = cat(fullBox(2, 0), u32(1)) }, "unsupported", ""},
+		{"'pitm' too short", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "pitm").data = cat(fullBox(1, 0), u16(1)) }, "format", ""},
+		{"'pitm' without version", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "pitm").data = []byte{0} }, "format", ""},
+		{"primary item not in 'iinf'", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "pitm").data = cat(fullBox(0, 0), u16(3)) }, "format", ""},
+		{"hidden primary item", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 2, 1, 0, "av01") }, "format", ""},
+		{"protected primary item", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 2, 0, 1, "av01") }, "unsupported", ""},
+		{"grid primary item", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 2, 0, 0, "grid") }, "unsupported", ""},
+		{"primary 'infe' version 1", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 1, 0, 0, "") }, "unsupported", ""},
+		{"primary 'infe' version 4", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 4, 0, 0, "av01") }, "unsupported", ""},
+		{"'infe' too short", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "iinf").kids[0].data = cat(fullBox(2, 0), u16(1), u16(0), []byte("av"))
+		}, "format", ""},
+		{"two 'infe' boxes for an item", func(t *testing.T, tr *testTree) {
+			iinf := tr.find(t, "meta", "iinf")
+			iinf.kids[1] = iinf.kids[0]
+		}, "format", ""},
+		{"'iinf' entry_count", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iinf").prefix = cat(fullBox(0, 0), u16(3)) }, "format", ""},
+		{"'iinf' version", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iinf").prefix = cat(fullBox(2, 0), u32(2)) }, "unsupported", ""},
+		{"'iinf' too short", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iinf").prefix = cat(fullBox(1, 0), u16(2)) }, "format", ""},
+		{"box other than 'infe' in 'iinf'", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "iinf").kids[1].typ = "abcd"
+		}, "format", ""},
+
+		// 'iloc'.
+		{"'iloc' version", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iloc").data = cat(fullBox(3, 0), u32(0)) }, "unsupported", ""},
+		{"'iloc' field size", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "iloc").data = cat(fullBox(0, 0), []byte{0x24, 0}, u16(0))
+		}, "format", ""},
+		{"'iloc' too short", func(t *testing.T, tr *testTree) {
+			loc := tr.find(t, "meta", "iloc")
+			loc.data = loc.data[:len(loc.data)-1]
+		}, "format", ""},
+		{"two 'iloc' entries for an item", func(t *testing.T, tr *testTree) {
+			*meta(tr) = append(*meta(tr), leaf("idat", make([]byte, 8)))
+			tr.nodes[1].kids[2] = iloc(1, 0, [][2]uint32{{0, 4}}, [][2]uint32{{4, 4}})
+			p := tr.find(t, "meta", "iloc").data
+			binary.BigEndian.PutUint16(p[24:], 1)
+		}, "format", ""},
+		{"primary item without 'iloc' entry", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "pitm").data = cat(fullBox(0, 0), u16(3))
+			tr.find(t, "meta", "iinf").kids[1].data = cat(fullBox(2, 0), u16(3), u16(0), []byte("av01\x00"))
+			p := tr.find(t, "meta", "iprp", "ipma").data
+			binary.BigEndian.PutUint16(p[8:], 3)
+		}, "format", ""},
+		{"construction_method 2", func(t *testing.T, tr *testTree) {
+			tr.nodes[1].kids[2] = iloc(2, 0, [][2]uint32{{0, 4}}, [][2]uint32{{0, 4}})
+		}, "unsupported", ""},
+		{"reserved construction_method", func(t *testing.T, tr *testTree) {
+			tr.nodes[1].kids[2] = iloc(3, 0, [][2]uint32{{0, 4}}, [][2]uint32{{0, 4}})
+		}, "format", ""},
+		{"item data in another file", func(t *testing.T, tr *testTree) {
+			p := tr.find(t, "meta", "iloc").data
+			p[10] = 1 // data_reference_index of the first item
+		}, "unsupported", ""},
+		{"item without extents", func(t *testing.T, tr *testTree) {
+			tr.nodes[1].kids[2] = iloc(0, 0, nil, nil)
+		}, "format", ""},
+		{"extents without lengths", func(t *testing.T, tr *testTree) {
+			tr.nodes[1].kids[2] = leaf("iloc", cat(fullBox(0, 0), []byte{0x40, 0}, u16(1), u16(1), u16(0), u16(1), u32(0)))
+		}, "unsupported", ""},
+		{"extent of length 0", func(t *testing.T, tr *testTree) {
+			tr.nodes[1].kids[2] = iloc(0, 0, [][2]uint32{{0, 0}})
+		}, "unsupported", ""},
+		{"extent offset overflow", func(t *testing.T, tr *testTree) {
+			tr.nodes[1].kids[2] = leaf("iloc", cat(fullBox(1, 0), []byte{0x88, 0x80}, u16(1),
+				u16(1), u16(0), u16(0), u32(0xffffffff), u32(0xffffffff), u16(1), u32(0xffffffff), u32(0xffffffff), u32(0), u32(1)))
+		}, "format", ""},
+		{"extent end overflow", func(t *testing.T, tr *testTree) {
+			tr.nodes[1].kids[2] = leaf("iloc", cat(fullBox(1, 0), []byte{0x88, 0}, u16(1),
+				u16(1), u16(0), u16(0), u16(1), u32(0x7fffffff), u32(0xffffffff), u32(0x80000000), u32(1)))
+		}, "format", ""},
+		{"extent past the end of the file", func(t *testing.T, tr *testTree) {
+			tr.nodes[1].kids[2] = iloc(0, 0, [][2]uint32{{0, 1 << 20}}, [][2]uint32{{0, 4}})
+		}, "eof", "nil"},
+		{"extent in 'idat' without 'idat'", func(t *testing.T, tr *testTree) {
+			tr.nodes[1].kids[2] = iloc(1, 0, [][2]uint32{{0, 1}})
+		}, "format", ""},
+		{"extent past the end of 'idat'", func(t *testing.T, tr *testTree) {
+			*meta(tr) = append(*meta(tr), leaf("idat", make([]byte, 8)))
+			tr.nodes[1].kids[2] = iloc(1, 4, [][2]uint32{{0, 5}})
+		}, "format", ""},
+		{"extents longer than 'idat'", func(t *testing.T, tr *testTree) {
+			*meta(tr) = append(*meta(tr), leaf("idat", make([]byte, 8)))
+			tr.nodes[1].kids[2] = iloc(1, 0, [][2]uint32{{0, 8}, {0, 8}})
+		}, "unsupported", ""},
+
+		// 'iref'.
+		{"'iref' version", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iref").prefix = fullBox(2, 0) }, "unsupported", ""},
+		{"'iref' too short", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iref").prefix = []byte{} }, "format", ""},
+		{"'auxl' too short", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "iref", "auxl").data = cat(u16(2), u16(2), u16(1))
+		}, "format", ""},
+
+		// 'iprp'.
+		{"no 'ipco'", func(t *testing.T, tr *testTree) { remove(t, &tr.find(t, "meta", "iprp").kids, "ipco") }, "format", ""},
+		{"two 'ipco' boxes", func(t *testing.T, tr *testTree) {
+			iprp := tr.find(t, "meta", "iprp")
+			iprp.kids = append(iprp.kids, iprp.kids[0])
+		}, "format", ""},
+		{"'ipma' version", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iprp", "ipma").data[0] = 2 }, "unsupported", ""},
+		{"'ipma' too short", func(t *testing.T, tr *testTree) {
+			ipma := tr.find(t, "meta", "iprp", "ipma")
+			ipma.data = ipma.data[:len(ipma.data)-1]
+		}, "format", ""},
+		{"'ipma' without version", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iprp", "ipma").data = []byte{0} }, "format", ""},
+		{"two 'ipma' entries for an item", func(t *testing.T, tr *testTree) {
+			iprp := tr.find(t, "meta", "iprp")
+			iprp.kids = append(iprp.kids, leaf("ipma", fullBox(1, 0), u32(1), u32(1), []byte{1, 1}))
+		}, "format", ""},
+		{"property index past 'ipco'", func(t *testing.T, tr *testTree) { tr.associate(t, 2, 100, false) }, "format", ""},
+		{"box past the end of 'ipco'", func(t *testing.T, tr *testTree) {
+			ipco := tr.find(t, "meta", "iprp", "ipco")
+			ipco.kids = append(ipco.kids, &node{raw: cat(u32(9), []byte("free"))})
+		}, "format", ""},
+
+		// Properties.
+		{"no 'ispe'", func(t *testing.T, tr *testTree) { tr.property(t, "ispe").typ = "free" }, "format", ""},
+		{"no 'av1C'", func(t *testing.T, tr *testTree) {
+			tr.property(t, "av1C").typ = "free"
+			p := tr.find(t, "meta", "iprp", "ipma").data
+			p[bytes.IndexByte(p, 0x83)] = 0x03
+		}, "format", ""},
+		{"'ispe' zero width", func(t *testing.T, tr *testTree) { tr.property(t, "ispe").data = cat(fullBox(0, 0), u32(0), u32(17)) }, "format", ""},
+		{"'ispe' too short", func(t *testing.T, tr *testTree) { tr.property(t, "ispe").data = cat(fullBox(0, 0), u32(33)) }, "format", ""},
+		{"'ispe' without version", func(t *testing.T, tr *testTree) { tr.property(t, "ispe").data = nil }, "format", ""},
+		{"'ispe' version", func(t *testing.T, tr *testTree) { tr.property(t, "ispe").data[0] = 1 }, "format", ""},
+		{"essential 'ispe' version", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, true, leaf("ispe", fullBox(1, 0), u32(33), u32(17)))
+		}, "unsupported", ""},
+		{"two 'ispe' properties", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("ispe", fullBox(0, 0), u32(33), u32(17)))
+		}, "format", ""},
+		{"unknown essential property", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, true, leaf("abcd")) }, "unsupported", ""},
+		{"essential 'a1op'", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, true, leaf("a1op", []byte{0})) }, "unsupported", ""},
+		{"essential 'lsel'", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, true, leaf("lsel", u16(0))) }, "unsupported", ""},
+		{"'pixi' channels", func(t *testing.T, tr *testTree) { tr.property(t, "pixi").data = cat(fullBox(0, 0), []byte{1, 8}) }, "format", ""},
+		{"'pixi' bit depth", func(t *testing.T, tr *testTree) {
+			tr.property(t, "pixi").data = cat(fullBox(0, 0), []byte{3, 8, 10, 8})
+		}, "format", ""},
+		{"'pixi' too short", func(t *testing.T, tr *testTree) { tr.property(t, "pixi").data = cat(fullBox(0, 0), []byte{3, 8, 8}) }, "format", ""},
+		{"'pixi' without version", func(t *testing.T, tr *testTree) { tr.property(t, "pixi").data = []byte{0, 0} }, "format", ""},
+		{"two 'pixi' properties", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("pixi", fullBox(0, 0), []byte{3, 8, 8, 8}))
+		}, "format", ""},
+		{"'av1C' marker", func(t *testing.T, tr *testTree) { tr.property(t, "av1C").data[0] = 0x01 }, "format", ""},
+		{"'av1C' too short", func(t *testing.T, tr *testTree) { tr.property(t, "av1C").data = []byte{0x81, 0, 0} }, "format", ""},
+		{"'av1C' fields", func(t *testing.T, tr *testTree) { tr.property(t, "av1C").data[1] = 1<<5 | 4 }, "format", ""},
+		{"'av1C' reserved profile", func(t *testing.T, tr *testTree) { tr.property(t, "av1C").data[1] = 3 << 5 }, "unsupported", ""},
+		{"essential 'av1C' version", func(t *testing.T, tr *testTree) { tr.property(t, "av1C").data[0] = 0x82 }, "unsupported", ""},
+		{"two 'av1C' properties", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, true, leaf("av1C", appendAV1Config(nil, &opaque420)))
+		}, "format", ""},
+		{"'colr' too short", func(t *testing.T, tr *testTree) { tr.property(t, "colr").data = []byte("nclx\x00\x01") }, "format", ""},
+		{"'colr' without type", func(t *testing.T, tr *testTree) { tr.property(t, "colr").data = []byte("ncl") }, "format", ""},
+		{"two 'nclx' properties", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("colr", appendNCLX(nil, &NCLX{})))
+		}, "format", ""},
+		{"two ICC profiles", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("colr", []byte("prof")))
+			tr.addProperty(t, 1, false, leaf("colr", []byte("rICC")))
+		}, "format", ""},
+		{"essential unknown colour type", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, true, leaf("colr", []byte("nclc\x00\x01\x00\x01\x00\x01")))
+		}, "unsupported", ""},
+		{"'auxC' on the primary item", func(t *testing.T, tr *testTree) {
+			tr.associate(t, 1, len(tr.find(t, "meta", "iprp", "ipco").kids), false)
+		}, "format", ""},
+		{"'auxC' too short", func(t *testing.T, tr *testTree) { tr.property(t, "auxC").data = []byte{0} }, "format", ""},
+		{"'auxC' not terminated", func(t *testing.T, tr *testTree) {
+			tr.property(t, "auxC").data = cat(fullBox(0, 0), []byte(AlphaAuxType))
+		}, "format", ""},
+		{"two 'auxC' properties", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 2, false, leaf("auxC", fullBox(0, 0), []byte(AlphaAuxType+"\x00")))
+		}, "format", ""},
+		{"'pasp' 2:1", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, false, leaf("pasp", u32(2), u32(1))) }, "format", ""},
+		{"'pasp' 0:0", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, false, leaf("pasp", u32(0), u32(0))) }, "format", ""},
+		{"'pasp' too short", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, false, leaf("pasp", u32(1))) }, "format", ""},
+		{"'clap' zero denominator", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, true, leaf("clap", u32(1), u32(1), u32(1), u32(0), u32(0), u32(1), u32(0), u32(1)))
+		}, "format", ""},
+		{"'clap' too short", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, true, leaf("clap", u32(1))) }, "format", ""},
+		{"'irot' too short", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, true, leaf("irot")) }, "format", ""},
+		{"'imir' too short", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, true, leaf("imir")) }, "format", ""},
+		{"two 'irot' properties", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, true, leaf("irot", []byte{1}))
+			tr.addProperty(t, 1, true, leaf("irot", []byte{2}))
+		}, "format", ""},
+
+		// The alpha image.
+		{"two alpha images", func(t *testing.T, tr *testTree) {
+			iinf := tr.find(t, "meta", "iinf")
+			iinf.prefix = cat(fullBox(0, 0), u16(3))
+			iinf.kids = append(iinf.kids, leaf("infe", fullBox(2, 0), u16(3), u16(0), []byte("av01\x00")))
+			iref := tr.find(t, "meta", "iref")
+			iref.kids = append(iref.kids, leaf("auxl", u16(3), u16(1), u16(1)))
+			ipma := tr.find(t, "meta", "iprp", "ipma")
+			ipma.data = cat(ipma.data, u16(3), []byte{1, 7})
+			binary.BigEndian.PutUint32(ipma.data[4:], 3)
+		}, "format", ""},
+		{"alpha image of another type", func(t *testing.T, tr *testTree) { tr.setInfe(t, 2, 2, 0, 0, "grid") }, "unsupported", ""},
+		{"alpha image not in 'iinf'", func(t *testing.T, tr *testTree) {
+			iinf := tr.find(t, "meta", "iinf")
+			iinf.prefix = cat(fullBox(0, 0), u16(1))
+			iinf.kids = iinf.kids[:1]
+		}, "format", ""},
+		{"alpha image not monochrome", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "iprp", "ipco").kids[4].data = cat(fullBox(0, 0), []byte{3, 8, 8, 8})
+			tr.find(t, "meta", "iprp", "ipco").kids[5].data = appendAV1Config(nil, &opaque420)
+		}, "format", ""},
+		{"alpha image bit depth", func(t *testing.T, tr *testTree) {
+			c := mono8
+			c.HighBitdepth = true
+			tr.find(t, "meta", "iprp", "ipco").kids[4].data = cat(fullBox(0, 0), []byte{1, 10})
+			tr.find(t, "meta", "iprp", "ipco").kids[5].data = appendAV1Config(nil, &c)
+		}, "format", ""},
+		{"alpha image size", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 2, false, leaf("ispe", fullBox(0, 0), u32(32), u32(17)))
+			p := tr.find(t, "meta", "iprp", "ipma").data
+			// Drop the alpha image's association with the shared 'ispe'.
+			i := bytes.Index(p, []byte{0, 2, 5})
+			p[i+3] = 0
+		}, "unsupported", ""},
+		{"alpha image with an unknown essential property", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 2, true, leaf("abcd"))
+		}, "unsupported", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := newTree(t, testFile(true))
+			tt.edit(t, tr)
+			b := tr.bytes(t)
+			full, errFull, _, errHead := readBoth(b)
+			if got := errorKind(errFull); got != tt.kind {
+				t.Errorf("Read returned %v (%s), want %s", errFull, got, tt.kind)
+			}
+			head := tt.head
+			if head == "" {
+				head = tt.kind
+			}
+			if got := errorKind(errHead); got != head {
+				t.Errorf("Read without data returned %v (%s), want %s", errHead, got, head)
+			}
+			if errFull == nil {
+				t.Logf("Read returned %+v", full)
+			}
+		})
+	}
+}
+
+// TestReadVariants checks valid files that Write does not produce.
+func TestReadVariants(t *testing.T) {
+	type edit func(t *testing.T, tr *testTree)
+	meta := func(tr *testTree) *[]*node { return &findOptional(tr.nodes, "meta").kids }
+	tests := []struct {
+		name   string
+		edit   edit
+		change func(f *File)
+	}{
+		{"boxes Read skips", func(t *testing.T, tr *testTree) {
+			tr.nodes = append(tr.nodes[:1], append([]*node{leaf("free", []byte("x")), {raw: cat(u32(24), []byte("uuid"), make([]byte, 16))}}, tr.nodes[1:]...)...)
+			*meta(tr) = append(*meta(tr), leaf("dinf"), leaf("free", []byte("abc")))
+			iref := tr.find(t, "meta", "iref")
+			iref.kids = append(iref.kids, leaf("thmb", u16(1), u16(1), u16(2)))
+			tr.find(t, "meta", "iprp").kids = append(tr.find(t, "meta", "iprp").kids, leaf("free"))
+		}, nil},
+		{"'ftyp' with other brands", func(t *testing.T, tr *testTree) {
+			tr.nodes[0].data = []byte("mif1\x00\x00\x00\x01mif1heicavif")
+		}, nil},
+		{"'ftyp' without compatible brands", func(t *testing.T, tr *testTree) {
+			tr.nodes[0].data = []byte("avif\x00\x00\x00\x00")
+		}, nil},
+		{"'mdat' with a 64-bit size", func(t *testing.T, tr *testTree) {
+			mdat := tr.find(t, "mdat")
+			mdat.raw = cat(u32(1), []byte("mdat"), u32(0), u32(uint32(16+len(mdat.data))), mdat.data)
+		}, nil},
+		{"'mdat' to the end of the file", func(t *testing.T, tr *testTree) {
+			mdat := tr.find(t, "mdat")
+			mdat.raw = cat(u32(0), []byte("mdat"), mdat.data)
+		}, nil},
+		{"'meta' to the end of the file", func(t *testing.T, tr *testTree) {
+			// Move the item data into 'idat', before the 'meta' box
+			// that extends to the end.
+			f := testFile(true)
+			*meta(tr) = append(*meta(tr), leaf("idat", f.Primary.Data, f.Alpha.Data))
+			tr.nodes[1].kids[2] = iloc(1, 0, [][2]uint32{{0, 100}}, [][2]uint32{{100, 40}})
+			tr.nodes = tr.nodes[:2]
+			m := tr.nodes[1]
+			m.raw = testBox("meta", m.bytes()[8:])
+			binary.BigEndian.PutUint32(m.raw, 0)
+		}, nil},
+		{"'pitm' version 1", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "pitm").data = cat(fullBox(1, 0), u32(1)) }, nil},
+		{"'iinf' version 1", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iinf").prefix = cat(fullBox(1, 0), u32(2)) }, nil},
+		{"'free' and 'skip' boxes in 'iinf'", func(t *testing.T, tr *testTree) {
+			iinf := tr.find(t, "meta", "iinf")
+			iinf.kids = []*node{leaf("free"), iinf.kids[0], leaf("skip", []byte("pad")), iinf.kids[1], leaf("free", []byte{0})}
+		}, nil},
+		{"'infe' version 3", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "iinf").kids[0].data = cat(fullBox(3, 0), u32(1), u16(0), []byte("av01Color\x00"))
+		}, nil},
+		{"'infe' name without terminator", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "iinf").kids[0].data = cat(fullBox(2, 0), u16(1), u16(0), []byte("av01"))
+		}, nil},
+		{"hidden alpha image", func(t *testing.T, tr *testTree) { tr.setInfe(t, 2, 2, 1, 0, "av01") }, nil},
+		{"other items", func(t *testing.T, tr *testTree) {
+			iinf := tr.find(t, "meta", "iinf")
+			iinf.prefix = cat(fullBox(0, 0), u16(4))
+			iinf.kids = append(iinf.kids,
+				leaf("infe", fullBox(2, 0), u16(3), u16(0), []byte("Exif\x00")),
+				leaf("infe", fullBox(1, 0), u16(4), u16(0), []byte("old\x00")))
+		}, nil},
+		{"'iloc' version 1 with idat", func(t *testing.T, tr *testTree) {
+			f := testFile(true)
+			*meta(tr) = append(*meta(tr), leaf("idat", []byte("xx"), f.Alpha.Data, f.Primary.Data))
+			tr.nodes[1].kids[2] = iloc(1, 2, [][2]uint32{{40, 100}}, [][2]uint32{{0, 40}})
+		}, nil},
+		{"'iloc' version 2 with several extents", func(t *testing.T, tr *testTree) {
+			f := testFile(true)
+			*meta(tr) = append(*meta(tr), leaf("idat", f.Primary.Data[60:], f.Alpha.Data, f.Primary.Data[:60]))
+			p := cat(fullBox(2, 0), []byte{0x44, 0x44}, u32(2),
+				u32(1), u16(1), u16(0), u32(0), u16(2), u32(0), u32(80), u32(60), u32(0), u32(0), u32(40),
+				u32(2), u16(1), u16(0), u32(0), u16(1), u32(0), u32(40), u32(40))
+			tr.nodes[1].kids[2] = leaf("iloc", p)
+		}, nil},
+		{"'iloc' with 64-bit fields", func(t *testing.T, tr *testTree) {
+			loc := leaf("iloc")
+			tr.nodes[1].kids[2] = loc
+			tr.relocate = func(start int) {
+				// The base offsets hold the data offset, and the
+				// extent offsets are 0 and 100.
+				loc.data = cat(fullBox(0, 0), []byte{0x88, 0x80}, u16(2),
+					u16(1), u16(0), u32(0), u32(uint32(start)), u16(1), u32(0), u32(0), u32(0), u32(100),
+					u16(2), u16(0), u32(0), u32(uint32(start)), u16(1), u32(0), u32(100), u32(0), u32(40))
+			}
+			loc.data = make([]byte, 6+2+2*(2+2+8+2+16))
+		}, nil},
+		{"'iref' version 1", func(t *testing.T, tr *testTree) {
+			iref := tr.find(t, "meta", "iref")
+			iref.prefix = fullBox(1, 0)
+			iref.kids = []*node{leaf("auxl", u32(2), u16(1), u32(1)), leaf("prem", u32(1), u16(1), u32(2))}
+		}, func(f *File) { f.Premultiplied = true }},
+		{"two 'auxl' references from the alpha image", func(t *testing.T, tr *testTree) {
+			iref := tr.find(t, "meta", "iref")
+			iref.kids = append(iref.kids, leaf("auxl", u16(2), u16(2), u16(5), u16(1)))
+		}, nil},
+		{"'prem' to another item", func(t *testing.T, tr *testTree) {
+			iref := tr.find(t, "meta", "iref")
+			iref.kids = append(iref.kids, leaf("prem", u16(1), u16(1), u16(7)), leaf("prem", u16(2), u16(1), u16(2)))
+		}, nil},
+		{"'auxl' to another item", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "iref", "auxl").data = cat(u16(2), u16(1), u16(9))
+		}, func(f *File) { f.Alpha = nil }},
+		{"depth auxiliary image", func(t *testing.T, tr *testTree) {
+			tr.property(t, "auxC").data = cat(fullBox(0, 0), []byte("urn:mpeg:mpegB:cicp:systems:auxiliary:depth\x00"))
+		}, func(f *File) { f.Alpha = nil }},
+		{"'auxC' with a later version", func(t *testing.T, tr *testTree) {
+			tr.property(t, "auxC").data[0] = 1
+		}, func(f *File) { f.Alpha = nil }},
+		{"'ipma' version 1 with 15-bit indices", func(t *testing.T, tr *testTree) {
+			tr.find(t, "meta", "iprp", "ipma").data = cat(fullBox(1, 1), u32(2),
+				u32(1), []byte{5}, u16(1), u16(2), u16(0x8003), u16(4), u16(0),
+				u32(2), []byte{4}, u16(1), u16(5), u16(0x8006), u16(7))
+		}, nil},
+		{"two 'ipma' boxes", func(t *testing.T, tr *testTree) {
+			iprp := tr.find(t, "meta", "iprp")
+			iprp.kids = []*node{iprp.kids[0],
+				leaf("ipma", fullBox(0, 0), u32(1), u16(1), []byte{4, 1, 2, 0x83, 4}),
+				leaf("ipma", fullBox(1, 0), u32(1), u32(2), []byte{4, 1, 5, 0x86, 7})}
+		}, nil},
+		{"properties Read skips", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("abcd"))
+			tr.addProperty(t, 1, true, leaf("clli", u16(1000), u16(400)))
+			tr.addProperty(t, 1, false, leaf("pasp", u32(1), u32(1)))
+			tr.addProperty(t, 1, false, leaf("a1lx", []byte{0, 0, 1, 0, 2, 0, 3}))
+			tr.addProperty(t, 1, false, leaf("ispe", fullBox(1, 0)))
+			tr.addProperty(t, 1, false, leaf("av1C", []byte{0x82}))
+			tr.addProperty(t, 1, false, leaf("colr", []byte("nclc")))
+			tr.addProperty(t, 2, false, leaf("colr", []byte("garbage")))
+		}, nil},
+		{"no 'pixi'", func(t *testing.T, tr *testTree) {
+			for _, n := range tr.find(t, "meta", "iprp", "ipco").kids {
+				if n.typ == "pixi" {
+					n.typ = "free"
+				}
+			}
+		}, nil},
+		{"ICC profile", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("colr", []byte("prof"), make([]byte, 128)))
+		}, nil},
+		{"transforms", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, true, leaf("imir", []byte{0xff}))
+			tr.addProperty(t, 1, true, leaf("irot", []byte{0xfe}))
+			tr.addProperty(t, 1, true, leaf("clap", u32(32), u32(1), u32(16), u32(1), u32(0xffffffff), u32(2), u32(0), u32(1)))
+		}, func(f *File) {
+			f.Primary.Transforms = []Transform{
+				{Kind: MirrorTransform, Axis: 1},
+				{Kind: RotationTransform, Angle: 2},
+				{Kind: CleanApertureTransform, Aperture: CleanAperture{WidthN: 32, WidthD: 1, HeightN: 16, HeightD: 1, HorizOffN: -1, HorizOffD: 2, VertOffN: 0, VertOffD: 1}},
+			}
+		}},
+		{"property index 0", func(t *testing.T, tr *testTree) { tr.associate(t, 1, 0, true) }, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := newTree(t, testFile(true))
+			tt.edit(t, tr)
+			b := tr.bytes(t)
+			want := testFile(true)
+			if tt.change != nil {
+				tt.change(want)
+			}
+			full, errFull, head, errHead := readBoth(b)
+			if errFull != nil || errHead != nil {
+				t.Fatalf("Read: %v, without data: %v", errFull, errHead)
+			}
+			if !reflect.DeepEqual(full, want) {
+				t.Errorf("Read returned\n%+v\nwant\n%+v", full, want)
+			}
+			if !reflect.DeepEqual(head, withoutData(want)) {
+				t.Errorf("Read without data returned\n%+v\nwant\n%+v", head, withoutData(want))
+			}
+		})
+	}
+}
+
+// TestReadTruncated checks every prefix of a file: one that ends before
+// the 'meta' box does is truncated, and so, with data, is one that ends
+// before the item data.
+func TestReadTruncated(t *testing.T) {
+	b := mustWrite(t, testFile(true))
+	metaEnd := mdatStart(t, b) - 8
+	for n := range len(b) {
+		full, errFull, head, errHead := readBoth(b[:n:n])
+		if errorKind(errFull) != "eof" {
+			t.Errorf("%d bytes: Read returned %+v, %v", n, full, errFull)
+		}
+		if n < metaEnd && errorKind(errHead) != "eof" {
+			t.Errorf("%d bytes: Read without data returned %+v, %v", n, head, errHead)
+		}
+		if n >= metaEnd && errHead != nil {
+			t.Errorf("%d bytes: Read without data returned %v", n, errHead)
+		}
+	}
+}
+
+// errReader returns its data and then an error other than io.EOF.
+type errReader struct {
+	data []byte
+	err  error
+}
+
+func (r *errReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// TestReadReaderError checks that an error from the reader is returned as
+// is, wherever it happens.
+func TestReadReaderError(t *testing.T) {
+	b := mustWrite(t, testFile(true))
+	for _, n := range []int{0, 3, 8, 30, mdatStart(t, b) - 4, mdatStart(t, b) + 20} {
+		if _, err := Read(&errReader{data: b[:n], err: errWrite}, true); err != errWrite {
+			t.Errorf("error after %d bytes: Read returned %v", n, err)
+		}
+	}
+}
+
+// TestReadDoesNotReadPastMeta checks that Read without data stops after
+// the 'meta' box.
+func TestReadDoesNotReadPastMeta(t *testing.T) {
+	b := mustWrite(t, testFile(true))
+	r := bytes.NewReader(b)
+	if _, err := Read(r, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := len(b)-r.Len(), mdatStart(t, b)-8; got != want {
+		t.Errorf("Read read %d bytes, want %d", got, want)
+	}
+}
+
+// TestReadLargeDeclaredSize checks that a box that declares more bytes
+// than the stream holds costs memory in proportion to the stream.
+func TestReadLargeDeclaredSize(t *testing.T) {
+	b := mustWrite(t, testFile(false))
+	tree := parseTree(t, b)
+	// A 'meta' box that declares 4 GiB but holds a few hundred bytes.
+	meta := tree[1].bytes()
+	binary.BigEndian.PutUint32(meta, 0xffffffff)
+	in := cat(tree[0].bytes(), meta)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, err := Read(bytes.NewReader(in), false); err != io.ErrUnexpectedEOF {
+		t.Errorf("Read returned %v", err)
+	}
+	runtime.ReadMemStats(&after)
+	if grown := after.TotalAlloc - before.TotalAlloc; grown > 4<<20 {
+		t.Errorf("Read allocated %d bytes for a %d-byte file", grown, len(in))
+	}
+}
+
+// TestReadManyAuxiliaryReferences checks that the aux_type of auxiliary
+// images is read once per property, however many 'auxl' references and
+// items lead to it, so that a long aux_type does not make the work grow
+// with their product.
+func TestReadManyAuxiliaryReferences(t *testing.T) {
+	const items, repeats = 1000, 1000
+	tr := newTree(t, testFile(true))
+	ipco := tr.find(t, "meta", "iprp", "ipco")
+	ipco.kids = append(ipco.kids, leaf("auxC", fullBox(0, 0), bytes.Repeat([]byte("x"), 64<<10), []byte{0}))
+	index := byte(len(ipco.kids))
+	ipma := tr.find(t, "meta", "iprp", "ipma")
+	iref := tr.find(t, "meta", "iref")
+	for id := uint16(3); id < 3+items; id++ {
+		ipma.data = cat(ipma.data, u16(id), []byte{1, index})
+		iref.kids = append(iref.kids, leaf("auxl", u16(id), u16(1), u16(1)))
+	}
+	binary.BigEndian.PutUint32(ipma.data[4:], 2+items)
+	for range repeats {
+		iref.kids = append(iref.kids, leaf("auxl", u16(3), u16(1), u16(1)))
+	}
+	b := tr.bytes(t)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f, err := Read(bytes.NewReader(b), false)
+	runtime.ReadMemStats(&after)
+	if err != nil || f.Alpha == nil {
+		t.Fatalf("Read returned %+v, %v", f, err)
+	}
+	if grown := after.TotalAlloc - before.TotalAlloc; grown > 32*uint64(len(b)) {
+		t.Errorf("Read allocated %d bytes for a %d-byte file", grown, len(b))
+	}
+}
+
+// FuzzRead checks that Read returns a documented error or a File, and
+// that a File it returns is returned again, without data too, and can be
+// written and read back unchanged.
+func FuzzRead(f *testing.F) {
+	for _, alpha := range []bool{false, true} {
+		file := testFile(alpha)
+		file.Primary.Transforms = []Transform{{Kind: RotationTransform, Angle: 1}}
+		var buf bytes.Buffer
+		if err := Write(&buf, file); err != nil {
+			f.Fatal(err)
+		}
+		f.Add(buf.Bytes())
+	}
+	for _, fx := range fixtures {
+		b, err := readFixture(fx.name)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(b)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		full, errFull, head, errHead := readBoth(b)
+		for _, err := range []error{errFull, errHead} {
+			if k := errorKind(err); k != "nil" && k != "format" && k != "unsupported" && k != "eof" {
+				t.Fatalf("Read returned %v", err)
+			}
+		}
+		if errFull != nil {
+			return
+		}
+		if errHead != nil || !reflect.DeepEqual(head, withoutData(full)) {
+			t.Fatalf("Read without data returned %+v, %v; with data %+v", head, errHead, full)
+		}
+		var buf bytes.Buffer
+		if err := Write(&buf, full); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		again, err := Read(&buf, true)
+		if err != nil {
+			t.Fatalf("Read of Write's output: %v", err)
+		}
+		if !reflect.DeepEqual(again, full) {
+			t.Fatalf("Read of Write's output returned\n%+v\nwant\n%+v", again, full)
+		}
+	})
+}
