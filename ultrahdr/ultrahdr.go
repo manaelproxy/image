@@ -117,9 +117,10 @@ func publicMetadata(md *gainmap.Metadata) *Metadata {
 	}
 }
 
-// Image is an Ultra HDR JPEG file as DecodeAll reads it: the base image,
-// which is the SDR rendition, and the gain map that turns it into the HDR
-// rendition, with its metadata.
+// Image is an Ultra HDR JPEG file as DecodeAll reads it and EncodeAll
+// writes it: the base image, which is the SDR rendition, and the gain map
+// that turns it into the HDR rendition, with its metadata. EncodeAll takes
+// any image.Image for Base and GainMap, and ignores GainMapError.
 type Image struct {
 	// Base is the primary image of the file, as image/jpeg decodes it:
 	// the SDR rendition, which a decoder without gain map support also

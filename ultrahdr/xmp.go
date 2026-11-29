@@ -396,3 +396,71 @@ func real(name, s string) (float64, error) {
 	}
 	return v, nil
 }
+
+// primaryXMP returns the XMP packet of the primary image: hdrgm:Version,
+// which Ultra HDR v1.1, "Signal of the format", requires, and the
+// Container:Directory of "Container element" and "Item element", with the
+// Primary item first and a GainMap item of gainMapLength bytes, laid out
+// as the specification's "Example GContainer XMP" and libultrahdr
+// (generateXmpForPrimaryImage in jpegrutils.cpp) write it. The gain map
+// follows the primary image with no padding.
+func primaryXMP(gainMapLength int) []byte {
+	return fmt.Appendf(nil, `<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="%s">
+  <rdf:Description rdf:about="" xmlns:hdrgm="%s" xmlns:Container="%s" xmlns:Item="%s" hdrgm:Version="1.0">
+   <Container:Directory>
+    <rdf:Seq>
+     <rdf:li rdf:parseType="Resource">
+      <Container:Item Item:Semantic="%s" Item:Mime="%s"/>
+     </rdf:li>
+     <rdf:li rdf:parseType="Resource">
+      <Container:Item Item:Semantic="%s" Item:Mime="%s" Item:Length="%d"/>
+     </rdf:li>
+    </rdf:Seq>
+   </Container:Directory>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>`, nsRDF, nsHDRGM, nsContainer, nsItem, semanticPrimary, mimeJPEG, semanticGainMap, mimeJPEG, gainMapLength)
+}
+
+// gainMapXMP returns the XMP packet of the gain map image with the hdrgm
+// metadata md, Ultra HDR v1.1, "HDR Gain map metadata": every field, with
+// hdrgm:BaseRenditionIsHDR "False". A field with the same value in every
+// channel is a single Real in an attribute, as the tip under that heading
+// asks for "whenever possible", and one that differs is an element
+// holding an rdf:Seq of the three, "an ordered array of Reals". Each Real
+// is written in decimal, without an exponent, with the fewest digits that
+// read back as the same float64.
+func gainMapXMP(md *gainmap.Metadata) []byte {
+	real := func(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
+	var attrs, elems strings.Builder
+	for _, p := range []struct {
+		name string
+		v    [3]float64
+	}{
+		{"GainMapMin", md.GainMapMin},
+		{"GainMapMax", md.GainMapMax},
+		{"Gamma", md.Gamma},
+		{"OffsetSDR", md.OffsetSDR},
+		{"OffsetHDR", md.OffsetHDR},
+	} {
+		if p.v[0] == p.v[1] && p.v[0] == p.v[2] {
+			fmt.Fprintf(&attrs, "\n   hdrgm:%s=\"%s\"", p.name, real(p.v[0]))
+			continue
+		}
+		fmt.Fprintf(&elems, "   <hdrgm:%s>\n    <rdf:Seq>\n", p.name)
+		for _, v := range p.v {
+			fmt.Fprintf(&elems, "     <rdf:li>%s</rdf:li>\n", real(v))
+		}
+		fmt.Fprintf(&elems, "    </rdf:Seq>\n   </hdrgm:%s>\n", p.name)
+	}
+	fmt.Fprintf(&attrs, "\n   hdrgm:HDRCapacityMin=\"%s\"\n   hdrgm:HDRCapacityMax=\"%s\"\n   hdrgm:BaseRenditionIsHDR=\"False\"",
+		real(md.HDRCapacityMin), real(md.HDRCapacityMax))
+	return fmt.Appendf(nil, `<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="%s">
+  <rdf:Description rdf:about="" xmlns:hdrgm="%s"
+   hdrgm:Version="1.0"%s>
+%s  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>`, nsRDF, nsHDRGM, attrs.String(), elems.String())
+}

@@ -151,3 +151,56 @@ func mpfCandidates(entries []mpEntry, mpfPos, primarySize, n int) ([]span, error
 	}
 	return spans, nil
 }
+
+// mpfSize is the size of the MPF segment's payload that appendMPF writes,
+// after its signature: the MP endian field and IFD offset, an IFD of three
+// entries and the offset of the next IFD, and two MP entries.
+const mpfSize = 8 + 2 + 3*12 + 4 + 2*mpEntrySize
+
+// The MP Format Version, and the attribute of the primary image's MP
+// entry, as libultrahdr writes them (kVersionTag, kVersionExpected and
+// kMPEntryAttributeTypePrimary in multipictureformat.h); the gain map's
+// entry has an attribute of 0.
+const (
+	tagMPFVersion      = 0xb000
+	mpfVersion         = "0100"
+	mpAttributePrimary = 0x030000
+	mpTypeLong         = 4
+	mpTypeUndefined    = 7
+)
+
+// appendMPF appends the payload of an MPF segment after its signature, in
+// the big-endian layout that parseMPF reads and libultrahdr writes
+// (generateMpf in multipictureformat.cpp): an MP Index IFD with the MP
+// Format Version, the number of images, 2, and the MP Entry data, whose
+// two entries are the primary image, of primarySize bytes at offset 0, and
+// the gain map image, of gainMapSize bytes at gainMapOffset from the MP
+// endian field. Ultra HDR v1.1, "MPF storage of the gain map", stores the
+// gain map as such an additional image.
+func appendMPF(b []byte, primarySize, gainMapOffset, gainMapSize uint32) []byte {
+	be := binary.BigEndian
+	b = append(b, "MM\x00*"...)
+	b = be.AppendUint32(b, 8) // the MP Index IFD follows
+	b = be.AppendUint16(b, 3)
+	entry := func(tag, typ uint16, count uint32, value []byte) {
+		b = be.AppendUint16(b, tag)
+		b = be.AppendUint16(b, typ)
+		b = be.AppendUint32(b, count)
+		b = append(b, value...)
+	}
+	entry(tagMPFVersion, mpTypeUndefined, 4, []byte(mpfVersion))
+	entry(tagNumberOfImages, mpTypeLong, 1, be.AppendUint32(nil, 2))
+	// The MP Entry data follows the IFD and its next IFD offset.
+	entry(tagMPEntry, mpTypeUndefined, 2*mpEntrySize, be.AppendUint32(nil, 8+2+3*12+4))
+	b = be.AppendUint32(b, 0) // no next IFD
+	for _, e := range [2][3]uint32{
+		{mpAttributePrimary, primarySize, 0},
+		{0, gainMapSize, gainMapOffset},
+	} {
+		b = be.AppendUint32(b, e[0])
+		b = be.AppendUint32(b, e[1])
+		b = be.AppendUint32(b, e[2])
+		b = be.AppendUint32(b, 0) // no dependent images
+	}
+	return b
+}
