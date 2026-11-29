@@ -339,59 +339,87 @@ const (
 
 // writeImageData writes argb, an image width pixels wide, as a spatially
 // coded image when it is the ARGB image (isARGB) and as an entropy-coded
-// image otherwise, RFC 9649, Section 3.8.3. Either way one prefix code
-// group covers the whole image, so the meta prefix bit of the ARGB image
-// is 0.
+// image otherwise, RFC 9649, Section 3.8.3. Only the ARGB image may have
+// an entropy image and several prefix code groups (Section 3.7.2.2);
+// chooseEntropyImage decides whether it does.
 //
 // The color cache size is the one, among no cache and every size the
 // format allows, that makes the prefix codes and the coded pixels the
-// smallest. The backward references are found once, before the cache is
-// considered, and are not revised.
+// smallest with a single prefix code group. The backward references are
+// found once, before the cache and the groups are considered, and are not
+// revised.
 func writeImageData(w *bitWriter, argb []uint32, width int, isARGB bool) {
 	tokens := backwardReferences(argb, width)
-	base := histograms(tokens, 0)
+	cacheBits := chooseCacheBits(tokens, argb)
+	if cacheBits > 0 {
+		walkColorCache(tokens, argb, cacheBits, func(i int, k uint32) {
+			tokens[i] = token{kind: tokenCacheIndex, value: k}
+		})
+	}
+	var meta *entropyImage
+	var codes [][numCodes]*prefixCode
+	if isARGB {
+		meta, codes = chooseEntropyImage(tokens, width, len(argb)/width, cacheBits)
+	} else {
+		codes, _ = groupCodes([][numCodes][]uint32{histograms(tokens, cacheBits)})
+	}
+	writeCodedImage(w, tokens, width, cacheBits, isARGB, meta, codes)
+}
 
+// writeCodedImage writes tokens, the LZ77-coded image width pixels wide
+// with a color cache of 1 << cacheBits entries, 0 for none, as the image
+// data of RFC 9649, Section 3.8.3, coded with codes: the ARGB image
+// (isARGB) with the entropy image meta, or with a single group if meta is
+// nil, and an entropy-coded image, which has a single group, otherwise.
+func writeCodedImage(w *bitWriter, tokens []token, width, cacheBits int, isARGB bool, meta *entropyImage, codes [][numCodes]*prefixCode) {
+	// Section 3.6.2.3: color-cache-info.
+	if cacheBits > 0 {
+		w.writeBits(1, 1)
+		w.writeBits(uint32(cacheBits), 4)
+	} else {
+		w.writeBits(0, 1)
+	}
+	if isARGB {
+		// Section 3.7.2.2: the meta prefix bit and the entropy image.
+		if meta == nil {
+			w.writeBits(0, 1)
+		} else {
+			w.writeBits(1, 1)
+			w.writeBits(uint32(meta.bits-minSizeBits), 3)
+			writeImageData(w, meta.pixels(), meta.cols, false)
+		}
+	}
+	// Section 3.7.2.2.2: the prefix codes of each group in turn.
+	for g := range codes {
+		for _, c := range codes[g] {
+			c.writeHeader(w)
+		}
+	}
+	writeTokens(w, tokens, width, codes, meta)
+}
+
+// chooseCacheBits returns the color_cache_code_bits, 0 for no cache, with
+// which tokens, the LZ77-coded image argb, take the fewest bits in a
+// single prefix code group.
+func chooseCacheBits(tokens []token, argb []uint32) int {
+	base := histograms(tokens, 0)
 	bestBits, bestCacheBits := -1, 0
-	var bestCodes [numCodes]*prefixCode
 	for cacheBits := 0; cacheBits <= maxCacheBits; cacheBits++ {
 		hist := base
 		if cacheBits > 0 {
 			hist = cacheHistograms(base, tokens, argb, cacheBits)
 		}
-		var codes [numCodes]*prefixCode
-		var header bitWriter
 		n := 1 // color-cache-info
 		if cacheBits > 0 {
 			n += 4
 		}
-		for k := range codes {
-			codes[k] = newPrefixCode(hist[k])
-			codes[k].writeHeader(&header)
-			n += codes[k].cost(hist[k])
-		}
-		n += header.bitLen()
+		_, bits := groupCodes([][numCodes][]uint32{hist})
+		n += bits
 		if bestBits < 0 || n < bestBits {
-			bestBits, bestCacheBits, bestCodes = n, cacheBits, codes
+			bestBits, bestCacheBits = n, cacheBits
 		}
 	}
-
-	// Section 3.6.2.3: color-cache-info.
-	if bestCacheBits > 0 {
-		w.writeBits(1, 1)
-		w.writeBits(uint32(bestCacheBits), 4)
-		walkColorCache(tokens, argb, bestCacheBits, func(i int, k uint32) {
-			tokens[i] = token{kind: tokenCacheIndex, value: k}
-		})
-	} else {
-		w.writeBits(0, 1)
-	}
-	if isARGB {
-		w.writeBits(0, 1) // Section 3.7.2.2: a single meta prefix code.
-	}
-	for _, c := range bestCodes {
-		c.writeHeader(w)
-	}
-	writeTokens(w, tokens, &bestCodes)
+	return bestCacheBits
 }
 
 // cacheIndex is the color cache index of p, RFC 9649, Section 3.6.2.3.
@@ -450,52 +478,30 @@ func cacheHistograms(base [numCodes][]uint32, tokens []token, argb []uint32, cac
 // green alphabet holds 256 literals, 24 length prefix codes and the color
 // cache indices, RFC 9649, Section 3.7.2.1.2.
 func histograms(tokens []token, cacheBits int) [numCodes][]uint32 {
-	var h [numCodes][]uint32
-	cacheSize := 0
-	if cacheBits > 0 {
-		cacheSize = 1 << cacheBits
-	}
-	h[codeGreen] = make([]uint32, 256+numLengthCodes+cacheSize)
-	h[codeRed] = make([]uint32, 256)
-	h[codeBlue] = make([]uint32, 256)
-	h[codeAlpha] = make([]uint32, 256)
-	h[codeDistance] = make([]uint32, numDistanceCodes)
-	for _, t := range tokens {
-		switch t.kind {
-		case tokenLiteral:
-			h[codeGreen][green(t.value)]++
-			h[codeRed][red(t.value)]++
-			h[codeBlue][blue(t.value)]++
-			h[codeAlpha][alpha(t.value)]++
-		case tokenCacheIndex:
-			h[codeGreen][256+numLengthCodes+t.value]++
-		case tokenCopy:
-			lc, _, _ := prefixEncode(uint32(t.length))
-			h[codeGreen][256+lc]++
-			dc, _, _ := prefixEncode(t.value)
-			h[codeDistance][dc]++
-		}
-	}
-	return h
+	return groupHistograms(tokens, nil, 1, cacheBits)[0]
 }
 
-// writeTokens writes the LZ77-coded image, RFC 9649, Section 3.7.2.3.
-func writeTokens(w *bitWriter, tokens []token, codes *[numCodes]*prefixCode) {
+// writeTokens writes the LZ77-coded image, RFC 9649, Section 3.7.2.3,
+// an image width pixels wide, coding each token with the codes of its
+// group in the entropy image meta, or with codes[0] when meta is nil.
+func writeTokens(w *bitWriter, tokens []token, width int, codes [][numCodes]*prefixCode, meta *entropyImage) {
+	c := groupCursor{e: meta, width: width}
 	for _, t := range tokens {
+		g := &codes[c.next(t)]
 		switch t.kind {
 		case tokenLiteral:
-			codes[codeGreen].writeSymbol(w, int(green(t.value)))
-			codes[codeRed].writeSymbol(w, int(red(t.value)))
-			codes[codeBlue].writeSymbol(w, int(blue(t.value)))
-			codes[codeAlpha].writeSymbol(w, int(alpha(t.value)))
+			g[codeGreen].writeSymbol(w, int(green(t.value)))
+			g[codeRed].writeSymbol(w, int(red(t.value)))
+			g[codeBlue].writeSymbol(w, int(blue(t.value)))
+			g[codeAlpha].writeSymbol(w, int(alpha(t.value)))
 		case tokenCacheIndex:
-			codes[codeGreen].writeSymbol(w, 256+numLengthCodes+int(t.value))
+			g[codeGreen].writeSymbol(w, 256+numLengthCodes+int(t.value))
 		case tokenCopy:
 			lc, n, extra := prefixEncode(uint32(t.length))
-			codes[codeGreen].writeSymbol(w, 256+int(lc))
+			g[codeGreen].writeSymbol(w, 256+int(lc))
 			w.writeBits(extra, uint(n))
 			dc, n, extra := prefixEncode(t.value)
-			codes[codeDistance].writeSymbol(w, int(dc))
+			g[codeDistance].writeSymbol(w, int(dc))
 			w.writeBits(extra, uint(n))
 		}
 	}

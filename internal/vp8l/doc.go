@@ -82,10 +82,13 @@
 //     see backwardReferences for how the search keeps clear of the encoder
 //     patents described in PATENTS.md.
 //   - The color cache size is chosen by the exact size of the coded
-//     result, and every image uses a single prefix code group, with
-//     length-limited canonical Huffman codes.
+//     result with a single prefix code group. The ARGB image is then
+//     divided into equal tiles, up to 4 × 4, each with a group of its
+//     own, if that makes the coded result smaller: the search adds a tile
+//     across or down while the exact size falls, and a block's group
+//     depends on its position alone (see chooseEntropyImage and
+//     PATENTS.md). The codes are length-limited canonical Huffman codes.
 //
-// Searching further, for example over several prefix code groups or the
-// predictor transform on color indices, is left for later work on
-// compression.
+// Searching further, for example applying the predictor transform to
+// color indices, is left for later work on compression.
 package vp8l

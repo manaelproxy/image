@@ -130,7 +130,7 @@ func tokenStream(width, height, cacheBits int, codes [numCodes]*prefixCode, toke
 	for _, c := range codes {
 		c.writeHeader(w)
 	}
-	writeTokens(w, tokens, &codes)
+	writeTokens(w, tokens, width, [][numCodes]*prefixCode{codes}, nil)
 	return w.bytes()
 }
 
