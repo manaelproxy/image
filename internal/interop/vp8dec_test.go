@@ -33,14 +33,16 @@ import (
 	"strings"
 	"testing"
 
+	"manael.org/x/image/internal/alph"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/riff"
 	"manael.org/x/image/internal/vp8"
 )
 
 // vp8Decoder decodes the 'VP8 ' chunk of a lossy WebP file with
-// internal/vp8, which webp.Decode does not use yet. It returns the planes
-// alone, without the alpha of an 'ALPH' chunk.
+// internal/vp8, and its 'ALPH' chunk, if it has one, with internal/alph,
+// which webp.Decode does not use yet. It returns the frame as an
+// *image.YCbCr, or as an *image.NYCbCrA with the alpha.
 var vp8Decoder = decoder{name: "vp8", decode: func(r io.Reader) (image.Image, error) {
 	data, err := readAll(r)
 	if err != nil {
@@ -54,7 +56,16 @@ var vp8Decoder = decoder{name: "vp8", decode: func(r io.Reader) (image.Image, er
 	if err != nil {
 		return nil, err
 	}
-	return m, nil
+	alphData, err := chunkPayload(data, "ALPH")
+	if err != nil {
+		return m, nil
+	}
+	b := m.Bounds()
+	alpha, err := alph.Decode(alphData, b.Dx(), b.Dy())
+	if err != nil {
+		return nil, err
+	}
+	return alph.Combine(m, alpha)
 }}
 
 // lossyDecoders are the Go decoders benchmarked on lossy files:
@@ -84,7 +95,8 @@ var vp8ReferenceOptions = [][]string{
 }
 
 // checkVP8Planes requires the VP8 decoder to decode data, a lossy WebP
-// file, to want.
+// file, to the Y, U and V planes of want. The alpha of a file that has an
+// 'ALPH' chunk is checked by the tests in alphdec_test.go.
 func checkVP8Planes(t *testing.T, data []byte, want *image.YCbCr) {
 	t.Helper()
 	got, err := decodeSafely(vp8Decoder, data)
@@ -92,7 +104,15 @@ func checkVP8Planes(t *testing.T, data []byte, want *image.YCbCr) {
 		t.Errorf("vp8: %v", err)
 		return
 	}
-	if err := imagetest.CompareYCbCr(got.(*image.YCbCr), want); err != nil {
+	ycc, ok := got.(*image.YCbCr)
+	if m, isNYCbCrA := got.(*image.NYCbCrA); isNYCbCrA {
+		ycc, ok = &m.YCbCr, true
+	}
+	if !ok {
+		t.Errorf("vp8 returned %T", got)
+		return
+	}
+	if err := imagetest.CompareYCbCr(ycc, want); err != nil {
 		t.Errorf("vp8 planes against dwebp: %v", err)
 	}
 }

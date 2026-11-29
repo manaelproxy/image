@@ -141,13 +141,13 @@ func TestParseVersion(t *testing.T) {
 	}
 }
 
-// TestWebPDecodeReference decodes cwebp output with each Go decoder, and
-// lossless output also with the VP8L decoder, and compares it with
-// dwebp's. Lossless pixels must be identical, and must
-// equal the source, since cwebp is given -exact. Lossy output is compared
-// as Y, U and V planes, which RFC 6386 defines exactly, and as alpha, which
-// cwebp codes losslessly by default; RGB is not compared, because the
-// conversion from YUV is not part of the format.
+// TestWebPDecodeReference decodes cwebp output with each Go decoder,
+// lossless output also with the VP8L decoder and lossy output with the VP8
+// and ALPH decoders, and compares it with dwebp's. Lossless pixels must be
+// identical, and must equal the source, since cwebp is given -exact.
+// Lossy output is compared as Y, U and V planes, which RFC 6386 defines
+// exactly, and as alpha, which cwebp codes losslessly by default; RGB is
+// not compared, because the conversion from YUV is not part of the format.
 func TestWebPDecodeReference(t *testing.T) {
 	for _, c := range imagetest.Corpus() {
 		t.Run(c.Name, func(t *testing.T) {
@@ -173,7 +173,7 @@ func TestWebPDecodeReference(t *testing.T) {
 				b := c.Image.Bounds()
 				refYUV := dwebpDecodeYUV(t, data, b.Dx(), b.Dy())
 				refRGBA := dwebpDecode(t, data)
-				for _, dec := range webpDecoders {
+				for _, dec := range lossyDecoders {
 					got, err := decodeSafely(dec, data)
 					if err != nil {
 						t.Errorf("%s: %v", dec.name, err)
