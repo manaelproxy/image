@@ -117,6 +117,10 @@ func checkRoundTrip(t *testing.T, img image.Image, p encodeParams) *Encoded {
 	return e
 }
 
+// testBaseQIdx is the base_q_idx of the tests that need one, in the
+// middle of the range.
+const testBaseQIdx = 128
+
 func TestEncodeCorpus(t *testing.T) {
 	for _, c := range imagetest.Corpus() {
 		for _, mono := range []bool{false, true} {
@@ -125,7 +129,7 @@ func TestEncodeCorpus(t *testing.T) {
 			if mono {
 				name, img = c.Name+"/400", toGray(c.Image)
 			}
-			t.Run(name, func(t *testing.T) { checkRoundTrip(t, img, encodeParams{baseQIdx: DefaultBaseQIdx}) })
+			t.Run(name, func(t *testing.T) { checkRoundTrip(t, img, encodeParams{baseQIdx: testBaseQIdx}) })
 		}
 	}
 }
@@ -199,7 +203,7 @@ func TestEncodeRandomChoices(t *testing.T) {
 			SubImage(image.Rectangle) image.Image
 		}).SubImage(image.Rect(0, 0, w, h))
 	}
-	q := uint8(DefaultBaseQIdx)
+	q := uint8(testBaseQIdx)
 	for _, tc := range []struct {
 		name   string
 		w, h   int
@@ -243,7 +247,7 @@ func TestEncodeTiles(t *testing.T) {
 	for i := range img.Y {
 		img.Y[i] = uint8(i * 7)
 	}
-	e := checkRoundTrip(t, img, encodeParams{baseQIdx: DefaultBaseQIdx})
+	e := checkRoundTrip(t, img, encodeParams{baseQIdx: testBaseQIdx})
 	tu, err := ParseTemporalUnit(e.Data, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +357,7 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := encoderSequence(src)
-			h := encoderFrameHeader(s, DefaultBaseQIdx, 0, 0)
+			h := encoderFrameHeader(s, testBaseQIdx, 0, 0)
 			tc.mutate(s, h)
 			_, err := decodeTiles(s, h, []Tile{{Data: []byte{0}}}, nil)
 			var ue UnsupportedError
@@ -364,7 +368,7 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 	}
 	// A block that uses chroma from luma is rejected as it is read.
 	s := encoderSequence(src)
-	h := encoderFrameHeader(s, DefaultBaseQIdx, 0, 0)
+	h := encoderFrameHeader(s, testBaseQIdx, 0, 0)
 	for _, tc := range []struct {
 		name  string
 		write func(e *symbolEncoder, c *cdfs)
@@ -455,7 +459,7 @@ func TestPredChooserBest(t *testing.T) {
 				s[i] = uint8(120 + r.IntN(17))
 			}
 		}
-		e, err := encode(img, encodeParams{baseQIdx: DefaultBaseQIdx, choose: func(src *source) blockChooser {
+		e, err := encode(img, encodeParams{baseQIdx: testBaseQIdx, choose: func(src *source) blockChooser {
 			return &predictionOnly{predChooser{src: src, target: block8x8}}
 		}})
 		if err != nil {
@@ -469,7 +473,7 @@ func TestPredChooserBest(t *testing.T) {
 				deltas = maxAngleDelta
 			}
 			for d := -deltas; d <= deltas; d++ {
-				f, err := encode(img, encodeParams{baseQIdx: DefaultBaseQIdx, choose: func(src *source) blockChooser {
+				f, err := encode(img, encodeParams{baseQIdx: testBaseQIdx, choose: func(src *source) blockChooser {
 					return &forcedModes{predChooser: predChooser{src: src, target: block8x8}, yMode: m, uvMode: m, angleDeltaY: d, angleDeltaUV: d}
 				}})
 				if err != nil {
@@ -504,7 +508,7 @@ func TestEncodeQuality(t *testing.T) {
 				name, img = c.Name+"/400", toGray(c.Image)
 			}
 			t.Run(name, func(t *testing.T) {
-				e, err := Encode(img, &Options{BaseQIdx: 0})
+				e, err := encode(img, encodeParams{baseQIdx: 0})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -513,7 +517,7 @@ func TestEncodeQuality(t *testing.T) {
 				}
 				prev := math.Inf(1)
 				for _, q := range []uint8{20, 80, 160, 255} {
-					e, err := Encode(img, &Options{BaseQIdx: q})
+					e, err := encode(img, encodeParams{baseQIdx: q})
 					if err != nil {
 						t.Fatal(err)
 					}

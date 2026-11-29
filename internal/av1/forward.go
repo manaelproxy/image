@@ -217,6 +217,14 @@ func forwardWHT(t []int64, shift uint) {
 // It panics if typ is not valid at txSz, if lossless is set at a size
 // other than TX_4X4, or if residual or coeffs is too short.
 func forwardTransform(coeffs, residual []int32, txSz txSize, typ txType, lossless bool) {
+	var x [64 * 64]int64
+	forwardTransformScratch(&x, coeffs, residual, txSz, typ, lossless)
+}
+
+// forwardTransformScratch is forwardTransform with x as scratch space,
+// which the encoder passes so that the space is not cleared on every
+// call.
+func forwardTransformScratch(x *[64 * 64]int64, coeffs, residual []int32, txSz txSize, typ txType, lossless bool) {
 	if !validTransform(txSz, typ) || lossless && txSz != tx4x4 {
 		panic("av1: invalid transform")
 	}
@@ -228,7 +236,6 @@ func forwardTransform(coeffs, residual []int32, txSz txSize, typ txType, lossles
 	kinds := txTypeKinds[typ]
 	flipUD, flipLR := txFlips(typ)
 
-	var x [64 * 64]int64
 	for i := range h {
 		yy := i
 		if flipUD {

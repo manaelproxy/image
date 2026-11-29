@@ -27,6 +27,14 @@ import (
 	"math/rand/v2"
 )
 
+// EncodeBaseQIdx is Encode at the quantizer index baseQIdx rather than
+// at the one that a quality setting maps onto, so that internal/interop
+// can check and measure the encoder at any index. It is built only with
+// the interop build tag.
+func EncodeBaseQIdx(img image.Image, baseQIdx uint8) (*Encoded, error) {
+	return encode(img, encodeParams{baseQIdx: baseQIdx})
+}
+
 // EncodeVaried is Encode at baseQIdx with the partitions, the modes, the
 // angle deltas, the skip flags and the transform types chosen at random
 // from seed, rather than by their error, and the residual of each

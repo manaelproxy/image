@@ -44,28 +44,36 @@ type Encoded struct {
 	Reconstruction image.Image
 }
 
+// Quality bounds, as in image/jpeg, and the quality that Encode uses
+// when it is given no Options.
+const (
+	MinQuality     = 1
+	MaxQuality     = 100
+	DefaultQuality = 75
+)
+
 // Options are the parameters of Encode.
 type Options struct {
-	// BaseQIdx is base_q_idx, the quantizer index of the frame, from 0
-	// to 255: the larger, the coarser the coefficients are quantized.
-	// At 0 the frame is lossless, which codes every block with 4 × 4
-	// Walsh-Hadamard transforms and reproduces the image exactly.
-	BaseQIdx uint8
+	// Quality is from MinQuality to MaxQuality; values out of range are
+	// clamped. Higher quality means a finer quantizer, and so a larger
+	// frame closer to the image; at MaxQuality the frame is lossless.
+	Quality int
 }
-
-// DefaultBaseQIdx is the base_q_idx that Encode uses when it is given no
-// Options.
-const DefaultBaseQIdx = 128
 
 // Encode encodes img as an AV1 still picture: an *image.YCbCr with
 // 4:2:0 subsampling as an 8-bit 4:2:0 frame, or an *image.Gray as an
-// 8-bit monochrome frame, with the parameters o, or DefaultBaseQIdx if
-// o is nil. It returns an UnsupportedError for any other image, and for
-// one wider or higher than 65536 samples or empty.
+// 8-bit monochrome frame, with the parameters o, or at DefaultQuality
+// if o is nil. It returns an UnsupportedError for any other image, and
+// for one wider or higher than 65536 samples or empty.
 //
 // Each chroma sample of a 4:2:0 frame covers two by two luma samples of
 // the frame from its top left corner, so the chroma samples of img are
 // read at the luma samples of even offset from img.Bounds().Min.
+//
+// The quality maps onto base_q_idx, the quantizer index of the frame,
+// through the fixed table of baseQIdxForQuality. At MaxQuality the index
+// is 0, at which the frame is lossless: every block is coded with 4 × 4
+// Walsh-Hadamard transforms and the image is reproduced exactly.
 //
 // The frame is a shown key frame behind a reduced still picture header
 // (Section 5.5), at the maximum parameters level, seq_level_idx 31,
@@ -73,16 +81,56 @@ const DefaultBaseQIdx = 128
 // compressed size and the frame dimensions as well as the picture size,
 // which the encoder does not check yet. Every block is intra predicted,
 // and its residual quantized and coded with the transform of the
-// largest size the block allows; a block whose coefficients all
-// quantize to zero is skipped. The loop filter, CDEF, loop restoration,
-// filter intra, the intra edge filter, palette, intra block copy,
-// quantizer matrices, segmentation and delta q are left off.
+// largest size the block allows. The partitions, the modes and their
+// angle deltas, the transform types and the skip flags are chosen by
+// the rate-distortion search that rdChooser describes. The loop filter,
+// CDEF, loop restoration, chroma from luma, filter intra, the intra
+// edge filter, palette, intra block copy, quantizer matrices,
+// segmentation and delta q are left off.
 func Encode(img image.Image, o *Options) (*Encoded, error) {
-	p := encodeParams{baseQIdx: DefaultBaseQIdx}
+	q := DefaultQuality
 	if o != nil {
-		p.baseQIdx = o.BaseQIdx
+		q = o.Quality
 	}
-	return encode(img, p)
+	return encode(img, encodeParams{baseQIdx: baseQIdxForQuality(q)})
+}
+
+// baseQIdxForQuality returns the base_q_idx for quality, clamped to
+// MinQuality to MaxQuality.
+//
+// The index interpolates linearly between qualityKnots, so that from
+// quality 10 up each quality setting reaches about the SSIM that
+// libavif's avifenc reaches with the same -q over the benchmark corpus,
+// and DefaultQuality means about what the same quality does there. Below
+// quality 10 the index rises more steeply to 255, the coarsest, at
+// quality 1, where the fit stops near 216, so that every index stays in
+// reach. At MaxQuality it is 0, and the frame lossless, as avifenc's
+// -q 100 is.
+func baseQIdxForQuality(quality int) uint8 {
+	quality = min(max(quality, MinQuality), MaxQuality)
+	k := 0
+	for qualityKnots[k+1].quality < quality {
+		k++
+	}
+	a, b := qualityKnots[k], qualityKnots[k+1]
+	span := b.quality - a.quality
+	return uint8((a.baseQIdx*(b.quality-quality) + b.baseQIdx*(quality-a.quality) + span/2) / span)
+}
+
+// qualityKnots are the base_q_idx at which baseQIdxForQuality
+// interpolates, in increasing order of quality. From quality 10 to 95,
+// each is the median, rounded, of the index at which Encode reaches the
+// SSIM, decoded by avifdec, that avifenc 1.4.2 reaches with the same -q
+// at its default speed, writing 4:2:0, over the photographs and the
+// illustrations of the benchmark corpus; quality 75 interpolates to 45,
+// where the fit gives 44. The gradients are left out of the fit: their
+// SSIM stays above 0.99 at every -q, and for some hardly changes from
+// the lowest to the highest, so the index that matches it is
+// ill-determined, and with them the median does not fall monotonically
+// with quality.
+var qualityKnots = [...]struct{ quality, baseQIdx int }{
+	{1, 255}, {10, 190}, {20, 170}, {30, 150}, {40, 128}, {50, 103},
+	{60, 76}, {70, 46}, {80, 43}, {90, 30}, {95, 15}, {100, 0},
 }
 
 // encodeParams are the encoder's choices that tests vary.
@@ -152,7 +200,7 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	seq := encoderSequence(src)
 	hdr := encoderFrameHeader(seq, p.baseQIdx, p.tileColsLog2, p.tileRowsLog2)
 	f := newFrameState(seq, hdr)
-	var choose blockChooser = &predChooser{src: src, target: block8x8}
+	var choose blockChooser = newRDChooser(src, f)
 	if p.choose != nil {
 		choose = p.choose(src)
 	}
@@ -287,13 +335,13 @@ func (f *frameState) image(width, height int) image.Image {
 	return m
 }
 
-// predChooser is the encoder's choice of partitions, modes and
-// coefficients: it splits every block down to target, and gives each
-// block the modes and angle deltas whose prediction has the least
-// squared error against src, weighing no bits. It quantizes the
-// residual of each transform block with the transform type, among those
-// the block can code, whose reconstruction has the least squared error,
-// and skips a block whose levels are all zero.
+// predChooser makes choices that weigh no bits, which EncodeVaried
+// quantizes with and the tests compare the encoder's against: it splits
+// every block down to target, and gives each block the modes and angle
+// deltas whose prediction has the least squared error against src. It
+// quantizes the residual of each transform block with the transform
+// type, among those the block can code, whose reconstruction has the
+// least squared error, and skips a block whose levels are all zero.
 type predChooser struct {
 	src    *source
 	target blockSize
