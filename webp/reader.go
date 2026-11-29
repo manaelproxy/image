@@ -209,6 +209,9 @@ type scanner struct {
 	// chunks are read to their end, padding included.
 	inFrame bool
 	buf     [anmfHeaderSize]byte
+	// skipped is the reader that skip discards from, kept here so that
+	// skipping a chunk does not allocate.
+	skipped io.LimitedReader
 }
 
 // bound names what s.remaining counts down, for error messages.
@@ -235,7 +238,9 @@ func scan(r io.Reader, data *payloads) (fileHeader, error) {
 
 // scanFile is scan, except that with a non-nil anim an animated file is
 // read into anim instead of being rejected. For an animated file, the
-// returned header holds the canvas size, and data is left empty.
+// returned header holds the canvas size, and data is left empty: with a
+// non-nil data each frame keeps its own payloads in anim, and with a nil
+// one the frames are only counted.
 func scanFile(r io.Reader, data *payloads, anim *animationScan) (fileHeader, error) {
 	var h fileHeader
 	var b [riffHeaderSize]byte
@@ -263,7 +268,7 @@ func scanFile(r io.Reader, data *payloads, anim *animationScan) (fileHeader, err
 	case fourCCVP8X:
 		err = s.extended(&h, n)
 	default:
-		err = FormatError(fmt.Sprintf("first chunk is %q, want 'VP8 ', 'VP8L' or 'VP8X'", id[:]))
+		err = FormatError(fmt.Sprintf("first chunk is %q, want 'VP8 ', 'VP8L' or 'VP8X'", string(id[:])))
 	}
 	return h, err
 }
@@ -423,6 +428,11 @@ func (s *scanner) bitstream(h *fileHeader, id riff.FourCC, n uint32, extended bo
 		}
 	}
 	if s.data == nil {
+		// Chunks follow the bitstream in Frame Data, so it is read past.
+		// A still file ends with it, and is read no further.
+		if s.inFrame {
+			return s.skip(n, uint32(len(head)))
+		}
 		return nil
 	}
 	// The padding byte of the last chunk of a file is not needed, so it
@@ -446,7 +456,7 @@ func (s *scanner) next() (riff.FourCC, uint32, error) {
 	id := riff.FourCC(b[:4])
 	n := binary.LittleEndian.Uint32(b[4:])
 	if n > s.remaining {
-		return riff.FourCC{}, 0, FormatError(fmt.Sprintf("%q chunk of %d bytes beyond the %s", id[:], n, s.bound()))
+		return riff.FourCC{}, 0, FormatError(fmt.Sprintf("%q chunk of %d bytes beyond the %s", string(id[:]), n, s.bound()))
 	}
 	return id, n, nil
 }
@@ -468,8 +478,12 @@ func (s *scanner) skip(n, done uint32) error {
 	if padded > uint64(s.remaining) {
 		return FormatError("chunk padding beyond the " + s.bound())
 	}
-	if _, err := io.CopyN(io.Discard, s.r, int64(padded)); err != nil {
-		return unexpectedEOF(err)
+	s.skipped = io.LimitedReader{R: s.r, N: int64(padded)}
+	if _, err := io.Copy(io.Discard, &s.skipped); err != nil {
+		return err
+	}
+	if s.skipped.N != 0 {
+		return io.ErrUnexpectedEOF
 	}
 	s.remaining -= uint32(padded)
 	return nil

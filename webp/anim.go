@@ -133,6 +133,8 @@ type Frame struct {
 // returns an UnsupportedError before anything is decoded. Memory use is
 // thus bounded by the size of the input and of the frames, and does not
 // depend on the canvas size. A still file is read as Decode reads it.
+// DecodeAllConfig reports the number and the pixels of the frames, so that
+// a caller can check them against a smaller budget first.
 //
 // A truncated file returns io.ErrUnexpectedEOF and a malformed one a
 // FormatError, as for Decode, as does an animated file without an 'ANIM'
@@ -171,14 +173,71 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 	return a, nil
 }
 
+// AnimationConfig is what the headers of a WebP file say about the
+// Animation that DecodeAll returns for it. DecodeAllConfig returns one.
+type AnimationConfig struct {
+	// Config is the canvas, as Animation.Config holds it: the 'VP8X'
+	// canvas size, or the size of a still image, with color.NRGBAModel.
+	// Canvases assembles the frames into one image of this size.
+	Config image.Config
+	// Frames is the number of frames, at most 65536, and 1 for a still
+	// file.
+	Frames int
+	// FramePixels is the number of pixels of all the frames together,
+	// the sum of each frame's width times its height, at most
+	// 16383x16383. DecodeAll holds each frame in up to 4 bytes per
+	// pixel.
+	FramePixels int
+}
+
+// DecodeAllConfig returns the canvas, the number of frames and the number
+// of pixels of the frames of a WebP file without decoding any of them, so
+// that a caller can check them against its budget before calling
+// DecodeAll, as DecodeConfig lets it before Decode. It checks the headers
+// as DecodeAll does and returns the same errors for them, including the
+// UnsupportedError for an animation beyond DecodeAll's limits.
+//
+// For an animated file, DecodeAllConfig reads r to the end of the RIFF
+// file, since each 'ANMF' chunk must be read past to reach the next one,
+// and checks every chunk and frame header as DecodeAll does, but keeps none
+// of the frames' data: it reads as many bytes as DecodeAll and allocates a
+// fixed amount, whatever the input. A still file is read as DecodeConfig
+// reads it, and is reported as the one frame that DecodeAll returns for
+// it.
+func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
+	var as animationScan
+	h, err := scanFile(r, nil, &as)
+	if err != nil {
+		return AnimationConfig{}, err
+	}
+	c := AnimationConfig{
+		Config:      image.Config{ColorModel: color.NRGBAModel, Width: h.width, Height: h.height},
+		Frames:      1,
+		FramePixels: h.width * h.height,
+	}
+	if as.animated {
+		c.Frames = as.count
+		// The pixels are at most maxAnimationPixels, which an int holds.
+		c.FramePixels = int(as.pixels)
+	}
+	return c, nil
+}
+
 // animationScan holds what scanFile reads from an animated file.
 type animationScan struct {
 	animated   bool
 	background color.NRGBA
 	loopCount  int
-	frames     []codedFrame
+	// count is the number of frames so far.
+	count int
+	// frames holds the frames when scanFile keeps the image data, and is
+	// otherwise empty.
+	frames []codedFrame
 	// pixels is the number of pixels of the frames so far.
 	pixels uint64
+	// frame reads the Frame Data of each 'ANMF' chunk in turn, kept here
+	// so that reading a frame does not allocate.
+	frame scanner
 }
 
 // codedFrame is a frame that has been read and checked but not decoded.
@@ -226,7 +285,7 @@ func (s *scanner) animation(h *fileHeader) error {
 				return err
 			}
 		case fourCCALPH, fourCCVP8, fourCCVP8L:
-			return FormatError(fmt.Sprintf("%q chunk outside an ANMF chunk in an animated file", id[:]))
+			return FormatError(fmt.Sprintf("%q chunk outside an ANMF chunk in an animated file", string(id[:])))
 		default:
 			if err := s.skip(n, 0); err != nil {
 				return err
@@ -238,7 +297,7 @@ func (s *scanner) animation(h *fileHeader) error {
 		// is set.
 		return FormatError("animated file without an ANIM chunk")
 	}
-	if len(a.frames) == 0 {
+	if a.count == 0 {
 		// Section 2.7: the image data of an animated image consists of
 		// frames, and Section 2.7.2 requires an 'ANMF' chunk after
 		// 'ANIM'.
@@ -264,8 +323,9 @@ func (s *scanner) animChunk(n uint32) error {
 }
 
 // anmfChunk reads an 'ANMF' chunk of size n on a canvas of h's size,
-// Section 2.7.1.1, Figure 9, and copies its image data, as scan does for a
-// still file.
+// Section 2.7.1.1, Figure 9. When s keeps the image data, it copies the
+// frame's image data, as scan does for a still file, and records the
+// frame; otherwise it only counts the frame and its pixels.
 func (s *scanner) anmfChunk(h *fileHeader, n uint32) error {
 	a := s.anim
 	if n < anmfHeaderSize {
@@ -293,7 +353,7 @@ func (s *scanner) anmfChunk(h *fileHeader, n uint32) error {
 	if x+fh.width > h.width || y+fh.height > h.height {
 		return FormatError(fmt.Sprintf("frame %dx%d at (%d,%d) is outside the %dx%d canvas", fh.width, fh.height, x, y, h.width, h.height))
 	}
-	if len(a.frames) == maxFrames {
+	if a.count == maxFrames {
 		return UnsupportedError(fmt.Sprintf("animation of more than %d frames", maxFrames))
 	}
 	a.pixels += uint64(fh.width) * uint64(fh.height)
@@ -317,8 +377,12 @@ func (s *scanner) anmfChunk(h *fileHeader, n uint32) error {
 		}
 		data++
 	}
-	p := new(payloads)
-	fs := &scanner{r: s.r, remaining: data, data: p, inFrame: true}
+	var p *payloads
+	if s.data != nil {
+		p = new(payloads)
+	}
+	fs := &a.frame
+	*fs = scanner{r: s.r, remaining: data, data: p, inFrame: true}
 	if err := fs.imageData(&fh); err != nil {
 		return err
 	}
@@ -338,15 +402,18 @@ func (s *scanner) anmfChunk(h *fileHeader, n uint32) error {
 			return err
 		}
 	}
-	s.remaining -= data
-	a.frames = append(a.frames, codedFrame{
-		offset:   image.Pt(x, y),
-		duration: duration,
-		blend:    blend,
-		dispose:  dispose,
-		header:   fh,
-		data:     p,
-	})
 	// fs has read the Frame Data and the 'ANMF' chunk's padding byte.
+	s.remaining -= data
+	a.count++
+	if p != nil {
+		a.frames = append(a.frames, codedFrame{
+			offset:   image.Pt(x, y),
+			duration: duration,
+			blend:    blend,
+			dispose:  dispose,
+			header:   fh,
+			data:     p,
+		})
+	}
 	return nil
 }
