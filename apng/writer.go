@@ -620,8 +620,10 @@ func (e *encoder) compress(s source, name string) ([]byte, error) {
 		return nil, err
 	}
 	// The scanner reads the still datastream as it reads an APNG one,
-	// checking its chunks, and keeps the image data.
-	still, err := scan(bytes.NewReader(e.buf.Bytes()), true)
+	// checking its chunks, and keeps the image data. DecodeAll's limits do
+	// not apply: the image is not decoded, and EncodeAll writes images up
+	// to the size that PNG allows.
+	still, err := scanUnlimited(bytes.NewReader(e.buf.Bytes()))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %v", errEncoder, name, err)
 	}

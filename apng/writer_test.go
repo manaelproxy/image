@@ -514,6 +514,27 @@ func TestEncodeAllChunkSize(t *testing.T) {
 	checkRoundTrip(t, data, a)
 }
 
+// TestScanUnlimited checks that EncodeAll reads back what image/png
+// wrote without DecodeAll's limit on pixels, which bounds what DecodeAll
+// decodes: an image of more than 2^28 pixels is within PNG's limits and
+// EncodeAll writes it. The scanner reads only the chunks, so the image
+// data need not be complete.
+func TestScanUnlimited(t *testing.T) {
+	const w, h = 1<<14 + 1, 1 << 14
+	data := pngFile(ihdr(w, h, rgba8), idat([]byte{0x78, 0x9c}), iend())
+	var ue UnsupportedError
+	if _, err := scan(bytes.NewReader(data), true); !errors.As(err, &ue) {
+		t.Errorf("scan of a %dx%d image: error %v, want an UnsupportedError", w, h, err)
+	}
+	s, err := scanUnlimited(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("scanUnlimited of a %dx%d image: %v", w, h, err)
+	}
+	if s.width != w || s.height != h || !bytes.Equal(s.defaultData, []byte{0x78, 0x9c}) {
+		t.Errorf("scanUnlimited read %dx%d and image data %x", s.width, s.height, s.defaultData)
+	}
+}
+
 // TestEncodeAllCompressionLevel checks that the compression level is
 // passed to image/png, and that every level decodes to the same frames.
 func TestEncodeAllCompressionLevel(t *testing.T) {

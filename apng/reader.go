@@ -109,6 +109,10 @@ type codedFrame struct {
 type scanner struct {
 	r    io.Reader
 	keep bool
+	// unlimited lifts the limits on pixels and frames that DecodeAll
+	// applies, which bound what it decodes, for a datastream that is
+	// checked but not decoded.
+	unlimited bool
 	// crc is the CRC of the current chunk so far, Section 5.5.
 	crc uint32
 	// buf holds the data of the small chunks and is the buffer through
@@ -258,9 +262,22 @@ func isLetter(c byte) bool {
 	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z'
 }
 
-// scan reads a PNG datastream from r up to and including its IEND chunk.
+// scan reads a PNG datastream from r up to and including its IEND chunk,
+// within DecodeAll's limits.
 func scan(r io.Reader, keep bool) (*scanner, error) {
-	s := &scanner{r: r, keep: keep}
+	return (&scanner{r: r, keep: keep}).scan()
+}
+
+// scanUnlimited reads a PNG datastream from r as scan does, keeping the
+// image data, but without DecodeAll's limits on pixels and frames, for
+// EncodeAll to check what image/png wrote, which it does not decode.
+func scanUnlimited(r io.Reader) (*scanner, error) {
+	return (&scanner{r: r, keep: true, unlimited: true}).scan()
+}
+
+// scan reads the datastream of s.r.
+func (s *scanner) scan() (*scanner, error) {
+	r := s.r
 	if _, err := io.ReadFull(r, s.buf[:len(signature)]); err != nil {
 		return nil, eof(err)
 	}
@@ -454,7 +471,7 @@ func (s *scanner) header(n uint32) error {
 	if b[12] > 1 {
 		return FormatError(fmt.Sprintf("unknown interlace method %d", b[12]))
 	}
-	if uint64(w)*uint64(h) > maxPixels {
+	if uint64(w)*uint64(h) > maxPixels && !s.unlimited {
 		return UnsupportedError(fmt.Sprintf("image of %dx%d pixels, more than %d", w, h, maxPixels))
 	}
 	s.width, s.height = int(w), int(h)
@@ -573,7 +590,7 @@ func (s *scanner) animationControl(n uint32) error {
 		return FormatError("acTL chunk declares 0 frames")
 	case frames > maxUint31 || plays > maxUint31:
 		return FormatError(fmt.Sprintf("acTL chunk declares %d frames and %d plays, more than 2^31-1", frames, plays))
-	case frames > maxFrames:
+	case frames > maxFrames && !s.unlimited:
 		return UnsupportedError(fmt.Sprintf("animation of %d frames, more than %d", frames, maxFrames))
 	}
 	s.animated = true
@@ -658,7 +675,7 @@ func (s *scanner) frameControl(n uint32) error {
 		s.fdatFrame = false
 	} else {
 		s.pixels += uint64(w) * uint64(h)
-		if s.pixels > maxPixels {
+		if s.pixels > maxPixels && !s.unlimited {
 			return UnsupportedError(fmt.Sprintf("images of more than %d pixels in all", maxPixels))
 		}
 		s.fdatFrame, s.fdatChunks = true, 0
