@@ -1,0 +1,222 @@
+//go:build interop
+
+package interop
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"manael.org/x/image/internal/av1"
+	"manael.org/x/image/internal/heif"
+	"manael.org/x/image/internal/imagetest"
+)
+
+// TestAV1EncodeAvifdec encodes the corpus with av1.Encode, as 4:2:0 and
+// as monochrome, and a frame wide enough for two tile columns, and
+// decodes the output with the pinned avifdec, whose AV1 decoder is
+// dav1d. The decoded planes must equal the encoder's reconstruction
+// exactly, since the AV1 decoding process defines every sample.
+func TestAV1EncodeAvifdec(t *testing.T) {
+	type input struct {
+		name string
+		img  image.Image
+	}
+	var inputs []input
+	for _, c := range imagetest.Corpus() {
+		if c.Kind == imagetest.Alpha {
+			continue
+		}
+		inputs = append(inputs, input{c.Name + "/420", toYCbCr420(c.Image)}, input{c.Name + "/400", toGrayImage(c.Image)})
+	}
+	wide := image.NewYCbCr(image.Rect(0, 0, 4160, 24), image.YCbCrSubsampleRatio420)
+	for i := range wide.Y {
+		wide.Y[i] = uint8(i * 7)
+	}
+	inputs = append(inputs, input{"two-tile-columns/420", wide})
+	for _, in := range inputs {
+		t.Run(in.name, func(t *testing.T) {
+			e, err := av1.Encode(in.img)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			got := avifdecDecodeY4M(t, av1AVIF(t, e))
+			if d := comparePlanes(got, e.Reconstruction); d != "" {
+				t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+			}
+		})
+	}
+}
+
+// av1AVIF wraps the output of av1.Encode in an AVIF file with
+// heif.Write.
+func av1AVIF(tb testing.TB, e *av1.Encoded) []byte {
+	tb.Helper()
+	seqOBU, n, err := av1.ReadOBU(e.Data)
+	if err != nil || seqOBU.Header.Type != av1.OBUSequenceHeader {
+		tb.Fatalf("first OBU: type %d, %v; want a sequence header", seqOBU.Header.Type, err)
+	}
+	s, cc := e.Sequence, &e.Sequence.ColorConfig
+	b := e.Reconstruction.Bounds()
+	f := &heif.File{Primary: heif.Image{
+		Width: uint32(b.Dx()), Height: uint32(b.Dy()),
+		Config: heif.AV1Config{
+			SeqProfile: s.Profile, SeqLevelIdx0: s.OperatingPoints[0].SeqLevelIdx, SeqTier0: s.OperatingPoints[0].SeqTier == 1,
+			HighBitdepth: cc.BitDepth > 8, TwelveBit: cc.BitDepth == 12, Monochrome: cc.MonoChrome,
+			ChromaSubsamplingX: cc.SubsamplingX, ChromaSubsamplingY: cc.SubsamplingY, ChromaSamplePosition: cc.ChromaSamplePosition,
+			ConfigOBUs: e.Data[:n],
+		},
+		Data: e.Data,
+	}}
+	var buf bytes.Buffer
+	if err := heif.Write(&buf, f); err != nil {
+		tb.Fatalf("heif.Write: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// avifdecDecodeY4M decodes data with avifdec to its decoded planes, as a
+// Y4M file holds them: an *image.YCbCr for 4:2:0, or an *image.Gray for
+// monochrome.
+func avifdecDecodeY4M(tb testing.TB, data []byte) image.Image {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeFile(tb, dir, "in.avif", data)
+	avifdec.run(tb, dir, "in.avif", "out.y4m")
+	raw := readFile(tb, filepath.Join(dir, "out.y4m"))
+	header, rest, ok := bytes.Cut(raw, []byte("\n"))
+	frame, pix, ok2 := bytes.Cut(rest, []byte("\n"))
+	if !ok || !ok2 || !bytes.HasPrefix(header, []byte("YUV4MPEG2 ")) || !bytes.HasPrefix(frame, []byte("FRAME")) {
+		tb.Fatalf("avifdec wrote no Y4M frame: %q", raw[:min(len(raw), 80)])
+	}
+	var w, h int
+	mono := false
+	for _, f := range strings.Fields(string(header))[1:] {
+		var err error
+		switch {
+		case f[0] == 'W':
+			w, err = strconv.Atoi(f[1:])
+		case f[0] == 'H':
+			h, err = strconv.Atoi(f[1:])
+		case f == "Cmono":
+			mono = true
+		case f[0] == 'C' && !strings.HasPrefix(f, "C420"):
+			tb.Fatalf("Y4M colour space %s, want 4:2:0 or monochrome", f)
+		}
+		if err != nil {
+			tb.Fatalf("Y4M header %q: %v", header, err)
+		}
+	}
+	if mono {
+		m := image.NewGray(image.Rect(0, 0, w, h))
+		if len(pix) != w*h {
+			tb.Fatalf("Y4M frame of %d bytes, want %d", len(pix), w*h)
+		}
+		copy(m.Pix, pix)
+		return m
+	}
+	m := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
+	cw, ch := (w+1)/2, (h+1)/2
+	if len(pix) != w*h+2*cw*ch {
+		tb.Fatalf("Y4M frame of %d bytes, want %d", len(pix), w*h+2*cw*ch)
+	}
+	copy(m.Y, pix[:w*h])
+	copy(m.Cb, pix[w*h:w*h+cw*ch])
+	copy(m.Cr, pix[w*h+cw*ch:])
+	return m
+}
+
+// comparePlanes compares two images of the same type, *image.YCbCr with
+// 4:2:0 subsampling or *image.Gray, plane by plane, and describes the
+// first difference, or returns "".
+func comparePlanes(got, want image.Image) string {
+	if got.Bounds() != want.Bounds() {
+		return fmt.Sprintf("bounds %v, want %v", got.Bounds(), want.Bounds())
+	}
+	type pl struct {
+		name          string
+		pix, wpix     []uint8
+		stride        int
+		wstride, w, h int
+	}
+	b := got.Bounds()
+	var planes []pl
+	switch g := got.(type) {
+	case *image.Gray:
+		w, ok := want.(*image.Gray)
+		if !ok {
+			return fmt.Sprintf("%T, want %T", got, want)
+		}
+		planes = []pl{{name: "Y", pix: g.Pix, stride: g.Stride, w: b.Dx(), h: b.Dy(), wpix: w.Pix, wstride: w.Stride}}
+	case *image.YCbCr:
+		w, ok := want.(*image.YCbCr)
+		if !ok {
+			return fmt.Sprintf("%T, want %T", got, want)
+		}
+		cw, ch := (b.Dx()+1)/2, (b.Dy()+1)/2
+		planes = []pl{
+			{name: "Y", pix: g.Y, stride: g.YStride, w: b.Dx(), h: b.Dy(), wpix: w.Y, wstride: w.YStride},
+			{name: "Cb", pix: g.Cb, stride: g.CStride, w: cw, h: ch, wpix: w.Cb, wstride: w.CStride},
+			{name: "Cr", pix: g.Cr, stride: g.CStride, w: cw, h: ch, wpix: w.Cr, wstride: w.CStride},
+		}
+	default:
+		return fmt.Sprintf("unexpected %T", got)
+	}
+	for _, p := range planes {
+		for y := range p.h {
+			for x := range p.w {
+				if g, w := p.pix[y*p.stride+x], p.wpix[y*p.wstride+x]; g != w {
+					return fmt.Sprintf("%s sample (%d, %d) is %d, want %d", p.name, x, y, g, w)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// toYCbCr420 converts m to 4:2:0 with the JFIF matrix of image/color,
+// each chroma sample the mean of the two by two pixels it covers.
+func toYCbCr420(m image.Image) *image.YCbCr {
+	if y, ok := m.(*image.YCbCr); ok && y.SubsampleRatio == image.YCbCrSubsampleRatio420 {
+		return y
+	}
+	b := m.Bounds()
+	out := image.NewYCbCr(image.Rect(0, 0, b.Dx(), b.Dy()), image.YCbCrSubsampleRatio420)
+	sum := make([][3]int, len(out.Cb))
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			c := color.YCbCrModel.Convert(m.At(b.Min.X+x, b.Min.Y+y)).(color.YCbCr)
+			out.Y[out.YOffset(x, y)] = c.Y
+			s := &sum[out.COffset(x, y)]
+			s[0] += int(c.Cb)
+			s[1] += int(c.Cr)
+			s[2]++
+		}
+	}
+	for i, s := range sum {
+		if s[2] > 0 {
+			out.Cb[i] = uint8((s[0] + s[2]/2) / s[2])
+			out.Cr[i] = uint8((s[1] + s[2]/2) / s[2])
+		}
+	}
+	return out
+}
+
+func toGrayImage(m image.Image) *image.Gray {
+	if g, ok := m.(*image.Gray); ok {
+		return g
+	}
+	b := m.Bounds()
+	out := image.NewGray(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			out.Set(x, y, m.At(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	return out
+}

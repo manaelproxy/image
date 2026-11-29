@@ -1,0 +1,594 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package av1
+
+// frameState is the state of a frame that the tile syntax reads and
+// updates: CurrFrame, and the arrays of Section 5.11.5 that the contexts
+// of later blocks read, which hold a value for each 4 × 4 luma unit of
+// the frame.
+type frameState struct {
+	seq *SequenceHeader
+	hdr *FrameHeader
+	// subX and subY are subsampling_x and subsampling_y.
+	subX, subY int
+	numPlanes  int
+	bitDepth   int
+	miRows     int
+	miCols     int
+	sbSize     blockSize // BLOCK_64X64 or BLOCK_128X128
+	sbSize4    int       // Num_4x4_Blocks_Wide[ sbSize ]
+	cur        [3]plane
+	miSizes    []blockSize // MiSizes
+	yModes     []predMode  // YModes
+	skips      []bool      // Skips
+}
+
+// newFrameState returns the state of the frame hdr before its first
+// tile is decoded or encoded.
+func newFrameState(seq *SequenceHeader, hdr *FrameHeader) *frameState {
+	cc := &seq.ColorConfig
+	f := &frameState{
+		seq: seq, hdr: hdr, numPlanes: cc.NumPlanes(), bitDepth: cc.BitDepth,
+		miRows: hdr.MiRows, miCols: hdr.MiCols, sbSize: block64x64,
+	}
+	if cc.SubsamplingX {
+		f.subX = 1
+	}
+	if cc.SubsamplingY {
+		f.subY = 1
+	}
+	if seq.Use128x128Superblock {
+		f.sbSize = block128x128
+	}
+	f.sbSize4 = int(numW4[f.sbSize])
+	sbCols := (f.miCols + f.sbSize4 - 1) / f.sbSize4
+	sbRows := (f.miRows + f.sbSize4 - 1) / f.sbSize4
+	for p := range f.numPlanes {
+		subX, subY := f.planeSubsampling(p)
+		stride := sbCols * f.sbSize4 * 4 >> subX
+		f.cur[p] = plane{pix: make([]uint16, stride*(sbRows*f.sbSize4*4>>subY)), stride: stride}
+	}
+	n := f.miRows * f.miCols
+	f.miSizes = make([]blockSize, n)
+	f.yModes = make([]predMode, n)
+	f.skips = make([]bool, n)
+	return f
+}
+
+// planeSubsampling returns subX and subY of Section 5.11.33 for plane.
+func (f *frameState) planeSubsampling(plane int) (subX, subY int) {
+	if plane == 0 {
+		return 0, 0
+	}
+	return f.subX, f.subY
+}
+
+// checkTileSyntax returns an UnsupportedError if the frame uses syntax
+// that the tile syntax of this package does not read or write, so that
+// the decoding direction rejects such a frame before reading it rather
+// than producing incorrect pixels. Blocks that code residuals or use
+// chroma from luma are rejected as they are read.
+func (f *frameState) checkTileSyntax() error {
+	s, h := f.seq, f.hdr
+	switch {
+	case s.EnableFilterIntra:
+		return UnsupportedError("filter intra")
+	case s.EnableIntraEdgeFilter:
+		return UnsupportedError("intra edge filter")
+	case h.AllowScreenContentTools:
+		return UnsupportedError("screen content tools")
+	case h.AllowIntraBC:
+		return UnsupportedError("intra block copy")
+	case h.Segmentation.Enabled:
+		return UnsupportedError("segmentation")
+	case h.DeltaQPresent:
+		return UnsupportedError("delta q")
+	case h.LoopRestoration.UsesLr:
+		return UnsupportedError("loop restoration")
+	case h.TxMode == TxModeSelect:
+		return UnsupportedError("transform size selection")
+	}
+	return nil
+}
+
+// blockChooser makes the choices that the syntax leaves to the encoder.
+type blockChooser interface {
+	// partition returns the partition of the block of size bSize at
+	// mode info position r, c, which must be one that decode_partition()
+	// can code there, as validPartition reports.
+	partition(t *tileCoder, r, c int, bSize blockSize, hasRows, hasCols bool) partition
+	// modes sets the skip flag and the modes of t.b, whose position,
+	// size, availability and transform size are set, to values that
+	// intra_frame_mode_info() can code for it. It may predict the block
+	// to choose them, saving and restoring t.blockDecoded.
+	modes(t *tileCoder)
+}
+
+// validPartition reports whether decode_partition() can code the
+// partition p of a block of size bSize, as Section 5.11.4 reads it.
+func validPartition(p partition, bSize blockSize, hasRows, hasCols bool) bool {
+	switch {
+	case bSize < block8x8:
+		return p == partitionNone
+	case hasRows && hasCols:
+		switch bSize {
+		case block8x8:
+			return p <= partitionSplit
+		case block128x128:
+			return p < partitionHorz4
+		}
+		return p < numPartitions
+	case hasCols:
+		return p == partitionSplit || p == partitionHorz
+	case hasRows:
+		return p == partitionSplit || p == partitionVert
+	}
+	return p == partitionSplit
+}
+
+// block holds the syntax elements and variables of the block that the
+// tile syntax is coding.
+type block struct {
+	miRow, miCol int
+	miSize       blockSize
+	hasChroma    bool
+	// availU and availL are AvailU and AvailL, and availUChroma and
+	// availLChroma AvailUChroma and AvailLChroma.
+	availU, availL             bool
+	availUChroma, availLChroma bool
+	skip                       bool
+	lossless                   bool
+	yMode, uvMode              predMode
+	angleDeltaY, angleDeltaUV  int
+	txSize                     txSize
+}
+
+// tileCoder codes the syntax of one tile, decode_tile() of Section
+// 5.11.2, in either direction: it reads the symbols with dec, or writes
+// with enc the values that choose gives. Both directions reconstruct the
+// frame as the decoding process does, so that the encoder predicts from
+// what the decoder will hold.
+type tileCoder struct {
+	f      *frameState
+	dec    *symbolDecoder
+	enc    *symbolEncoder
+	choose blockChooser
+	cdf    cdfs
+	// The tile, in mode info units: MiRowStart, MiRowEnd, MiColStart
+	// and MiColEnd.
+	miRowStart, miRowEnd, miColStart, miColEnd int
+	// blockDecoded is BlockDecoded for the current superblock, with
+	// indices offset by one so that -1 is 0.
+	blockDecoded [3][32 + 2][32 + 2]bool
+	b            block
+	// err is the first error the decoding direction finds; the syntax
+	// stops at it.
+	err error
+	// trace, if not nil, records every symbol coded, in both directions,
+	// for tests.
+	trace *[]int
+}
+
+// newTileCoder returns a coder for the tile at tileRow and tileCol of
+// the frame f, with the CDFs that init_symbol() starts it with.
+func newTileCoder(f *frameState, tileRow, tileCol int) *tileCoder {
+	ti := &f.hdr.TileInfo
+	return &tileCoder{
+		f: f, cdf: defaultCDFs,
+		miRowStart: ti.MiRowStarts[tileRow], miRowEnd: ti.MiRowStarts[tileRow+1],
+		miColStart: ti.MiColStarts[tileCol], miColEnd: ti.MiColStarts[tileCol+1],
+	}
+}
+
+// symbol codes a symbol with the CDF cdf: it reads one, or writes v.
+// It returns the symbol.
+func (t *tileCoder) symbol(cdf []uint16, v int) int {
+	if t.dec != nil {
+		v = t.dec.readSymbol(cdf)
+	} else {
+		t.enc.writeSymbol(v, cdf)
+	}
+	if t.trace != nil {
+		*t.trace = append(*t.trace, v)
+	}
+	return v
+}
+
+// isInside is is_inside() of Section 5.11.51.
+func (t *tileCoder) isInside(r, c int) bool {
+	return c >= t.miColStart && c < t.miColEnd && r >= t.miRowStart && r < t.miRowEnd
+}
+
+// mi returns the index of mode info position r, c in the arrays of f.
+func (t *tileCoder) mi(r, c int) int { return r*t.f.miCols + c }
+
+// tile codes decode_tile(), Section 5.11.2. The contexts that
+// clear_above_context() and clear_left_context() reset, and the deltas
+// and loop restoration references it sets, are those of syntax this
+// package does not code yet.
+func (t *tileCoder) tile() {
+	sb4 := t.f.sbSize4
+	for r := t.miRowStart; r < t.miRowEnd; r += sb4 {
+		for c := t.miColStart; c < t.miColEnd; c += sb4 {
+			t.clearBlockDecodedFlags(r, c)
+			t.partition(r, c, t.f.sbSize)
+			if t.err != nil {
+				return
+			}
+		}
+	}
+}
+
+// clearBlockDecodedFlags is clear_block_decoded_flags() of Section
+// 5.11.3, for the superblock at r, c.
+func (t *tileCoder) clearBlockDecodedFlags(r, c int) {
+	sb4 := t.f.sbSize4
+	for p := range t.f.numPlanes {
+		subX, subY := t.f.planeSubsampling(p)
+		sbWidth4 := (t.miColEnd - c) >> subX
+		sbHeight4 := (t.miRowEnd - r) >> subY
+		bd := &t.blockDecoded[p]
+		for y := -1; y <= sb4>>subY; y++ {
+			for x := -1; x <= sb4>>subX; x++ {
+				bd[y+1][x+1] = y < 0 && x < sbWidth4 || x < 0 && y < sbHeight4
+			}
+		}
+		bd[sb4>>subY+1][0] = false
+	}
+}
+
+// partition codes decode_partition(), Section 5.11.4.
+func (t *tileCoder) partition(r, c int, bSize blockSize) {
+	f := t.f
+	if r >= f.miRows || c >= f.miCols {
+		return
+	}
+	availU, availL := t.isInside(r-1, c), t.isInside(r, c-1)
+	num4x4 := int(numW4[bSize])
+	halfBlock4x4 := num4x4 >> 1
+	quarterBlock4x4 := halfBlock4x4 >> 1
+	hasRows := r+halfBlock4x4 < f.miRows
+	hasCols := c+halfBlock4x4 < f.miCols
+	var p partition
+	if t.enc != nil && bSize >= block8x8 {
+		p = t.choose.partition(t, r, c, bSize, hasRows, hasCols)
+		if !validPartition(p, bSize, hasRows, hasCols) {
+			panic("av1: encoder chose a partition the syntax cannot code")
+		}
+	}
+	if bSize >= block8x8 && (hasRows || hasCols) {
+		// The context of Section 8.3.2 for partition, split_or_horz and
+		// split_or_vert.
+		bsl := int(miWidthLog2[bSize])
+		ctx := 0
+		if availU && int(miWidthLog2[f.miSizes[t.mi(r-1, c)]]) < bsl {
+			ctx++
+		}
+		if availL && int(miHeightLog2[f.miSizes[t.mi(r, c-1)]]) < bsl {
+			ctx += 2
+		}
+		cdf := t.cdf.partitionCDF(bsl, ctx)
+		switch {
+		case hasRows && hasCols:
+			p = partition(t.symbol(cdf, int(p)))
+		default:
+			// split_or_horz or split_or_vert.
+			tmp := splitOrCDF(cdf, bSize, hasCols)
+			split := t.symbol(tmp[:], b2i(p == partitionSplit)) == 1
+			switch {
+			case split:
+				p = partitionSplit
+			case hasCols:
+				p = partitionHorz
+			default:
+				p = partitionVert
+			}
+		}
+	} else if bSize >= block8x8 {
+		p = partitionSplit
+	}
+	subSize := partitionSubsize[p][bSize]
+	splitSize := partitionSubsize[partitionSplit][bSize]
+	switch p {
+	case partitionNone:
+		t.block(r, c, subSize)
+	case partitionHorz:
+		t.block(r, c, subSize)
+		if hasRows {
+			t.block(r+halfBlock4x4, c, subSize)
+		}
+	case partitionVert:
+		t.block(r, c, subSize)
+		if hasCols {
+			t.block(r, c+halfBlock4x4, subSize)
+		}
+	case partitionSplit:
+		t.partition(r, c, subSize)
+		t.partition(r, c+halfBlock4x4, subSize)
+		t.partition(r+halfBlock4x4, c, subSize)
+		t.partition(r+halfBlock4x4, c+halfBlock4x4, subSize)
+	case partitionHorzA:
+		t.block(r, c, splitSize)
+		t.block(r, c+halfBlock4x4, splitSize)
+		t.block(r+halfBlock4x4, c, subSize)
+	case partitionHorzB:
+		t.block(r, c, subSize)
+		t.block(r+halfBlock4x4, c, splitSize)
+		t.block(r+halfBlock4x4, c+halfBlock4x4, splitSize)
+	case partitionVertA:
+		t.block(r, c, splitSize)
+		t.block(r+halfBlock4x4, c, splitSize)
+		t.block(r, c+halfBlock4x4, subSize)
+	case partitionVertB:
+		t.block(r, c, subSize)
+		t.block(r, c+halfBlock4x4, splitSize)
+		t.block(r+halfBlock4x4, c+halfBlock4x4, splitSize)
+	case partitionHorz4:
+		for i := range 4 {
+			if i < 3 || r+quarterBlock4x4*3 < f.miRows {
+				t.block(r+quarterBlock4x4*i, c, subSize)
+			}
+		}
+	default: // partitionVert4
+		for i := range 4 {
+			if i < 3 || c+quarterBlock4x4*3 < f.miCols {
+				t.block(r, c+quarterBlock4x4*i, subSize)
+			}
+		}
+	}
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// block codes decode_block(), Section 5.11.5, for an intra frame.
+func (t *tileCoder) block(r, c int, subSize blockSize) {
+	if t.err != nil {
+		return
+	}
+	f, b := t.f, &t.b
+	*b = block{miRow: r, miCol: c, miSize: subSize, lossless: f.hdr.LosslessArray[0]}
+	bw4, bh4 := int(numW4[subSize]), int(numH4[subSize])
+	switch {
+	case bh4 == 1 && f.subY == 1 && r&1 == 0, bw4 == 1 && f.subX == 1 && c&1 == 0:
+		b.hasChroma = false
+	default:
+		b.hasChroma = f.numPlanes > 1
+	}
+	b.availU, b.availL = t.isInside(r-1, c), t.isInside(r, c-1)
+	if b.hasChroma {
+		b.availUChroma, b.availLChroma = b.availU, b.availL
+		if f.subY == 1 && bh4 == 1 {
+			b.availUChroma = t.isInside(r-2, c)
+		}
+		if f.subX == 1 && bw4 == 1 {
+			b.availLChroma = t.isInside(r, c-2)
+		}
+	}
+	// read_block_tx_size() (Section 5.11.16) reads nothing for an intra
+	// block without TX_MODE_SELECT, so TxSize depends only on the block
+	// size. It is set before the mode info, so that the encoder predicts
+	// its candidates with the transform blocks the block is coded with.
+	b.txSize = maxTxSizeRect[subSize]
+	if b.lossless {
+		b.txSize = tx4x4
+	}
+	t.intraFrameModeInfo()
+	if t.err != nil {
+		return
+	}
+	rows, cols := min(bh4, f.miRows-r), min(bw4, f.miCols-c)
+	for y := range rows {
+		for x := range cols {
+			f.yModes[t.mi(r+y, c+x)] = b.yMode
+		}
+	}
+	t.residual(0, 1+2*b2i(b.hasChroma))
+	for y := range rows {
+		for x := range cols {
+			i := t.mi(r+y, c+x)
+			f.skips[i] = b.skip
+			f.miSizes[i] = subSize
+		}
+	}
+}
+
+// intraFrameModeInfo codes intra_frame_mode_info(), Section 5.11.7, for
+// a frame without segmentation, delta q, delta lf, intra block copy,
+// palette or filter intra, so that only skip, the modes and their angle
+// deltas are coded. read_cdef() reads nothing for a skipped block.
+func (t *tileCoder) intraFrameModeInfo() {
+	f, b := t.f, &t.b
+	r, c := b.miRow, b.miCol
+	if t.enc != nil {
+		t.choose.modes(t)
+	}
+	ctx := 0
+	if b.availU && f.skips[t.mi(r-1, c)] {
+		ctx++
+	}
+	if b.availL && f.skips[t.mi(r, c-1)] {
+		ctx++
+	}
+	b.skip = t.symbol(t.cdf.skip[ctx][:], b2i(b.skip)) == 1
+	if !b.skip {
+		t.err = UnsupportedError("coded residuals")
+		return
+	}
+	above, left := dcPred, dcPred
+	if b.availU {
+		above = f.yModes[t.mi(r-1, c)]
+	}
+	if b.availL {
+		left = f.yModes[t.mi(r, c-1)]
+	}
+	cdf := t.cdf.intraFrameYMode[intraModeContext[above]][intraModeContext[left]][:]
+	b.yMode = predMode(t.symbol(cdf, int(b.yMode)))
+	b.angleDeltaY = t.angleInfo(b.yMode, b.angleDeltaY)
+	if !b.hasChroma {
+		return
+	}
+	if b.lossless && subsampledSize[b.miSize][f.subX][f.subY] == block4x4 ||
+		!b.lossless && max(blockWidth(b.miSize), blockHeight(b.miSize)) <= 32 {
+		cdf = t.cdf.uvModeCflAllowed[b.yMode][:]
+	} else {
+		cdf = t.cdf.uvModeCflNotAllowed[b.yMode][:]
+	}
+	b.uvMode = predMode(t.symbol(cdf, int(b.uvMode)))
+	if b.uvMode == uvCflPred {
+		t.err = UnsupportedError("chroma from luma")
+		return
+	}
+	b.angleDeltaUV = t.angleInfo(b.uvMode, b.angleDeltaUV)
+}
+
+// angleInfo codes intra_angle_info_y() or intra_angle_info_uv(),
+// Sections 5.11.42 and 5.11.43, for the mode m, and returns AngleDeltaY
+// or AngleDeltaUV: delta, when writing, if the syntax codes it, and 0
+// otherwise.
+func (t *tileCoder) angleInfo(m predMode, delta int) int {
+	if t.b.miSize < block8x8 || !isDirectional(m) {
+		return 0
+	}
+	return t.symbol(t.cdf.angleDelta[m-vPred][:], delta+maxAngleDelta) - maxAngleDelta
+}
+
+// residual codes residual(), Section 5.11.34, for the planes from
+// first to before end, for an intra block. Without coefficients, it
+// predicts each transform block.
+func (t *tileCoder) residual(first, end int) {
+	f, b := t.f, &t.b
+	widthChunks := max(1, blockWidth(b.miSize)>>6)
+	heightChunks := max(1, blockHeight(b.miSize)>>6)
+	miSizeChunk := b.miSize
+	if widthChunks > 1 || heightChunks > 1 {
+		miSizeChunk = block64x64
+	}
+	for chunkY := range heightChunks {
+		for chunkX := range widthChunks {
+			for p := first; p < end; p++ {
+				txSz := tx4x4
+				if !b.lossless {
+					txSz = t.txSize(p)
+				}
+				stepX, stepY := int(txWidth[txSz])>>2, int(txHeight[txSz])>>2
+				subX, subY := f.planeSubsampling(p)
+				planeSz := subsampledSize[miSizeChunk][subX][subY]
+				num4x4W, num4x4H := int(numW4[planeSz]), int(numH4[planeSz])
+				baseXBlock := b.miCol >> subX * 4
+				baseYBlock := b.miRow >> subY * 4
+				for y := 0; y < num4x4H; y += stepY {
+					for x := 0; x < num4x4W; x += stepX {
+						t.transformBlock(p, baseXBlock, baseYBlock, txSz, x+chunkX<<4>>subX, y+chunkY<<4>>subY)
+					}
+				}
+			}
+		}
+	}
+}
+
+// txSize is get_tx_size() of Section 5.11.37 for the current block.
+func (t *tileCoder) txSize(plane int) txSize {
+	b := &t.b
+	if plane == 0 {
+		return b.txSize
+	}
+	uvTx := maxTxSizeRect[subsampledSize[b.miSize][t.f.subX][t.f.subY]]
+	if txWidth[uvTx] == 64 || txHeight[uvTx] == 64 {
+		switch {
+		case txWidth[uvTx] == 16:
+			return tx16x32
+		case txHeight[uvTx] == 16:
+			return tx32x16
+		}
+		return tx32x32
+	}
+	return uvTx
+}
+
+// transformBlock codes transform_block(), Section 5.11.35, for an intra
+// block without palette or chroma from luma, and without coefficients.
+func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
+	f, b := t.f, &t.b
+	startX, startY := baseX+4*x, baseY+4*y
+	subX, subY := f.planeSubsampling(p)
+	row, col := startY<<subY>>2, startX<<subX>>2
+	sbMask := f.sbSize4 - 1
+	sbRow, sbCol := (row&sbMask)>>subY, (col&sbMask)>>subX
+	stepX, stepY := int(txWidth[txSz])>>2, int(txHeight[txSz])>>2
+	maxX, maxY := f.miCols*4>>subX, f.miRows*4>>subY
+	if startX >= maxX || startY >= maxY {
+		return
+	}
+	bd := &t.blockDecoded[p]
+	q := intraParams{
+		x: startX, y: startY,
+		haveLeft:       x > 0 || p == 0 && b.availL || p > 0 && b.availLChroma,
+		haveAbove:      y > 0 || p == 0 && b.availU || p > 0 && b.availUChroma,
+		haveAboveRight: bd[sbRow][sbCol+stepX+1],
+		haveBelowLeft:  bd[sbRow+stepY+1][sbCol],
+		mode:           b.yMode, angleDelta: b.angleDeltaY,
+		log2W: int(txWidthLog2[txSz]), log2H: int(txHeightLog2[txSz]),
+		maxX: maxX - 1, maxY: maxY - 1, bitDepth: f.bitDepth,
+	}
+	if p > 0 {
+		q.mode, q.angleDelta = b.uvMode, b.angleDeltaUV
+	}
+	predictIntra(&f.cur[p], &q)
+	for i := range stepY {
+		for j := range stepX {
+			bd[sbRow+i+1][sbCol+j+1] = true
+		}
+	}
+}
+
+// decodeTiles decodes the tiles of the frame hdr, which must all be
+// present, with the tile syntax of this package, and returns the frame.
+// It is the decoding direction of the tile syntax, and reads only what
+// the encoder writes; anything else returns an UnsupportedError. The
+// caller bounds the frame size, from which the frame is allocated. If
+// trace is not nil, it records every symbol read.
+func decodeTiles(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trace *[]int) (*frameState, error) {
+	f := newFrameState(seq, hdr)
+	if err := f.checkTileSyntax(); err != nil {
+		return nil, err
+	}
+	if len(tiles) != hdr.TileInfo.NumTiles() {
+		return nil, FormatError("missing tiles")
+	}
+	for _, tile := range tiles {
+		t := newTileCoder(f, tile.Row, tile.Col)
+		t.dec, t.trace = &symbolDecoder{}, trace
+		t.dec.init(tile.Data, hdr.DisableCDFUpdate)
+		t.tile()
+		if t.err != nil {
+			return nil, t.err
+		}
+		if err := t.dec.exit(); err != nil {
+			return nil, err
+		}
+	}
+	return f, nil
+}
