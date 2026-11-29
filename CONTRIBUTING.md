@@ -82,6 +82,16 @@ Codecs are implemented from their specifications, listed in the [README](README.
 
 Reading an existing codec to understand a passage of the specification or to compare output is fine. Translating one, wholesale or function by function, is not: it imports that codec's licence and its bugs, and it hides whether the specification was understood. Code adapted from another project needs its licence to be compatible with MIT and a row in [THIRD_PARTY.md](THIRD_PARTY.md).
 
+### JPEG XL
+
+JPEG XL is specified by ISO/IEC 18181-1 (the codestream) and ISO/IEC 18181-2 (the file format), which only ISO and IEC sell and which have no ITU-T edition. Their licence terms forbid using the text with AI models, and this repository is developed with AI assistance, so the text is not read, quoted or summarised here, and it cannot be cited. JPEG XL is written from these sources instead, in this order of precedence:
+
+1. [The JPEG XL Image Coding System](https://arxiv.org/abs/2506.05987) (2025, CC BY-SA 4.0), an article by the authors of the format that describes the published standard. Cite it by section (for example `// Sneyers et al. 2025, Section 3.2`), and do not copy its text.
+2. The [Committee Draft](https://arxiv.org/abs/1908.03565) of 2019 (CC BY 4.0), only where it agrees with the article and with libjxl. It predates the freezing of the bitstream, and its headers and entropy coding differ from the published standard.
+3. [libjxl](https://github.com/libjxl/libjxl) (BSD-3-Clause), for the bit-level details that the article leaves out, such as how each header field is coded, its default value, and the layout of each box. Read it to learn what the format is, then write the code for this repository. Where a piece of code follows libjxl, name the file and function in a comment; where it adapts libjxl's code, record it in [THIRD_PARTY.md](THIRD_PARTY.md) with libjxl's licence notice.
+
+Without the normative text, conformance to ISO/IEC 18181 is not claimed. Correctness is established by differential tests instead: every JPEG XL decoder and encoder joins `internal/interop`, which checks it against the pinned libjxl tools and the files of the [libjxl conformance suite](https://github.com/libjxl/conformance) (BSD-3-Clause). A disagreement with libjxl is treated as a bug here unless the article shows that libjxl is wrong.
+
 ## Dependencies
 
 Production code uses only the standard library and maintained `golang.org/x` packages, and must build with `CGO_ENABLED=0`. It contains no cgo, WASM runtimes, external executables, handwritten assembly, or experimental SIMD packages, so that it stays portable and auditable. Tests follow the same rule, except the interoperability tests above, which run the reference codecs only under the `interop` build tag.
