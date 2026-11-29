@@ -272,7 +272,7 @@ func TestReadErrors(t *testing.T) {
 		{"'iinf' version", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iinf").prefix = cat(fullBox(2, 0), u32(2)) }, "unsupported", ""},
 		{"'iinf' too short", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iinf").prefix = cat(fullBox(1, 0), u16(2)) }, "format", ""},
 		{"box other than 'infe' in 'iinf'", func(t *testing.T, tr *testTree) {
-			tr.find(t, "meta", "iinf").kids[1].typ = "free"
+			tr.find(t, "meta", "iinf").kids[1].typ = "abcd"
 		}, "format", ""},
 
 		// 'iloc'.
@@ -544,6 +544,10 @@ func TestReadVariants(t *testing.T) {
 		}, nil},
 		{"'pitm' version 1", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "pitm").data = cat(fullBox(1, 0), u32(1)) }, nil},
 		{"'iinf' version 1", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iinf").prefix = cat(fullBox(1, 0), u32(2)) }, nil},
+		{"'free' and 'skip' boxes in 'iinf'", func(t *testing.T, tr *testTree) {
+			iinf := tr.find(t, "meta", "iinf")
+			iinf.kids = []*node{leaf("free"), iinf.kids[0], leaf("skip", []byte("pad")), iinf.kids[1], leaf("free", []byte{0})}
+		}, nil},
 		{"'infe' version 3", func(t *testing.T, tr *testTree) {
 			tr.find(t, "meta", "iinf").kids[0].data = cat(fullBox(3, 0), u32(1), u16(0), []byte("av01Color\x00"))
 		}, nil},

@@ -428,10 +428,18 @@ func (m *meta) parseInfos(b []byte) error {
 	if err != nil {
 		return err
 	}
-	if uint64(len(boxes)) != uint64(count) {
+	// AVIF Section 9.1.2: readers ignore 'free' and 'skip' boxes, at
+	// any level, so they are not entries.
+	entries := boxes[:0]
+	for _, bx := range boxes {
+		if bx.typ != cc("free") && bx.typ != cc("skip") {
+			entries = append(entries, bx)
+		}
+	}
+	if uint64(len(entries)) != uint64(count) {
 		return FormatError("'iinf' entry_count differs from its number of entries")
 	}
-	for _, bx := range boxes {
+	for _, bx := range entries {
 		if bx.typ != cc("infe") {
 			return FormatError("'iinf' holds a " + bx.typ.String() + " box")
 		}
