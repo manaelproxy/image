@@ -116,7 +116,7 @@ type blockChooser interface {
 	// can code there, as validPartition reports.
 	partition(t *tileCoder, r, c int, bSize blockSize, hasRows, hasCols bool) partition
 	// modes sets the skip flag and the modes of t.b, whose position,
-	// size and availability are set, to values that
+	// size, availability and transform size are set, to values that
 	// intra_frame_mode_info() can code for it. It may predict the block
 	// to choose them, saving and restoring t.blockDecoded.
 	modes(t *tileCoder)
@@ -387,15 +387,17 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 			b.availLChroma = t.isInside(r, c-2)
 		}
 	}
-	t.intraFrameModeInfo()
-	if t.err != nil {
-		return
-	}
 	// read_block_tx_size() (Section 5.11.16) reads nothing for an intra
-	// block without TX_MODE_SELECT.
+	// block without TX_MODE_SELECT, so TxSize depends only on the block
+	// size. It is set before the mode info, so that the encoder predicts
+	// its candidates with the transform blocks the block is coded with.
 	b.txSize = maxTxSizeRect[subSize]
 	if b.lossless {
 		b.txSize = tx4x4
+	}
+	t.intraFrameModeInfo()
+	if t.err != nil {
+		return
 	}
 	rows, cols := min(bh4, f.miRows-r), min(bw4, f.miCols-c)
 	for y := range rows {

@@ -337,3 +337,92 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 		})
 	}
 }
+
+// forcedModes codes every block with the given modes, over the partition
+// of predChooser.
+type forcedModes struct {
+	predChooser
+	yMode, uvMode             predMode
+	angleDeltaY, angleDeltaUV int
+}
+
+func (c *forcedModes) modes(t *tileCoder) {
+	b := &t.b
+	b.skip = true
+	b.yMode, b.angleDeltaY, b.uvMode, b.angleDeltaUV = c.yMode, c.angleDeltaY, c.uvMode, c.angleDeltaUV
+}
+
+// planeSSE returns the squared error of plane p of got against want,
+// both *image.YCbCr with 4:2:0 subsampling.
+func planeSSE(want, got *image.YCbCr, p int) int {
+	pix := func(m *image.YCbCr) ([]uint8, int) {
+		switch p {
+		case 0:
+			return m.Y, m.YStride
+		case 1:
+			return m.Cb, m.CStride
+		}
+		return m.Cr, m.CStride
+	}
+	wp, ws := pix(want)
+	gp, gs := pix(got)
+	w, h := want.Rect.Dx(), want.Rect.Dy()
+	if p > 0 {
+		w, h = (w+1)/2, (h+1)/2
+	}
+	sse := 0
+	for y := range h {
+		for x := range w {
+			d := int(wp[y*ws+x]) - int(gp[y*gs+x])
+			sse += d * d
+		}
+	}
+	return sse
+}
+
+// TestPredChooserBest checks that the encoder's modes for a frame of one
+// 8 × 8 block are those whose reconstruction has the least squared
+// error, among every mode and angle delta that the block can be coded
+// with, so that the candidates are predicted as the block is coded.
+func TestPredChooserBest(t *testing.T) {
+	r := rand.New(rand.NewPCG(4, 5))
+	for range 20 {
+		img := image.NewYCbCr(image.Rect(0, 0, 8, 8), image.YCbCrSubsampleRatio420)
+		for _, s := range [][]uint8{img.Y, img.Cb, img.Cr} {
+			for i := range s {
+				// Near grey, where the predictions differ.
+				s[i] = uint8(120 + r.IntN(17))
+			}
+		}
+		e, err := Encode(img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := e.Reconstruction.(*image.YCbCr)
+		bestY, bestUV := -1, -1
+		for m := dcPred; m <= paethPred; m++ {
+			deltas := 0
+			if isDirectional(m) {
+				deltas = maxAngleDelta
+			}
+			for d := -deltas; d <= deltas; d++ {
+				f, err := encode(img, encodeParams{choose: func(src *source) blockChooser {
+					return &forcedModes{predChooser: predChooser{src: src, target: block8x8}, yMode: m, uvMode: m, angleDeltaY: d, angleDeltaUV: d}
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := f.Reconstruction.(*image.YCbCr)
+				if sse := planeSSE(img, rec, 0); bestY < 0 || sse < bestY {
+					bestY = sse
+				}
+				if sse := planeSSE(img, rec, 1) + planeSSE(img, rec, 2); bestUV < 0 || sse < bestUV {
+					bestUV = sse
+				}
+			}
+		}
+		if y, uv := planeSSE(img, got, 0), planeSSE(img, got, 1)+planeSSE(img, got, 2); y != bestY || uv != bestUV {
+			t.Errorf("squared error %d luma, %d chroma; the best modes give %d and %d", y, uv, bestY, bestUV)
+		}
+	}
+}
