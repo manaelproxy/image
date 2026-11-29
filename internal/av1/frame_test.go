@@ -1,0 +1,547 @@
+package av1
+
+import (
+	"bytes"
+	"reflect"
+	"slices"
+	"testing"
+)
+
+// keyFrame returns the syntax elements of a shown key frame of the
+// maximum size of seq, with one tile and the given base_q_idx; derive
+// completes it.
+func keyFrame(seq *SequenceHeader, baseQIdx uint8) *FrameHeader {
+	f := &FrameHeader{
+		FrameType: KeyFrame, ShowFrame: true, ErrorResilientMode: true, ForceIntegerMV: true,
+		PrimaryRefFrame: primaryRefNone, RefreshFrameFlags: 0xff,
+		UpscaledWidth: seq.MaxFrameWidth, FrameHeight: seq.MaxFrameHeight, SuperresDenom: superresNum,
+		DisableFrameEndUpdateCDF: seq.ReducedStillPictureHeader,
+		TileInfo:                 TileInfo{UniformSpacing: true},
+		Quantization:             QuantizationParams{BaseQIdx: baseQIdx},
+		LoopFilter:               LoopFilterParams{Level: [4]uint8{10, 12, 3, 4}, Sharpness: 2, DeltaEnabled: true, RefDeltas: defaultRefDeltas},
+		CDEF:                     CDEFParams{Damping: 4},
+		TxMode:                   TxModeSelect,
+	}
+	f.RenderWidth, f.RenderHeight = f.UpscaledWidth, f.FrameHeight
+	return f
+}
+
+// derive sets the fields of f that the syntax derives and that write
+// needs: the frame size after superres and in mode info units, the tile
+// layout of uniform spacing, and the lossless state.
+func derive(seq *SequenceHeader, f *FrameHeader) {
+	f.FrameWidth = (f.UpscaledWidth*superresNum + f.SuperresDenom/2) / f.SuperresDenom
+	f.MiCols = 2 * ((f.FrameWidth + 7) >> 3)
+	f.MiRows = 2 * ((f.FrameHeight + 7) >> 3)
+	t := &f.TileInfo
+	if t.UniformSpacing {
+		sbCols, sbRows, sbShift := superblock(seq, f.MiCols, f.MiRows)
+		w := (sbCols + 1<<t.TileColsLog2 - 1) >> t.TileColsLog2
+		h := (sbRows + 1<<t.TileRowsLog2 - 1) >> t.TileRowsLog2
+		t.MiColStarts = uniformStarts(sbCols, w, sbShift, f.MiCols)
+		t.MiRowStarts = uniformStarts(sbRows, h, sbShift, f.MiRows)
+		t.TileCols, t.TileRows = len(t.MiColStarts)-1, len(t.MiRowStarts)-1
+	}
+	f.deriveLossless()
+}
+
+// build writes f, which holds the syntax elements of an intra frame and
+// the fields that derive sets, without checks, and returns the bytes and
+// what ParseFrameHeader reads from them.
+func build(t *testing.T, seq *SequenceHeader, h OBUHeader, f *FrameHeader) ([]byte, *FrameHeader) {
+	t.Helper()
+	var w bitWriter
+	f.write(&w, seq, h)
+	w.trailingBits()
+	got, err := ParseFrameHeader(seq, h, w.buf)
+	if err != nil {
+		t.Fatalf("ParseFrameHeader: %v", err)
+	}
+	return w.buf, got
+}
+
+// withSeq returns a copy of reducedSequence(w, h) changed by mutate.
+func withSeq(w, h int, mutate func(*SequenceHeader)) *SequenceHeader {
+	s := reducedSequence(w, h)
+	mutate(s)
+	return s
+}
+
+type frameCase struct {
+	name string
+	seq  *SequenceHeader
+	h    OBUHeader
+	f    func(seq *SequenceHeader) *FrameHeader
+	// check checks the fields that the syntax derives.
+	check func(t *testing.T, f *FrameHeader)
+	// noncanonical reports syntax elements that the parser changes, so
+	// that AppendFrameHeader writes other bytes for what it reads.
+	noncanonical bool
+}
+
+func frameCases() []frameCase {
+	reduced := reducedSequence(1000, 600)
+	return []frameCase{
+		{name: "minimal", seq: reduced, f: func(s *SequenceHeader) *FrameHeader { return keyFrame(s, 100) },
+			check: func(t *testing.T, f *FrameHeader) {
+				if f.MiCols != 250 || f.MiRows != 150 || f.TileInfo.NumTiles() != 1 || f.CodedLossless || f.TxMode != TxModeSelect {
+					t.Errorf("MiCols %d, MiRows %d, %d tiles, lossless %v, TxMode %d", f.MiCols, f.MiRows, f.TileInfo.NumTiles(), f.CodedLossless, f.TxMode)
+				}
+			}},
+		{name: "uniform tiles", seq: reducedSequence(4096, 2304), f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 60)
+			f.TileInfo = TileInfo{UniformSpacing: true, TileColsLog2: 2, TileRowsLog2: 1, ContextUpdateTileID: 5, TileSizeBytes: 2}
+			return f
+		}, check: func(t *testing.T, f *FrameHeader) {
+			ti := f.TileInfo
+			if ti.TileCols != 4 || ti.TileRows != 2 || !slices.Equal(ti.MiColStarts, []int{0, 256, 512, 768, 1024}) || !slices.Equal(ti.MiRowStarts, []int{0, 288, 576}) {
+				t.Errorf("tiles %+v", ti)
+			}
+		}},
+		{name: "uniform tiles of a small frame", seq: reducedSequence(100, 100), f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 60)
+			// Two superblocks across allow at most TileColsLog2 1.
+			f.TileInfo = TileInfo{UniformSpacing: true, TileColsLog2: 1, TileRowsLog2: 1, ContextUpdateTileID: 3, TileSizeBytes: 4}
+			return f
+		}, check: func(t *testing.T, f *FrameHeader) {
+			if ti := f.TileInfo; ti.TileCols != 2 || ti.TileRows != 2 || !slices.Equal(ti.MiColStarts, []int{0, 16, 26}) {
+				t.Errorf("tiles %+v", ti)
+			}
+		}},
+		{name: "minimum tiles of a wide frame", seq: reducedSequence(8192, 64), f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 60)
+			// MAX_TILE_WIDTH needs TileColsLog2 1 at least.
+			f.TileInfo = TileInfo{UniformSpacing: true, TileColsLog2: 1, TileSizeBytes: 1}
+			return f
+		}, check: func(t *testing.T, f *FrameHeader) {
+			if ti := f.TileInfo; ti.TileCols != 2 || ti.TileRows != 1 {
+				t.Errorf("tiles %+v", ti)
+			}
+		}},
+		{name: "explicit tiles", seq: withSeq(1000, 600, func(s *SequenceHeader) { s.Use128x128Superblock = true }), f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 60)
+			// Superblocks of 32 mode info units: 8 across, 5 down.
+			f.TileInfo = TileInfo{TileCols: 3, TileRows: 2, MiColStarts: []int{0, 96, 128, 250}, MiRowStarts: []int{0, 32, 150},
+				ContextUpdateTileID: 4, TileSizeBytes: 3}
+			return f
+		}, check: func(t *testing.T, f *FrameHeader) {
+			if ti := f.TileInfo; ti.TileColsLog2 != 2 || ti.TileRowsLog2 != 1 || ti.NumTiles() != 6 {
+				t.Errorf("tiles %+v", ti)
+			}
+		}},
+		{name: "superres", seq: withSeq(1000, 600, func(s *SequenceHeader) { s.EnableSuperres = true }),
+			f: func(s *SequenceHeader) *FrameHeader {
+				f := keyFrame(s, 0)
+				f.UseSuperres, f.SuperresDenom, f.AllowScreenContentTools = true, 16, true
+				return f
+			}, check: func(t *testing.T, f *FrameHeader) {
+				// Lossless, but not all lossless, and no intra block copy
+				// while the frame is scaled.
+				if f.FrameWidth != 500 || f.UpscaledWidth != 1000 || f.MiCols != 126 || !f.CodedLossless || f.AllLossless || f.AllowIntraBC {
+					t.Errorf("width %d of %d, MiCols %d, lossless %v, all lossless %v, intra block copy %v",
+						f.FrameWidth, f.UpscaledWidth, f.MiCols, f.CodedLossless, f.AllLossless, f.AllowIntraBC)
+				}
+			}},
+		{name: "render size", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 30)
+			f.RenderWidth, f.RenderHeight = 65536, 1
+			return f
+		}},
+		{name: "intra block copy", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 30)
+			f.AllowScreenContentTools, f.AllowIntraBC = true, true
+			f.DeltaQPresent, f.DeltaQRes = true, 1
+			f.LoopFilter = LoopFilterParams{DeltaEnabled: true, RefDeltas: defaultRefDeltas}
+			f.CDEF = CDEFParams{Damping: 3}
+			return f
+		}},
+		{name: "lossless", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 0)
+			f.LoopFilter = LoopFilterParams{DeltaEnabled: true, RefDeltas: defaultRefDeltas}
+			f.CDEF = CDEFParams{Damping: 3}
+			f.TxMode = Only4x4
+			return f
+		}, check: func(t *testing.T, f *FrameHeader) {
+			if !f.CodedLossless || !f.AllLossless || f.LosslessArray != [8]bool{true, true, true, true, true, true, true, true} {
+				t.Errorf("lossless %v %v %v", f.CodedLossless, f.AllLossless, f.LosslessArray)
+			}
+		}},
+		{name: "chroma delta makes lossy", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 0)
+			f.Quantization.DeltaQUDc, f.Quantization.DeltaQVDc = -3, -3
+			return f
+		}, check: func(t *testing.T, f *FrameHeader) {
+			if f.CodedLossless {
+				t.Error("coded lossless with a chroma delta")
+			}
+		}},
+		{name: "segmentation", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 50)
+			sg := &f.Segmentation
+			sg.Enabled = true
+			sg.FeatureEnabled[1][0], sg.FeatureData[1][0] = true, -256 // Clipped to -255.
+			sg.FeatureEnabled[2][1], sg.FeatureData[2][1] = true, -64  // Clipped to -63.
+			sg.FeatureEnabled[3][4], sg.FeatureData[3][4] = true, 63
+			sg.FeatureEnabled[6][5], sg.FeatureData[6][5] = true, 7
+			sg.FeatureEnabled[4][6] = true
+			return f
+		}, check: func(t *testing.T, f *FrameHeader) {
+			sg := f.Segmentation
+			if !sg.UpdateMap || sg.TemporalUpdate || !sg.UpdateData || sg.FeatureData[1][0] != -255 || sg.FeatureData[2][1] != -63 ||
+				sg.FeatureData[3][4] != 63 || sg.FeatureData[6][5] != 7 || !sg.SegIDPreSkip || sg.LastActiveSegID != 6 {
+				t.Errorf("segmentation %+v", sg)
+			}
+			if !f.LosslessArray[1] || f.LosslessArray[0] || f.CodedLossless {
+				t.Errorf("lossless %v, coded lossless %v", f.LosslessArray, f.CodedLossless)
+			}
+		}, noncanonical: true},
+		{name: "delta q and loop filter deltas", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 120)
+			f.DeltaQPresent, f.DeltaQRes, f.DeltaLFPresent, f.DeltaLFRes, f.DeltaLFMulti = true, 2, true, 1, true
+			f.Quantization.DeltaQYDc, f.Quantization.DeltaQUAc, f.Quantization.DeltaQVAc = 63, -64, -64
+			f.LoopFilter.DeltaUpdate = true
+			f.LoopFilter.RefDeltas[2], f.LoopFilter.RefDeltas[7], f.LoopFilter.ModeDeltas[1] = 5, -64, -3
+			return f
+		}},
+		{name: "no loop filter deltas", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 120)
+			f.LoopFilter.Level, f.LoopFilter.DeltaEnabled = [4]uint8{0, 63, 63, 0}, false
+			return f
+		}},
+		{name: "luma filter off", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 120)
+			// The chroma levels are not coded.
+			f.LoopFilter.Level = [4]uint8{}
+			return f
+		}},
+		{name: "cdef", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 120)
+			f.CDEF = CDEFParams{Damping: 6, Bits: 3}
+			for i := range 8 {
+				f.CDEF.YPriStrength[i], f.CDEF.YSecStrength[i] = uint8(15-i), []uint8{0, 1, 2, 4}[i%4]
+				f.CDEF.UVPriStrength[i], f.CDEF.UVSecStrength[i] = uint8(i), []uint8{4, 2, 1, 0}[i%4]
+			}
+			return f
+		}},
+		{name: "cdef monochrome", seq: withSeq(64, 64, func(s *SequenceHeader) {
+			s.ColorConfig.MonoChrome, s.ColorConfig.ColorRange = true, true
+		}), f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 120)
+			f.LoopFilter.Level[2], f.LoopFilter.Level[3] = 0, 0
+			f.CDEF = CDEFParams{Damping: 5, Bits: 1, YPriStrength: [8]uint8{3, 7}, YSecStrength: [8]uint8{4, 1}}
+			f.LoopRestoration = LoopRestorationParams{Type: [3]RestorationType{RestoreSgrproj}, UsesLr: true, Size: [3]int{128, 128, 128}}
+			return f
+		}},
+		{name: "loop restoration", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 120)
+			f.LoopRestoration = LoopRestorationParams{Type: [3]RestorationType{RestoreWiener, RestoreSgrproj, RestoreSwitchable}, UsesLr: true, Size: [3]int{256, 128, 128}}
+			return f
+		}},
+		{name: "loop restoration of luma", seq: reduced, f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 120)
+			f.LoopRestoration = LoopRestorationParams{Type: [3]RestorationType{RestoreWiener}, UsesLr: true, Size: [3]int{64, 64, 64}}
+			return f
+		}},
+		{name: "loop restoration with 128x128 superblocks", seq: withSeq(1000, 600, func(s *SequenceHeader) { s.Use128x128Superblock = true }),
+			f: func(s *SequenceHeader) *FrameHeader {
+				f := keyFrame(s, 120)
+				f.LoopRestoration = LoopRestorationParams{Type: [3]RestorationType{RestoreNone, RestoreNone, RestoreWiener}, UsesLr: true, Size: [3]int{128, 64, 64}}
+				return f
+			}},
+		{name: "quantizer matrices", seq: withSeq(1000, 600, func(s *SequenceHeader) { s.ColorConfig.SeparateUVDeltaQ = true }),
+			f: func(s *SequenceHeader) *FrameHeader {
+				f := keyFrame(s, 120)
+				f.Quantization = QuantizationParams{BaseQIdx: 120, DeltaQUDc: 4, DeltaQUAc: 5, DeltaQVDc: -6, DeltaQVAc: 7, UsingQMatrix: true, QMY: 3, QMU: 9, QMV: 15}
+				return f
+			}, check: func(t *testing.T, f *FrameHeader) {
+				if f.SegQMLevel[2][7] != 15 || f.SegQMLevel[0][0] != 3 {
+					t.Errorf("SegQMLevel %v", f.SegQMLevel)
+				}
+			}},
+		{name: "film grain not applied", seq: withSeq(1000, 600, func(s *SequenceHeader) { s.FilmGrainParamsPresent = true }),
+			f: func(s *SequenceHeader) *FrameHeader { return keyFrame(s, 120) }},
+		{name: "full sequence", seq: fullSequence(), h: OBUHeader{Type: OBUFrameHeader, HasExtension: true},
+			f: func(s *SequenceHeader) *FrameHeader {
+				f := keyFrame(s, 200)
+				f.DisableCDFUpdate, f.DisableFrameEndUpdateCDF = false, false
+				f.CurrentFrameID, f.OrderHint = 0xbeef, 0x55
+				f.FrameSizeOverride, f.UpscaledWidth, f.FrameHeight, f.RenderWidth, f.RenderHeight = true, 333, 222, 333, 222
+				f.BufferRemovalTimePresent = true
+				f.BufferRemovalTime[0], f.BufferRemovalTime[2] = 0xfff, 1
+				f.AllowScreenContentTools = true
+				return f
+			}},
+		{name: "full sequence in a higher layer", seq: fullSequence(), h: OBUHeader{Type: OBUFrameHeader, HasExtension: true, TemporalID: 1},
+			f: func(s *SequenceHeader) *FrameHeader {
+				f := keyFrame(s, 200)
+				f.DisableFrameEndUpdateCDF = true
+				f.BufferRemovalTimePresent = true
+				f.BufferRemovalTime[0] = 7 // The third operating point is spatial layer 0 and 1 but temporal 0 only.
+				f.AllowScreenContentTools = true
+				return f
+			}},
+		{name: "decoder model timing", seq: testSequences()["decoder model"], f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 200)
+			f.FramePresentationTime = 0x1ff
+			return f
+		}},
+		{name: "hidden key frame", seq: fullSequence(), f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 200)
+			f.ShowFrame, f.ShowableFrame, f.ErrorResilientMode, f.RefreshFrameFlags = false, true, true, 0x0f
+			f.RefOrderHintPresent, f.RefOrderHint = true, [8]uint32{1, 2, 3, 4, 5, 6, 7, 127}
+			f.AllowScreenContentTools = true
+			return f
+		}},
+		{name: "intra-only frame", seq: fullSequence(), f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 200)
+			f.FrameType, f.ShowFrame, f.ShowableFrame, f.ErrorResilientMode, f.RefreshFrameFlags = IntraOnlyFrame, true, true, false, 0x01
+			f.AllowScreenContentTools = true
+			return f
+		}},
+		{name: "screen content without order hints", seq: testSequences()["no timing"], f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 200)
+			f.ShowFrame, f.ShowableFrame, f.RefreshFrameFlags = false, false, 0x80
+			return f
+		}},
+	}
+}
+
+// TestFrameHeader writes each case, checks what ParseFrameHeader reads
+// back, and checks that AppendFrameHeader writes it to the same bytes,
+// as a frame header OBU and as the start of a frame OBU.
+func TestFrameHeader(t *testing.T) {
+	for _, c := range frameCases() {
+		t.Run(c.name, func(t *testing.T) {
+			h := c.h
+			if h.Type == 0 {
+				h.Type = OBUFrameHeader
+			}
+			f := c.f(c.seq)
+			derive(c.seq, f)
+			data, got := build(t, c.seq, h, f)
+			if c.check != nil {
+				c.check(t, got)
+			}
+			again, err := AppendFrameHeader([]byte{0xaa}, c.seq, h, got, true)
+			if err != nil || again[0] != 0xaa || !c.noncanonical && !bytes.Equal(again[1:], data) {
+				t.Fatalf("AppendFrameHeader = % x, %v; want % x", again, err, data)
+			}
+			inFrame, err := AppendFrameHeader(nil, c.seq, h, got, false)
+			if err != nil {
+				t.Fatalf("AppendFrameHeader for a frame OBU: %v", err)
+			}
+			r := &bitReader{data: inFrame}
+			if f2, err := parseUncompressedHeader(r, c.seq, h); err != nil || !reflect.DeepEqual(f2, got) || !r.byteAlignment() || r.pos != len(inFrame)*8 {
+				t.Fatalf("frame OBU header reads back %v", err)
+			}
+		})
+	}
+}
+
+// TestFrameHeaderFixtures writes the frame headers of the avifenc files
+// of internal/heif again and checks that AppendFrameHeader reproduces
+// the bytes avifenc wrote.
+func TestFrameHeaderFixtures(t *testing.T) {
+	for _, img := range fixtureImages(t) {
+		data := img.Data
+		var seq *SequenceHeader
+		for len(data) > 0 {
+			o, n, err := ReadOBU(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = data[n:]
+			switch o.Header.Type {
+			case OBUSequenceHeader:
+				if seq, err = ParseSequenceHeader(o.Payload); err != nil {
+					t.Fatal(err)
+				}
+				again, err := AppendSequenceHeader(nil, seq)
+				if err != nil || !bytes.Equal(again, o.Payload) {
+					t.Errorf("%s: sequence header written again as % x, %v; avifenc wrote % x", img.name, again, err, o.Payload)
+				}
+			case OBUFrame:
+				r := &bitReader{data: o.Payload}
+				f, err := parseUncompressedHeader(r, seq, o.Header)
+				if err != nil || !r.byteAlignment() {
+					t.Fatalf("%s: %v", img.name, err)
+				}
+				again, err := AppendFrameHeader(nil, seq, o.Header, f, false)
+				if err != nil || !bytes.Equal(again, o.Payload[:r.pos>>3]) {
+					t.Errorf("%s: frame header written again as % x, %v; avifenc wrote % x", img.name, again, err, o.Payload[:r.pos>>3])
+				}
+			}
+		}
+	}
+}
+
+// TestShowExistingFrame checks the header of show_existing_frame, which
+// reads three fields only.
+func TestShowExistingFrame(t *testing.T) {
+	seq := testSequences()["decoder model"]
+	var w bitWriter
+	w.flag(true)
+	w.f(3, 5)
+	w.f(seq.DecoderModelInfo.FramePresentationTimeLength, 0x1aa)
+	w.f(seq.AdditionalFrameIDLength+seq.DeltaFrameIDLength, 0x1234)
+	w.trailingBits()
+	f, err := ParseFrameHeader(seq, OBUHeader{Type: OBUFrameHeader}, w.buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (FrameHeader{ShowExistingFrame: true, FrameToShowMapIdx: 5, FramePresentationTime: 0x1aa, DisplayFrameID: 0x1234}); !reflect.DeepEqual(*f, want) {
+		t.Fatalf("got %+v", *f)
+	}
+	if _, err := AppendFrameHeader(nil, seq, OBUHeader{Type: OBUFrameHeader}, f, true); !sameError(err, FormatError("")) {
+		t.Fatalf("AppendFrameHeader wrote show_existing_frame: %v", err)
+	}
+}
+
+// TestParseFrameHeaderErrors checks that malformed and unsupported frame
+// headers are rejected, and that every truncation of a valid one is.
+func TestParseFrameHeaderErrors(t *testing.T) {
+	full := fullSequence()
+	h := OBUHeader{Type: OBUFrameHeader}
+	written := func(seq *SequenceHeader, f *FrameHeader) []byte {
+		derive(seq, f)
+		var w bitWriter
+		f.write(&w, seq, h)
+		w.trailingBits()
+		return w.buf
+	}
+	frameType := func(ft FrameType) []byte {
+		var w bitWriter
+		w.flag(false)
+		w.f(2, uint32(ft))
+		w.f(30, 0x2aaaaaaa)
+		return w.buf
+	}
+	for _, c := range []struct {
+		name string
+		seq  *SequenceHeader
+		data func(seq *SequenceHeader) []byte
+		err  error
+	}{
+		{"inter frame", full, func(*SequenceHeader) []byte { return frameType(InterFrame) }, UnsupportedError("")},
+		{"switch frame", full, func(*SequenceHeader) []byte { return frameType(SwitchFrame) }, UnsupportedError("")},
+		{"film grain", withSeq(64, 64, func(s *SequenceHeader) { s.FilmGrainParamsPresent = true }), func(s *SequenceHeader) []byte {
+			f := keyFrame(s, 30)
+			derive(s, f)
+			var w bitWriter
+			f.write(&w, s, h)
+			// Replace apply_grain, the last bit, with 1 and give the
+			// grain parameters some bits.
+			w.nbits--
+			w.buf = w.buf[:(w.nbits+7)/8]
+			if w.nbits&7 != 0 {
+				w.buf[len(w.buf)-1] &^= 0xff >> (w.nbits & 7)
+			}
+			w.flag(true)
+			w.f(32, 0x12345678)
+			w.trailingBits()
+			return w.buf
+		}, UnsupportedError("")},
+		{"intra-only frame refreshing every frame", full, func(s *SequenceHeader) []byte {
+			f := keyFrame(s, 30)
+			f.FrameType, f.ErrorResilientMode, f.ShowableFrame = IntraOnlyFrame, false, true
+			f.AllowScreenContentTools = true
+			return written(s, f)
+		}, FormatError("")},
+		{"frame larger than the maximum", full, func(s *SequenceHeader) []byte {
+			f := keyFrame(s, 30)
+			f.FrameSizeOverride, f.FrameHeight = true, s.MaxFrameHeight+1
+			f.AllowScreenContentTools = true
+			return written(s, f)
+		}, FormatError("")},
+		{"delta_q_present in a lossless frame", reducedSequence(64, 64), func(s *SequenceHeader) []byte {
+			f := keyFrame(s, 10)
+			f.Segmentation.Enabled = true
+			for i := range maxSegments {
+				f.Segmentation.FeatureEnabled[i][0], f.Segmentation.FeatureData[i][0] = true, -255
+			}
+			f.DeltaQPresent = true
+			derive(s, f)
+			// write leaves out the loop filter of a lossless frame.
+			return written(s, f)
+		}, FormatError("")},
+		{"context_update_tile_id outside the frame", reducedSequence(1000, 600), func(s *SequenceHeader) []byte {
+			f := keyFrame(s, 30)
+			f.TileInfo = TileInfo{TileCols: 3, TileRows: 1, MiColStarts: []int{0, 16, 32, 250}, MiRowStarts: []int{0, 150}, ContextUpdateTileID: 3, TileSizeBytes: 1}
+			return written(s, f)
+		}, FormatError("")},
+		{"more than 64 tile columns", reducedSequence(65536, 64), func(s *SequenceHeader) []byte {
+			f := keyFrame(s, 30)
+			starts := make([]int, 66)
+			for i := range starts {
+				starts[i] = 16 * i
+			}
+			starts[65] = 16384
+			f.TileInfo = TileInfo{TileCols: 65, TileRows: 1, MiColStarts: starts, MiRowStarts: []int{0, 16}, TileSizeBytes: 1}
+			return written(s, f)
+		}, FormatError("")},
+		{"no trailing bits", full, func(s *SequenceHeader) []byte {
+			f := keyFrame(s, 30)
+			f.AllowScreenContentTools = true
+			data := written(s, f)
+			return data[:len(data)-1]
+		}, FormatError("")},
+		{"nonzero padding", full, func(s *SequenceHeader) []byte {
+			f := keyFrame(s, 30)
+			f.AllowScreenContentTools = true
+			return append(written(s, f), 0, 1)
+		}, FormatError("")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := ParseFrameHeader(c.seq, h, c.data(c.seq)); !sameError(err, c.err) {
+				t.Fatalf("error %v, want %T", err, c.err)
+			}
+		})
+	}
+	for _, c := range frameCases() {
+		hh := c.h
+		f := c.f(c.seq)
+		derive(c.seq, f)
+		var w bitWriter
+		f.write(&w, c.seq, hh)
+		w.trailingBits()
+		for n := range len(w.buf) {
+			if _, err := ParseFrameHeader(c.seq, hh, w.buf[:n]); !sameError(err, FormatError("")) {
+				t.Fatalf("%s cut to %d of %d bytes: error %v", c.name, n, len(w.buf), err)
+			}
+		}
+	}
+}
+
+// TestAppendFrameHeaderErrors checks that a header that the parser does
+// not return is not written.
+func TestAppendFrameHeaderErrors(t *testing.T) {
+	seq := reducedSequence(1000, 600)
+	h := OBUHeader{Type: OBUFrameHeader}
+	valid := func() *FrameHeader {
+		f := keyFrame(seq, 100)
+		derive(seq, f)
+		return f
+	}
+	for name, mutate := range map[string]func(f *FrameHeader){
+		"inter frame":             func(f *FrameHeader) { f.FrameType = InterFrame },
+		"show_existing_frame":     func(f *FrameHeader) { f.ShowExistingFrame = true },
+		"no tiles":                func(f *FrameHeader) { f.TileInfo.TileCols = 0 },
+		"tile starts":             func(f *FrameHeader) { f.TileInfo.MiColStarts = nil },
+		"wrong derived lossless":  func(f *FrameHeader) { f.CodedLossless = true },
+		"wrong frame width":       func(f *FrameHeader) { f.FrameWidth-- },
+		"hidden frame in reduced": func(f *FrameHeader) { f.ShowFrame = false },
+		"cdef bits":               func(f *FrameHeader) { f.CDEF.Bits = 9 },
+		"secondary strength 3":    func(f *FrameHeader) { f.CDEF.YSecStrength[0] = 3 },
+		"zero mode info columns":  func(f *FrameHeader) { f.MiCols = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := valid()
+			mutate(f)
+			dst := []byte{9}
+			got, err := AppendFrameHeader(dst, seq, h, f, true)
+			if !sameError(err, FormatError("")) || !bytes.Equal(got, dst) {
+				t.Fatalf("AppendFrameHeader = % x, %v; want dst and a FormatError", got, err)
+			}
+		})
+	}
+}

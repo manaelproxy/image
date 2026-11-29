@@ -1,0 +1,297 @@
+package av1
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"testing"
+
+	"manael.org/x/image/internal/heif"
+)
+
+// checkError fails unless err is one of the errors the parsers document.
+func checkError(t *testing.T, err error) {
+	t.Helper()
+	var fe FormatError
+	var ue UnsupportedError
+	if !errors.As(err, &fe) && !errors.As(err, &ue) && err != io.ErrUnexpectedEOF {
+		t.Fatalf("undocumented error %v", err)
+	}
+}
+
+// addFixtureItems adds the AV1 image items of the avifenc files of
+// internal/heif to the seed corpus.
+func addFixtureItems(f *testing.F) {
+	paths, _ := filepath.Glob(filepath.Join("..", "heif", "testdata", "*.avif"))
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			f.Fatal(err)
+		}
+		file, err := heif.Read(bytes.NewReader(data), true)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(file.Primary.Data)
+		if file.Alpha != nil {
+			f.Add(file.Alpha.Data)
+		}
+	}
+}
+
+// FuzzParseTemporalUnit checks that ParseTemporalUnit returns only the
+// documented errors, and that a temporal unit it parses is written
+// again by AppendOBU, AppendSequenceHeader, AppendFrameHeader and
+// AppendTileGroup to one that parses to the same frames.
+func FuzzParseTemporalUnit(f *testing.F) {
+	addFixtureItems(f)
+	seq := reducedSequence(1000, 600)
+	b := &unitBuilder{t: f}
+	b.seq(seq).frame(seq, OBUHeader{}, tiledFrame(seq), testTiles(8))
+	f.Add(b.data)
+	full := fullSequence()
+	g := keyFrame(full, 80)
+	g.AllowScreenContentTools = true
+	derive(full, g)
+	b = &unitBuilder{t: f}
+	b.obu(OBUHeader{Type: OBUTemporalDelimiter}, nil).seq(full).frameHeader(full, OBUHeader{HasExtension: true}, g).
+		tileGroup(OBUHeader{HasExtension: true}, g, 0, testTiles(1))
+	f.Add(b.data)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		tu, err := ParseTemporalUnit(data, nil)
+		if err != nil {
+			checkError(t, err)
+			return
+		}
+		if len(tu.Frames) == 0 {
+			return
+		}
+		payload, err := AppendSequenceHeader(nil, tu.Sequence)
+		if err != nil {
+			t.Fatalf("AppendSequenceHeader: %v", err)
+		}
+		out := AppendOBU(nil, OBUHeader{Type: OBUSequenceHeader}, payload)
+		for _, fr := range tu.Frames {
+			if fr.Header.ShowExistingFrame {
+				continue
+			}
+			if len(fr.Tiles) != fr.Header.TileInfo.NumTiles() {
+				t.Fatalf("%d tiles of %d", len(fr.Tiles), fr.Header.TileInfo.NumTiles())
+			}
+			tiles := make([][]byte, len(fr.Tiles))
+			for i, tile := range fr.Tiles {
+				if len(tile.Data) == 0 {
+					t.Fatal("empty tile")
+				}
+				tiles[i] = tile.Data
+			}
+			h := fr.OBUHeader
+			h.Type = OBUFrame
+			payload, err := AppendFrameHeader(nil, tu.Sequence, h, fr.Header, false)
+			if err != nil {
+				t.Fatalf("AppendFrameHeader: %v", err)
+			}
+			if payload, err = AppendTileGroup(payload, fr.Header, 0, tiles, true); err != nil {
+				t.Fatalf("AppendTileGroup: %v", err)
+			}
+			out = AppendOBU(out, h, payload)
+		}
+		again, err := ParseTemporalUnit(out, nil)
+		if err != nil {
+			t.Fatalf("written again: %v", err)
+		}
+		var want []Frame
+		for _, fr := range tu.Frames {
+			if !fr.Header.ShowExistingFrame {
+				fr.OBUHeader.Type = OBUFrame
+				want = append(want, fr)
+			}
+		}
+		if !reflect.DeepEqual(again.Sequence, tu.Sequence) || !reflect.DeepEqual(again.Frames, want) {
+			t.Fatal("temporal unit written again parses differently")
+		}
+	})
+}
+
+// fuzzSequences are the sequence headers that FuzzParseFrameHeader
+// parses frame headers for, chosen by its first argument.
+func fuzzSequences() []*SequenceHeader {
+	m := testSequences()
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	seqs := make([]*SequenceHeader, len(names))
+	for i, name := range names {
+		seqs[i] = m[name]
+	}
+	return seqs
+}
+
+// FuzzParseFrameHeader checks that ParseFrameHeader returns only the
+// documented errors, and that AppendFrameHeader writes what it parses
+// to bytes that parse to the same header.
+func FuzzParseFrameHeader(f *testing.F) {
+	seqs := fuzzSequences()
+	for i, seq := range seqs {
+		for _, c := range frameCases() {
+			if reflect.DeepEqual(c.seq, seq) {
+				fh := c.f(seq)
+				derive(seq, fh)
+				var w bitWriter
+				fh.write(&w, seq, c.h)
+				w.trailingBits()
+				f.Add(byte(i), byte(c.h.TemporalID), w.buf)
+			}
+		}
+	}
+	f.Fuzz(func(t *testing.T, sel, layer byte, payload []byte) {
+		seq := seqs[int(sel)%len(seqs)]
+		h := OBUHeader{Type: OBUFrameHeader, HasExtension: true, TemporalID: layer & 7, SpatialID: layer >> 3 & 3}
+		fh, err := ParseFrameHeader(seq, h, payload)
+		if err != nil {
+			checkError(t, err)
+			return
+		}
+		if fh.ShowExistingFrame {
+			return
+		}
+		data, err := AppendFrameHeader(nil, seq, h, fh, true)
+		if err != nil {
+			t.Fatalf("AppendFrameHeader: %v", err)
+		}
+		if again, err := ParseFrameHeader(seq, h, data); err != nil || !reflect.DeepEqual(again, fh) {
+			t.Fatalf("written again: %v", err)
+		}
+	})
+}
+
+// FuzzParseSequenceHeader checks that ParseSequenceHeader returns only
+// the documented errors, and that AppendSequenceHeader writes what it
+// parses to bytes that parse to the same header.
+func FuzzParseSequenceHeader(f *testing.F) {
+	for _, seq := range fuzzSequences() {
+		data, err := AppendSequenceHeader(nil, seq)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(data)
+	}
+	f.Fuzz(func(t *testing.T, payload []byte) {
+		seq, err := ParseSequenceHeader(payload)
+		if err != nil {
+			checkError(t, err)
+			return
+		}
+		data, err := AppendSequenceHeader(nil, seq)
+		if err != nil {
+			t.Fatalf("AppendSequenceHeader: %v", err)
+		}
+		if again, err := ParseSequenceHeader(data); err != nil || !reflect.DeepEqual(again, seq) {
+			t.Fatalf("written again: %v", err)
+		}
+	})
+}
+
+// fuzzCDFs returns CDFs of 2 to 16 values for the symbol fuzz targets.
+func fuzzCDFs() [][]uint16 {
+	return [][]uint16{
+		{16384, 32768, 0},
+		{100, 32768, 0},
+		{32000, 32768, 0},
+		{4096, 8192, 30000, 32768, 0},
+		{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 32768, 0},
+		{2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624, 28672, 30720, 32768, 0},
+	}
+}
+
+// FuzzSymbolDecoder decodes arbitrary tile data with adapting CDFs and
+// checks that the decoder stays within the invariants of Section 8.2,
+// never reads past the data, and that exit_symbol() reports only a
+// FormatError.
+func FuzzSymbolDecoder(f *testing.F) {
+	f.Add([]byte{0x80}, uint64(0))
+	f.Add([]byte{0x00, 0x00, 0x00}, uint64(1))
+	f.Add(bytes.Repeat([]byte{0xa5}, 100), uint64(12345))
+	f.Fuzz(func(t *testing.T, data []byte, choices uint64) {
+		if len(data) == 0 {
+			return
+		}
+		cdfs := fuzzCDFs()
+		var d symbolDecoder
+		d.init(data, choices&1 != 0)
+		for i := range 8*len(data) + 32 {
+			c := choices >> (i % 61)
+			switch c & 3 {
+			case 0, 1:
+				cdf := cdfs[int(c>>2)%len(cdfs)]
+				if s := d.readSymbol(cdf); s < 0 || s >= len(cdf)-1 {
+					t.Fatalf("symbol %d of %d", s, len(cdf)-1)
+				}
+				if cdf[len(cdf)-2] != 1<<15 || !slices.IsSorted(cdf[:len(cdf)-1]) || cdf[0] == 0 {
+					t.Fatalf("CDF adapted to %v", cdf)
+				}
+			case 2:
+				d.readLiteral(int(c>>2) % 33)
+			case 3:
+				n := uint32(c>>2)%1000 + 1
+				if v := d.readNS(n); v >= n {
+					t.Fatalf("NS(%d) = %d", n, v)
+				}
+			}
+			if d.rng < 1<<15 || d.rng >= 1<<16 || d.val >= d.rng || d.r.overrun {
+				t.Fatalf("range %d, value %d, overrun %v", d.rng, d.val, d.r.overrun)
+			}
+		}
+		if err := d.exit(); err != nil {
+			checkError(t, err)
+		}
+	})
+}
+
+// FuzzSymbolEncoder encodes symbols, bools, literals and NS(n) values
+// chosen by the input and checks that the decoder returns them and
+// accepts the padding.
+func FuzzSymbolEncoder(f *testing.F) {
+	f.Add([]byte{}, false)
+	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, true)
+	f.Add(bytes.Repeat([]byte{0xff, 0x00, 0x7f}, 50), false)
+	f.Fuzz(func(t *testing.T, data []byte, disable bool) {
+		cdfs := fuzzCDFs()
+		ops := make([]symbolOp, 0, len(data)/2)
+		for i := 0; i+1 < len(data); i += 2 {
+			a, v := data[i], uint32(data[i+1])
+			op := symbolOp{kind: int(a & 3)}
+			switch op.kind {
+			case 0:
+				op.cdf = int(a>>2) % len(cdfs)
+				op.value = v % uint32(len(cdfs[op.cdf])-1)
+			case 1:
+				op.value = v & 1
+			case 2:
+				op.n = uint32(a>>2) % 33
+				op.value = (v*0x9e3779b9 + v) & uint32(1<<op.n-1)
+			case 3:
+				op.n = uint32(a>>2)<<4 + 1
+				op.value = v % op.n
+			}
+			ops = append(ops, op)
+		}
+		var e symbolEncoder
+		e.init(disable)
+		out := encodeOps(&e, ops, cloneCDFs(cdfs))
+		var d symbolDecoder
+		d.init(out, disable)
+		if i := decodeOps(&d, ops, cloneCDFs(cdfs)); i >= 0 {
+			t.Fatalf("op %d (%+v) decoded wrongly", i, ops[i])
+		}
+		if err := d.exit(); err != nil {
+			t.Fatalf("exit_symbol: %v", err)
+		}
+	})
+}
