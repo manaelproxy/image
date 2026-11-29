@@ -29,9 +29,10 @@ import (
 	"image/color"
 	"io"
 
-	xwebp "golang.org/x/image/webp"
-
+	"manael.org/x/image/internal/alph"
 	"manael.org/x/image/internal/riff"
+	"manael.org/x/image/internal/vp8"
+	"manael.org/x/image/internal/vp8l"
 )
 
 const (
@@ -52,10 +53,14 @@ const (
 	// vp8xAnimationFlag is the Animation (A) bit of the VP8X flags byte,
 	// bit 6 in the MSB 0 numbering of RFC 9649, Section 2.7, Figure 7.
 	vp8xAnimationFlag = 0x02
-	// vp8xFlagsOffset is the offset of the VP8X flags byte in the file
-	// that scan copies: the RIFF header, then the 'VP8X' chunk header.
-	vp8xFlagsOffset = riffHeaderSize + chunkHeaderSize
 )
+
+func init() {
+	// Every WebP file, still or animated, starts with the RIFF header,
+	// whose File Size can be anything, the 'WEBP' form type and a first
+	// chunk of 'VP8 ', 'VP8L' or 'VP8X', RFC 9649, Sections 2.4 to 2.7.
+	image.RegisterFormat("webp", "RIFF????WEBPVP8", Decode, DecodeConfig)
+}
 
 // fileHeader is what the headers of a still WebP file say about its image.
 type fileHeader struct {
@@ -79,6 +84,13 @@ func (h *fileHeader) colorModel() color.Model {
 	}
 }
 
+// payloads holds what scan keeps of the image data of a still image or
+// of a frame: the payloads of its 'ALPH' chunk, when the image has alpha,
+// and of its 'VP8 ' or 'VP8L' chunk, without chunk headers or padding.
+type payloads struct {
+	alpha, bitstream bytes.Buffer
+}
+
 // Decode reads a WebP image from r and returns it as an image.Image: an
 // *image.YCbCr for an opaque lossy image, an *image.NYCbCrA for a lossy
 // image with alpha, and an *image.NRGBA for a lossless image. Its bounds
@@ -86,26 +98,86 @@ func (h *fileHeader) colorModel() color.Model {
 //
 // Decode reads r up to the end of the image's 'VP8 ' or 'VP8L' chunk,
 // checks the headers as DecodeConfig does, and only then decodes the
-// bitstream, with golang.org/x/image/webp. Memory use is thus bounded by
-// the size of the input and of the image, at most 16383x16383 pixels.
-// Chunks other than the bitstream and 'ALPH', such as metadata, are
-// skipped without being kept.
+// bitstream and the 'ALPH' chunk. Memory use is thus bounded by the size
+// of the input and of the image, at most 16383x16383 pixels. Chunks other
+// than the bitstream and 'ALPH', such as metadata, are skipped without
+// being kept.
 //
-// A truncated file returns io.ErrUnexpectedEOF, a malformed one a
-// FormatError, and an animated one an UnsupportedError. An error from r is
-// returned as is.
+// A truncated file returns io.ErrUnexpectedEOF and a malformed one a
+// FormatError. An animated file returns an UnsupportedError, as does a
+// lossless bitstream whose prefix codes would take more memory than the
+// decoder allows, a limit that encoders stay far below. An error from r
+// is returned as is.
 func Decode(r io.Reader) (image.Image, error) {
-	var file bytes.Buffer
-	if _, err := scan(r, &file); err != nil {
+	var p payloads
+	h, err := scan(r, &p)
+	if err != nil {
 		return nil, err
 	}
-	m, err := xwebp.Decode(bytes.NewReader(file.Bytes()))
+	return decodeImage(&h, &p, image.Point{})
+}
+
+// decodeImage decodes the image data p of a still image or a frame, whose
+// headers scan has read into h and checked, and moves the image's bounds
+// to start at offset.
+//
+// Each image type addresses its pixels relative to Rect.Min, so moving
+// the rectangle moves the image. A frame starts at even coordinates, RFC
+// 9649, Section 2.7.1.1, so the chroma samples of a YCbCr image keep their
+// alignment.
+func decodeImage(h *fileHeader, p *payloads, offset image.Point) (image.Image, error) {
+	if h.lossless {
+		m, err := vp8l.Decode(p.bitstream.Bytes())
+		if err != nil {
+			return nil, bitstreamError("VP8L bitstream", err)
+		}
+		m.Rect = m.Rect.Add(offset)
+		return m, nil
+	}
+	frame, err := vp8.Decode(p.bitstream.Bytes())
 	if err != nil {
-		// The file is complete and its headers are valid, so any error
-		// is one in the bitstream.
+		return nil, bitstreamError("VP8 bitstream", err)
+	}
+	frame.Rect = frame.Rect.Add(offset)
+	if !h.alpha {
+		return frame, nil
+	}
+	// Section 2.7.1.2: the alpha plane has the size of the frame, which
+	// the chunk does not record.
+	b := frame.Bounds()
+	alpha, err := alph.Decode(p.alpha.Bytes(), b.Dx(), b.Dy())
+	if err != nil {
+		return nil, bitstreamError("ALPH chunk", err)
+	}
+	m, err := alph.Combine(frame, alpha)
+	if err != nil {
 		return nil, FormatError(err.Error())
 	}
 	return m, nil
+}
+
+// bitstreamError returns the error that Decode returns for err, an error
+// from the decoder of what. scan has read the whole chunk, so data that
+// ends before the image does is malformed rather than truncated.
+func bitstreamError(what string, err error) error {
+	var msg string
+	switch e := err.(type) {
+	case vp8l.UnsupportedError:
+		return UnsupportedError(what + ": " + string(e))
+	case vp8.FormatError:
+		msg = string(e)
+	case vp8l.FormatError:
+		msg = string(e)
+	case alph.FormatError:
+		msg = string(e)
+	default:
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			msg = "data ends before the image does"
+		} else {
+			msg = err.Error()
+		}
+	}
+	return FormatError(what + ": " + msg)
 }
 
 // DecodeConfig returns the colour model and dimensions of a WebP image
@@ -127,9 +199,9 @@ type scanner struct {
 	// remaining is the number of bytes of the RIFF payload, or of the
 	// Frame Data, not yet read.
 	remaining uint32
-	// file, when non-nil, receives a copy of the file that holds only
-	// the chunks that golang.org/x/image/webp needs.
-	file *bytes.Buffer
+	// data, when non-nil, receives the payloads of the image's 'ALPH'
+	// and bitstream chunks.
+	data *payloads
 	// anim, when non-nil, receives the frames of an animated file, which
 	// is otherwise rejected with an UnsupportedError.
 	anim *animationScan
@@ -151,20 +223,20 @@ func (s *scanner) bound() string {
 // against RFC 9649 and the package's limits. It stops after the header of
 // the 'VP8 ' or 'VP8L' bitstream, which ends the image's data.
 //
-// With a non-nil file, scan reads the whole bitstream too and writes to
-// file a copy of the image that golang.org/x/image/webp can decode: the
-// RIFF header, the 'VP8X' and 'ALPH' chunks when the image has alpha, and
-// the bitstream chunk. Every chunk is checked before anything is decoded,
-// and each is read into file as its bytes arrive, so that a size field in
-// the stream never sets the size of an allocation.
-func scan(r io.Reader, file *bytes.Buffer) (fileHeader, error) {
-	return scanFile(r, file, nil)
+// With a non-nil data, scan reads the whole bitstream too, and keeps in
+// data the payloads that Decode decodes: the bitstream, and the 'ALPH'
+// chunk of a lossy image with alpha. Every chunk is checked before
+// anything is decoded, and each payload is read into data as its bytes
+// arrive, so that a size field in the stream never sets the size of an
+// allocation.
+func scan(r io.Reader, data *payloads) (fileHeader, error) {
+	return scanFile(r, data, nil)
 }
 
 // scanFile is scan, except that with a non-nil anim an animated file is
 // read into anim instead of being rejected. For an animated file, the
-// returned header holds the canvas size, and file holds no image.
-func scanFile(r io.Reader, file *bytes.Buffer, anim *animationScan) (fileHeader, error) {
+// returned header holds the canvas size, and data is left empty.
+func scanFile(r io.Reader, data *payloads, anim *animationScan) (fileHeader, error) {
 	var h fileHeader
 	var b [riffHeaderSize]byte
 	if _, err := io.ReadFull(r, b[:]); err != nil {
@@ -178,11 +250,7 @@ func scanFile(r io.Reader, file *bytes.Buffer, anim *animationScan) (fileHeader,
 	if size < 4 || size > maxRIFFSize {
 		return h, FormatError(fmt.Sprintf("RIFF file size %d is outside 4 to %d", size, uint32(maxRIFFSize)))
 	}
-	s := &scanner{r: r, remaining: size - 4, file: file, anim: anim}
-	if file != nil {
-		// The File Size is set once the copy is complete.
-		file.Write(b[:])
-	}
+	s := &scanner{r: r, remaining: size - 4, data: data, anim: anim}
 
 	id, n, err := s.next()
 	if err != nil {
@@ -197,13 +265,7 @@ func scanFile(r io.Reader, file *bytes.Buffer, anim *animationScan) (fileHeader,
 	default:
 		err = FormatError(fmt.Sprintf("first chunk is %q, want 'VP8 ', 'VP8L' or 'VP8X'", id[:]))
 	}
-	if err != nil {
-		return h, err
-	}
-	if file != nil {
-		binary.LittleEndian.PutUint32(file.Bytes()[4:], uint32(file.Len()-8))
-	}
-	return h, nil
+	return h, err
 }
 
 // extended reads the extended file format, RFC 9649, Section 2.7, from
@@ -230,24 +292,13 @@ func (s *scanner) extended(h *fileHeader, n uint32) error {
 	if animated {
 		return s.animation(h)
 	}
-	if s.file != nil {
-		// The flags are rewritten once the chunks are known: the copy
-		// holds no ICC profile or metadata, and has alpha exactly when
-		// it has an 'ALPH' chunk.
-		s.writeChunkHeader(fourCCVP8X, n)
-		s.file.Write(b)
-	}
 	return s.imageData(h)
 }
 
 // imageData reads the image data of a single frame, Section 2.7, up to the
 // end of its bitstream chunk: an optional 'ALPH' chunk and the 'VP8 ' or
-// 'VP8L' chunk, skipping other chunks. h holds the frame size, and s.file,
-// when non-nil, the copy up to a 'VP8X' chunk whose flags imageData sets.
+// 'VP8L' chunk, skipping other chunks. h holds the frame size.
 func (s *scanner) imageData(h *fileHeader) error {
-	// The offset of the 'ALPH' chunk in the copy, which a 'VP8L'
-	// bitstream drops.
-	alphaOffset := -1
 	for {
 		id, n, err := s.next()
 		if err != nil {
@@ -261,39 +312,23 @@ func (s *scanner) imageData(h *fileHeader) error {
 			if h.alpha {
 				return FormatError("more than one ALPH chunk")
 			}
-			if s.file != nil {
-				alphaOffset = s.file.Len()
-			}
 			if err := s.alphaChunk(h, n); err != nil {
 				return err
 			}
 			h.alpha = true
 
 		case fourCCVP8, fourCCVP8L:
-			bitstreamOffset := 0
-			if s.file != nil {
-				bitstreamOffset = s.file.Len()
-			}
 			if err := s.bitstream(h, id, n, true); err != nil {
 				return err
 			}
 			if h.lossless && h.alpha {
 				// A frame with a 'VP8L' chunk SHOULD NOT contain an
 				// 'ALPH' chunk, and VP8L carries its own alpha, so the
-				// chunk is ignored and dropped from the copy.
+				// chunk is ignored.
 				h.alpha = false
-				if s.file != nil {
-					b := s.file.Bytes()
-					k := copy(b[alphaOffset:], b[bitstreamOffset:])
-					s.file.Truncate(alphaOffset + k)
+				if s.data != nil {
+					s.data.alpha = bytes.Buffer{}
 				}
-			}
-			if s.file != nil {
-				flags := byte(0)
-				if h.alpha {
-					flags = vp8xAlphaFlag
-				}
-				s.file.Bytes()[vp8xFlagsOffset] = flags
 			}
 			return nil
 
@@ -318,20 +353,26 @@ func (s *scanner) alphaChunk(h *fileHeader, n uint32) error {
 		return err
 	}
 	// Figure 10: Rsv, P, F and C from the most significant bits. Readers
-	// ignore Rsv, and decoders need not use P; every F is defined.
+	// ignore Rsv, and every F is defined. The undefined values of P and C
+	// are rejected here, as alph.Decode rejects them, so that
+	// DecodeConfig rejects them too, and so is raw data of other than one
+	// byte per pixel, which the chunk size settles.
+	if p := header[0] >> 4 & 0x03; p > alphaPreprocessingLevelReduction {
+		return FormatError(fmt.Sprintf("ALPH preprocessing %d is undefined", p))
+	}
 	switch c := header[0] & 0x03; c {
 	case alphaCompressionNone:
-		if want := uint64(h.width) * uint64(h.height); uint64(n-1) < want {
+		if want := uint64(h.width) * uint64(h.height); uint64(n-1) != want {
 			return FormatError(fmt.Sprintf("raw ALPH data is %d bytes, want %d", n-1, want))
 		}
 	case alphaCompressionLossless:
 	default:
 		return FormatError(fmt.Sprintf("ALPH compression method %d is undefined", c))
 	}
-	if s.file == nil {
+	if s.data == nil {
 		return s.skip(n, 1)
 	}
-	return s.copyChunk(fourCCALPH, n, header, true)
+	return s.copyPayload(&s.data.alpha, n, header, true)
 }
 
 // bitstream reads a 'VP8 ' or 'VP8L' chunk of size n and sets h from its
@@ -340,8 +381,7 @@ func (s *scanner) alphaChunk(h *fileHeader, n uint32) error {
 // Section 2.7.2.
 func (s *scanner) bitstream(h *fileHeader, id riff.FourCC, n uint32, extended bool) error {
 	var head []byte
-	var width, height int
-	var err error
+	var c image.Config
 	if id == fourCCVP8 {
 		if n < vp8HeaderSize {
 			return FormatError(fmt.Sprintf("VP8 chunk is %d bytes, shorter than its header", n))
@@ -350,7 +390,10 @@ func (s *scanner) bitstream(h *fileHeader, id riff.FourCC, n uint32, extended bo
 		if err := s.readFull(head); err != nil {
 			return err
 		}
-		width, height, err = vp8FrameSize(head)
+		var err error
+		if c, err = vp8.DecodeConfig(head); err != nil {
+			return bitstreamError("VP8 bitstream", err)
+		}
 	} else {
 		if n < vp8lHeaderSize {
 			return FormatError(fmt.Sprintf("VP8L chunk is %d bytes, shorter than its header", n))
@@ -359,32 +402,32 @@ func (s *scanner) bitstream(h *fileHeader, id riff.FourCC, n uint32, extended bo
 		if err := s.readFull(head); err != nil {
 			return err
 		}
-		width, height, err = vp8lImageSize(head)
+		var err error
+		if c, err = vp8l.DecodeConfig(head); err != nil {
+			return bitstreamError("VP8L bitstream", err)
+		}
 		h.lossless = true
 	}
-	if err != nil {
-		return FormatError(err.Error())
-	}
 	if extended {
-		if width != h.width || height != h.height {
+		if c.Width != h.width || c.Height != h.height {
 			what := "canvas"
 			if s.inFrame {
 				what = "frame"
 			}
-			return FormatError(fmt.Sprintf("bitstream is %dx%d, but the %s is %dx%d", width, height, what, h.width, h.height))
+			return FormatError(fmt.Sprintf("bitstream is %dx%d, but the %s is %dx%d", c.Width, c.Height, what, h.width, h.height))
 		}
 	} else {
-		h.width, h.height = width, height
-		if err := checkLimit(width, height); err != nil {
+		h.width, h.height = c.Width, c.Height
+		if err := checkLimit(c.Width, c.Height); err != nil {
 			return err
 		}
 	}
-	if s.file == nil {
+	if s.data == nil {
 		return nil
 	}
 	// The padding byte of the last chunk of a file is not needed, so it
 	// is not read, and it may be missing. In Frame Data, chunks follow.
-	return s.copyChunk(id, n, head, s.inFrame)
+	return s.copyPayload(&s.data.bitstream, n, head, s.inFrame)
 }
 
 // next reads the header of the next chunk, RFC 9649, Section 2.3, and
@@ -432,32 +475,24 @@ func (s *scanner) skip(n, done uint32) error {
 	return nil
 }
 
-// copyChunk copies a chunk of size n to s.file: its header, head, the part
-// of the payload already read, then the rest of the payload, and a padding
-// byte, which is read from r too when readPadding is set.
-func (s *scanner) copyChunk(id riff.FourCC, n uint32, head []byte, readPadding bool) error {
+// copyPayload copies a chunk payload of size n to dst: head, the part of
+// the payload already read, then the rest of the payload as it arrives.
+// The padding byte, Section 2.3, is read and discarded too when
+// readPadding is set, and is otherwise left unread.
+func (s *scanner) copyPayload(dst *bytes.Buffer, n uint32, head []byte, readPadding bool) error {
 	if readPadding && n&1 != 0 && uint64(n)-uint64(len(head))+1 > uint64(s.remaining) {
 		return FormatError("chunk padding beyond the " + s.bound())
 	}
-	s.writeChunkHeader(id, n)
-	s.file.Write(head)
+	dst.Write(head)
 	rest := int64(n) - int64(len(head))
-	if _, err := io.CopyN(s.file, s.r, rest); err != nil {
+	if _, err := io.CopyN(dst, s.r, rest); err != nil {
 		return unexpectedEOF(err)
 	}
 	s.remaining -= uint32(rest)
-	if n&1 != 0 {
-		s.file.WriteByte(0)
-		if readPadding {
-			return s.readFull(s.buf[:1])
-		}
+	if readPadding && n&1 != 0 {
+		return s.readFull(s.buf[:1])
 	}
 	return nil
-}
-
-func (s *scanner) writeChunkHeader(id riff.FourCC, n uint32) {
-	s.file.Write(id[:])
-	s.file.Write(binary.LittleEndian.AppendUint32(s.buf[:0:0], n))
 }
 
 // uint24 returns the 24-bit little-endian value at the start of b, the
@@ -485,39 +520,4 @@ func unexpectedEOF(err error) error {
 		return io.ErrUnexpectedEOF
 	}
 	return err
-}
-
-// vp8FrameSize returns the dimensions in the VP8 key frame header at the
-// start of b, RFC 6386, Section 9.1: a 3-byte frame tag whose lowest bit is
-// 0 for a key frame, the start code 9d 01 2a, and two 16-bit fields whose
-// upper 2 bits are a scaling hint. b holds at least vp8HeaderSize bytes.
-func vp8FrameSize(b []byte) (width, height int, err error) {
-	if b[0]&1 != 0 {
-		return 0, 0, errors.New("VP8 bitstream is not a key frame")
-	}
-	if b[3] != 0x9d || b[4] != 0x01 || b[5] != 0x2a {
-		return 0, 0, errors.New("VP8 bitstream has no key frame start code")
-	}
-	width = int(binary.LittleEndian.Uint16(b[6:]) & 0x3fff)
-	height = int(binary.LittleEndian.Uint16(b[8:]) & 0x3fff)
-	if width == 0 || height == 0 {
-		return 0, 0, fmt.Errorf("VP8 frame size %dx%d is empty", width, height)
-	}
-	return width, height, nil
-}
-
-// vp8lImageSize returns the dimensions in the VP8L header at the start of
-// b, RFC 9649, Section 3.4: the signature byte, then 14 bits each of width
-// and height minus one, an alpha hint bit and a 3-bit version, packed least
-// significant bit first. b holds at least vp8lHeaderSize bytes.
-func vp8lImageSize(b []byte) (width, height int, err error) {
-	if b[0] != vp8lSignature {
-		return 0, 0, fmt.Errorf("VP8L bitstream has signature %#02x, want %#02x", b[0], vp8lSignature)
-	}
-	bits := binary.LittleEndian.Uint32(b[1:])
-	// Any version other than 0 "should be treated as an error".
-	if version := bits >> 29; version != 0 {
-		return 0, 0, fmt.Errorf("VP8L version %d is not 0", version)
-	}
-	return int(bits&0x3fff) + 1, int(bits>>14&0x3fff) + 1, nil
 }

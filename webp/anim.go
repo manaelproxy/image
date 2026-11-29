@@ -21,15 +21,12 @@
 package webp
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
 	"io"
 	"time"
-
-	xwebp "golang.org/x/image/webp"
 
 	"manael.org/x/image/internal/riff"
 )
@@ -142,15 +139,15 @@ type Frame struct {
 // chunk or frames, or with a frame outside the canvas. An error from r is
 // returned as is.
 func DecodeAll(r io.Reader) (*Animation, error) {
-	var file bytes.Buffer
+	var p payloads
 	var as animationScan
-	h, err := scanFile(r, &file, &as)
+	h, err := scanFile(r, &p, &as)
 	if err != nil {
 		return nil, err
 	}
 	a := &Animation{Config: image.Config{ColorModel: color.NRGBAModel, Width: h.width, Height: h.height}}
 	if !as.animated {
-		m, err := decodeStill(file.Bytes(), image.Point{})
+		m, err := decodeImage(&h, &p, image.Point{})
 		if err != nil {
 			return nil, err
 		}
@@ -161,39 +158,17 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 	a.Background = as.background
 	a.LoopCount = as.loopCount
 	a.Frames = make([]Frame, len(as.frames))
-	for i, f := range as.frames {
-		m, err := decodeStill(f.file, f.offset)
+	for i := range as.frames {
+		f := &as.frames[i]
+		m, err := decodeImage(&f.header, f.data, f.offset)
 		if err != nil {
 			return nil, err
 		}
 		a.Frames[i] = Frame{Image: m, Duration: f.duration, Blend: f.blend, Dispose: f.dispose}
+		// The payloads are no longer needed once the frame is decoded.
+		f.data = nil
 	}
 	return a, nil
-}
-
-// decodeStill decodes a still file that scan has copied and checked, and
-// moves the image's bounds to start at offset.
-func decodeStill(file []byte, offset image.Point) (image.Image, error) {
-	m, err := xwebp.Decode(bytes.NewReader(file))
-	if err != nil {
-		// The file is complete and its headers are valid, so any error
-		// is one in the bitstream.
-		return nil, FormatError(err.Error())
-	}
-	// Each type addresses its pixels relative to Rect.Min, so moving the
-	// rectangle moves the image. A frame starts at even coordinates, so
-	// the chroma samples of a YCbCr image keep their alignment.
-	switch m := m.(type) {
-	case *image.YCbCr:
-		m.Rect = m.Rect.Add(offset)
-	case *image.NYCbCrA:
-		m.Rect = m.Rect.Add(offset)
-	case *image.NRGBA:
-		m.Rect = m.Rect.Add(offset)
-	default:
-		return nil, FormatError(fmt.Sprintf("bitstream decoded to an unexpected %T", m))
-	}
-	return m, nil
 }
 
 // animationScan holds what scanFile reads from an animated file.
@@ -212,9 +187,12 @@ type codedFrame struct {
 	duration time.Duration
 	blend    BlendMethod
 	dispose  DisposalMethod
-	// file is a still WebP file of the frame's image data, as scan
-	// copies it.
-	file []byte
+	// header is what the frame's bitstream and 'ALPH' chunk say about
+	// its image, whose size is the frame's.
+	header fileHeader
+	// data holds the payloads of those chunks, as scan keeps them for a
+	// still file.
+	data *payloads
 }
 
 // animation reads the chunks of an animated file after its 'VP8X' chunk,
@@ -324,17 +302,10 @@ func (s *scanner) anmfChunk(h *fileHeader, n uint32) error {
 	}
 
 	// The Frame Data is a sequence of padded chunks: an optional 'ALPH'
-	// chunk, a bitstream chunk and unknown chunks. It is copied into a
-	// still file with a 'VP8X' chunk of the frame's size, which
-	// imageData completes.
-	var file bytes.Buffer
-	file.Write([]byte("RIFF\x00\x00\x00\x00WEBP"))
-	file.Write(fourCCVP8X[:])
-	file.Write(binary.LittleEndian.AppendUint32(nil, vp8xPayloadSize))
-	var vp8x [vp8xPayloadSize]byte
-	putUint24(vp8x[4:], uint32(fh.width-1))
-	putUint24(vp8x[7:], uint32(fh.height-1))
-	file.Write(vp8x[:])
+	// chunk, a bitstream chunk and unknown chunks, Section 2.7.1.1. Its
+	// image data is read as that of a still file whose canvas is the
+	// frame.
+	//
 	// The Frame Data is read over the chunk's padded size, as the 'RIFF'
 	// payload is: a writer that counts the padding byte of the last
 	// chunk of the Frame Data in that chunk but not in the 'ANMF' chunk
@@ -346,7 +317,8 @@ func (s *scanner) anmfChunk(h *fileHeader, n uint32) error {
 		}
 		data++
 	}
-	fs := &scanner{r: s.r, remaining: data, file: &file, inFrame: true}
+	p := new(payloads)
+	fs := &scanner{r: s.r, remaining: data, data: p, inFrame: true}
 	if err := fs.imageData(&fh); err != nil {
 		return err
 	}
@@ -367,13 +339,13 @@ func (s *scanner) anmfChunk(h *fileHeader, n uint32) error {
 		}
 	}
 	s.remaining -= data
-	binary.LittleEndian.PutUint32(file.Bytes()[4:], uint32(file.Len()-8))
 	a.frames = append(a.frames, codedFrame{
 		offset:   image.Pt(x, y),
 		duration: duration,
 		blend:    blend,
 		dispose:  dispose,
-		file:     file.Bytes(),
+		header:   fh,
+		data:     p,
 	})
 	// fs has read the Frame Data and the 'ANMF' chunk's padding byte.
 	return nil

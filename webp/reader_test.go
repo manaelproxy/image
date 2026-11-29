@@ -29,6 +29,10 @@ import (
 	"io"
 	"runtime"
 	"testing"
+
+	"manael.org/x/image/internal/alph"
+	"manael.org/x/image/internal/vp8"
+	"manael.org/x/image/internal/vp8l"
 )
 
 // chunk is a RIFF chunk of a test file.
@@ -195,9 +199,15 @@ func TestDecodeInvalid(t *testing.T) {
 		{"alph-compression-2", riffFile(vp8xChunk(alpha, 30, 20), alphWith(2, 600), bs.vp8), &formatError},
 		{"alph-compression-3", riffFile(vp8xChunk(alpha, 30, 20), alphWith(3, 600), bs.vp8), &formatError},
 		{"raw-alph-too-short", riffFile(vp8xChunk(alpha, 30, 20), alphWith(0, 599), bs.vp8), &formatError},
+		{"raw-alph-too-long", riffFile(vp8xChunk(alpha, 30, 20), alphWith(0, 601), bs.vp8), &formatError},
+		{"alph-preprocessing-2", riffFile(vp8xChunk(alpha, 30, 20), alphWith(2<<4, 600), bs.vp8), &formatError},
+		{"alph-preprocessing-3", riffFile(vp8xChunk(alpha, 30, 20), alphWith(3<<4|1, 600), bs.vp8), &formatError},
+		{"alph-data", riffFile(vp8xChunk(alpha, 30, 20), chunk{"ALPH", bytes.Repeat([]byte{0xff}, 64)}, bs.vp8), &formatError},
 		{"vp8-shorter-than-header", riffFile(chunk{"VP8 ", bs.vp8.data[:9]}), &formatError},
 		{"vp8-inter-frame", riffFile(patched(bs.vp8, func(b []byte) { b[0] |= 1 })), &formatError},
 		{"vp8-no-start-code", riffFile(patched(bs.vp8, func(b []byte) { b[3] = 0 })), &formatError},
+		{"vp8-reserved-version", riffFile(patched(bs.vp8, func(b []byte) { b[0] = b[0]&^0x0e | 4<<1 })), &formatError},
+		{"vp8-not-shown", riffFile(patched(bs.vp8, func(b []byte) { b[0] &^= 0x10 })), &formatError},
 		{"vp8-zero-width", riffFile(patched(bs.vp8, func(b []byte) { b[6], b[7] = 0, 0 })), &formatError},
 		{"vp8l-shorter-than-header", riffFile(chunk{"VP8L", bs.vp8l.data[:4]}), &formatError},
 		{"vp8l-signature", riffFile(patched(bs.vp8l, func(b []byte) { b[0] = 0x2e })), &formatError},
@@ -211,8 +221,9 @@ func TestDecodeInvalid(t *testing.T) {
 				t.Errorf("Decode error = %v (%T), want %T", err, err, tc.want)
 			}
 			// DecodeConfig stops at the bitstream header, so it sees
-			// no error in the bitstream itself.
-			if tc.name == "vp8-bitstream" || tc.name == "vp8l-bitstream" {
+			// no error in the bitstream or the 'ALPH' data itself.
+			switch tc.name {
+			case "vp8-bitstream", "vp8l-bitstream", "alph-data":
 				return
 			}
 			_, err = DecodeConfig(bytes.NewReader(tc.data))
@@ -220,6 +231,31 @@ func TestDecodeInvalid(t *testing.T) {
 				t.Errorf("DecodeConfig error = %v (%T), want %T", err, err, tc.want)
 			}
 		})
+	}
+}
+
+// TestBitstreamError checks the errors that Decode returns for those of
+// the bitstream and 'ALPH' decoders. A chunk that scan has read whole is
+// malformed, not truncated, if its data ends before the image does.
+func TestBitstreamError(t *testing.T) {
+	var formatError FormatError
+	var unsupported UnsupportedError
+	for _, tc := range []struct {
+		err  error
+		want any
+		msg  string
+	}{
+		{vp8.FormatError("x"), &formatError, "webp: invalid format: VP8 bitstream: x"},
+		{vp8l.FormatError("x"), &formatError, "webp: invalid format: VP8 bitstream: x"},
+		{alph.FormatError("x"), &formatError, "webp: invalid format: VP8 bitstream: x"},
+		{vp8l.UnsupportedError("x"), &unsupported, "webp: unsupported feature: VP8 bitstream: x"},
+		{io.ErrUnexpectedEOF, &formatError, "webp: invalid format: VP8 bitstream: data ends before the image does"},
+		{errors.New("x"), &formatError, "webp: invalid format: VP8 bitstream: x"},
+	} {
+		err := bitstreamError("VP8 bitstream", tc.err)
+		if !errors.As(err, tc.want) || err.Error() != tc.msg {
+			t.Errorf("bitstreamError(%T %v) = %v (%T), want %q", tc.err, tc.err, err, err, tc.msg)
+		}
 	}
 }
 

@@ -27,8 +27,6 @@ import (
 	"image"
 	"image/color"
 	"testing"
-
-	xwebp "golang.org/x/image/webp"
 )
 
 // fakeVP8 returns a VP8 key frame header (RFC 6386, Section 9.1) for a
@@ -318,9 +316,11 @@ func TestWriteContainerWriterError(t *testing.T) {
 	}
 }
 
-// TestWriteContainerWebPDecoder checks the output with the WebP decoder of
-// golang.org/x/image, which was written independently of this package.
-func TestWriteContainerWebPDecoder(t *testing.T) {
+// TestWriteContainerDecode checks that Decode and DecodeConfig read the
+// output. internal/interop checks the encoder's output with decoders
+// written independently of this package, golang.org/x/image/webp and
+// dwebp.
+func TestWriteContainerDecode(t *testing.T) {
 	t.Run("lossless decodes", func(t *testing.T) {
 		c := color.NRGBA{R: 0x12, G: 0x34, B: 0x56, A: 0x78}
 		m := stillImage{width: 3, height: 2, lossless: true, bitstream: solidVP8L(3, 2, c)}
@@ -328,7 +328,7 @@ func TestWriteContainerWebPDecoder(t *testing.T) {
 		if err := writeContainer(&buf, &m); err != nil {
 			t.Fatalf("writeContainer: %v", err)
 		}
-		img, err := xwebp.Decode(bytes.NewReader(buf.Bytes()))
+		img, err := Decode(bytes.NewReader(buf.Bytes()))
 		if err != nil {
 			t.Fatalf("Decode: %v", err)
 		}
@@ -374,7 +374,7 @@ func TestWriteContainerWebPDecoder(t *testing.T) {
 			if err := writeContainer(&buf, &tt.m); err != nil {
 				t.Fatalf("writeContainer: %v", err)
 			}
-			cfg, err := xwebp.DecodeConfig(bytes.NewReader(buf.Bytes()))
+			cfg, err := DecodeConfig(bytes.NewReader(buf.Bytes()))
 			if err != nil {
 				t.Fatalf("DecodeConfig: %v", err)
 			}

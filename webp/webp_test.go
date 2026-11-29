@@ -26,6 +26,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -235,21 +236,40 @@ func TestEncodeWriterError(t *testing.T) {
 }
 
 // TestImageDecode checks that importing the package registers WebP with
-// the image package, through golang.org/x/image/webp.
+// the image package, with Decode and DecodeConfig: image.Decode returns
+// what Decode returns, and the UnsupportedError of Decode for an animated
+// file. The test binary does not link golang.org/x/image/webp, whose
+// registration would otherwise come first.
 func TestImageDecode(t *testing.T) {
 	for _, o := range []*Options{nil, {Lossless: true}} {
-		data := encode(t, gradient(9, 5, 0x40), o)
-		m, format, err := image.Decode(bytes.NewReader(data))
-		if err != nil || format != "webp" {
-			t.Fatalf("image.Decode = %v, %q, want format \"webp\"", err, format)
+		for _, alpha := range []uint8{0xff, 0x40} {
+			data := encode(t, gradient(9, 5, alpha), o)
+			m, format, err := image.Decode(bytes.NewReader(data))
+			if err != nil || format != "webp" {
+				t.Fatalf("image.Decode = %v, %q, want format \"webp\"", err, format)
+			}
+			c, format, err := image.DecodeConfig(bytes.NewReader(data))
+			if err != nil || format != "webp" {
+				t.Fatalf("image.DecodeConfig = %v, %q, want format \"webp\"", err, format)
+			}
+			want := decodeBoth(t, data)
+			if m.Bounds() != image.Rect(0, 0, c.Width, c.Height) || c.ColorModel != want.ColorModel() {
+				t.Errorf("image.Decode bounds %v, image.DecodeConfig %dx%d %v", m.Bounds(), c.Width, c.Height, c.ColorModel)
+			}
+			if d, err := imagetest.Compare(m, want, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+				t.Errorf("image.Decode returned %T, Decode %T: %v %v", m, want, d, err)
+			}
 		}
-		c, format, err := image.DecodeConfig(bytes.NewReader(data))
-		if err != nil || format != "webp" {
-			t.Fatalf("image.DecodeConfig = %v, %q, want format \"webp\"", err, format)
-		}
-		if m.Bounds() != image.Rect(0, 0, c.Width, c.Height) {
-			t.Errorf("image.Decode bounds %v, image.DecodeConfig %dx%d", m.Bounds(), c.Width, c.Height)
-		}
+	}
+
+	seq := imagetest.Sequences()[0]
+	anim := sequenceFile(t, &seq, color.NRGBA{}, 0)
+	var ue UnsupportedError
+	if _, _, err := image.Decode(bytes.NewReader(anim)); !errors.As(err, &ue) {
+		t.Errorf("image.Decode of an animated file: error = %v (%T), want an UnsupportedError", err, err)
+	}
+	if _, _, err := image.DecodeConfig(bytes.NewReader(anim)); !errors.As(err, &ue) {
+		t.Errorf("image.DecodeConfig of an animated file: error = %v (%T), want an UnsupportedError", err, err)
 	}
 }
 
@@ -357,12 +377,54 @@ func TestDecodeMalformed(t *testing.T) {
 // still checked by DecodeConfig.
 const fuzzMaxPixels = 1 << 18
 
+// stillSeeds returns still files that reach each path of Decode: the
+// simple lossy and lossless formats, and the extended format with a
+// lossless bitstream, with an 'ALPH' chunk that a lossless bitstream
+// ignores, and with compressed and raw 'ALPH' chunks under each filtering
+// method.
+func stillSeeds(tb testing.TB) [][]byte {
+	tb.Helper()
+	seeds := [][]byte{
+		encode(tb, gradient(17, 9, 0xff), nil),
+		encode(tb, gradient(17, 9, 0x80), &Options{Lossless: true}),
+	}
+	lossless := chunksOf(tb, encode(tb, gradient(17, 9, 0x80), &Options{Lossless: true}))[0]
+	seeds = append(seeds, riffFile(vp8xChunk(0, 17, 9), lossless))
+
+	// Two alpha values in 2x2 pixels are coded raw, and a 17x9 gradient
+	// compressed.
+	small := gradient(2, 2, 0x80)
+	small.SetNRGBA(1, 1, color.NRGBA{A: 0x20})
+	for _, tc := range []struct {
+		m           *image.NRGBA
+		compression byte
+	}{
+		{gradient(17, 9, 0x80), alphaCompressionLossless},
+		{small, alphaCompressionNone},
+	} {
+		cs := chunksOf(tb, encode(tb, tc.m, nil))
+		if len(cs) != 3 || cs[1].id != "ALPH" || cs[1].data[0]&3 != tc.compression {
+			tb.Fatalf("%v image encoded to unexpected chunks", tc.m.Bounds())
+		}
+		for filter := range byte(4) {
+			alpha := bytes.Clone(cs[1].data)
+			alpha[0] = alpha[0]&^0x0c | filter<<2
+			seeds = append(seeds, riffFile(cs[0], chunk{"ALPH", alpha}, cs[2]))
+		}
+		if tc.compression == alphaCompressionLossless {
+			seeds = append(seeds, riffFile(cs[0], cs[1], lossless))
+		}
+	}
+	return seeds
+}
+
 // FuzzDecode checks that Decode and DecodeConfig neither panic nor return
-// undocumented errors, and that they agree whenever Decode succeeds.
+// undocumented errors, that they agree whenever Decode succeeds, and that
+// DecodeAll then returns the same image as its one frame.
 func FuzzDecode(f *testing.F) {
-	f.Add(encode(f, gradient(17, 9, 0xff), nil))
-	f.Add(encode(f, gradient(17, 9, 0x80), nil))
-	f.Add(encode(f, gradient(17, 9, 0x80), &Options{Lossless: true}))
+	for _, seed := range stillSeeds(f) {
+		f.Add(seed)
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		c, cerr := DecodeConfig(bytes.NewReader(data))
 		if cerr != nil {
@@ -380,6 +442,18 @@ func FuzzDecode(f *testing.F) {
 		}
 		if m.Bounds() != image.Rect(0, 0, c.Width, c.Height) || m.ColorModel() != c.ColorModel {
 			t.Fatalf("Decode returned %T with bounds %v, DecodeConfig %dx%d %v", m, m.Bounds(), c.Width, c.Height, c.ColorModel)
+		}
+		a, err := DecodeAll(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("Decode succeeded, DecodeAll failed: %v", err)
+		}
+		if len(a.Frames) != 1 {
+			t.Fatalf("DecodeAll returned %d frames for a still file", len(a.Frames))
+		}
+		if got := a.Frames[0].Image; reflect.TypeOf(got) != reflect.TypeOf(m) {
+			t.Fatalf("DecodeAll returned %T, Decode %T", got, m)
+		} else if d, err := imagetest.Compare(got, m, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+			t.Fatalf("DecodeAll and Decode returned different images: %v %v", d, err)
 		}
 	})
 }

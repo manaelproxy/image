@@ -28,6 +28,8 @@ import (
 
 	"manael.org/x/image/internal/alph"
 	"manael.org/x/image/internal/riff"
+	"manael.org/x/image/internal/vp8"
+	"manael.org/x/image/internal/vp8l"
 )
 
 // FourCCs of the form type and the chunks the writer emits, RFC 9649,
@@ -244,12 +246,12 @@ func checkVP8Header(b []byte, width, height int) error {
 	if len(b) < vp8HeaderSize {
 		return containerError("VP8 bitstream is %d bytes, shorter than its %d-byte header", len(b), vp8HeaderSize)
 	}
-	w, h, err := vp8FrameSize(b)
+	c, err := vp8.DecodeConfig(b)
 	if err != nil {
 		return containerError("%v", err)
 	}
-	if w != width || h != height {
-		return containerError("VP8 bitstream is %dx%d, want %dx%d", w, h, width, height)
+	if c.Width != width || c.Height != height {
+		return containerError("VP8 bitstream is %dx%d, want %dx%d", c.Width, c.Height, width, height)
 	}
 	return nil
 }
@@ -260,12 +262,12 @@ func checkVP8LHeader(b []byte, width, height int) error {
 	if len(b) < vp8lHeaderSize {
 		return containerError("VP8L bitstream is %d bytes, shorter than its %d-byte header", len(b), vp8lHeaderSize)
 	}
-	w, h, err := vp8lImageSize(b)
+	c, err := vp8l.DecodeConfig(b)
 	if err != nil {
 		return containerError("%v", err)
 	}
-	if w != width || h != height {
-		return containerError("VP8L bitstream is %dx%d, want %dx%d", w, h, width, height)
+	if c.Width != width || c.Height != height {
+		return containerError("VP8L bitstream is %dx%d, want %dx%d", c.Width, c.Height, width, height)
 	}
 	return nil
 }
