@@ -411,13 +411,6 @@ func TestAlphaEdgeChroma(t *testing.T) {
 	}
 }
 
-func abs(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
-}
-
 // toRGB converts decoded planes to RGB with the inverse of the encoder's
 // BT.601 conversion, upsampling chroma by repetition. image.YCbCr itself
 // would convert with the full-range JFIF equations.
@@ -478,55 +471,8 @@ func TestQuality(t *testing.T) {
 	}
 }
 
-// boolDecoder is the boolean entropy decoder of RFC 6386, Section 7.3,
-// for checking the encoder independently of a VP8 decoder.
-type boolDecoder struct {
-	in       []byte
-	rng      uint32
-	value    uint32
-	bitCount int
-}
-
-func newBoolDecoder(in []byte) *boolDecoder {
-	d := &boolDecoder{in: in, rng: 255}
-	for range 2 {
-		d.value = d.value<<8 | uint32(d.next())
-	}
-	return d
-}
-
-func (d *boolDecoder) next() byte {
-	if len(d.in) == 0 {
-		return 0
-	}
-	b := d.in[0]
-	d.in = d.in[1:]
-	return b
-}
-
-func (d *boolDecoder) readBool(prob uint8) bool {
-	split := 1 + (d.rng-1)*uint32(prob)>>8
-	bigSplit := split << 8
-	var b bool
-	if d.value >= bigSplit {
-		b = true
-		d.rng -= split
-		d.value -= bigSplit
-	} else {
-		d.rng = split
-	}
-	for d.rng < 128 {
-		d.value <<= 1
-		d.rng <<= 1
-		d.bitCount++
-		if d.bitCount == 8 {
-			d.bitCount = 0
-			d.value |= uint32(d.next())
-		}
-	}
-	return b
-}
-
+// TestBoolEncoder checks the boolean encoder against the decoder, and
+// that its flush leaves the decoder all the bits it reads.
 func TestBoolEncoder(t *testing.T) {
 	type sym struct {
 		b    bool
@@ -562,19 +508,14 @@ func TestBoolEncoder(t *testing.T) {
 			t.Fatalf("bool %d: got %v, want %v", i, got, s.b)
 		}
 	}
-	v := 0
-	for range 11 {
-		v = v<<1 | btoi(d.readBool(128))
-	}
-	if v != 0x5a5 {
+	if v := d.readLiteral(11); v != 0x5a5 {
 		t.Errorf("literal %#x, want 0x5a5", v)
 	}
-	m := 0
-	for range 4 {
-		m = m<<1 | btoi(d.readBool(128))
+	if v := d.readSigned(4); v != -9 {
+		t.Errorf("signed value %d, want -9", v)
 	}
-	if !d.readBool(128) || m != 9 {
-		t.Errorf("signed value: magnitude %d, want 9 with the sign set", m)
+	if d.eof {
+		t.Error("the decoder read past the end of the flushed partition")
 	}
 }
 

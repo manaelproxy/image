@@ -22,15 +22,37 @@ package vp8
 
 // Intra prediction modes of whole macroblocks, intra_mbmode of RFC 6386,
 // Section 11.2. The same four apply to the 16x16 luma block and to each
-// 8x8 chroma block. B_PRED, which predicts each 4x4 luma subblock on its
-// own, is not used by the encoder.
+// 8x8 chroma block. predB, B_PRED, predicts each 4x4 luma subblock on its
+// own; the encoder does not use it.
 const (
 	predDC = iota
 	predV
 	predH
 	predTM
 	numPredModes
+	predB = numPredModes
 )
+
+// Subblock intra prediction modes of B_PRED macroblocks, intra_bmode of
+// RFC 6386, Section 11.2.
+const (
+	bDC = iota
+	bTM
+	bVE
+	bHE
+	bLD
+	bRD
+	bVR
+	bVL
+	bHD
+	bHU
+	numBModes
+)
+
+// impliedBMode is the subblock mode that a macroblock of each 16x16 luma
+// mode counts as in the contexts of subblock modes, RFC 6386, Section
+// 11.3.
+var impliedBMode = [numPredModes]uint8{predDC: bDC, predV: bVE, predH: bHE, predTM: bTM}
 
 // Values assumed for pixels outside the frame, RFC 6386, Section 12.2:
 // the row above the frame, including the pixel above and to the left of
