@@ -149,17 +149,21 @@ func ExampleDecodeAll() {
 
 // A program that decodes untrusted animations checks what DecodeAllConfig
 // reports against its budget before DecodeAll decodes the images: the
-// number of frames, their pixels, and the output buffer that Canvases
-// assembles them into. DecodeAllConfig reads a datastream to its end, so
-// the bytes it reads are kept and read again by DecodeAll rather than read
-// twice from the input, which is then held at most twice, here and in
-// DecodeAll, each time within maxBytes. A PNG file without animation is
-// reported as one frame, so the same check serves every PNG file.
+// number of frames, their pixels, the output buffer that Canvases
+// assembles them into, and, since each canvas is the whole output buffer,
+// the number of frames times its size, which bounds the work of a program
+// that encodes or displays every canvas. DecodeAllConfig reads a
+// datastream to its end, so the bytes it reads are kept and read again by
+// DecodeAll rather than read twice from the input, which is then held at
+// most twice, here and in DecodeAll, each time within maxBytes. A PNG file
+// without animation is reported as one frame, so the same check serves
+// every PNG file.
 func Example_untrustedAnimation() {
 	const (
-		maxBytes  = 8 << 20     // 8 MiB of compressed data
-		maxFrames = 1000        // frames, however small
-		maxPixels = 4096 * 4096 // 64 MiB at 4 bytes per pixel, images and canvas together
+		maxBytes    = 8 << 20     // 8 MiB of compressed data
+		maxFrames   = 1000        // frames, however small
+		maxPixels   = 4096 * 4096 // 64 MiB at 4 bytes per pixel, images and canvas together
+		maxCanvases = 1 << 28     // pixels of all the canvases the program reads, frames times canvas
 	)
 	// upload stands for a request body or a file.
 	upload := bytes.NewReader(animation(fill(image.Rect(0, 0, 8, 6), 1), fill(image.Rect(2, 2, 6, 5), 2)))
@@ -170,7 +174,11 @@ func Example_untrustedAnimation() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if c.Frames > maxFrames || c.FramePixels+c.Config.Width*c.Config.Height > maxPixels {
+	// The canvas and FramePixels are each at most 2^28 pixels, so their
+	// sum fits an int of 32 bits; frames times canvas, up to 2^44, may
+	// not, so it is checked by division.
+	canvas := c.Config.Width * c.Config.Height
+	if c.Frames > maxFrames || c.FramePixels+canvas > maxPixels || canvas > maxCanvases/c.Frames {
 		log.Fatalf("animation of %d frames of %d pixels on a %dx%d canvas is over the limit",
 			c.Frames, c.FramePixels, c.Config.Width, c.Config.Height)
 	}
@@ -181,7 +189,15 @@ func Example_untrustedAnimation() {
 		log.Fatal(err)
 	}
 	fmt.Println(c.Frames, c.FramePixels, len(a.Frames), a.Config.Width, a.Config.Height)
-	// Output: 2 60 2 8 6
+	// Canvases yields one canvas at a time; a program that must stop early,
+	// for example once a context is done, leaves the loop between frames.
+	for i, m := range a.Canvases() {
+		fmt.Println(i, m.(*image.NRGBA).NRGBAAt(3, 3))
+	}
+	// Output:
+	// 2 60 2 8 6
+	// 0 {255 255 255 255}
+	// 1 {255 127 127 255}
 }
 
 // The package registers no format, so image.Decode reads an APNG file
