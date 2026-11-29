@@ -25,7 +25,9 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math/big"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -295,5 +297,113 @@ func TestCanvasesOtherImages(t *testing.T) {
 				t.Errorf("%v canvas: pixel %v is %v, want %v", reflect.TypeOf(last), p, c, w)
 			}
 		}
+	}
+}
+
+// overExact is the OVER operation of Section 13.16 as Canvases documents
+// it, on non-premultiplied samples of which max is the largest, in exact
+// rational arithmetic, each result rounded to the nearest integer with
+// halves up.
+func overExact(src, dst [4]uint32, max uint32) [4]uint32 {
+	frac := func(v uint32) *big.Rat { return big.NewRat(int64(v), int64(max)) }
+	round := func(v *big.Rat) uint32 {
+		v.Add(v, big.NewRat(1, 2))
+		return uint32(new(big.Int).Quo(v.Num(), v.Denom()).Uint64())
+	}
+	sa := frac(src[3])
+	// k is dst.A * (1 - src.A), and oa is out.A.
+	k := new(big.Rat).Sub(big.NewRat(1, 1), sa)
+	k.Mul(k, frac(dst[3]))
+	oa := new(big.Rat).Add(sa, k)
+	var out [4]uint32
+	if oa.Sign() == 0 {
+		return out
+	}
+	for c := range 3 {
+		v := new(big.Rat).Mul(big.NewRat(int64(src[c]), 1), sa)
+		v.Add(v, new(big.Rat).Mul(big.NewRat(int64(dst[c]), 1), k))
+		out[c] = round(v.Quo(v, oa))
+	}
+	out[3] = round(oa.Mul(oa, big.NewRat(int64(max), 1)))
+	return out
+}
+
+// checkCanvases checks every canvas that Canvases yields for a against an
+// assembly of the output buffer pixel by pixel, from the rules of Sections
+// 4.9.1 and 11.3.6.2 as Canvases documents them: a buffer of a.Config's
+// size, at 16 bits for color.NRGBA64Model and 8 otherwise, that starts
+// transparent black, the previous frame's disposal applied to the whole
+// buffer from a copy, each pixel of a frame inside the buffer converted
+// with the buffer's colour model and drawn by overExact or replaced, and
+// DisposalPrevious on the first frame treated as DisposalBackground.
+func checkCanvases(t *testing.T, a *Animation) {
+	t.Helper()
+	w, h := a.Config.Width, a.Config.Height
+	rect := image.Rect(0, 0, w, h)
+	deep := a.Config.ColorModel == color.NRGBA64Model
+	samples := func(c color.Color) [4]uint32 {
+		if deep {
+			n := color.NRGBA64Model.Convert(c).(color.NRGBA64)
+			return [4]uint32{uint32(n.R), uint32(n.G), uint32(n.B), uint32(n.A)}
+		}
+		n := color.NRGBAModel.Convert(c).(color.NRGBA)
+		return [4]uint32{uint32(n.R), uint32(n.G), uint32(n.B), uint32(n.A)}
+	}
+	max, wantType := uint32(0xff), reflect.TypeFor[*image.NRGBA]()
+	if deep {
+		max, wantType = 0xffff, reflect.TypeFor[*image.NRGBA64]()
+	}
+	buf := make([][4]uint32, w*h)
+	var saved [][4]uint32
+	var region image.Rectangle
+	op := DisposalNone
+	n := 0
+	for i, got := range a.Canvases() {
+		if i != n || i >= len(a.Frames) {
+			t.Fatalf("Canvases yielded frame %d after %d canvases of %d frames", i, n, len(a.Frames))
+		}
+		n++
+		switch op {
+		case DisposalBackground:
+			for y := region.Min.Y; y < region.Max.Y; y++ {
+				clear(buf[y*w+region.Min.X : y*w+region.Max.X])
+			}
+		case DisposalPrevious:
+			copy(buf, saved)
+		}
+		f := &a.Frames[i]
+		region = image.Rectangle{}
+		if f.Image != nil {
+			region = f.Image.Bounds().Intersect(rect)
+		}
+		op = f.Dispose
+		if i == 0 && op == DisposalPrevious {
+			op = DisposalBackground
+		}
+		if op == DisposalPrevious {
+			saved = slices.Clone(buf)
+		}
+		for y := region.Min.Y; y < region.Max.Y; y++ {
+			for x := region.Min.X; x < region.Max.X; x++ {
+				src, p := samples(f.Image.At(x, y)), &buf[y*w+x]
+				if f.Blend == BlendOver && src[3] != max {
+					src = overExact(src, *p, max)
+				}
+				*p = src
+			}
+		}
+		if reflect.TypeOf(got) != wantType || got.Bounds() != rect {
+			t.Fatalf("canvas %d is %T of %v, want %v of %v", i, got, got.Bounds(), wantType, rect)
+		}
+		for y := range h {
+			for x := range w {
+				if c := samples(got.At(x, y)); c != buf[y*w+x] {
+					t.Fatalf("canvas %d: pixel (%d,%d) is %v, want %v", i, x, y, c, buf[y*w+x])
+				}
+			}
+		}
+	}
+	if n != len(a.Frames) {
+		t.Fatalf("Canvases yielded %d canvases for %d frames", n, len(a.Frames))
 	}
 }

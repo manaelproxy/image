@@ -22,8 +22,10 @@ package apng
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -409,14 +411,24 @@ func TestDecodeAllConfigAllocs(t *testing.T) {
 	}
 }
 
-// FuzzDecodeAll checks that DecodeAll and DecodeAllConfig neither panic
-// nor return undocumented errors, that DecodeAllConfig returns the error
-// that DecodeAll returns for the chunks and otherwise describes what
-// DecodeAll returns, that the frames are inside the output buffer, and
-// that Canvases assembles them. Only datastreams within a pixel budget
-// are decoded, which DecodeAllConfig reports, as a server would check it.
-func FuzzDecodeAll(f *testing.F) {
-	const fuzzMaxPixels = 1 << 20
+// fuzzMaxPixels is the pixel budget of the decoding fuzz targets: the
+// pixels of the images that DecodeAll decodes together with the output
+// buffer that Canvases adds, which DecodeAllConfig reports before
+// anything is decoded, as a server would check them. A small datastream
+// can declare far more, which would only measure image/png's allocation.
+const fuzzMaxPixels = 1 << 20
+
+// fuzzCanvasPixels bounds the work of checkCanvases, the output buffer's
+// pixels times the number of frames, beyond which a decoded animation is
+// assembled by Canvases but not checked against the reference.
+const fuzzCanvasPixels = 1 << 16
+
+// addDecodeSeeds adds to f the datastreams that the decoding fuzz targets
+// start from: the corpus sequences with the default image as the first
+// frame and apart from the animation, an interlaced indexed-colour
+// animation with tRNS and every disposal and blending method, and a 16-bit
+// greyscale one with alpha.
+func addDecodeSeeds(f *testing.F) {
 	for _, s := range imagetest.Sequences() {
 		f.Add(sequenceAnimation(f, &s, false, 0).file(f))
 		fx := sequenceAnimation(f, &s, true, 1)
@@ -434,35 +446,61 @@ func FuzzDecodeAll(f *testing.F) {
 		{m: patterned(image.Rect(0, 0, 5, 4), g16, nil, 0)},
 		{m: patterned(image.Rect(1, 1, 3, 4), g16, nil, 1), blend: 1},
 	}}).file(f))
-	f.Fuzz(func(t *testing.T, data []byte) {
-		c, cerr := DecodeAllConfig(bytes.NewReader(data))
-		if cerr == nil && c.FramePixels+c.Config.Width*c.Config.Height > fuzzMaxPixels {
-			return
+}
+
+// checkDecodeAll checks the properties that DecodeAll and DecodeAllConfig
+// document for data, skipping a datastream beyond fuzzMaxPixels: neither
+// panics or returns an undocumented error, DecodeAllConfig returns the
+// error that DecodeAll returns for the chunks and otherwise describes
+// what DecodeAll returns, the default image is the one png.Decode returns,
+// the frames are of its type and inside the output buffer, and Canvases
+// assembles them as checkCanvases does.
+func checkDecodeAll(t *testing.T, data []byte) {
+	c, cerr := DecodeAllConfig(bytes.NewReader(data))
+	if cerr == nil && c.FramePixels+c.Config.Width*c.Config.Height > fuzzMaxPixels {
+		return
+	}
+	a, err := DecodeAll(bytes.NewReader(data))
+	if cerr != nil {
+		checkDecodeError(t, cerr)
+		if err != cerr {
+			t.Fatalf("DecodeAllConfig error = %v, DecodeAll error = %v", cerr, err)
 		}
-		a, err := DecodeAll(bytes.NewReader(data))
-		if cerr != nil {
-			checkDecodeError(t, cerr)
-			if err != cerr {
-				t.Fatalf("DecodeAllConfig error = %v, DecodeAll error = %v", cerr, err)
-			}
-			return
+		return
+	}
+	if err != nil {
+		checkDecodeError(t, err)
+		return
+	}
+	if want := configOf(a); c != want {
+		t.Fatalf("DecodeAllConfig = %+v, DecodeAll returned %+v", c, want)
+	}
+	canvas := image.Rect(0, 0, a.Config.Width, a.Config.Height)
+	if a.Default.Bounds() != canvas || len(a.Frames) == 0 {
+		t.Fatalf("default image %v on the %v canvas, %d frames", a.Default.Bounds(), canvas, len(a.Frames))
+	}
+	m, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("DecodeAll succeeded, png.Decode failed: %v", err)
+	}
+	if reflect.TypeOf(m) != reflect.TypeOf(a.Default) {
+		t.Fatalf("default image is %T, png.Decode returned %T", a.Default, m)
+	}
+	if err := samePixels(a.Default, m); err != nil {
+		t.Fatalf("default image and png.Decode: %v", err)
+	}
+	if a.DefaultIsFrame && a.Frames[0].Image != a.Default {
+		t.Fatal("DefaultIsFrame is set and Frames[0].Image is not Default")
+	}
+	for i, f := range a.Frames {
+		if b := f.Image.Bounds(); b.Empty() || !b.In(canvas) {
+			t.Fatalf("frame %d has bounds %v on the %v canvas", i, b, canvas)
 		}
-		if err != nil {
-			checkDecodeError(t, err)
-			return
+		if reflect.TypeOf(f.Image) != reflect.TypeOf(a.Default) {
+			t.Fatalf("frame %d is %T, the default image %T", i, f.Image, a.Default)
 		}
-		if want := configOf(a); c != want {
-			t.Fatalf("DecodeAllConfig = %+v, DecodeAll returned %+v", c, want)
-		}
-		canvas := image.Rect(0, 0, a.Config.Width, a.Config.Height)
-		if a.Default.Bounds() != canvas || len(a.Frames) == 0 {
-			t.Fatalf("default image %v on the %v canvas, %d frames", a.Default.Bounds(), canvas, len(a.Frames))
-		}
-		for i, f := range a.Frames {
-			if b := f.Image.Bounds(); b.Empty() || !b.In(canvas) {
-				t.Fatalf("frame %d has bounds %v on the %v canvas", i, b, canvas)
-			}
-		}
+	}
+	if uint64(len(a.Frames))*uint64(canvas.Dx()*canvas.Dy()) > fuzzCanvasPixels {
 		n := 0
 		for range a.Canvases() {
 			n++
@@ -470,5 +508,43 @@ func FuzzDecodeAll(f *testing.F) {
 		if n != len(a.Frames) {
 			t.Fatalf("Canvases yielded %d canvases for %d frames", n, len(a.Frames))
 		}
+		return
+	}
+	checkCanvases(t, a)
+}
+
+// FuzzDecodeAll checks the properties of checkDecodeAll for arbitrary
+// bytes.
+func FuzzDecodeAll(f *testing.F) {
+	addDecodeSeeds(f)
+	f.Fuzz(checkDecodeAll)
+}
+
+// withCRCs returns a copy of data in which the CRC of every chunk that data
+// holds whole, from the first after the signature until one whose Length
+// runs past the end, is the CRC of its type and data, Section 5.5.
+func withCRCs(data []byte) []byte {
+	out := bytes.Clone(data)
+	for p := len(signature); p+12 <= len(out); {
+		end := uint64(p) + 8 + uint64(binary.BigEndian.Uint32(out[p:]))
+		if end+4 > uint64(len(out)) {
+			break
+		}
+		binary.BigEndian.PutUint32(out[end:], crc32.ChecksumIEEE(out[p+4:end]))
+		p = int(end) + 4
+	}
+	return out
+}
+
+// FuzzDecodeAllChunks checks the properties of checkDecodeAll for
+// arbitrary bytes whose chunks carry valid CRCs. A mutation of a chunk's
+// data, such as a field of an acTL or fcTL chunk or the sequence number of
+// an fdAT chunk, otherwise fails its CRC before the field is read, so that
+// FuzzDecodeAll reaches the checks of the chunk parsers and image/png's
+// decoding of the frames only by chance.
+func FuzzDecodeAllChunks(f *testing.F) {
+	addDecodeSeeds(f)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		checkDecodeAll(t, withCRCs(data))
 	})
 }
