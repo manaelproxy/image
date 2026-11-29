@@ -243,7 +243,11 @@ func BenchmarkWebPDecode(b *testing.B) {
 					dwebp.run(b, dir, "-quiet", "-o", "out.png", "--", "in.webp")
 				}
 			})
-			for _, dec := range webpDecoders {
+			decoders := webpDecoders
+			if mode.name == "lossless" {
+				decoders = losslessDecoders
+			}
+			for _, dec := range decoders {
 				b.Run(fmt.Sprintf("%s/%s/%s", dec.name, mode.name, c.Name), func(b *testing.B) {
 					b.ReportAllocs()
 					for b.Loop() {

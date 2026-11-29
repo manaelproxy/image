@@ -141,8 +141,9 @@ func TestParseVersion(t *testing.T) {
 	}
 }
 
-// TestWebPDecodeReference decodes cwebp output with each Go decoder and
-// compares it with dwebp's. Lossless pixels must be identical, and must
+// TestWebPDecodeReference decodes cwebp output with each Go decoder, and
+// lossless output also with the VP8L decoder, and compares it with
+// dwebp's. Lossless pixels must be identical, and must
 // equal the source, since cwebp is given -exact. Lossy output is compared
 // as Y, U and V planes, which RFC 6386 defines exactly, and as alpha, which
 // cwebp codes losslessly by default; RGB is not compared, because the
@@ -156,7 +157,7 @@ func TestWebPDecodeReference(t *testing.T) {
 				if d, err := imagetest.Compare(ref, c.Image, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
 					t.Fatalf("dwebp output against the source: %v %v", d, err)
 				}
-				for _, dec := range webpDecoders {
+				for _, dec := range losslessDecoders {
 					got, err := decodeSafely(dec, data)
 					if err != nil {
 						t.Errorf("%s: %v", dec.name, err)
@@ -230,7 +231,7 @@ func TestWebPEncode(t *testing.T) {
 						if d.Mismatched != 0 {
 							t.Errorf("dwebp output against the source: %v", d)
 						}
-						for _, dec := range webpDecoders {
+						for _, dec := range losslessDecoders {
 							got, err := decodeSafely(dec, data)
 							if err != nil {
 								t.Errorf("%s: %v", dec.name, err)
@@ -331,7 +332,7 @@ func TestVP8LEncodeEdgeCases(t *testing.T) {
 			if d, err := imagetest.Compare(ref, m, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
 				t.Fatalf("dwebp output against the source: %v %v", d, err)
 			}
-			for _, dec := range webpDecoders {
+			for _, dec := range losslessDecoders {
 				got, err := decodeSafely(dec, data)
 				if err != nil {
 					t.Errorf("%s: %v", dec.name, err)
