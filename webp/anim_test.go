@@ -615,6 +615,11 @@ func TestDecodeAllConfigAllocation(t *testing.T) {
 					t.Errorf("DecodeAllConfig error = %v, want %v", err, tc.err)
 				}
 			}
+			if raceEnabled {
+				// Skipping a chunk then allocates whenever the race
+				// detector drops io.Discard's pooled buffer.
+				return
+			}
 			if n := after.TotalAlloc - before.TotalAlloc; n > 1<<16 {
 				t.Errorf("DecodeAllConfig allocated %d bytes for a %d-byte file", n, len(tc.data))
 			}
