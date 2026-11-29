@@ -87,11 +87,12 @@ const (
 )
 
 // Animation is an animated WebP image, with its frames as they are coded,
-// as image/gif's GIF holds them.
+// as image/gif's GIF holds them. DecodeAll returns one, and EncodeAll
+// writes one.
 type Animation struct {
 	// Config is the size of the canvas, from the 'VP8X' chunk, with
 	// color.NRGBAModel, the colour model of the canvas that Canvases
-	// assembles.
+	// assembles. EncodeAll ignores the colour model.
 	Config image.Config
 	// Background is the Background Color of the 'ANIM' chunk. RFC 9649
 	// makes it a hint that a viewer need not use, and Canvases does not.
@@ -106,12 +107,14 @@ type Animation struct {
 // Frame is one frame of an Animation.
 type Frame struct {
 	// Image is the frame as it is coded: an *image.YCbCr, *image.NYCbCrA
-	// or *image.NRGBA as Decode returns them. Its bounds are the frame's
-	// rectangle on the canvas, which starts at even coordinates.
+	// or *image.NRGBA as Decode returns them, or any image for
+	// EncodeAll. Its bounds are the frame's rectangle on the canvas,
+	// which starts at even coordinates.
 	Image image.Image
 	// Duration is how long the canvas is displayed with this frame, in
-	// whole milliseconds. RFC 9649 leaves the meaning of 0 to the
-	// application, so it is returned as coded.
+	// whole milliseconds, to which EncodeAll rounds it. RFC 9649 leaves
+	// the meaning of 0 to the application, so it is returned and written
+	// as it is.
 	Duration time.Duration
 	// Blend is how the frame is drawn onto the canvas.
 	Blend BlendMethod

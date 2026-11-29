@@ -98,6 +98,65 @@ func TestWriteFormFixtures(t *testing.T) {
 	}
 }
 
+func TestNest(t *testing.T) {
+	large := bytes.Repeat([]byte{0x5a}, bufferThreshold+1)
+	tests := []struct {
+		name   string
+		header []byte
+		chunks []Chunk
+		want   []byte
+	}{
+		{
+			name:   "header only",
+			header: []byte{1, 2, 3},
+			want:   []byte{1, 2, 3},
+		},
+		{
+			name:   "no header",
+			chunks: []Chunk{{ID: FourCC{'A', 'B', 'C', 'D'}, Data: [][]byte{{1, 2}}}},
+			want:   cat([]byte("ABCD"), le32(2), []byte{1, 2}),
+		},
+		{
+			name:   "odd chunks are padded",
+			header: []byte{9, 9},
+			chunks: []Chunk{
+				{ID: FourCC{'O', 'D', 'D', '1'}, Data: [][]byte{{1}, large[:2]}},
+				{ID: FourCC{'B', 'I', 'G', ' '}, Data: [][]byte{large}},
+				{ID: FourCC{'N', 'O', 'N', 'E'}},
+			},
+			want: cat(
+				[]byte{9, 9},
+				[]byte("ODD1"), le32(3), []byte{1}, large[:2], []byte{0},
+				[]byte("BIG "), le32(uint32(len(large))), large, []byte{0},
+				[]byte("NONE"), le32(0),
+			),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := Nest(FourCC{'N', 'E', 'S', 'T'}, tt.header, tt.chunks)
+			if c.ID != (FourCC{'N', 'E', 'S', 'T'}) {
+				t.Errorf("ID = %q, want NEST", c.ID[:])
+			}
+			if got := bytes.Join(c.Data, nil); !bytes.Equal(got, tt.want) {
+				t.Errorf("payload\n% x\nwant\n% x", got, tt.want)
+			}
+			// The nested chunk is written as any other.
+			var buf bytes.Buffer
+			if err := WriteForm(&buf, formTest, []Chunk{c}); err != nil {
+				t.Fatalf("WriteForm: %v", err)
+			}
+			want := cat([]byte("RIFF"), le32(uint32(4+8+len(tt.want)+len(tt.want)%2)), []byte("TEST"), []byte("NEST"), le32(uint32(len(tt.want))), tt.want)
+			if len(tt.want)%2 != 0 {
+				want = append(want, 0)
+			}
+			if !bytes.Equal(buf.Bytes(), want) {
+				t.Errorf("WriteForm wrote\n% x\nwant\n% x", buf.Bytes(), want)
+			}
+		})
+	}
+}
+
 func TestFormSizeLimit(t *testing.T) {
 	// Payloads of 4 GiB cannot be allocated in a test, so the limit is
 	// checked through the size computation WriteForm uses.

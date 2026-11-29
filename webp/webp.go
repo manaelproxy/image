@@ -45,7 +45,8 @@ type Options struct {
 }
 
 // FormatError reports that the input is not a valid WebP image, or that
-// Encode was given an image that WebP cannot hold.
+// Encode or EncodeAll was given an image or animation that WebP cannot
+// hold.
 type FormatError string
 
 func (e FormatError) Error() string { return "webp: invalid format: " + string(e) }
@@ -81,24 +82,33 @@ func Encode(w io.Writer, m image.Image, o *Options) error {
 		return FormatError(fmt.Sprintf("image size %dx%d is outside 1x1 to %dx%d", b.Dx(), b.Dy(), maxDimension, maxDimension))
 	}
 
-	quality, lossless := DefaultQuality, false
-	if o != nil {
-		quality = min(max(o.Quality, vp8.MinQuality), vp8.MaxQuality)
-		lossless = o.Lossless
-	}
-
-	var s *stillImage
-	if lossless {
-		bitstream, err := vp8l.Encode(m)
-		if err != nil {
-			return err
-		}
-		s = &stillImage{width: b.Dx(), height: b.Dy(), lossless: true, bitstream: bitstream}
-	} else {
-		var err error
-		if s, err = encodeLossy(m, quality); err != nil {
-			return err
-		}
+	quality, lossless := o.settings()
+	s, err := encodeImage(m, quality, lossless)
+	if err != nil {
+		return err
 	}
 	return writeContainer(w, s)
+}
+
+// settings returns the quality and the format that o selects, with the
+// quality clamped to its range.
+func (o *Options) settings() (quality int, lossless bool) {
+	if o == nil {
+		return DefaultQuality, false
+	}
+	return min(max(o.Quality, vp8.MinQuality), vp8.MaxQuality), o.Lossless
+}
+
+// encodeImage encodes m, whose size has been checked, as a still image in
+// the format that quality and lossless select.
+func encodeImage(m image.Image, quality int, lossless bool) (*stillImage, error) {
+	if !lossless {
+		return encodeLossy(m, quality)
+	}
+	bitstream, err := vp8l.Encode(m)
+	if err != nil {
+		return nil, err
+	}
+	b := m.Bounds()
+	return &stillImage{width: b.Dx(), height: b.Dy(), lossless: true, bitstream: bitstream}, nil
 }

@@ -21,6 +21,7 @@
 package webp
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -93,9 +94,9 @@ type alphaData struct {
 	bitstream []byte
 }
 
-// stillImage describes a still WebP file to be written by writeContainer.
-// Animation and metadata chunks are outside the package's scope and are
-// never written.
+// stillImage describes a still WebP file to be written by writeContainer,
+// or the image data of an animation frame that EncodeAll writes. Metadata
+// chunks are outside the package's scope and are never written.
 type stillImage struct {
 	width, height int
 	// lossless selects a 'VP8L' bitstream chunk; otherwise it is 'VP8 '.
@@ -142,22 +143,9 @@ func writeContainer(w io.Writer, m *stillImage) error {
 		vp8x[0] = vp8xAlphaFlag
 		putUint24(vp8x[4:], uint32(m.width-1))
 		putUint24(vp8x[7:], uint32(m.height-1))
-
-		// RFC 9649, Section 2.7.1.2, Figure 10: Rsv (2 bits, 0), P, F and
-		// C (2 bits each) from the most significant bit down.
-		a := m.alpha
-		header := a.preprocessing<<4 | a.filtering<<2 | a.compression
-
-		chunks = append(chunks,
-			riff.Chunk{ID: fourCCVP8X, Data: [][]byte{vp8x}},
-			riff.Chunk{ID: fourCCALPH, Data: [][]byte{{header}, a.bitstream}},
-		)
+		chunks = append(chunks, riff.Chunk{ID: fourCCVP8X, Data: [][]byte{vp8x}})
 	}
-	bitstreamFourCC := fourCCVP8
-	if m.lossless {
-		bitstreamFourCC = fourCCVP8L
-	}
-	chunks = append(chunks, riff.Chunk{ID: bitstreamFourCC, Data: [][]byte{m.bitstream}})
+	chunks = m.appendChunks(chunks)
 
 	// RFC 9649, Section 2.4 limits the RIFF File Size to 2^32 - 10 bytes,
 	// below what the 32-bit field itself can hold.
@@ -165,6 +153,36 @@ func writeContainer(w io.Writer, m *stillImage) error {
 		return containerError("file size %d exceeds the RIFF limit of %d bytes", size, uint64(maxRIFFSize))
 	}
 	return riff.WriteForm(w, fourCCWEBP, chunks)
+}
+
+// appendChunks appends to chunks the chunks of m's image data: an 'ALPH'
+// chunk when m has one, and the bitstream chunk, in the order that RFC
+// 9649, Section 2.7.1.1, gives for the Frame Data of an animation frame and
+// Section 2.7.3 for a still image.
+func (m *stillImage) appendChunks(chunks []riff.Chunk) []riff.Chunk {
+	if a := m.alpha; a != nil {
+		// RFC 9649, Section 2.7.1.2, Figure 10: Rsv (2 bits, 0), P, F and
+		// C (2 bits each) from the most significant bit down.
+		header := a.preprocessing<<4 | a.filtering<<2 | a.compression
+		chunks = append(chunks, riff.Chunk{ID: fourCCALPH, Data: [][]byte{{header}, a.bitstream}})
+	}
+	id := fourCCVP8
+	if m.lossless {
+		id = fourCCVP8L
+	}
+	return append(chunks, riff.Chunk{ID: id, Data: [][]byte{m.bitstream}})
+}
+
+// hasAlpha reports whether m, which has been validated, contains
+// transparency information, as the Alpha flag of a 'VP8X' chunk records it,
+// RFC 9649, Section 2.7: an 'ALPH' chunk, or a VP8L bitstream whose
+// alpha_is_used bit is set (Section 3.4). The VP8L encoder sets that bit
+// exactly when some alpha is below 255.
+func (m *stillImage) hasAlpha() bool {
+	if !m.lossless {
+		return m.alpha != nil
+	}
+	return binary.LittleEndian.Uint32(m.bitstream[1:])>>28&1 != 0
 }
 
 // validate checks m against RFC 9649 and the package's limits.
