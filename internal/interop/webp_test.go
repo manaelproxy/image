@@ -35,10 +35,10 @@ import (
 	"manael.org/x/image/webp"
 )
 
-// webpDecoders are the Go WebP decoders checked against dwebp.
-// golang.org/x/image/webp is a control: it is independent of this module,
-// so a failure that it shares with this module's decoder points at the test
-// rather than at the decoder.
+// webpDecoders are the Go WebP decoders checked against dwebp, and
+// compared by the benchmarks. golang.org/x/image/webp is a control: it is
+// independent of this module, so a failure that it shares with this
+// module's decoder points at the test rather than at the decoder.
 var webpDecoders = []decoder{
 	{name: "x-image-webp", decode: xwebp.Decode},
 	{name: "webp", decode: webp.Decode},

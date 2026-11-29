@@ -26,8 +26,6 @@ import (
 	"image/color"
 	"testing"
 
-	xwebp "golang.org/x/image/webp"
-
 	"manael.org/x/image/internal/imagetest"
 )
 
@@ -46,15 +44,15 @@ func encodeLossyFile(t *testing.T, m image.Image, quality int) (*stillImage, []b
 }
 
 // TestEncodeLossyCorpus decodes the lossy encoding of every corpus image
-// with golang.org/x/image/webp. An opaque image must be written in the
-// simple format and decode to *image.YCbCr; any other must carry its
-// alpha, decode to *image.NYCbCrA, and keep every alpha value. Colour must
-// pass the floors of the interoperability tests.
+// with Decode. An opaque image must be written in the simple format and
+// decode to *image.YCbCr; any other must carry its alpha, decode to
+// *image.NYCbCrA, and keep every alpha value. Colour must pass the floors
+// of the interoperability tests.
 func TestEncodeLossyCorpus(t *testing.T) {
 	for _, c := range imagetest.Corpus() {
 		t.Run(c.Name, func(t *testing.T) {
 			s, data := encodeLossyFile(t, c.Image, 75)
-			got, err := xwebp.Decode(bytes.NewReader(data))
+			got, err := Decode(bytes.NewReader(data))
 			if err != nil {
 				t.Fatalf("Decode: %v", err)
 			}
@@ -85,8 +83,8 @@ func TestEncodeLossyCorpus(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// golang.org/x/image/webp converts to RGB with the full-range
-			// JFIF equations rather than the BT.601 ones of the encoder,
+			// image.YCbCr converts to RGB with the full-range JFIF
+			// equations rather than the BT.601 ones of the encoder,
 			// which costs 4 to 6 dB, so the floor is below the 22 dB of
 			// the interoperability tests.
 			if psnr < 18 {
@@ -100,7 +98,7 @@ func TestEncodeLossyCorpus(t *testing.T) {
 // TestEncodeLossyAlpha checks alpha that is entirely 0, entirely one other
 // value and all 256 values, at sizes from one pixel, where the raw values
 // are smaller than any compressed stream, upwards. Every alpha value must
-// survive golang.org/x/image/webp.
+// survive Decode.
 func TestEncodeLossyAlpha(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -127,7 +125,7 @@ func TestEncodeLossyAlpha(t *testing.T) {
 			if raw := s.alpha.compression == alphaCompressionNone; raw != tc.raw {
 				t.Errorf("raw alpha %v, want %v", raw, tc.raw)
 			}
-			got, err := xwebp.Decode(bytes.NewReader(data))
+			got, err := Decode(bytes.NewReader(data))
 			if err != nil {
 				t.Fatalf("Decode: %v", err)
 			}

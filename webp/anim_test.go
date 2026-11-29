@@ -574,14 +574,16 @@ func fuzzFramePixels(data []byte) int {
 }
 
 // FuzzDecodeAll checks that DecodeAll neither panics nor returns
-// undocumented errors, that the frames it returns are inside the canvas,
-// and that Canvases assembles them. As in FuzzDecode, only files within
+// undocumented errors, that the frames it returns are of the types that
+// Decode returns and inside the canvas, and that Canvases assembles them. As in FuzzDecode, only files within
 // a pixel budget are decoded, which the headers settle.
 func FuzzDecodeAll(f *testing.F) {
 	for _, s := range imagetest.Sequences() {
 		f.Add(sequenceFile(f, &s, color.NRGBA{1, 2, 3, 4}, 2))
 	}
-	f.Add(encode(f, gradient(17, 9, 0x80), nil))
+	for _, seed := range stillSeeds(f) {
+		f.Add(seed)
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		pixels := fuzzFramePixels(data)
 		if pixels > fuzzMaxPixels {
@@ -602,6 +604,11 @@ func FuzzDecodeAll(f *testing.F) {
 		for i, f := range a.Frames {
 			if b := f.Image.Bounds(); b.Empty() || !b.In(canvas) || b.Min.X%2 != 0 || b.Min.Y%2 != 0 {
 				t.Fatalf("frame %d has bounds %v on the %v canvas", i, b, canvas)
+			}
+			switch f.Image.(type) {
+			case *image.YCbCr, *image.NYCbCrA, *image.NRGBA:
+			default:
+				t.Fatalf("frame %d decoded to %T", i, f.Image)
 			}
 		}
 		if canvas.Dx()*canvas.Dy() <= fuzzMaxPixels {

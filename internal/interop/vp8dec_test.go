@@ -41,7 +41,8 @@ import (
 
 // vp8Decoder decodes the 'VP8 ' chunk of a lossy WebP file with
 // internal/vp8, and its 'ALPH' chunk, if it has one, with internal/alph,
-// which webp.Decode does not use yet. It returns the frame as an
+// as webp.Decode does, but without its container checks, so that the
+// benchmarks show what those cost. It returns the frame as an
 // *image.YCbCr, or as an *image.NYCbCrA with the alpha.
 var vp8Decoder = decoder{name: "vp8", decode: func(r io.Reader) (image.Image, error) {
 	data, err := readAll(r)

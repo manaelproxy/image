@@ -259,7 +259,7 @@ func TestEncodeAllAlphaFlag(t *testing.T) {
 					a.Frames = append(a.Frames, Frame{Image: gradient(16, 8, alpha)})
 				}
 				data := encodeAll(t, a, o)
-				if got := data[vp8xFlagsOffset]; got != tc.want {
+				if got := data[riffHeaderSize+chunkHeaderSize]; got != tc.want {
 					t.Errorf("VP8X flags %#02x, want %#02x", got, tc.want)
 				}
 				if _, err := DecodeAll(bytes.NewReader(data)); err != nil {

@@ -26,10 +26,10 @@
 // Metadata ('ICCP', 'EXIF', 'XMP ') is skipped when decoding and never
 // written. Images and canvases are at most 16383x16383 pixels.
 //
-// The API follows image/jpeg and image/png. Decode checks the container
-// itself and leaves the bitstream to golang.org/x/image/webp, which this
-// package imports. Encode and EncodeAll are written from the
-// specifications.
+// The API follows image/jpeg and image/png. The decoder and the encoder
+// are written from the specifications, for the container and for the
+// VP8, VP8L and 'ALPH' bitstreams alike, and the package imports nothing
+// outside the standard library.
 //
 // # Animation
 //
@@ -51,15 +51,20 @@
 //
 // # Registration
 //
-// golang.org/x/image/webp registers the "webp" format with
-// image.RegisterFormat in its init function, so importing this package,
-// even with a blank import, makes image.Decode and image.DecodeConfig read
-// WebP files. This package registers no second decoder under the same name:
-// the image package uses the first registered format whose magic matches,
-// and that one, as a dependency, is always registered first, so a second
-// registration would never be used. image.Decode
-// therefore decodes with golang.org/x/image/webp directly; call Decode for
-// the size limits, error types and rejection of animation described here.
+// The package registers the "webp" format with image.RegisterFormat in
+// its init function, so importing it, even with a blank import, makes
+// image.Decode and image.DecodeConfig read WebP files with Decode and
+// DecodeConfig, and with the size limits, error types and rejection of
+// animation described here.
+//
+// golang.org/x/image/webp registers a format of the same name and magic,
+// and the image package uses the first registered format whose magic
+// matches, so a program that links both packages, directly or through a
+// dependency, gets whichever registration comes first. The Go
+// specification initializes packages in the order of their import paths
+// where their imports allow, which puts golang.org/x/image/webp first.
+// Such a program calls Decode and DecodeConfig directly wherever their
+// checks matter.
 //
 // # Untrusted input
 //

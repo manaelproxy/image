@@ -67,7 +67,7 @@ func vp8lPayload(data []byte) ([]byte, error) {
 }
 
 // vp8lDecoder decodes the 'VP8L' chunk of a lossless WebP file with
-// internal/vp8l, which webp.Decode does not use yet.
+// internal/vp8l, as webp.Decode does, but without its container checks.
 var vp8lDecoder = decoder{name: "vp8l", decode: func(r io.Reader) (image.Image, error) {
 	data, err := readAll(r)
 	if err != nil {
