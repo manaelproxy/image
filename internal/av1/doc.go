@@ -24,8 +24,9 @@
 // sequence header, the frame header of an intra frame, the tile groups,
 // the symbol decoder and encoder with the adaptation of their CDFs, and
 // the inverse transforms with forward transforms that match them. On
-// them it builds the tile syntax of an intra frame and the intra
-// prediction process, and the first stage of a still-image encoder.
+// them it builds the tile syntax of an intra frame, the intra
+// prediction process, the dequantization and reconstruction, and a
+// still-image encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
@@ -90,35 +91,42 @@
 // encoder predicts from the samples the decoder will hold, and the
 // decoder (#10) can extend the reading direction rather than repeat the
 // syntax. It codes partitions, skip, the luma and chroma modes and their
-// angle deltas, and predicts each transform block with the intra
-// prediction process of Section 7.11.2. It does not code residuals yet,
-// nor chroma from luma, palette, filter intra, the intra edge filter,
-// intra block copy, segmentation, delta q or lf, CDEF or loop
-// restoration, and the reading direction returns an UnsupportedError for
-// a frame or block that uses them.
+// angle deltas, predicts each transform block with the intra prediction
+// process of Section 7.11.2, and codes its coefficients, coeffs() and
+// transform_type() of Sections 5.11.39 and 5.11.47 with the scans of
+// Section 9.2, before the reconstruct process of Section 7.12.3
+// dequantizes them with dc_q() and ac_q() of Section 7.12.2 and adds
+// their inverse transform to the prediction. It does not code chroma
+// from luma, palette, filter intra, the intra edge filter, intra block
+// copy, segmentation, delta q or lf, quantizer matrices, CDEF indices
+// or loop restoration, and the reading direction returns an
+// UnsupportedError for a frame or block that uses them.
 //
-// The tables of Section 9.3 and the default CDFs are copied from the
-// specification, and the comment on each gives its name there.
+// The tables of Sections 9.2 and 9.3 and the default CDFs, those of
+// the coefficients for each range of base_q_idx that init_coeff_cdfs()
+// selects them by, are copied from the specification, and the comment
+// on each gives its name there.
 //
 // # Encoding
 //
 // Encode writes an 8-bit 4:2:0 or monochrome image as a still picture:
 // a sequence header and one frame OBU, as an AV1 image item holds them,
-// with the frame's reconstruction. The encoder is built in stages, and
-// at this one every block is skipped, so no residual is coded and the
-// output is the intra prediction alone. Without residuals every sample
-// derives from the values that Section 7.11.2.1 gives an edge with no
-// neighbour, 2^(BitDepth−1) and one either side of it, so the output is
-// close to uniform grey whatever the input: this stage builds and checks
-// the headers, the tile layout, the partition and mode syntax and the
-// prediction, which the coefficients of the next stage give real
-// content to predict from.
+// with the frame's reconstruction, at a base_q_idx that the caller
+// gives. At 0 the frame is lossless and reproduces the image.
 //
 // The encoder splits each superblock down to 8 × 8 blocks, and gives
 // each block the luma and chroma modes and angle deltas whose prediction
-// has the least squared error against the source. A frame wider than
-// MAX_TILE_WIDTH, or larger than MAX_TILE_AREA, is split into the
-// fewest uniformly spaced tiles that the limits allow.
+// has the least squared error against the source. It then codes the
+// residual of each transform block, which is the largest the block
+// allows: it quantizes the forward transform of the residual to the
+// nearest levels, and gives a luma transform block the type, among every
+// type of its transform set, whose reconstruction has the least squared
+// error. A chroma transform block's type follows from its mode. A block
+// whose levels are all zero is skipped. The choices weigh no bits; the
+// encoder reconstructs each block once to find its skip flag, which is
+// coded before its coefficients, and codes the same choices again. A
+// frame wider than MAX_TILE_WIDTH, or larger than MAX_TILE_AREA, is
+// split into the fewest uniformly spaced tiles that the limits allow.
 //
 // # Transforms
 //
@@ -132,8 +140,6 @@
 // once, as lists of the steps B and H in the order the specification
 // invokes them. It computes in int32, with the products in 64 bits; the
 // tests run the same code in int64 and check that the results agree.
-// The dequantization of Section 7.12.2 and the addition to the
-// prediction are left to the decoder.
 //
 // The specification defines no forward transform. forwardTransform runs
 // each list in reverse with each step transposed, which is close to
@@ -142,7 +148,7 @@
 // leaves up to 7e-4 from that, and scales the result so that
 // inverseTransform returns the residual up to rounding. Its
 // Walsh-Hadamard transform undoes the inverse's steps, so that a
-// lossless block returns exactly. Quantization is left to the encoder.
+// lossless block returns exactly.
 //
 // # Untrusted input
 //
@@ -160,5 +166,8 @@
 // tile cut short decodes to something; exit reports it. The reading
 // direction of the tile syntax walks the blocks that the frame size
 // determines, whatever the symbols, so it always ends; it allocates the
-// frame from the frame size, which its caller bounds.
+// frame from the frame size, which its caller bounds. Every count the
+// coefficient syntax reads is bounded by the size of the transform
+// block, and the Exp-Golomb code of a level by the 20 bits that Section
+// 6.10.34 allows, beyond which it returns a FormatError.
 package av1

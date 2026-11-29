@@ -20,7 +20,10 @@
 
 package av1
 
-import "image"
+import (
+	"image"
+	"math"
+)
 
 // maxEncodeSize is the largest width and height that Encode accepts, the
 // largest that frame_width_minus_1 and frame_height_minus_1 can code.
@@ -41,10 +44,24 @@ type Encoded struct {
 	Reconstruction image.Image
 }
 
+// Options are the parameters of Encode.
+type Options struct {
+	// BaseQIdx is base_q_idx, the quantizer index of the frame, from 0
+	// to 255: the larger, the coarser the coefficients are quantized.
+	// At 0 the frame is lossless, which codes every block with 4 × 4
+	// Walsh-Hadamard transforms and reproduces the image exactly.
+	BaseQIdx uint8
+}
+
+// DefaultBaseQIdx is the base_q_idx that Encode uses when it is given no
+// Options.
+const DefaultBaseQIdx = 128
+
 // Encode encodes img as an AV1 still picture: an *image.YCbCr with
 // 4:2:0 subsampling as an 8-bit 4:2:0 frame, or an *image.Gray as an
-// 8-bit monochrome frame. It returns an UnsupportedError for any other
-// image, and for one wider or higher than 65536 samples or empty.
+// 8-bit monochrome frame, with the parameters o, or DefaultBaseQIdx if
+// o is nil. It returns an UnsupportedError for any other image, and for
+// one wider or higher than 65536 samples or empty.
 //
 // Each chroma sample of a 4:2:0 frame covers two by two luma samples of
 // the frame from its top left corner, so the chroma samples of img are
@@ -54,12 +71,18 @@ type Encoded struct {
 // (Section 5.5), at the maximum parameters level, seq_level_idx 31,
 // which constrains nothing (Annex A.3). The smaller levels limit the
 // compressed size and the frame dimensions as well as the picture size,
-// which the encoder does not check yet. Every block is intra predicted
-// and skipped: residuals, the loop filter, CDEF, loop restoration,
-// filter intra, the intra edge filter, palette and intra block copy are
-// left off.
-func Encode(img image.Image) (*Encoded, error) {
-	return encode(img, encodeParams{})
+// which the encoder does not check yet. Every block is intra predicted,
+// and its residual quantized and coded with the transform of the
+// largest size the block allows; a block whose coefficients all
+// quantize to zero is skipped. The loop filter, CDEF, loop restoration,
+// filter intra, the intra edge filter, palette, intra block copy,
+// quantizer matrices, segmentation and delta q are left off.
+func Encode(img image.Image, o *Options) (*Encoded, error) {
+	p := encodeParams{baseQIdx: DefaultBaseQIdx}
+	if o != nil {
+		p.baseQIdx = o.BaseQIdx
+	}
+	return encode(img, p)
 }
 
 // encodeParams are the encoder's choices that tests vary.
@@ -67,19 +90,16 @@ type encodeParams struct {
 	// choose, if not nil, makes the choices of the tile syntax instead of
 	// predChooser.
 	choose func(src *source) blockChooser
-	// baseQIdx is base_q_idx, defaultBaseQIdx when nil.
-	baseQIdx *uint8
+	// baseQIdx is base_q_idx.
+	baseQIdx uint8
 	// tileColsLog2 and tileRowsLog2 add to the smallest TileColsLog2 and
 	// TileRowsLog2 that uniform tile spacing allows.
 	tileColsLog2, tileRowsLog2 int
-	// trace, if not nil, records every symbol written.
-	trace *[]int
+	// trace, if not nil, records every symbol written, and levels the
+	// levels of every transform block whose coefficients are coded.
+	trace  *[]int
+	levels *[]int32
 }
-
-// defaultBaseQIdx is the base_q_idx of the frame. No coefficient is
-// coded yet, so it only keeps the frame from being lossless, which
-// would restrict every block to 4 × 4 transforms.
-const defaultBaseQIdx = 128
 
 // source is the image being encoded, as 8-bit planes.
 type source struct {
@@ -130,11 +150,7 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 		return nil, err
 	}
 	seq := encoderSequence(src)
-	baseQIdx := uint8(defaultBaseQIdx)
-	if p.baseQIdx != nil {
-		baseQIdx = *p.baseQIdx
-	}
-	hdr := encoderFrameHeader(seq, baseQIdx, p.tileColsLog2, p.tileRowsLog2)
+	hdr := encoderFrameHeader(seq, p.baseQIdx, p.tileColsLog2, p.tileRowsLog2)
 	f := newFrameState(seq, hdr)
 	var choose blockChooser = &predChooser{src: src, target: block8x8}
 	if p.choose != nil {
@@ -146,7 +162,7 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	for row := range ti.TileRows {
 		for col := range ti.TileCols {
 			t := newTileCoder(f, row, col)
-			t.enc, t.choose, t.trace = &symbolEncoder{}, choose, p.trace
+			t.enc, t.choose, t.trace, t.levels = &symbolEncoder{}, choose, p.trace, p.levels
 			t.enc.init(hdr.DisableCDFUpdate)
 			t.tile()
 			data := t.enc.finish()
@@ -271,20 +287,33 @@ func (f *frameState) image(width, height int) image.Image {
 	return m
 }
 
-// predChooser is the encoder's choice of partitions and modes: it splits
-// every block down to target, and gives each block the modes and angle
-// deltas whose prediction has the least squared error against src. It
-// weighs no bits, and skips every block. Until residuals are coded,
-// every prediction derives from the values of an edge without
-// neighbours (see the package documentation), so the choice has little
-// to choose between; it exercises the syntax with varied modes.
+// predChooser is the encoder's choice of partitions, modes and
+// coefficients: it splits every block down to target, and gives each
+// block the modes and angle deltas whose prediction has the least
+// squared error against src, weighing no bits. It quantizes the
+// residual of each transform block with the transform type, among those
+// the block can code, whose reconstruction has the least squared error,
+// and skips a block whose levels are all zero.
 type predChooser struct {
 	src    *source
 	target blockSize
+	// choices holds the coefficients chosen for the transform blocks of
+	// the current block while it is reconstructed to choose its skip
+	// flag, in the order they are chosen, and next is the index of the
+	// first that the block's coding has not taken again.
+	choices []coeffChoice
+	next    int
+	// Scratch space for quantize, of a transform block's samples.
+	residual, coeffs, levels, recon [64 * 64]int32
 }
 
-// partition splits a block larger than the target, and otherwise keeps
-// it whole, or as much of it as the frame holds.
+// coeffChoice is the transform type and the levels chosen for a
+// transform block.
+type coeffChoice struct {
+	typ   txType
+	quant []int32
+}
+
 func (c *predChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) partition {
 	switch {
 	case numW4[bSize] > numW4[c.target]:
@@ -301,11 +330,22 @@ func (c *predChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows
 
 func (c *predChooser) modes(t *tileCoder) {
 	b := &t.b
+	// Each candidate is predicted as a skipped block.
 	b.skip = true
 	b.yMode, b.angleDeltaY = c.bestModes(t, 0, 1)
 	if b.hasChroma {
 		b.uvMode, b.angleDeltaUV = c.bestModes(t, 1, 3)
 	}
+	// Reconstruct the block with its residuals, to skip it if every
+	// level is zero. Its coding takes the same choices again.
+	saved := t.blockDecoded
+	c.choices, c.next = c.choices[:0], 0
+	b.skip = false
+	t.trial, t.trialNonzero = true, false
+	t.residual(0, 1+2*b2i(b.hasChroma))
+	t.trial = false
+	t.blockDecoded = saved
+	b.skip = !t.trialNonzero
 }
 
 // bestModes returns the mode and angle delta of the planes from first
@@ -361,4 +401,66 @@ func (c *predChooser) sse(t *tileCoder, p int) uint64 {
 		}
 	}
 	return sum
+}
+
+// quantize returns the transform type, among types, and the levels of
+// the transform block whose reconstruction has the least squared error
+// against the source inside the image, weighing no bits; of types that
+// tie, the first. The residual of the samples outside the image is
+// taken as zero. While the block is coded, it returns the choices it
+// made while the block was reconstructed to choose its skip flag, which
+// are the same, since the block is predicted from the same samples.
+func (c *predChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txType, quant []int32) txType {
+	w, h := int(txWidth[txSz]), int(txHeight[txSz])
+	n := min(w, 32) * min(h, 32)
+	if !t.trial && c.next < len(c.choices) {
+		ch := &c.choices[c.next]
+		c.next++
+		copy(quant, ch.quant)
+		return ch.typ
+	}
+	f := t.f
+	sp, cp := &c.src.planes[p], &f.cur[p]
+	pw, ph := min(w, max(sp.width-x, 0)), min(h, max(sp.height-y, 0))
+	res := c.residual[:w*h]
+	clear(res)
+	for i := range ph {
+		for j := range pw {
+			res[i*w+j] = int32(sp.pix[(y+i)*sp.stride+x+j]) - int32(cp.pix[(y+i)*cp.stride+x+j])
+		}
+	}
+	maxV := int32(1)<<f.bitDepth - 1
+	best, bestSSE := types[0], uint64(math.MaxUint64)
+	for _, typ := range types {
+		forwardTransform(c.coeffs[:], res, txSz, typ, t.b.lossless)
+		nonzero := quantize(c.levels[:], c.coeffs[:], txSz, f.dcQ[p], f.acQ[p], f.bitDepth)
+		rec := c.recon[:w*h]
+		if nonzero {
+			t.inverseResidual(rec, c.levels[:], p, txSz, typ)
+		} else {
+			clear(rec)
+		}
+		var sse uint64
+		for i := range ph {
+			for j := range pw {
+				pred := int32(cp.pix[(y+i)*cp.stride+x+j])
+				d := min(max(pred+rec[i*w+j], 0), maxV) - pred - res[i*w+j]
+				sse += uint64(int64(d) * int64(d))
+			}
+		}
+		if sse < bestSSE {
+			best, bestSSE = typ, sse
+			copy(quant[:n], c.levels[:n])
+		}
+	}
+	if t.trial {
+		if len(c.choices) < cap(c.choices) {
+			c.choices = c.choices[:len(c.choices)+1]
+		} else {
+			c.choices = append(c.choices, coeffChoice{})
+		}
+		ch := &c.choices[len(c.choices)-1]
+		ch.typ, ch.quant = best, append(ch.quant[:0], quant[:n]...)
+	}
+	return best
 }
