@@ -65,18 +65,28 @@ func log2Count(t []float64, x uint32) float64 {
 
 // entropyBits returns the number of bits an ideal entropy coder takes for
 // the values counted by h.
+//
+// It sums n·(log2(T) − log2(n)) over the counts rather than subtracting
+// Σ n·log2(n) from T·log2(T): each term is then at least 0, and exactly 0
+// for a histogram of one value. The difference of the two large products
+// is not, where a multiply and add are fused, as Go allows on arm64, and
+// the comparisons of the transform choices would then see a constant
+// channel as cheaper or dearer than leaving it alone.
 func entropyBits(h []uint32) float64 {
 	t := log2Table()
 	var total uint32
+	for _, n := range h {
+		total += n
+	}
+	if total == 0 {
+		return 0
+	}
+	lt := log2Count(t, total)
 	sum := 0.0
 	for _, n := range h {
 		if n > 0 {
-			total += n
-			sum -= float64(n) * log2Count(t, n)
+			sum += float64(n) * (lt - log2Count(t, n))
 		}
-	}
-	if total > 0 {
-		sum += float64(total) * log2Count(t, total)
 	}
 	return sum
 }

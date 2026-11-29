@@ -115,6 +115,15 @@ func TestEntropyBits(t *testing.T) {
 			t.Errorf("entropyBits(%v) = %v, want %v", c.h, got, c.want)
 		}
 	}
+	// A histogram of one value takes exactly no bits, however large its
+	// count, so that a constant channel ties with leaving it alone.
+	for _, n := range []uint32{1, 3, log2TableSize + 7, 1<<20 + 3, 1<<28 - 1} {
+		h := make([]uint32, 256)
+		h[0x7b] = n
+		if got := entropyBits(h); got != 0 {
+			t.Errorf("entropyBits of %d copies of one value = %v, want 0", n, got)
+		}
+	}
 }
 
 // TestSymbolModel checks that a model counts on from its prior and leaves
