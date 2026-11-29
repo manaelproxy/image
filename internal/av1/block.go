@@ -133,9 +133,9 @@ func blockHeight(b blockSize) int { return 4 * int(numH4[b]) }
 
 // cdfs holds the CDFs that the tile syntax of this package adapts, for
 // one tile, each with the count that Section 8.2.6 keeps after its N
-// values. They start as defaultCDFs (Section 9.4), which init_symbol()
-// copies for each tile when the frame has no primary reference frame
-// (Section 8.2.2).
+// values. They start as defaultCDFs (Section 9.4), with coeff from
+// defaultCoeffCDFs, which init_symbol() copies for each tile when the
+// frame has no primary reference frame (Section 8.2.2).
 type cdfs struct {
 	intraFrameYMode     [5][5][intraModes + 1]uint16
 	uvModeCflNotAllowed [intraModes][intraModes + 1]uint16
@@ -147,6 +147,11 @@ type cdfs struct {
 	partitionW64        [4][11]uint16
 	partitionW128       [4][9]uint16
 	skip                [3][3]uint16
+	intraTxTypeSet1     [2][intraModes][8]uint16
+	intraTxTypeSet2     [3][intraModes][6]uint16
+	// coeff holds the CDFs of the coefficients, whose defaults depend
+	// on base_q_idx.
+	coeff coeffCDFs
 }
 
 // partitionCDF returns the CDF of partition for a block of size bSize,

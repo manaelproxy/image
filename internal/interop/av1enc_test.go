@@ -18,10 +18,14 @@ import (
 )
 
 // TestAV1EncodeAvifdec encodes the corpus with av1.Encode, as 4:2:0 and
-// as monochrome, and a frame wide enough for two tile columns, and
-// decodes the output with the pinned avifdec, whose AV1 decoder is
-// dav1d. The decoded planes must equal the encoder's reconstruction
-// exactly, since the AV1 decoding process defines every sample.
+// as monochrome, and a frame wide enough for two tile columns, at
+// several base_q_idx, and decodes the output with the pinned avifdec,
+// whose AV1 decoder is dav1d. The decoded planes must equal the
+// encoder's reconstruction exactly, since the AV1 decoding process
+// defines every sample: this checks the coefficients, the
+// reconstruction, and the prediction from reconstructed samples. The
+// lossless frames must reproduce the image, and the others must reach
+// floors against it that catch gross errors.
 func TestAV1EncodeAvifdec(t *testing.T) {
 	type input struct {
 		name string
@@ -40,16 +44,97 @@ func TestAV1EncodeAvifdec(t *testing.T) {
 	}
 	inputs = append(inputs, input{"two-tile-columns/420", wide})
 	for _, in := range inputs {
-		t.Run(in.name, func(t *testing.T) {
-			e, err := av1.Encode(in.img)
-			if err != nil {
-				t.Fatalf("Encode: %v", err)
+		for _, q := range []uint8{0, 40, av1.DefaultBaseQIdx, 200} {
+			t.Run(fmt.Sprintf("%s/q%d", in.name, q), func(t *testing.T) {
+				e, err := av1.Encode(in.img, &av1.Options{BaseQIdx: q})
+				if err != nil {
+					t.Fatalf("Encode: %v", err)
+				}
+				got := avifdecDecodeY4M(t, av1AVIF(t, e))
+				if d := comparePlanes(got, e.Reconstruction); d != "" {
+					t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+				}
+				if q == 0 {
+					if d := comparePlanes(got, in.img); d != "" {
+						t.Errorf("lossless frame against the image: %s", d)
+					}
+					return
+				}
+				checkAV1Quality(t, in.img, got)
+			})
+		}
+	}
+}
+
+// TestAV1EncodeVariedAvifdec encodes corpus images with
+// av1.EncodeVaried, whose partitions, modes, skip flags and transform
+// types are random, at several base_q_idx, and decodes the output with
+// avifdec. The decoded planes must equal the encoder's reconstruction
+// exactly. Encode splits every block to 8 × 8, so this is what checks
+// the larger and rectangular blocks and transforms, their scans and
+// contexts, and the prediction of every mode at every size.
+func TestAV1EncodeVariedAvifdec(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		if c.Kind != imagetest.Photo && c.Kind != imagetest.OddSize {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			name := c.Name + "/420"
+			var img image.Image = toYCbCr420(c.Image)
+			if mono {
+				name, img = c.Name+"/400", toGrayImage(c.Image)
 			}
-			got := avifdecDecodeY4M(t, av1AVIF(t, e))
-			if d := comparePlanes(got, e.Reconstruction); d != "" {
-				t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+			for _, q := range []uint8{0, 1, 60, 150, 255} {
+				for seed := range uint64(2) {
+					t.Run(fmt.Sprintf("%s/q%d/seed%d", name, q, seed), func(t *testing.T) {
+						e, err := av1.EncodeVaried(img, q, seed)
+						if err != nil {
+							t.Fatalf("EncodeVaried: %v", err)
+						}
+						got := avifdecDecodeY4M(t, av1AVIF(t, e))
+						if d := comparePlanes(got, e.Reconstruction); d != "" {
+							t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+						}
+					})
+				}
 			}
-		})
+		}
+	}
+}
+
+// The lowest quality accepted from av1.Encode at base_q_idx 200, the
+// coarsest the test encodes at, over images of at least 8 × 8 pixels;
+// a smaller one is a few samples, whose score one coefficient decides.
+// The floors catch gross errors, not weak compression, which is the
+// benchmarks' job: the encoder's lowest at base_q_idx 200 is about 26
+// dB, on the photo of Nagoya Castle, and an SSIM of about 0.85, on
+// odd-offset-bounds, while levels of the wrong sign or a swapped chroma
+// plane fall far below.
+const (
+	minAV1PSNR = 24
+	minAV1SSIM = 0.80
+)
+
+// checkAV1Quality checks decoded, a lossy encoding of src, against the
+// floors above.
+func checkAV1Quality(t *testing.T, src, decoded image.Image) {
+	t.Helper()
+	if b := src.Bounds(); b.Dx() < 8 || b.Dy() < 8 {
+		return
+	}
+	psnr, err := imagetest.PSNR(src, decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if psnr < minAV1PSNR {
+		t.Errorf("PSNR %.2f dB, want at least %d dB", psnr, minAV1PSNR)
+	}
+	ssim, err := imagetest.SSIM(src, decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ssim < minAV1SSIM {
+		t.Errorf("SSIM %.4f, want at least %.2f", ssim, minAV1SSIM)
 	}
 }
 

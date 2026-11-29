@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -59,6 +60,14 @@ func toGray(m image.Image) *image.Gray {
 // that were written.
 func decodeEncoded(t *testing.T, e *Encoded, trace *[]int) *frameState {
 	t.Helper()
+	f, _ := decodeEncodedLevels(t, e, trace)
+	return f
+}
+
+// decodeEncodedLevels is decodeEncoded, and also returns the levels of
+// every transform block whose coefficients are coded.
+func decodeEncodedLevels(t *testing.T, e *Encoded, trace *[]int) (*frameState, []int32) {
+	t.Helper()
 	tu, err := ParseTemporalUnit(e.Data, nil)
 	if err != nil {
 		t.Fatalf("ParseTemporalUnit: %v", err)
@@ -74,26 +83,32 @@ func decodeEncoded(t *testing.T, e *Encoded, trace *[]int) *frameState {
 		t.Fatalf("frame OBU type %d, frame type %d, shown %v; want a shown key frame in a frame OBU",
 			fr.OBUHeader.Type, fr.Header.FrameType, fr.Header.ShowFrame)
 	}
-	f, err := decodeTiles(tu.Sequence, fr.Header, fr.Tiles, trace)
+	var levels []int32
+	f, err := decodeTilesLevels(tu.Sequence, fr.Header, fr.Tiles, trace, &levels)
 	if err != nil {
 		t.Fatalf("decodeTiles: %v", err)
 	}
-	return f
+	return f, levels
 }
 
 // checkRoundTrip encodes img with p and checks that reading the output
-// back reads every symbol written and reconstructs the same frame.
+// back reads every symbol written, every level of the coefficients as
+// the encoder chose it, and reconstructs the same frame.
 func checkRoundTrip(t *testing.T, img image.Image, p encodeParams) *Encoded {
 	t.Helper()
 	var wrote, read []int
-	p.trace = &wrote
+	var wroteLevels []int32
+	p.trace, p.levels = &wrote, &wroteLevels
 	e, err := encode(img, p)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	f := decodeEncoded(t, e, &read)
+	f, readLevels := decodeEncodedLevels(t, e, &read)
 	if !slices.Equal(read, wrote) {
 		t.Fatalf("read %d symbols that differ from the %d written", len(read), len(wrote))
+	}
+	if !slices.Equal(readLevels, wroteLevels) {
+		t.Fatalf("read %d levels that differ from the %d written", len(readLevels), len(wroteLevels))
 	}
 	b := img.Bounds()
 	if got := f.image(b.Dx(), b.Dy()); !reflect.DeepEqual(got, e.Reconstruction) {
@@ -110,13 +125,14 @@ func TestEncodeCorpus(t *testing.T) {
 			if mono {
 				name, img = c.Name+"/400", toGray(c.Image)
 			}
-			t.Run(name, func(t *testing.T) { checkRoundTrip(t, img, encodeParams{}) })
+			t.Run(name, func(t *testing.T) { checkRoundTrip(t, img, encodeParams{baseQIdx: DefaultBaseQIdx}) })
 		}
 	}
 }
 
-// randomChooser chooses every partition and mode at random among those
-// the syntax can code, so that every path of the tile syntax is taken.
+// randomChooser chooses every partition, mode, transform type and level
+// at random among those the syntax can code, so that every path of the
+// tile syntax is taken.
 type randomChooser struct{ r *rand.Rand }
 
 func (c *randomChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) partition {
@@ -135,11 +151,45 @@ func (c *randomChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRo
 
 func (c *randomChooser) modes(t *tileCoder) {
 	b := &t.b
-	b.skip = true
+	b.skip = c.r.IntN(3) == 0
 	b.yMode = predMode(c.r.IntN(intraModes))
 	b.uvMode = predMode(c.r.IntN(intraModes))
 	b.angleDeltaY = c.r.IntN(2*maxAngleDelta+1) - maxAngleDelta
 	b.angleDeltaUV = c.r.IntN(2*maxAngleDelta+1) - maxAngleDelta
+}
+
+// quantize gives the transform block a random type and random levels,
+// up to a random end in its scan: most of them small, some needing the
+// longest Exp-Golomb codes, and some blocks with none.
+func (c *randomChooser) quantize(_ *tileCoder, _, _, _ int, txSz txSize, types []txType, quant []int32) txType {
+	typ := types[c.r.IntN(len(types))]
+	n := min(int(txWidth[txSz]), 32) * min(int(txHeight[txSz]), 32)
+	clear(quant[:n])
+	if c.r.IntN(4) == 0 {
+		return typ
+	}
+	scan := getScan(txSz, typ)
+	end := 1 + c.r.IntN(n)
+	if c.r.IntN(2) == 0 {
+		end = 1 + c.r.IntN(min(n, 8))
+	}
+	for _, pos := range scan[:end] {
+		var v int32
+		switch k := c.r.IntN(16); {
+		case k < 6:
+		case k < 12:
+			v = 1 + c.r.Int32N(3)
+		case k < 15:
+			v = 1 + c.r.Int32N(40)
+		default:
+			v = 1 + c.r.Int32N(maxLevel)>>c.r.IntN(20)
+		}
+		if c.r.IntN(2) == 0 {
+			v = -v
+		}
+		quant[pos] = v
+	}
+	return typ
 }
 
 func TestEncodeRandomChoices(t *testing.T) {
@@ -149,20 +199,25 @@ func TestEncodeRandomChoices(t *testing.T) {
 			SubImage(image.Rectangle) image.Image
 		}).SubImage(image.Rect(0, 0, w, h))
 	}
-	q0 := uint8(0)
+	q := uint8(DefaultBaseQIdx)
 	for _, tc := range []struct {
 		name   string
 		w, h   int
 		params encodeParams
 	}{
-		{name: "1x1", w: 1, h: 1},
-		{name: "3x5", w: 3, h: 5},
-		{name: "17x13", w: 17, h: 13},
-		{name: "70x130", w: 70, h: 130},
-		{name: "256x192", w: 256, h: 192},
-		{name: "tiles", w: 256, h: 192, params: encodeParams{tileColsLog2: 2, tileRowsLog2: 1}},
-		{name: "lossless", w: 100, h: 60, params: encodeParams{baseQIdx: &q0}},
-		{name: "lossless-tiles", w: 200, h: 140, params: encodeParams{baseQIdx: &q0, tileColsLog2: 1, tileRowsLog2: 1}},
+		{name: "1x1", w: 1, h: 1, params: encodeParams{baseQIdx: q}},
+		{name: "3x5", w: 3, h: 5, params: encodeParams{baseQIdx: q}},
+		{name: "17x13", w: 17, h: 13, params: encodeParams{baseQIdx: q}},
+		{name: "70x130", w: 70, h: 130, params: encodeParams{baseQIdx: q}},
+		{name: "256x192", w: 256, h: 192, params: encodeParams{baseQIdx: q}},
+		{name: "tiles", w: 256, h: 192, params: encodeParams{baseQIdx: q, tileColsLog2: 2, tileRowsLog2: 1}},
+		// Each range of base_q_idx has its own default coefficient CDFs.
+		{name: "q1", w: 100, h: 60, params: encodeParams{baseQIdx: 1}},
+		{name: "q40", w: 100, h: 60, params: encodeParams{baseQIdx: 40}},
+		{name: "q100", w: 100, h: 60, params: encodeParams{baseQIdx: 100}},
+		{name: "q255", w: 100, h: 60, params: encodeParams{baseQIdx: 255}},
+		{name: "lossless", w: 100, h: 60},
+		{name: "lossless-tiles", w: 200, h: 140, params: encodeParams{tileColsLog2: 1, tileRowsLog2: 1}},
 	} {
 		for _, mono := range []bool{false, true} {
 			name := tc.name + "/420"
@@ -188,7 +243,7 @@ func TestEncodeTiles(t *testing.T) {
 	for i := range img.Y {
 		img.Y[i] = uint8(i * 7)
 	}
-	e := checkRoundTrip(t, img, encodeParams{})
+	e := checkRoundTrip(t, img, encodeParams{baseQIdx: DefaultBaseQIdx})
 	tu, err := ParseTemporalUnit(e.Data, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -216,11 +271,11 @@ func TestEncodeBounds(t *testing.T) {
 				copy(want.Cb[y*want.CStride:], sub.Cb[sub.COffset(min.X, min.Y+2*y):][:21])
 				copy(want.Cr[y*want.CStride:], sub.Cr[sub.COffset(min.X, min.Y+2*y):][:21])
 			}
-			e1, err := Encode(sub)
+			e1, err := Encode(sub, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			e2, err := Encode(want)
+			e2, err := Encode(want, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -244,7 +299,7 @@ func TestEncodeErrors(t *testing.T) {
 		{"too high", &image.Gray{Rect: image.Rect(0, 0, 1, maxEncodeSize+1)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Encode(tc.img)
+			_, err := Encode(tc.img, nil)
 			var ue UnsupportedError
 			if !errors.As(err, &ue) {
 				t.Errorf("error %v, want an UnsupportedError", err)
@@ -256,7 +311,7 @@ func TestEncodeErrors(t *testing.T) {
 // TestEncodeHeaders checks the headers of the encoder's output against
 // what Encode documents.
 func TestEncodeHeaders(t *testing.T) {
-	e, err := Encode(image.NewGray(image.Rect(0, 0, 300, 2)))
+	e, err := Encode(image.NewGray(image.Rect(0, 0, 300, 2)), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,10 +348,12 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 		{"delta q", func(_ *SequenceHeader, h *FrameHeader) { h.DeltaQPresent = true }},
 		{"loop restoration", func(_ *SequenceHeader, h *FrameHeader) { h.LoopRestoration.UsesLr = true }},
 		{"tx mode select", func(_ *SequenceHeader, h *FrameHeader) { h.TxMode = TxModeSelect }},
+		{"quantizer matrices", func(_ *SequenceHeader, h *FrameHeader) { h.Quantization.UsingQMatrix = true }},
+		{"cdef", func(s *SequenceHeader, h *FrameHeader) { s.EnableCDEF, h.CDEF.Bits = true, 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := encoderSequence(src)
-			h := encoderFrameHeader(s, defaultBaseQIdx, 0, 0)
+			h := encoderFrameHeader(s, DefaultBaseQIdx, 0, 0)
 			tc.mutate(s, h)
 			_, err := decodeTiles(s, h, []Tile{{Data: []byte{0}}}, nil)
 			var ue UnsupportedError
@@ -305,18 +362,13 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 			}
 		})
 	}
-	// A block that is not skipped, or uses chroma from luma, is rejected
-	// as it is read.
+	// A block that uses chroma from luma is rejected as it is read.
 	s := encoderSequence(src)
-	h := encoderFrameHeader(s, defaultBaseQIdx, 0, 0)
+	h := encoderFrameHeader(s, DefaultBaseQIdx, 0, 0)
 	for _, tc := range []struct {
 		name  string
 		write func(e *symbolEncoder, c *cdfs)
 	}{
-		{"residuals", func(e *symbolEncoder, c *cdfs) {
-			e.writeSymbol(int(partitionNone), c.partitionW16[0][:])
-			e.writeSymbol(0, c.skip[0][:])
-		}},
 		{"chroma from luma", func(e *symbolEncoder, c *cdfs) {
 			e.writeSymbol(int(partitionNone), c.partitionW16[0][:])
 			e.writeSymbol(1, c.skip[0][:])
@@ -352,6 +404,15 @@ func (c *forcedModes) modes(t *tileCoder) {
 	b.yMode, b.angleDeltaY, b.uvMode, b.angleDeltaUV = c.yMode, c.angleDeltaY, c.uvMode, c.angleDeltaUV
 }
 
+// predictionOnly makes the choices of predChooser but skips every
+// block, so that the reconstruction is the prediction of its modes.
+type predictionOnly struct{ predChooser }
+
+func (c *predictionOnly) modes(t *tileCoder) {
+	c.predChooser.modes(t)
+	t.b.skip = true
+}
+
 // planeSSE returns the squared error of plane p of got against want,
 // both *image.YCbCr with 4:2:0 subsampling.
 func planeSSE(want, got *image.YCbCr, p int) int {
@@ -381,9 +442,9 @@ func planeSSE(want, got *image.YCbCr, p int) int {
 }
 
 // TestPredChooserBest checks that the encoder's modes for a frame of one
-// 8 × 8 block are those whose reconstruction has the least squared
-// error, among every mode and angle delta that the block can be coded
-// with, so that the candidates are predicted as the block is coded.
+// 8 × 8 block are those whose prediction has the least squared error,
+// among every mode and angle delta that the block can be coded with, so
+// that the candidates are predicted as the block is coded.
 func TestPredChooserBest(t *testing.T) {
 	r := rand.New(rand.NewPCG(4, 5))
 	for range 20 {
@@ -394,7 +455,9 @@ func TestPredChooserBest(t *testing.T) {
 				s[i] = uint8(120 + r.IntN(17))
 			}
 		}
-		e, err := Encode(img)
+		e, err := encode(img, encodeParams{baseQIdx: DefaultBaseQIdx, choose: func(src *source) blockChooser {
+			return &predictionOnly{predChooser{src: src, target: block8x8}}
+		}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -406,7 +469,7 @@ func TestPredChooserBest(t *testing.T) {
 				deltas = maxAngleDelta
 			}
 			for d := -deltas; d <= deltas; d++ {
-				f, err := encode(img, encodeParams{choose: func(src *source) blockChooser {
+				f, err := encode(img, encodeParams{baseQIdx: DefaultBaseQIdx, choose: func(src *source) blockChooser {
 					return &forcedModes{predChooser: predChooser{src: src, target: block8x8}, yMode: m, uvMode: m, angleDeltaY: d, angleDeltaUV: d}
 				}})
 				if err != nil {
@@ -425,4 +488,69 @@ func TestPredChooserBest(t *testing.T) {
 			t.Errorf("squared error %d luma, %d chroma; the best modes give %d and %d", y, uv, bestY, bestUV)
 		}
 	}
+}
+
+// TestEncodeQuality checks that a lossless frame reproduces the image
+// exactly, and that a finer quantizer gives a reconstruction closer to
+// the image, over the corpus. The images with alpha are left out of the
+// second check: the colour of some is uniform, which a coarse quantizer
+// can happen to reproduce more closely than a finer one.
+func TestEncodeQuality(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		for _, mono := range []bool{false, true} {
+			name := c.Name + "/420"
+			var img image.Image = toYCbCr420(c.Image)
+			if mono {
+				name, img = c.Name+"/400", toGray(c.Image)
+			}
+			t.Run(name, func(t *testing.T) {
+				e, err := Encode(img, &Options{BaseQIdx: 0})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(e.Reconstruction, img) {
+					t.Error("lossless reconstruction differs from the image")
+				}
+				prev := math.Inf(1)
+				for _, q := range []uint8{20, 80, 160, 255} {
+					e, err := Encode(img, &Options{BaseQIdx: q})
+					if err != nil {
+						t.Fatal(err)
+					}
+					psnr := planesPSNR(img, e.Reconstruction)
+					t.Logf("base_q_idx %d: %d bytes, %.2f dB", q, len(e.Data), psnr)
+					if psnr > prev && c.Kind != imagetest.Alpha {
+						t.Errorf("base_q_idx %d gives %.2f dB, more than the finer quantizer before it", q, psnr)
+					}
+					prev = psnr
+				}
+			})
+		}
+	}
+}
+
+// planesPSNR returns the PSNR of got against want, both *image.YCbCr
+// with 4:2:0 subsampling or both *image.Gray, over their samples.
+func planesPSNR(want, got image.Image) float64 {
+	var sse, n int
+	switch w := want.(type) {
+	case *image.Gray:
+		g := got.(*image.Gray)
+		for i := range w.Pix {
+			d := int(w.Pix[i]) - int(g.Pix[i])
+			sse += d * d
+		}
+		n = len(w.Pix)
+	case *image.YCbCr:
+		g := got.(*image.YCbCr)
+		for p := range 3 {
+			sse += planeSSE(w, g, p)
+		}
+		b := w.Rect
+		n = b.Dx()*b.Dy() + 2*((b.Dx()+1)/2)*((b.Dy()+1)/2)
+	}
+	if sse == 0 {
+		return math.Inf(1)
+	}
+	return 10 * math.Log10(255*255*float64(n)/float64(sse))
 }

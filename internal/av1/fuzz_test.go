@@ -326,25 +326,22 @@ func fuzzImage(w, h int, mono bool, data []byte) image.Image {
 }
 
 // FuzzEncode checks that the encoder's output, with its own choices or
-// with random ones, parses, reads back to the symbols it wrote, and
-// decodes to its reconstruction, for images of any small size, tiles and
-// lossless frames.
+// with random ones, parses, reads back to the symbols and the levels it
+// wrote, and decodes to its reconstruction, for images of any small
+// size, tiles and any base_q_idx, lossless at 0.
 func FuzzEncode(f *testing.F) {
-	f.Add(uint8(1), uint8(1), uint8(0), uint64(0), []byte{0})
-	f.Add(uint8(17), uint8(13), uint8(1), uint64(1), []byte{1, 2, 3, 200})
-	f.Add(uint8(130), uint8(70), uint8(6), uint64(2), []byte{9, 80, 160, 240})
-	f.Fuzz(func(t *testing.T, w, h, flags uint8, seed uint64, data []byte) {
+	f.Add(uint8(1), uint8(1), uint8(0), uint8(DefaultBaseQIdx), uint64(0), []byte{0})
+	f.Add(uint8(17), uint8(13), uint8(1), uint8(0), uint64(1), []byte{1, 2, 3, 200})
+	f.Add(uint8(130), uint8(70), uint8(2), uint8(30), uint64(2), []byte{9, 80, 160, 240})
+	f.Add(uint8(70), uint8(40), uint8(0x0b), uint8(255), uint64(3), []byte{0, 255, 7})
+	f.Fuzz(func(t *testing.T, w, h, flags, q uint8, seed uint64, data []byte) {
 		if w == 0 || h == 0 {
 			return
 		}
-		mono, random, lossless := flags&1 != 0, flags&2 != 0, flags&4 != 0
-		p := encodeParams{tileColsLog2: int(flags >> 3 & 3), tileRowsLog2: int(flags >> 5 & 3)}
+		mono, random := flags&1 != 0, flags&2 != 0
+		p := encodeParams{baseQIdx: q, tileColsLog2: int(flags >> 3 & 3), tileRowsLog2: int(flags >> 5 & 3)}
 		if random {
 			p.choose = func(*source) blockChooser { return &randomChooser{r: rand.New(rand.NewPCG(seed, 3))} }
-		}
-		if lossless {
-			q := uint8(0)
-			p.baseQIdx = &q
 		}
 		checkRoundTrip(t, fuzzImage(int(w), int(h), mono, data), p)
 	})
@@ -355,7 +352,7 @@ func FuzzEncode(f *testing.F) {
 // panics or loops.
 func FuzzDecodeTiles(f *testing.F) {
 	for _, flags := range []uint8{0, 1, 6} {
-		e, err := encode(fuzzImage(40, 24, flags&1 != 0, []byte{3, 50, 200}), encodeParams{tileColsLog2: int(flags >> 1 & 3)})
+		e, err := encode(fuzzImage(40, 24, flags&1 != 0, []byte{3, 50, 200}), encodeParams{baseQIdx: DefaultBaseQIdx, tileColsLog2: int(flags >> 1 & 3)})
 		if err != nil {
 			f.Fatal(err)
 		}
@@ -368,9 +365,9 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, byte(len(tile.Data)))
 			tiles = append(tiles, tile.Data...)
 		}
-		f.Add(uint8(40), uint8(24), flags, tiles)
+		f.Add(uint8(40), uint8(24), flags, uint8(DefaultBaseQIdx), tiles)
 	}
-	f.Fuzz(func(t *testing.T, w, h, flags uint8, data []byte) {
+	f.Fuzz(func(t *testing.T, w, h, flags, q uint8, data []byte) {
 		if w == 0 || h == 0 {
 			return
 		}
@@ -379,10 +376,6 @@ func FuzzDecodeTiles(f *testing.F) {
 			src.numPlanes = 1
 		}
 		seq := encoderSequence(src)
-		q := uint8(defaultBaseQIdx)
-		if flags&8 != 0 {
-			q = 0
-		}
 		hdr := encoderFrameHeader(seq, q, int(flags>>1&3), int(flags>>4&3))
 		// Each tile is a length byte and that many bytes of data.
 		var tiles []Tile

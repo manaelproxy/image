@@ -39,6 +39,12 @@ type frameState struct {
 	miSizes    []blockSize // MiSizes
 	yModes     []predMode  // YModes
 	skips      []bool      // Skips
+	txTypes    []txType    // TxTypes
+	// qindex is the quantizer index of every block, base_q_idx, and dcQ
+	// and acQ are get_dc_quant() and get_ac_quant() of Section 7.12.2
+	// for each plane.
+	qindex   int
+	dcQ, acQ [3]int32
 }
 
 // newFrameState returns the state of the frame hdr before its first
@@ -70,6 +76,9 @@ func newFrameState(seq *SequenceHeader, hdr *FrameHeader) *frameState {
 	f.miSizes = make([]blockSize, n)
 	f.yModes = make([]predMode, n)
 	f.skips = make([]bool, n)
+	f.txTypes = make([]txType, n)
+	f.qindex = int(hdr.Quantization.BaseQIdx)
+	f.dcQ, f.acQ = planeQuantizers(&hdr.Quantization, f.qindex, f.bitDepth)
 	return f
 }
 
@@ -84,8 +93,8 @@ func (f *frameState) planeSubsampling(plane int) (subX, subY int) {
 // checkTileSyntax returns an UnsupportedError if the frame uses syntax
 // that the tile syntax of this package does not read or write, so that
 // the decoding direction rejects such a frame before reading it rather
-// than producing incorrect pixels. Blocks that code residuals or use
-// chroma from luma are rejected as they are read.
+// than producing incorrect pixels. Blocks that use chroma from luma are
+// rejected as they are read.
 func (f *frameState) checkTileSyntax() error {
 	s, h := f.seq, f.hdr
 	switch {
@@ -101,6 +110,11 @@ func (f *frameState) checkTileSyntax() error {
 		return UnsupportedError("segmentation")
 	case h.DeltaQPresent:
 		return UnsupportedError("delta q")
+	case h.Quantization.UsingQMatrix:
+		return UnsupportedError("quantizer matrices")
+	case s.EnableCDEF && !h.CodedLossless && h.CDEF.Bits > 0:
+		// read_cdef() reads cdef_idx in a block that is not skipped.
+		return UnsupportedError("CDEF")
 	case h.LoopRestoration.UsesLr:
 		return UnsupportedError("loop restoration")
 	case h.TxMode == TxModeSelect:
@@ -117,9 +131,16 @@ type blockChooser interface {
 	partition(t *tileCoder, r, c int, bSize blockSize, hasRows, hasCols bool) partition
 	// modes sets the skip flag and the modes of t.b, whose position,
 	// size, availability and transform size are set, to values that
-	// intra_frame_mode_info() can code for it. It may predict the block
-	// to choose them, saving and restoring t.blockDecoded.
+	// intra_frame_mode_info() can code for it. It may predict and
+	// reconstruct the block to choose them, saving and restoring
+	// t.blockDecoded, with t.trial set while it reconstructs.
 	modes(t *tileCoder)
+	// quantize chooses the coefficients of the transform block of plane
+	// of size txSz at x, y in samples in a block that is not skipped,
+	// whose prediction CurrFrame holds: it returns one of types, the
+	// transform types the block can code it with, and sets quant to the
+	// levels, laid out as Quant, each at most maxLevel in magnitude.
+	quantize(t *tileCoder, plane, x, y int, txSz txSize, types []txType, quant []int32) txType
 }
 
 // validPartition reports whether decode_partition() can code the
@@ -185,17 +206,72 @@ type tileCoder struct {
 	// trace, if not nil, records every symbol coded, in both directions,
 	// for tests.
 	trace *[]int
+	// levels, if not nil, records the levels of every transform block
+	// whose coefficients are coded, laid out as Quant: those the encoder
+	// chose, or those read, for tests.
+	levels *[]int32
+
+	// aboveLevel, aboveDc, leftLevel and leftDc are AboveLevelContext,
+	// AboveDcContext, LeftLevelContext and LeftDcContext, by plane, in
+	// units of 4 samples of the plane, with room for the transform
+	// blocks and blocks that extend past the frame.
+	aboveLevel, aboveDc, leftLevel, leftDc [3][]uint8
+	// quant is Quant, and dequant Dequant, for the transform block being
+	// coded; residualBuf holds its Residual.
+	quant, dequant [1024]int32
+	residualBuf    [64 * 64]int32
+	// planeTxType is PlaneTxType.
+	planeTxType txType
+	// want and wantType are the levels and the transform type that the
+	// encoder chose for the transform block it is writing.
+	want     [1024]int32
+	wantType txType
+	// chromaTxType holds the transform type of a chroma transform block
+	// for txTypes.
+	chromaTxType [1]txType
+	// trial is set while the encoder reconstructs a block to choose its
+	// skip flag: the transform blocks are predicted and reconstructed
+	// with the levels that the chooser gives, but nothing is coded and
+	// no context changes. trialNonzero reports whether any level was
+	// not zero.
+	trial, trialNonzero bool
 }
 
 // newTileCoder returns a coder for the tile at tileRow and tileCol of
-// the frame f, with the CDFs that init_symbol() starts it with.
+// the frame f, with the CDFs that init_symbol() starts it with, and the
+// contexts that clear_above_context() clears.
 func newTileCoder(f *frameState, tileRow, tileCol int) *tileCoder {
 	ti := &f.hdr.TileInfo
-	return &tileCoder{
+	t := &tileCoder{
 		f: f, cdf: defaultCDFs,
 		miRowStart: ti.MiRowStarts[tileRow], miRowEnd: ti.MiRowStarts[tileRow+1],
 		miColStart: ti.MiColStarts[tileCol], miColEnd: ti.MiColStarts[tileCol+1],
 	}
+	t.cdf.coeff = defaultCoeffCDFs[coeffCDFIndex(f.hdr.Quantization.BaseQIdx)]
+	// A block of 128 × 128 samples that starts inside the frame ends
+	// up to 31 units of 4 samples past it.
+	const pad = 32
+	for p := range f.numPlanes {
+		t.aboveLevel[p] = make([]uint8, f.miCols+pad)
+		t.aboveDc[p] = make([]uint8, f.miCols+pad)
+		t.leftLevel[p] = make([]uint8, f.miRows+pad)
+		t.leftDc[p] = make([]uint8, f.miRows+pad)
+	}
+	return t
+}
+
+// coeffCDFIndex is the idx of init_coeff_cdfs(), Section 6.8.2, which
+// selects the default CDFs of the coefficients by baseQIdx.
+func coeffCDFIndex(baseQIdx uint8) int {
+	switch {
+	case baseQIdx <= 20:
+		return 0
+	case baseQIdx <= 60:
+		return 1
+	case baseQIdx <= 120:
+		return 2
+	}
+	return 3
 }
 
 // symbol codes a symbol with the CDF cdf: it reads one, or writes v.
@@ -220,13 +296,18 @@ func (t *tileCoder) isInside(r, c int) bool {
 // mi returns the index of mode info position r, c in the arrays of f.
 func (t *tileCoder) mi(r, c int) int { return r*t.f.miCols + c }
 
-// tile codes decode_tile(), Section 5.11.2. The contexts that
-// clear_above_context() and clear_left_context() reset, and the deltas
-// and loop restoration references it sets, are those of syntax this
-// package does not code yet.
+// tile codes decode_tile(), Section 5.11.2. Of the contexts that
+// clear_above_context() and clear_left_context() reset, the segment
+// prediction contexts, and the deltas and loop restoration references
+// it sets, are those of syntax this package does not code yet.
 func (t *tileCoder) tile() {
 	sb4 := t.f.sbSize4
 	for r := t.miRowStart; r < t.miRowEnd; r += sb4 {
+		// clear_left_context()
+		for p := range t.f.numPlanes {
+			clear(t.leftLevel[p])
+			clear(t.leftDc[p])
+		}
 		for c := t.miColStart; c < t.miColEnd; c += sb4 {
 			t.clearBlockDecodedFlags(r, c)
 			t.partition(r, c, t.f.sbSize)
@@ -399,6 +480,9 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 	if t.err != nil {
 		return
 	}
+	if b.skip {
+		t.resetBlockContext()
+	}
 	rows, cols := min(bh4, f.miRows-r), min(bw4, f.miCols-c)
 	for y := range rows {
 		for x := range cols {
@@ -406,6 +490,9 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 		}
 	}
 	t.residual(0, 1+2*b2i(b.hasChroma))
+	if t.err != nil {
+		return
+	}
 	for y := range rows {
 		for x := range cols {
 			i := t.mi(r+y, c+x)
@@ -418,7 +505,8 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 // intraFrameModeInfo codes intra_frame_mode_info(), Section 5.11.7, for
 // a frame without segmentation, delta q, delta lf, intra block copy,
 // palette or filter intra, so that only skip, the modes and their angle
-// deltas are coded. read_cdef() reads nothing for a skipped block.
+// deltas are coded. read_cdef() reads nothing in a frame whose cdef_bits
+// is 0, which checkTileSyntax requires.
 func (t *tileCoder) intraFrameModeInfo() {
 	f, b := t.f, &t.b
 	r, c := b.miRow, b.miCol
@@ -433,10 +521,6 @@ func (t *tileCoder) intraFrameModeInfo() {
 		ctx++
 	}
 	b.skip = t.symbol(t.cdf.skip[ctx][:], b2i(b.skip)) == 1
-	if !b.skip {
-		t.err = UnsupportedError("coded residuals")
-		return
-	}
 	above, left := dcPred, dcPred
 	if b.availU {
 		above = f.yModes[t.mi(r-1, c)]
@@ -476,8 +560,9 @@ func (t *tileCoder) angleInfo(m predMode, delta int) int {
 }
 
 // residual codes residual(), Section 5.11.34, for the planes from
-// first to before end, for an intra block. Without coefficients, it
-// predicts each transform block.
+// first to before end, for an intra block. A skipped block's transform
+// blocks are only predicted, which is how the encoder predicts the
+// candidates of its modes.
 func (t *tileCoder) residual(first, end int) {
 	f, b := t.f, &t.b
 	widthChunks := max(1, blockWidth(b.miSize)>>6)
@@ -500,7 +585,7 @@ func (t *tileCoder) residual(first, end int) {
 				baseXBlock := b.miCol >> subX * 4
 				baseYBlock := b.miRow >> subY * 4
 				for y := 0; y < num4x4H; y += stepY {
-					for x := 0; x < num4x4W; x += stepX {
+					for x := 0; x < num4x4W && t.err == nil; x += stepX {
 						t.transformBlock(p, baseXBlock, baseYBlock, txSz, x+chunkX<<4>>subX, y+chunkY<<4>>subY)
 					}
 				}
@@ -529,7 +614,10 @@ func (t *tileCoder) txSize(plane int) txSize {
 }
 
 // transformBlock codes transform_block(), Section 5.11.35, for an intra
-// block without palette or chroma from luma, and without coefficients.
+// block without palette or chroma from luma: it predicts the transform
+// block and, unless the block is skipped, codes its coefficients and
+// reconstructs it. MaxLumaW and MaxLumaH are left to chroma from luma,
+// which reads them.
 func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 	f, b := t.f, &t.b
 	startX, startY := baseX+4*x, baseY+4*y
@@ -557,6 +645,29 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 		q.mode, q.angleDelta = b.uvMode, b.angleDeltaUV
 	}
 	predictIntra(&f.cur[p], &q)
+	if !b.skip {
+		x4, y4 := startX>>2, startY>>2
+		switch {
+		case t.trial:
+			typ := t.choose.quantize(t, p, startX, startY, txSz, t.txTypes(p, txSz, x4, y4), t.want[:])
+			n := min(int(txWidth[txSz]), 32) * min(int(txHeight[txSz]), 32)
+			for _, v := range t.want[:n] {
+				if v != 0 {
+					copy(t.quant[:n], t.want[:n])
+					t.reconstruct(p, startX, startY, txSz, typ)
+					t.trialNonzero = true
+					break
+				}
+			}
+		default:
+			if t.enc != nil {
+				t.wantType = t.choose.quantize(t, p, startX, startY, txSz, t.txTypes(p, txSz, x4, y4), t.want[:])
+			}
+			if eob := t.coeffs(p, startX, startY, txSz); eob > 0 {
+				t.reconstruct(p, startX, startY, txSz, t.planeTxType)
+			}
+		}
+	}
 	for i := range stepY {
 		for j := range stepX {
 			bd[sbRow+i+1][sbCol+j+1] = true
@@ -571,6 +682,13 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 // caller bounds the frame size, from which the frame is allocated. If
 // trace is not nil, it records every symbol read.
 func decodeTiles(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trace *[]int) (*frameState, error) {
+	return decodeTilesLevels(seq, hdr, tiles, trace, nil)
+}
+
+// decodeTilesLevels is decodeTiles, which also records in levels, if
+// it is not nil, the levels of every transform block whose coefficients
+// are read.
+func decodeTilesLevels(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trace *[]int, levels *[]int32) (*frameState, error) {
 	f := newFrameState(seq, hdr)
 	if err := f.checkTileSyntax(); err != nil {
 		return nil, err
@@ -580,7 +698,7 @@ func decodeTiles(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trace *[]i
 	}
 	for _, tile := range tiles {
 		t := newTileCoder(f, tile.Row, tile.Col)
-		t.dec, t.trace = &symbolDecoder{}, trace
+		t.dec, t.trace, t.levels = &symbolDecoder{}, trace, levels
 		t.dec.init(tile.Data, hdr.DisableCDFUpdate)
 		t.tile()
 		if t.err != nil {
