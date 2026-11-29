@@ -82,21 +82,77 @@ func (e *encoder) reconstruction() *image.YCbCr {
 }
 
 // TestReconstruction checks that a frame decodes to exactly the encoder's
-// own reconstruction, over the corpus and a range of quantizer indices,
-// with the loop filter off so that the planes are comparable. This holds
-// only if the frame header, the modes, the tokens and the probability
-// updates are coded as the decoder reads them, and if the encoder's
-// prediction, dequantization and inverse transforms match the decoder's.
+// own reconstruction, with golang.org/x/image/vp8 and with Decode, over
+// the corpus and a range of quantizer indices, with the loop filter off so
+// that the planes are comparable. This holds only if the frame header, the
+// modes, the tokens and the probability updates are coded as the decoder
+// reads them, and if the encoder's prediction, dequantization and inverse
+// transforms match the decoder's.
 func TestReconstruction(t *testing.T) {
 	for _, c := range imagetest.Corpus() {
 		for _, q := range []int{0, 10, 40, 80, 127} {
 			t.Run(fmt.Sprintf("%s/q%d", c.Name, q), func(t *testing.T) {
 				frame, e := encodeWith(t, c.Image, params{qIndex: q})
-				got := decode(t, frame)
-				if err := imagetest.CompareYCbCr(got, e.reconstruction()); err != nil {
-					t.Error(err)
+				want := e.reconstruction()
+				if err := imagetest.CompareYCbCr(decode(t, frame), want); err != nil {
+					t.Errorf("golang.org/x/image/vp8: %v", err)
+				}
+				got, err := Decode(frame)
+				if err != nil {
+					t.Fatalf("Decode: %v", err)
+				}
+				if err := imagetest.CompareYCbCr(got, want); err != nil {
+					t.Errorf("Decode: %v", err)
 				}
 			})
+		}
+	}
+}
+
+// TestSubblockModes checks that the encoder codes macroblocks both ways,
+// with a 16x16 luma mode and with B_PRED, and every subblock mode, over
+// the opaque corpus at the quantizer indices of TestReconstruction, so that
+// the round trip there covers all of them. A flat image, which every
+// 16x16 mode predicts exactly after the first macroblock, is coded with
+// no B_PRED macroblock at all, since its subblock modes cost bits that buy
+// nothing.
+func TestSubblockModes(t *testing.T) {
+	var yModes [numPredModes + 1]int
+	var bModes [numBModes]int
+	for _, c := range imagetest.Corpus() {
+		if !imagetest.Opaque(c.Image) {
+			continue
+		}
+		for _, q := range []int{0, 10, 40, 80, 127} {
+			_, e := encodeWith(t, c.Image, params{qIndex: q})
+			for _, mb := range e.mbs {
+				yModes[mb.yMode]++
+				if mb.yMode == predB {
+					for _, m := range mb.bModes {
+						bModes[m]++
+					}
+				}
+			}
+		}
+	}
+	t.Logf("luma modes %v, subblock modes %v", yModes, bModes)
+	if yModes[predB] == 0 || yModes[predB] == yModes[predDC]+yModes[predV]+yModes[predH]+yModes[predTM]+yModes[predB] {
+		t.Errorf("luma modes %v, want both B_PRED and 16x16 modes", yModes)
+	}
+	for m, n := range bModes {
+		if n == 0 {
+			t.Errorf("subblock mode %d never chosen", m)
+		}
+	}
+
+	flat := image.NewGray(image.Rect(0, 0, 64, 48))
+	for i := range flat.Pix {
+		flat.Pix[i] = 0x60
+	}
+	_, e := encodeWith(t, flat, params{qIndex: 40})
+	for i, mb := range e.mbs {
+		if mb.yMode == predB {
+			t.Errorf("flat image: macroblock %d is B_PRED", i)
 		}
 	}
 }
@@ -468,6 +524,52 @@ func TestQuality(t *testing.T) {
 				t.Errorf("PSNR %.2f dB at quality 100, not above %.2f dB at quality 1", psnr[100], psnr[1])
 			}
 		})
+	}
+}
+
+// TestBlockCosts checks that the cost tables by which the encoder
+// estimates the rate of a block add up what a tokenWriter coding it with
+// the default probabilities does, over blocks with runs of zeros and
+// magnitudes in every token class, for every block type, start position
+// and context.
+func TestBlockCosts(t *testing.T) {
+	seed := uint64(1)
+	next := func() uint64 {
+		seed ^= seed << 13
+		seed ^= seed >> 7
+		seed ^= seed << 17
+		return seed
+	}
+	for n := range 2000 {
+		var coeffs [16]int16
+		for i := range coeffs {
+			r := next()
+			switch r % 4 {
+			case 0, 1:
+				// Zero.
+			case 2:
+				coeffs[i] = int16(r>>8%5) - 2
+			default:
+				coeffs[i] = int16(int(r>>8%(2*maxLevel+1)) - maxLevel)
+			}
+		}
+		// Cut the block short at a random position, so that it ends in
+		// dct_eob at every position.
+		for i := int(next() % 17); i < 16; i++ {
+			coeffs[i] = 0
+		}
+		for typ := range numBlockTypes {
+			for first := range 2 {
+				for ctx := range numContexts {
+					w := tokenWriter{probs: &defaultCoeffProbs}
+					wantNZ := w.putBlock(&coeffs, typ, first, ctx)
+					got, gotNZ := defaultBlockCosts.cost(&coeffs, typ, first, ctx)
+					if got != w.cost || gotNZ != wantNZ {
+						t.Fatalf("block %d %v, type %d, first %d, context %d: cost %d, %v, want %d, %v", n, coeffs, typ, first, ctx, got, gotNZ, w.cost, wantNZ)
+					}
+				}
+			}
+		}
 	}
 }
 

@@ -23,7 +23,7 @@ package vp8
 // Intra prediction modes of whole macroblocks, intra_mbmode of RFC 6386,
 // Section 11.2. The same four apply to the 16x16 luma block and to each
 // 8x8 chroma block. predB, B_PRED, predicts each 4x4 luma subblock on its
-// own; the encoder does not use it.
+// own.
 const (
 	predDC = iota
 	predV

@@ -201,7 +201,7 @@ func (d *decoder) reconstructMacroblock(mb *mbInfo, mbx, mby int, coeffs *[25][1
 		for b := range 16 {
 			x, y := x0+4*(b%4), y0+4*(b/4)
 			var e subblockEdges
-			d.loadSubblockEdges(&e, mbx, mby, b)
+			loadSubblockEdges(&e, d.y, d.yStride, d.mbw, mbx, mby, b)
 			off := y*d.yStride + x
 			predictSubblock(d.y[off:], d.yStride, &e, mb.bModes[b])
 			addResidual(d.y[off:], d.yStride, &coeffs[blockY+b])
@@ -291,35 +291,35 @@ type subblockEdges struct {
 }
 
 // loadSubblockEdges reads the edges of subblock b of the macroblock at
-// (mbx, mby) from the reconstruction, with the values of Section 12.2 for
-// pixels outside the frame.
+// (mbx, mby) from plane, the luma reconstruction of a frame mbw
+// macroblocks wide, with the values of Section 12.2 for pixels outside the
+// frame.
 //
 // The pixels above and to the right of the subblocks on the right edge of
 // a macroblock lie in the macroblock to the right, which is not yet
 // reconstructed below its first row. Subblocks 3, 7, 11 and 15 all use the
 // 4 pixels above and to the right of the macroblock, Section 12.3, which
 // for the rightmost macroblock repeat the pixel above its right edge.
-func (d *decoder) loadSubblockEdges(e *subblockEdges, mbx, mby, b int) {
+func loadSubblockEdges(e *subblockEdges, plane []uint8, s, mbw, mbx, mby, b int) {
 	bx, by := b%4, b/4
 	x, y := 16*mbx+4*bx, 16*mby+4*by
-	s := d.yStride
 	if y == 0 {
 		for i := range e.a {
 			e.a[i] = edgeAbove
 		}
 	} else {
-		copy(e.a[:4], d.y[(y-1)*s+x:])
+		copy(e.a[:4], plane[(y-1)*s+x:])
 		switch {
 		case bx < 3:
-			copy(e.a[4:], d.y[(y-1)*s+x+4:])
+			copy(e.a[4:], plane[(y-1)*s+x+4:])
 		case mby == 0:
 			for i := 4; i < 8; i++ {
 				e.a[i] = edgeAbove
 			}
-		case mbx < d.mbw-1:
-			copy(e.a[4:], d.y[(16*mby-1)*s+x+4:])
+		case mbx < mbw-1:
+			copy(e.a[4:], plane[(16*mby-1)*s+x+4:])
 		default:
-			v := d.y[(16*mby-1)*s+x+3]
+			v := plane[(16*mby-1)*s+x+3]
 			for i := 4; i < 8; i++ {
 				e.a[i] = v
 			}
@@ -331,7 +331,7 @@ func (d *decoder) loadSubblockEdges(e *subblockEdges, mbx, mby, b int) {
 		}
 	} else {
 		for i := range e.l {
-			e.l[i] = d.y[(y+i)*s+x-1]
+			e.l[i] = plane[(y+i)*s+x-1]
 		}
 	}
 	switch {
@@ -340,7 +340,7 @@ func (d *decoder) loadSubblockEdges(e *subblockEdges, mbx, mby, b int) {
 	case x == 0:
 		e.p = edgeLeft
 	default:
-		e.p = d.y[(y-1)*s+x-1]
+		e.p = plane[(y-1)*s+x-1]
 	}
 }
 
