@@ -39,6 +39,29 @@ The first releases cover **still images**, and animated WebP.
 
 The decoder and the encoder are written from the specifications, for the container and for the VP8 and VP8L bitstreams and the `ALPH` data alike; each frame of an animation is decoded as a still image would be. [`golang.org/x/image/webp`](https://pkg.go.dev/golang.org/x/image/webp) serves only as an independent control in the interoperability tests and benchmarks.
 
+#### Compression
+
+The WebP encoders were measured against `cwebp` from libwebp 1.6.0, the pinned reference, on 29 November 2026, over the 14 images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 13 generated images of at most 256 × 192. Each figure is that of `webp.Encode` divided by that of `cwebp`, so 1.10 means 10% larger or slower.
+
+| Relative to `cwebp`                | Lossy | Lossless |
+| ---------------------------------- | ----- | -------- |
+| Size, geometric mean of the corpus | 0.93  | 1.01     |
+| Size, photograph                   | 1.01  | 1.02     |
+| Encode time, total of the corpus   | 3.0   | 1.4      |
+| Encode time, photograph            | 3.6   | 1.2      |
+| Peak memory, photograph            | 1.9   | 0.77     |
+
+- **Size** comes from `BenchmarkWebPSize`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes. Lossy files are compared at equal SSIM, over the range of SSIM that both encoders reach as `Quality` and `-q` run from 5 to 100, against `cwebp` at its default settings; lossless files are compared with `cwebp -lossless -exact`. The lossy lead comes mostly from the generated gradients and illustrations, which are up to 21% smaller; on the four photographs, the real one and three generated, the two encoders are within 2.5% of each other. Lossless files range from 33% smaller, for a radial gradient, to 20% larger, for an illustration. SSIM is the only measure of quality taken, so the ratio at equal PSNR or by a perceptual metric is not known. `cwebp` makes smaller files at its slower settings: `-lossless -exact -z 9` is a further 4.9% smaller over the corpus, so `webp.Encode` is 6% larger than that, and the lossy `-m 6` was not measured.
+- **Encode time** is the median of six runs of `BenchmarkWebPEncode` for `webp.Encode`, and for `cwebp` the encoding time that `cwebp -v` reports to the millisecond, which leaves out starting the process and reading the PNG. Lossy figures are at quality 75; over the corpus, quality 50 takes 3.0 times as long and quality 90 3.4 times. Both encoders run on a single core of an Intel Core Ultra 5 125H, `cwebp` without `-mt`. Losslessly, the small generated images take several times as long as with `cwebp`, because the search for transforms, a palette and prefix code tiles costs about the same whatever the image holds.
+- **Peak memory** is the peak resident set size of a process that reads the PNG and encodes it once, measured outside the benchmarks: 8.6 MiB against 4.6 MiB lossy, and 20.8 MiB against 27.0 MiB lossless. For the smaller images both processes stay within a few MiB of an empty one, which this measure cannot separate from the encoding. `BenchmarkWebPEncode` reports the bytes allocated per encode instead, 3.1 MiB lossy and 31 MiB lossless for the photograph, which is the figure a change to an encoder reports.
+
+The gap that remains, and the time the encoders take, follow from choices the project makes on purpose:
+
+- **Encoder-side methods claimed by patents in force are left out.** The WebM bitstream licence covers only what the specifications require, so the encoders keep clear of the claimed ways of making the choices the specifications leave to an encoder, as [PATENTS.md](PATENTS.md) records with the claims. The VP8L encoder finds its backward references in a single greedy pass, compared by match length, and never selects them again from a model of the references it found or by a cost of their distance (US 8,175,403 and US 8,160,372, expected to expire in 2031 and 2030). It chooses each predictor block's mode without weighing the modes of the blocks around it, fits the color transform without an estimate of entropy, and gives prefix code groups to fixed tiles rather than to clusters of blocks with similar statistics (the family of US 8,615,138, expected to expire in 2031 in the US and 2032 in China).
+- **The VP8 encoder uses one quantizer and one loop filter level for the whole frame.** `cwebp` divides a frame into four segments by default, each with its own quantizer and filter level, as `cwebp -v` reports. Segmentation and per-macroblock loop filter adjustment are the features that US 9,924,161 and US 8,897,591 are named after, so adding either first repeats the check of PATENTS.md against their claims. Rate control, which would aim at a file size, is not implemented either.
+- **Maintainability and compression ratio come before peak speed.** Each choice is a plain search whose cost the code states: every macroblock is coded with each 16 × 16 luma mode and with `B_PRED`, and with each chroma mode, and keeps the cheapest; each block's levels are chosen on its own, with the specification's default probabilities, rather than by a trellis over the token contexts; the VP8L transforms and block sizes are chosen by an estimate of entropy, and the prefix code tiles by the exact size of the result. The search costs time, lossy encoding taking about three times as long as with `cwebp`, and `Options` offers no setting that trades size for speed.
+- **No handwritten assembly or experimental SIMD.** The encoders are portable Go, as the [design principles](#design-principles) require, and run in one goroutine, whereas libwebp has SSE2, SSE4.1 and NEON versions of its inner loops. Part of the difference in time is that, and it is not meant to be closed.
+
 ### AVIF
 
 The decoder is an AV1 Main profile decoder, because the AOMedia Patent License covers only a decoder that conforms to every non-optional part of the AV1 specification; see [PATENTS.md](PATENTS.md). `Decode` is not exposed until it conforms.
@@ -58,7 +81,7 @@ The decoder is an AV1 Main profile decoder, because the AOMedia Patent License c
 - `Decode` and `DecodeConfig` reject animated WebP and AVIF image sequences with an unsupported-feature error rather than decode them as their first frame, so callers can tell them apart from a still image. Animated WebP is decoded by `webp.DecodeAll` instead.
 - A binary that includes the `avif` package must carry [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE) in its legal notices, as Section 1.2.1 of that licence requires.
 - Colour management is out of scope: ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space.
-- Encoders target correct, conformant output first; compression efficiency and speed come after.
+- The WebP encoders' size, speed and memory against `cwebp`, and the trade-offs behind them, are described under [Compression](#compression). The AVIF encoder targets correct, conformant output first; compression efficiency and speed come after.
 
 ## API conventions
 
