@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"image"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -42,9 +43,11 @@ import (
 //
 // and compare runs with golang.org/x/perf/cmd/benchstat. Compare encoders by
 // size against SSIM rather than by their quality settings, which mean
-// different things to different encoders. The time of a reference tool
-// includes starting its process and reading and writing files, so it is an
-// upper bound, and its allocations are those of the harness only.
+// different things to different encoders; BenchmarkWebPSize does so for
+// webp.Encode against cwebp, and gives the ratio of their sizes at equal
+// SSIM. The time of a reference tool includes starting its process and
+// reading and writing files, so it is an upper bound, and its allocations
+// are those of the harness only.
 
 // benchCorpus is the part of the corpus that is benchmarked: the larger
 // images of each kind, where per-image overhead does not dominate.
@@ -165,6 +168,81 @@ func runEncodeBenchmarks(b *testing.B, encs []benchEncoder) {
 func BenchmarkWebPEncode(b *testing.B) { runEncodeBenchmarks(b, webpBenchEncoders()) }
 
 func BenchmarkAVIFEncode(b *testing.B) { runEncodeBenchmarks(b, avifBenchEncoders()) }
+
+// sizeQualities are the quality settings at which BenchmarkWebPSize samples
+// each lossy encoder, the same for webp.Encode and cwebp. The curves are
+// compared at equal SSIM, not at equal setting, so the settings only need
+// to cover both encoders' range of quality densely enough for linear
+// interpolation between them.
+var sizeQualities = func() []int {
+	var qs []int
+	for q := 5; q <= 100; q += 5 {
+		qs = append(qs, q)
+	}
+	return qs
+}()
+
+// BenchmarkWebPSize reports, for each image of the benchmark corpus, the
+// size of webp.Encode output relative to that of libwebp's cwebp, lossy as
+// "lossy-size/cwebp" and lossless as "lossless-size/cwebp": 1.25 means 25%
+// larger. Each is a unit of its own, so that benchstat gives each its own
+// table, whose geomean is the ratio over the corpus.
+//
+// The lossy ratio is taken at equal SSIM rather than at equal quality
+// setting, with imagetest.SizeRatio over the curves that sizeQualities
+// samples, every file decoded by dwebp; "SSIM-min" and "SSIM-max" are the
+// range of SSIM that both encoders reach, over which the ratio is the mean.
+// cwebp runs with its default options, which include its own changes to
+// the colour under alpha 0; SSIM is computed on premultiplied colour, which
+// they do not change. The lossless ratio is against cwebp -lossless -exact,
+// which keeps the colour under alpha 0 as webp.Encode does.
+//
+// The metrics depend only on the encoders and the corpus, not on the
+// machine or the run, so one iteration of each is enough:
+//
+//	go test -tags interop -run '^$' -bench WebPSize -benchtime 1x ./internal/interop/
+//
+// Each iteration encodes and decodes the image many times with the
+// reference tools, so its time is not reported; BenchmarkWebPEncode
+// reports the time and allocations of the encoders.
+func BenchmarkWebPSize(b *testing.B) {
+	for _, c := range benchCorpus() {
+		b.Run(c.Name, func(b *testing.B) {
+			dir := b.TempDir()
+			writeInputPNG(b, dir, "in.png", c.Image)
+			point := func(data []byte) imagetest.RatePoint {
+				ssim, err := imagetest.SSIM(c.Image, dwebpDecode(b, data))
+				if err != nil {
+					b.Fatal(err)
+				}
+				return imagetest.RatePoint{Bytes: len(data), SSIM: ssim}
+			}
+			var lossy, lo, hi, lossless float64
+			for b.Loop() {
+				var ours, ref []imagetest.RatePoint
+				for _, q := range sizeQualities {
+					ours = append(ours, point(encodeWebP(b, c.Image, &webp.Options{Quality: q})))
+					cwebp.run(b, dir, "-quiet", "-q", strconv.Itoa(q), "-o", "out.webp", "--", "in.png")
+					ref = append(ref, point(readFile(b, filepath.Join(dir, "out.webp"))))
+				}
+				var err error
+				lossy, lo, hi, err = imagetest.SizeRatio(ours, ref)
+				if err != nil {
+					b.Fatalf("webp.Encode %v against cwebp %v: %v", ours, ref, err)
+				}
+
+				data := encodeWebP(b, c.Image, &webp.Options{Lossless: true})
+				cwebp.run(b, dir, "-quiet", "-lossless", "-exact", "-o", "out.webp", "--", "in.png")
+				lossless = float64(len(data)) / float64(len(readFile(b, filepath.Join(dir, "out.webp"))))
+			}
+			b.ReportMetric(0, "ns/op")
+			b.ReportMetric(lossy, "lossy-size/cwebp")
+			b.ReportMetric(lo, "SSIM-min")
+			b.ReportMetric(hi, "SSIM-max")
+			b.ReportMetric(lossless, "lossless-size/cwebp")
+		})
+	}
+}
 
 // BenchmarkWebPEncodeAll compares webp.EncodeAll with img2webp on each
 // sequence, losslessly and at quality 75, by time, allocations and size,
