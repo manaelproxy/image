@@ -92,6 +92,17 @@ JPEG XL is specified by ISO/IEC 18181-1 (the codestream) and ISO/IEC 18181-2 (th
 
 Without the normative text, conformance to ISO/IEC 18181 is not claimed. Correctness is established by differential tests instead: every JPEG XL decoder and encoder joins `internal/interop`, which checks it against the pinned libjxl tools and the files of the [libjxl conformance suite](https://github.com/libjxl/conformance) (BSD-3-Clause). A disagreement with libjxl is treated as a bug here unless the article shows that libjxl is wrong.
 
+### Gain maps and Ultra HDR
+
+HDR gain maps and the metadata that describes them are specified by ISO 21496-1, which only ISO sells. ISO's licence terms forbid using its publications for artificial intelligence or machine learning purposes, and this repository is developed with AI assistance, so the text is not read, quoted or summarised here, and it cannot be cited. Gain map processing and Ultra HDR JPEG are written from these sources instead, in this order of precedence:
+
+1. The [Ultra HDR Image Format v1.1](https://developer.android.com/media/platform/hdr-image-format), published by Android under the Apache 2.0 licence that covers the documentation on developer.android.com. It defines the gain map math, both generation and its application for a display boost, the `hdrgm` XMP metadata, the storage of the gain map image with the Multi-Picture Format, and which metadata a decoder prefers when both are present. Its headings are not numbered, so cite it by heading (for example `// Ultra HDR v1.1, "Use the gain map to create the adapted HDR rendition"`).
+2. [libultrahdr](https://github.com/google/libultrahdr) (MIT or Apache-2.0), for what the Android specification leaves to ISO 21496-1, such as the byte layout of the ISO 21496-1 metadata segment, and for details it leaves open. Read it to learn what the format is, then write the code for this repository. Where a piece of code follows libultrahdr, name the file and function in a comment; where it adapts libultrahdr's code, record it in [THIRD_PARTY.md](THIRD_PARTY.md) with its licence notice.
+
+Other descriptions of gain maps, such as Adobe's Gain Map Specification, are used only once they are added to this list, after their terms have been checked for use with AI assistance.
+
+Without the normative text, conformance to ISO 21496-1 is not claimed. Correctness is established by numerical tests derived from the equations of the Android specification and by differential tests: every gain map and Ultra HDR decoder and encoder joins `internal/interop`, which checks it against the pinned libultrahdr tools. A disagreement with libultrahdr is treated as a bug here unless the Android specification shows that libultrahdr is wrong.
+
 ## Dependencies
 
 Production code uses only the standard library and maintained `golang.org/x` packages, and must build with `CGO_ENABLED=0`. It contains no cgo, WASM runtimes, external executables, handwritten assembly, or experimental SIMD packages, so that it stays portable and auditable. Tests follow the same rule, except the interoperability tests above, which run the reference codecs only under the `interop` build tag.
