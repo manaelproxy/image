@@ -18,7 +18,7 @@ It was taken as HEIC and exported as a 1500 × 1125 baseline JPEG with 4:2:0 chr
 
 ## `internal/heif/testdata/*.avif`
 
-Four small AVIF files written by an encoder independent of this repository, so that the container reader is tested on files it did not write. Their pixels come from the generated corpus of `internal/imagetest`: `odd-17x13` and `alpha-ramp`, written with `image/png` exactly as `writeInputPNG` in `internal/interop` writes them (SHA-256 `7c6ea2e53418922337280df416e7d0e39a2670f3237b4430fdd2968387c7a057` and `460ddac3929721b9365bf2079312bb2a8deb5e1f1e59cc493e2bb2fcd4270cfa`). They were encoded by the pinned `avifenc` 1.4.2 (aom 3.14.1) that `scripts/install-reference-codecs.sh` installs, and are kept unmodified:
+Four small AVIF files written by an encoder independent of this repository, so that the container reader, and the AV1 header parser of `internal/av1`, are tested on files they did not write. Their pixels come from the generated corpus of `internal/imagetest`: `odd-17x13` and `alpha-ramp`, written with `image/png` exactly as `writeInputPNG` in `internal/interop` writes them (SHA-256 `7c6ea2e53418922337280df416e7d0e39a2670f3237b4430fdd2968387c7a057` and `460ddac3929721b9365bf2079312bb2a8deb5e1f1e59cc493e2bb2fcd4270cfa`). They were encoded by the pinned `avifenc` 1.4.2 (aom 3.14.1) that `scripts/install-reference-codecs.sh` installs, and are kept unmodified:
 
 | File                             | Command                                                        | SHA-256                                                            |
 | -------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------ |
