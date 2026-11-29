@@ -134,15 +134,6 @@ func (m *symbolModel) bits() float64 {
 	return entropyBits(h)
 }
 
-// uniformPrior returns a prior of 1 for each of n values.
-func uniformPrior(n int) []uint32 {
-	p := make([]uint32, n)
-	for v := range p {
-		p[v] = 1
-	}
-	return p
-}
-
 // priorBits shapes the prior of a residual histogram: before any pixel is
 // counted, a residual of magnitude m, read as a signed 8-bit value, is
 // taken to have occurred 1 << (priorBits - m) times, and once for m of

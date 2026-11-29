@@ -70,11 +70,12 @@
 //     the bits of the result: the Shannon entropy of each channel, which
 //     the prefix codes come close to (see planTransforms). Each block of
 //     the predictor transform takes the mode whose residuals take the
-//     fewest bits by the histograms of the blocks before it, and each
-//     color transform element the multipliers that do the same for red
-//     and blue. The block sizes of both are searched from 4 × 4 up, and
-//     subtract green and each of the two transforms are applied only if
-//     they lower the estimate. An image of at most 256 colours is also
+//     fewest bits by the histograms of the blocks before it, whatever the
+//     modes of other blocks, and each color transform element is fitted
+//     to its block by the magnitude of the transformed values. The block
+//     sizes of both are searched from 4 × 4 up, and subtract green and
+//     each of the two transforms are applied only if they lower the
+//     estimate. PATENTS.md explains why the choices stop there. An image of at most 256 colours is also
 //     coded with the color indexing transform alone, with pixel bundling
 //     for 16 colours or fewer, and the smaller result is kept.
 //   - Backward references come from a single greedy pass over hash chains;

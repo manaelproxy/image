@@ -89,6 +89,37 @@ func TestPredictAll(t *testing.T) {
 	}
 }
 
+// TestMultiplierEstimate checks the least-squares estimate, including on
+// the largest block, 512 × 512, of the largest magnitudes, whose sums do
+// not fit in 32 bits.
+func TestMultiplierEstimate(t *testing.T) {
+	const n = 1 << (2 * maxSizeBits)
+	fill := func(v int8) []int8 {
+		s := make([]int8, n)
+		for i := range s {
+			s[i] = v
+		}
+		return s
+	}
+	for _, c := range []struct {
+		name   string
+		xs, ys []int8
+		want   int
+	}{
+		{"zero", []int8{0, 0}, []int8{5, -3}, 0},
+		{"equal", []int8{10, -20, 30}, []int8{10, -20, 30}, 32},
+		{"half", []int8{40, -20}, []int8{20, -10}, 16},
+		{"negative", []int8{40, -20}, []int8{-20, 10}, -16},
+		{"128x128-64", fill(64)[:128*128], fill(64)[:128*128], 32},
+		{"largest-equal", fill(-128), fill(-128), 32},
+		{"largest-opposite", fill(-128), fill(127), -32},
+	} {
+		if got := multiplierEstimate(c.xs, c.ys); got != c.want {
+			t.Errorf("%s: multiplierEstimate = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
 func TestLog2Count(t *testing.T) {
 	tab := log2Table()
 	for _, x := range []uint32{1, 2, 3, log2TableSize - 1, log2TableSize, log2TableSize + 1, 12345, 1<<20 - 1, 1 << 20, 1<<28 + 12345, math.MaxUint32} {

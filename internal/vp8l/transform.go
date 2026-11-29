@@ -229,16 +229,18 @@ func fixedPrediction(argb []uint32, width, x, y int) (uint32, bool) {
 //
 // The blocks are visited in scan order, and each takes the mode whose
 // residuals take the fewest bits by the histograms of the residuals of the
-// blocks before it, channel by channel, as entropy.go describes. The mode
-// itself is counted the same way among the modes chosen before it, since
-// the predictor image is coded too. The estimate returned is that of the
-// histograms once every block is counted.
+// blocks before it, channel by channel, as entropy.go describes. The modes
+// chosen for other blocks do not enter the choice, so that no mode is
+// preferred because a neighbouring or earlier block uses it (see
+// PATENTS.md). The estimate returned is that of the histograms once every
+// block is counted, with the bits of the modes, which the choice of block
+// size weighs.
 func choosePredictors(argb []uint32, width, height, sizeBits int) (modes []uint32, bits float64) {
 	t := log2Table()
 	cols, rows := blockGrid(width, height, sizeBits)
 	modes = make([]uint32, cols*rows)
 	residuals := newPixelModels()
-	modeModel := newSymbolModel(uniformPrior(numPredictors))
+	var modeCounts [numPredictors]uint32
 
 	// A channel that holds the value of 0xff000000 throughout, such as
 	// alpha in an opaque image, has residual 0 under every mode, so only
@@ -273,7 +275,6 @@ func choosePredictors(argb []uint32, width, height, sizeBits int) (modes []uint3
 			var gains [numPredictors]float64
 			for mode := range res {
 				res[mode] = res[mode][:0]
-				gains[mode] = modeModel.log2[mode]
 			}
 			// The pixels of the top row and the left column have
 			// predictions of their own, and are counted below.
@@ -300,7 +301,7 @@ func choosePredictors(argb []uint32, width, height, sizeBits int) (modes []uint3
 				}
 			}
 			bestRes := res[best]
-			modeModel.add(t, best)
+			modeCounts[best]++
 			for _, r := range bestRes {
 				residuals.add(t, r)
 			}
@@ -318,7 +319,7 @@ func choosePredictors(argb []uint32, width, height, sizeBits int) (modes []uint3
 			modes[by*cols+bx] = argbOf(0xff, 0, uint8(best), 0)
 		}
 	}
-	return modes, residuals.bits() + modeModel.bits()
+	return modes, residuals.bits() + entropyBits(modeCounts[:])
 }
 
 // applyPredictor replaces argb, a width × height image, with its
@@ -365,74 +366,66 @@ func (e colorTransformElement) forward(p uint32) uint32 {
 // multiplierEstimate returns the least-squares estimate of the
 // multiplier t for which the values ys[k] - (t * xs[k] >> 5) are smallest
 // in magnitude, and 0 when every xs[k] is 0.
+//
+// The sums are kept in 64 bits: a block of 512 × 512 values of magnitude
+// up to 128 sums to 2^32 squared, and 32 times that, which an int of 32
+// bits does not hold.
 func multiplierEstimate(xs, ys []int8) int {
-	var sxy, sxx int
+	var sxy, sxx int64
 	for k, x := range xs {
-		sxy += int(x) * int(ys[k])
-		sxx += int(x) * int(x)
+		sxy += int64(x) * int64(ys[k])
+		sxx += int64(x) * int64(x)
 	}
 	if sxx == 0 {
 		return 0
 	}
 	if sxy < 0 {
-		return (32*sxy - sxx/2) / sxx
+		return int((32*sxy - sxx/2) / sxx)
 	}
-	return (32*sxy + sxx/2) / sxx
+	return int((32*sxy + sxx/2) / sxx)
 }
 
-// multiplierCandidates is how far either side of its least-squares
-// estimate a multiplier is searched.
-const multiplierCandidates = 2
-
-// chooseMultiplier returns the multiplier m for which the values ys[k] -
-// (m * xs[k] >> 5) take the fewest bits by values, the model of the
-// channel they are coded in, counting m itself by multipliers, the model
-// of the multipliers chosen before it. It tries 0 and the integers near
-// the least-squares estimate.
-func chooseMultiplier(xs, ys []int8, values, multipliers *symbolModel) int8 {
-	gain := func(m int8) float64 {
-		g := multipliers.log2[uint8(m)]
+// bestMultiplier chooses t for which the values ys[k] - (t * xs[k] >> 5)
+// are smallest in magnitude. The least-squares fit gives a first estimate,
+// which is checked against its neighbours and against 0.
+//
+// The multipliers are fitted by magnitude, not by the entropy estimate of
+// entropy.go, which only the block size and whether to apply the color
+// transform are chosen by; see PATENTS.md.
+func bestMultiplier(xs, ys []int8) int8 {
+	cost := func(t int8) int {
+		n := 0
 		for k, x := range xs {
-			g += values.log2[uint8(int(ys[k])-colorTransformDelta(m, x))]
+			n += abs(int(int8(int(ys[k]) - colorTransformDelta(t, x))))
 		}
-		return g
+		return n
 	}
 	best := int8(0)
-	bestGain := gain(0)
+	bestCost := cost(0)
 	est := multiplierEstimate(xs, ys)
-	for m := est - multiplierCandidates; m <= est+multiplierCandidates; m++ {
-		if m < math.MinInt8 || m > math.MaxInt8 || m == 0 {
+	for t := est - 2; t <= est+2; t++ {
+		if t < math.MinInt8 || t > math.MaxInt8 || t == 0 {
 			continue
 		}
-		if g := gain(int8(m)); g > bestGain {
-			best, bestGain = int8(m), g
+		if c := cost(int8(t)); c < bestCost {
+			best, bestCost = int8(t), c
 		}
 	}
 	return best
 }
 
-// chooseColorTransform chooses a color transform element for each block
-// of 1 << sizeBits pixels of argb, a width × height image, and returns the
-// color transform image of RFC 9649, Section 3.5.2, and the estimated bits
-// of the red and blue channels of the transformed image and of the
-// elements. argb is not modified.
-//
-// The blocks are visited in scan order. Each multiplier in turn,
-// green_to_red, green_to_blue and then red_to_blue on the blue that
-// green_to_blue leaves, takes the value whose transformed channel takes
-// the fewest bits by the estimate in entropy.go, among the pixels of the
-// blocks before it, counting the multiplier among those chosen before it.
+// chooseColorTransform fits a color transform element to each block of 1
+// << sizeBits pixels of argb, a width × height image, with bestMultiplier,
+// and returns the color transform image of RFC 9649, Section 3.5.2, and
+// the estimated bits of the red and blue channels of the transformed image
+// and of the elements. argb is not modified.
 func chooseColorTransform(argb []uint32, width, height, sizeBits int) (elements []uint32, bits float64) {
-	t := log2Table()
 	cols, rows := blockGrid(width, height, sizeBits)
 	elements = make([]uint32, cols*rows)
-	prior := residualPrior()
-	reds, blues := newSymbolModel(prior), newSymbolModel(prior)
+	var reds, blues [256]uint32
 	// Section 3.5.2: the element is stored with red_to_blue in red,
 	// green_to_blue in green and green_to_red in blue.
-	redToBlue := newSymbolModel(uniformPrior(256))
-	greenToBlue := newSymbolModel(uniformPrior(256))
-	greenToRed := newSymbolModel(uniformPrior(256))
+	var redToBlue, greenToBlue, greenToRed [256]uint32
 	n := min(1<<sizeBits, width) * min(1<<sizeBits, height) // Pixels in a block.
 	rs, gs, bs := make([]int8, 0, n), make([]int8, 0, n), make([]int8, 0, n)
 	for by := range rows {
@@ -448,24 +441,25 @@ func chooseColorTransform(argb []uint32, width, height, sizeBits int) (elements 
 				}
 			}
 			var e colorTransformElement
-			e.greenToRed = chooseMultiplier(gs, rs, reds, greenToRed)
-			e.greenToBlue = chooseMultiplier(gs, bs, blues, greenToBlue)
+			e.greenToRed = bestMultiplier(gs, rs)
+			e.greenToBlue = bestMultiplier(gs, bs)
 			for k, g := range gs {
 				bs[k] = int8(int(bs[k]) - colorTransformDelta(e.greenToBlue, g))
 			}
-			e.redToBlue = chooseMultiplier(rs, bs, blues, redToBlue)
+			e.redToBlue = bestMultiplier(rs, bs)
 
 			for k, r := range rs {
-				reds.add(t, int(uint8(int(r)-colorTransformDelta(e.greenToRed, gs[k]))))
-				blues.add(t, int(uint8(int(bs[k])-colorTransformDelta(e.redToBlue, r))))
+				reds[uint8(int(r)-colorTransformDelta(e.greenToRed, gs[k]))]++
+				blues[uint8(int(bs[k])-colorTransformDelta(e.redToBlue, r))]++
 			}
-			redToBlue.add(t, int(uint8(e.redToBlue)))
-			greenToBlue.add(t, int(uint8(e.greenToBlue)))
-			greenToRed.add(t, int(uint8(e.greenToRed)))
+			redToBlue[uint8(e.redToBlue)]++
+			greenToBlue[uint8(e.greenToBlue)]++
+			greenToRed[uint8(e.greenToRed)]++
 			elements[by*cols+bx] = argbOf(0xff, uint8(e.redToBlue), uint8(e.greenToBlue), uint8(e.greenToRed))
 		}
 	}
-	bits = reds.bits() + blues.bits() + redToBlue.bits() + greenToBlue.bits() + greenToRed.bits()
+	bits = entropyBits(reds[:]) + entropyBits(blues[:]) +
+		entropyBits(redToBlue[:]) + entropyBits(greenToBlue[:]) + entropyBits(greenToRed[:])
 	return elements, bits
 }
 
