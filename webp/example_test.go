@@ -158,6 +158,50 @@ func Example_untrustedInput() {
 	// Output: (0,0)-(4,3)
 }
 
+// A program that decodes untrusted animations checks what DecodeAllConfig
+// reports against its budget before DecodeAll decodes the frames: their
+// number, their pixels, and the canvas that Canvases assembles them into.
+// DecodeAllConfig reads an animation to its end, so the bytes it reads are
+// kept and read again by DecodeAll rather than read twice from the input,
+// which is then held at most twice, here and in DecodeAll, each time
+// within maxBytes. A still file is reported as one frame, so the same
+// check serves every WebP file.
+func Example_untrustedAnimation() {
+	const (
+		maxBytes  = 8 << 20     // 8 MiB of compressed data
+		maxFrames = 1000        // frames, however small
+		maxPixels = 4096 * 4096 // 64 MiB as NRGBA, frames and canvas together
+	)
+	var upload bytes.Buffer // stands for a request body or a file
+	a := &webp.Animation{
+		Config: image.Config{Width: 8, Height: 6},
+		Frames: []webp.Frame{
+			{Image: translucent(color.NRGBA{R: 0xff, A: 0xff}), Duration: 100 * time.Millisecond},
+			{Image: translucent(color.NRGBA{B: 0xff, A: 0xff}), Duration: 100 * time.Millisecond},
+		},
+	}
+	if err := webp.EncodeAll(&upload, a, &webp.Options{Lossless: true}); err != nil {
+		log.Fatal(err)
+	}
+
+	r := io.LimitReader(&upload, maxBytes)
+	var head bytes.Buffer
+	c, err := webp.DecodeAllConfig(io.TeeReader(r, &head))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if c.Frames > maxFrames || c.FramePixels+c.Config.Width*c.Config.Height > maxPixels {
+		log.Fatalf("animation of %d frames of %d pixels on a %dx%d canvas is over the limit",
+			c.Frames, c.FramePixels, c.Config.Width, c.Config.Height)
+	}
+	got, err := webp.DecodeAll(io.MultiReader(&head, r))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(c.Frames, c.FramePixels, len(got.Frames), got.Config.Width, got.Config.Height)
+	// Output: 2 24 2 8 6
+}
+
 // Importing the package registers the "webp" format, so image.Decode
 // reads WebP files.
 func Example_imageDecode() {

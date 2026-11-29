@@ -68,10 +68,10 @@
 //
 // # Untrusted input
 //
-// Decode, DecodeConfig and DecodeAll are written to be fed arbitrary
-// bytes: malformed input returns an error rather than a panic, and no
-// allocation is sized from a field of the stream before the data it
-// describes has been read.
+// Decode, DecodeConfig, DecodeAll and DecodeAllConfig are written to be
+// fed arbitrary bytes: malformed input returns an error rather than a
+// panic, and no allocation is sized from a field of the stream before the
+// data it describes has been read.
 // A valid file can still ask for much: one of a few dozen bytes can
 // declare a 16383x16383 image, which Decode holds in up to 4 bytes per
 // pixel, about 1 GiB, and takes seconds of CPU time to fill. A program
@@ -92,18 +92,22 @@
 // DecodeAll reads an animation to its end and checks every frame header
 // before it decodes any frame. The frames may hold at most as many pixels
 // together as the largest still image, so that DecodeAll needs no more
-// memory than Decode does at worst, about 1 GiB. Canvases then allocates a
-// single canvas, however many frames there are, of up to 16383x16383
-// pixels, whatever the size of the frames, so a program checks the canvas
-// size in Animation.Config against its budget before calling it. The
-// package has no
-// counterpart of DecodeConfig for an animation, so that limit is the only
-// one on what DecodeAll decodes, and a program whose budget is smaller
-// does not call DecodeAll on untrusted input.
+// memory than Decode does at worst, about 1 GiB, and Canvases then
+// allocates a single canvas, however many frames there are, of up to
+// 16383x16383 pixels, whatever the size of the frames. A program whose
+// budget is smaller calls DecodeAllConfig first, as the package example
+// for animations shows. It reads the same headers without keeping or
+// decoding a frame, reports the canvas size, the number of frames and
+// their pixels together, and the program rejects an animation over its
+// budget before calling DecodeAll. DecodeAllConfig reads an animation to
+// the end of the file, so the program keeps the bytes it reads and gives
+// them to DecodeAll rather than reading the input twice. It reports a
+// still file as the one frame that DecodeAll returns for it, so the same
+// check serves every WebP file.
 //
 // The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll,
-// Encode and EncodeAll may be called from any number of goroutines at
-// once, each with its own reader or writer. Encode takes time and memory in
-// proportion to the number of pixels of the image it is given, and
-// EncodeAll to the number of pixels of all its frames.
+// DecodeAllConfig, Encode and EncodeAll may be called from any number of
+// goroutines at once, each with its own reader or writer. Encode takes
+// time and memory in proportion to the number of pixels of the image it
+// is given, and EncodeAll to the number of pixels of all its frames.
 package webp

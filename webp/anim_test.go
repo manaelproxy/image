@@ -137,6 +137,30 @@ func checkCanvases(t *testing.T, a *Animation) {
 	}
 }
 
+// checkAllConfig checks that DecodeAllConfig of data reports the canvas,
+// the number of frames and their pixels of a, which DecodeAll returned
+// for data.
+func checkAllConfig(t *testing.T, data []byte, a *Animation) {
+	t.Helper()
+	c, err := DecodeAllConfig(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("DecodeAll succeeded, DecodeAllConfig failed: %v", err)
+	}
+	if want := allConfigOf(a); c != want {
+		t.Errorf("DecodeAllConfig = %+v, want %+v", c, want)
+	}
+}
+
+// allConfigOf returns the AnimationConfig that describes a.
+func allConfigOf(a *Animation) AnimationConfig {
+	c := AnimationConfig{Config: a.Config, Frames: len(a.Frames)}
+	for _, f := range a.Frames {
+		b := f.Image.Bounds()
+		c.FramePixels += b.Dx() * b.Dy()
+	}
+	return c
+}
+
 // TestDecodeAllSequences decodes an animated file of each sequence and
 // checks the animation's parameters, each frame against its source or,
 // when lossy, against Decode of the same frame as a still image, and the
@@ -196,6 +220,7 @@ func TestDecodeAllSequences(t *testing.T) {
 				}
 			}
 			checkCanvases(t, a)
+			checkAllConfig(t, data, a)
 
 			var unsupported UnsupportedError
 			if _, err := Decode(bytes.NewReader(data)); !errors.As(err, &unsupported) {
@@ -230,6 +255,7 @@ func TestDecodeAllStill(t *testing.T) {
 			if typeName(f.Image) != typeName(still) {
 				t.Errorf("%s, alpha %d: decoded to %s, Decode to %s", name, alpha, typeName(f.Image), typeName(still))
 			}
+			checkAllConfig(t, data, a)
 			if o != nil {
 				if d, err := imagetest.Compare(collectCanvases(t, a)[0], m, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
 					t.Errorf("%s, alpha %d: canvas differs from the source: %v %v", name, alpha, d, err)
@@ -323,12 +349,15 @@ func TestDecodeAllContainer(t *testing.T) {
 				tc.check(t, a)
 			}
 			checkCanvases(t, a)
+			checkAllConfig(t, tc.data, a)
 		})
 	}
 }
 
 // TestDecodeAllInvalid checks the error that DecodeAll returns for
-// animated files that break RFC 9649 or exceed the package's limits.
+// animated files that break RFC 9649 or exceed the package's limits, and
+// that DecodeAllConfig returns the same error for those that the headers
+// settle.
 func TestDecodeAllInvalid(t *testing.T) {
 	bs := newTestBitstreams(t)
 	const anim = vp8xAnimationFlag
@@ -353,6 +382,10 @@ func TestDecodeAllInvalid(t *testing.T) {
 		binary.LittleEndian.PutUint32(data[4:], uint32(len(data)-8+delta))
 		return data
 	}
+
+	// Only decoding a frame finds the error in these, so DecodeAllConfig
+	// does not report it.
+	inBitstream := map[string]bool{"frame-bitstream": true}
 
 	var formatError FormatError
 	var unsupported UnsupportedError
@@ -394,8 +427,17 @@ func TestDecodeAllInvalid(t *testing.T) {
 			anmfChunk(0, 0, maxDimension, maxDimension, 0, 0, huge), anmfChunk(0, 0, 2, 2, 0, 0, tiny)), &unsupported},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := DecodeAll(bytes.NewReader(tc.data)); !errors.As(err, tc.want) {
+			_, err := DecodeAll(bytes.NewReader(tc.data))
+			if !errors.As(err, tc.want) {
 				t.Errorf("DecodeAll error = %v (%T), want %T", err, err, tc.want)
+			}
+			_, cerr := DecodeAllConfig(bytes.NewReader(tc.data))
+			if inBitstream[tc.name] {
+				if cerr != nil {
+					t.Errorf("DecodeAllConfig error = %v, want nil", cerr)
+				}
+			} else if cerr != err {
+				t.Errorf("DecodeAllConfig error = %v, want %v as from DecodeAll", cerr, err)
 			}
 			if _, err := Decode(bytes.NewReader(tc.data)); !errors.As(err, &unsupported) {
 				t.Errorf("Decode error = %v, want an UnsupportedError", err)
@@ -405,8 +447,8 @@ func TestDecodeAllInvalid(t *testing.T) {
 }
 
 // TestDecodeAllTruncated checks that every proper prefix of an animated
-// file returns io.ErrUnexpectedEOF, and that an error from the reader is
-// returned as is.
+// file returns io.ErrUnexpectedEOF from DecodeAll and DecodeAllConfig,
+// and that an error from the reader is returned as is.
 func TestDecodeAllTruncated(t *testing.T) {
 	errRead := errors.New("read failed")
 	s := imagetest.Sequences()[0]
@@ -417,6 +459,12 @@ func TestDecodeAllTruncated(t *testing.T) {
 		}
 		if _, err := DecodeAll(&errorReader{data[:n], errRead}); err != errRead {
 			t.Errorf("DecodeAll failing after %d bytes: error = %v, want %v", n, err, errRead)
+		}
+		if _, err := DecodeAllConfig(bytes.NewReader(data[:n])); err != io.ErrUnexpectedEOF {
+			t.Errorf("DecodeAllConfig of %d of %d bytes: error = %v, want io.ErrUnexpectedEOF", n, len(data), err)
+		}
+		if _, err := DecodeAllConfig(&errorReader{data[:n], errRead}); err != errRead {
+			t.Errorf("DecodeAllConfig failing after %d bytes: error = %v, want %v", n, err, errRead)
 		}
 	}
 }
@@ -511,6 +559,79 @@ func TestDecodeAllAllocation(t *testing.T) {
 	}
 }
 
+// TestDecodeAllConfigAllocation checks that DecodeAllConfig allocates a
+// fixed amount whatever the headers declare: an 'ANMF' chunk that claims
+// 4 GB, frames that claim more pixels than the limit, many tiny frames on
+// the largest canvas, and a few hundred bytes that declare frames as
+// large as the limit, which DecodeAll would take a gigabyte to hold.
+func TestDecodeAllConfigAllocation(t *testing.T) {
+	const side = maxDimension
+	vp8x := vp8xChunk(vp8xAnimationFlag, side, side)
+	animc := animChunk(color.NRGBA{}, 0)
+	huge := chunk{"VP8L", solidVP8L(side, side, color.NRGBA{A: 0xff})}
+	half := chunk{"VP8L", solidVP8L(side, side/2, color.NRGBA{A: 0xff})}
+	tiny := chunk{"VP8L", solidVP8L(2, 2, color.NRGBA{R: 0xff, A: 0xff})}
+	claim := riffFile(vp8x, animc)
+	binary.LittleEndian.PutUint32(claim[4:], maxRIFFSize)
+	claim = cat(claim, []byte("ANMF"), le32(maxRIFFSize-64), make([]byte, 64))
+	tinyFrames := []chunk{vp8x, animc}
+	for i := range 1000 {
+		tinyFrames = append(tinyFrames, anmfChunk(2*i, 2*i, 2, 2, 0, 0, tiny))
+	}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want AnimationConfig // with err nil
+		err  error
+	}{
+		{"anmf-claims-4gb", claim, AnimationConfig{}, io.ErrUnexpectedEOF},
+		{"pixels-over-limit", riffFile(vp8x, animc, anmfChunk(0, 0, side, side, 0, 0, huge), anmfChunk(0, 0, side, side, 0, 0, huge)), AnimationConfig{}, UnsupportedError("")},
+		{"tiny-frames-on-large-canvas", riffFile(tinyFrames...), AnimationConfig{Frames: 1000, FramePixels: 4000}, nil},
+		{"frames-at-the-limit", riffFile(vp8x, animc, anmfChunk(0, 0, side, side/2, 0, 0, half), anmfChunk(0, 0, side, side/2, 0, 0, half), anmfChunk(0, 0, side, 1, 0, 0, chunk{"VP8L", solidVP8L(side, 1, color.NRGBA{A: 0xff})})),
+			AnimationConfig{Frames: 3, FramePixels: side * side}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			c, err := DecodeAllConfig(bytes.NewReader(tc.data))
+			runtime.ReadMemStats(&after)
+			switch tc.err.(type) {
+			case nil:
+				if err != nil {
+					t.Fatal(err)
+				}
+				tc.want.Config = image.Config{ColorModel: color.NRGBAModel, Width: side, Height: side}
+				if c != tc.want {
+					t.Errorf("DecodeAllConfig = %+v, want %+v", c, tc.want)
+				}
+			case UnsupportedError:
+				var unsupported UnsupportedError
+				if !errors.As(err, &unsupported) {
+					t.Errorf("DecodeAllConfig error = %v, want an UnsupportedError", err)
+				}
+			default:
+				if err != tc.err {
+					t.Errorf("DecodeAllConfig error = %v, want %v", err, tc.err)
+				}
+			}
+			if raceEnabled {
+				// Skipping a chunk then allocates whenever the race
+				// detector drops io.Discard's pooled buffer.
+				return
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; n > 1<<16 {
+				t.Errorf("DecodeAllConfig allocated %d bytes for a %d-byte file", n, len(tc.data))
+			}
+			// Nor does the number of allocations grow with the number
+			// of frames or chunks.
+			if n := testing.AllocsPerRun(1, func() { _, _ = DecodeAllConfig(bytes.NewReader(tc.data)) }); n > 16 {
+				t.Errorf("DecodeAllConfig made %v allocations for a %d-byte file", n, len(tc.data))
+			}
+		})
+	}
+}
+
 // TestCanvases checks Canvases on animations built in memory: every pair
 // of source and canvas alpha blended, frames partly outside the canvas or
 // without an image, a frame type that DecodeAll does not return, and an
@@ -559,24 +680,13 @@ func TestCanvases(t *testing.T) {
 	}
 }
 
-// fuzzFramePixels returns the pixels that DecodeAll would decode from
-// data, as the frames' headers declare them, or -1 if they are invalid.
-func fuzzFramePixels(data []byte) int {
-	var as animationScan
-	h, err := scanFile(bytes.NewReader(data), nil, &as)
-	if err != nil {
-		return -1
-	}
-	if as.animated {
-		return int(as.pixels)
-	}
-	return h.width * h.height
-}
-
-// FuzzDecodeAll checks that DecodeAll neither panics nor returns
-// undocumented errors, that the frames it returns are of the types that
-// Decode returns and inside the canvas, and that Canvases assembles them. As in FuzzDecode, only files within
-// a pixel budget are decoded, which the headers settle.
+// FuzzDecodeAll checks that DecodeAll and DecodeAllConfig neither panic
+// nor return undocumented errors, that DecodeAllConfig returns the error
+// that DecodeAll returns for the headers and otherwise describes what
+// DecodeAll returns, that the frames are of the types that Decode returns
+// and inside the canvas, and that Canvases assembles them. As in
+// FuzzDecode, only files within a pixel budget are decoded, which
+// DecodeAllConfig reports, as a server would check it.
 func FuzzDecodeAll(f *testing.F) {
 	for _, s := range imagetest.Sequences() {
 		f.Add(sequenceFile(f, &s, color.NRGBA{1, 2, 3, 4}, 2))
@@ -585,17 +695,24 @@ func FuzzDecodeAll(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		pixels := fuzzFramePixels(data)
-		if pixels > fuzzMaxPixels {
+		c, cerr := DecodeAllConfig(bytes.NewReader(data))
+		if cerr == nil && c.FramePixels > fuzzMaxPixels {
 			return
 		}
 		a, err := DecodeAll(bytes.NewReader(data))
+		if cerr != nil {
+			checkDecodeError(t, cerr)
+			if err != cerr {
+				t.Fatalf("DecodeAllConfig error = %v, DecodeAll error = %v", cerr, err)
+			}
+			return
+		}
 		if err != nil {
 			checkDecodeError(t, err)
 			return
 		}
-		if pixels < 0 {
-			t.Fatal("DecodeAll succeeded on a file whose headers are invalid")
+		if want := allConfigOf(a); c != want {
+			t.Fatalf("DecodeAllConfig = %+v, DecodeAll returned %+v", c, want)
 		}
 		canvas := image.Rect(0, 0, a.Config.Width, a.Config.Height)
 		if len(a.Frames) == 0 {
