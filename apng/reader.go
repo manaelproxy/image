@@ -1,0 +1,628 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package apng
+
+import (
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+	"image"
+	"io"
+	"slices"
+)
+
+// signature is the PNG signature, Section 5.2.
+const signature = "\x89PNG\r\n\x1a\n"
+
+// chunkType is the type of a chunk, four bytes compared as a binary value,
+// Section 5.3.
+type chunkType [4]byte
+
+func (t chunkType) String() string { return string(t[:]) }
+
+var (
+	typeIHDR = chunkType{'I', 'H', 'D', 'R'}
+	typePLTE = chunkType{'P', 'L', 'T', 'E'}
+	typeIDAT = chunkType{'I', 'D', 'A', 'T'}
+	typeIEND = chunkType{'I', 'E', 'N', 'D'}
+	typeTRNS = chunkType{'t', 'R', 'N', 'S'}
+	typeACTL = chunkType{'a', 'c', 'T', 'L'}
+	typeFCTL = chunkType{'f', 'c', 'T', 'L'}
+	typeFDAT = chunkType{'f', 'd', 'A', 'T'}
+)
+
+const (
+	// maxUint31 is the largest PNG four-byte unsigned integer, Section
+	// 7.1, and the longest chunk data, Section 5.3.
+	maxUint31 = 1<<31 - 1
+
+	// The lengths of the chunks whose data has a fixed size: IHDR,
+	// Section 11.2.1, acTL, Section 11.3.6.1, and fcTL, Table 27.
+	ihdrLength = 13
+	actlLength = 8
+	fctlLength = 26
+	// seqLength is the size of the sequence_number that starts the data of
+	// an fdAT chunk, Table 28.
+	seqLength = 4
+
+	// maxPixels is the most pixels that the images DecodeAll decodes may
+	// hold together, the default image included, and the largest canvas.
+	maxPixels = 1 << 28
+	// maxFrames is the most frames DecodeAll returns.
+	maxFrames = 1 << 16
+)
+
+// The colour types of Section 11.2.1, Table 12.
+const (
+	colorGray           = 0
+	colorTrueColor      = 2
+	colorIndexed        = 3
+	colorGrayAlpha      = 4
+	colorTrueColorAlpha = 6
+)
+
+// The values of dispose_op and blend_op, Section 11.3.6.2.
+const (
+	maxDisposeOp = 2
+	maxBlendOp   = 1
+)
+
+// codedFrame is a frame whose fcTL chunk has been read and checked, but
+// whose image has not been decoded.
+type codedFrame struct {
+	rect               image.Rectangle
+	delayNum, delayDen uint16
+	dispose            DisposalMethod
+	blend              BlendMethod
+	// data is the concatenated frame_data of the frame's fdAT chunks, when
+	// the scanner keeps the image data. It is empty for a frame whose
+	// image is the default image.
+	data []byte
+}
+
+// scanner reads the chunks of a PNG datastream and checks them against
+// the rules of Sections 5 and 11 that bear on decoding the default image
+// and the frames. It keeps the image data only when keep is set; without
+// it, it allocates nothing that depends on the input.
+type scanner struct {
+	r    io.Reader
+	keep bool
+	// crc is the CRC of the current chunk so far, Section 5.5.
+	crc uint32
+	// buf holds the data of the small chunks and is the buffer through
+	// which chunks are skipped, and crcBuf holds a CRC as it is read.
+	buf    [4096]byte
+	crcBuf [4]byte
+
+	// ihdr is the data of the IHDR chunk, from which width, height and
+	// the fields below are parsed.
+	ihdr                     [ihdrLength]byte
+	width, height            int
+	depth, colorType         uint8
+	plte                     [3 * 256]byte
+	plteLen                  int
+	havePLTE                 bool
+	trns                     [256]byte
+	trnsLen                  int
+	haveTRNS                 bool
+	inIDAT, afterIDAT        bool
+	defaultData              []byte
+	animated, defaultIsFrame bool
+
+	// numFrames and numPlays are the fields of the acTL chunk.
+	numFrames, numPlays int
+	// seq is the sequence number that the next fcTL or fdAT chunk must
+	// have, Section 4.9.2.
+	seq uint32
+	// count is the number of fcTL chunks so far.
+	count int
+	// fdatFrame is set when the frame of the last fcTL chunk takes its
+	// image from fdAT chunks, and fdatChunks counts those chunks so far.
+	fdatFrame  bool
+	fdatChunks int
+	// pixels is the number of pixels of the images to be decoded so far:
+	// the default image and the frames that come from fdAT chunks.
+	pixels uint64
+	// frames holds the frames when the scanner keeps the image data.
+	frames []codedFrame
+}
+
+// eof turns the io.EOF of a stream that ends before its IEND chunk into
+// io.ErrUnexpectedEOF; any other error is returned as is.
+func eof(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// isLetter reports whether c is an ISO 646 letter, the only bytes a chunk
+// type may hold, Section 5.3.
+func isLetter(c byte) bool {
+	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z'
+}
+
+// scan reads a PNG datastream from r up to and including its IEND chunk.
+func scan(r io.Reader, keep bool) (*scanner, error) {
+	s := &scanner{r: r, keep: keep}
+	if _, err := io.ReadFull(r, s.buf[:len(signature)]); err != nil {
+		return nil, eof(err)
+	}
+	// Section 13.1: decoders should verify all eight bytes of the
+	// signature.
+	if string(s.buf[:len(signature)]) != signature {
+		return nil, FormatError("not a PNG file")
+	}
+	// Section 5.6, Table 7: IHDR shall be first.
+	t, n, err := s.next()
+	if err != nil {
+		return nil, err
+	}
+	if t != typeIHDR {
+		return nil, FormatError(fmt.Sprintf("first chunk is %v, not IHDR", t))
+	}
+	if err := s.header(n); err != nil {
+		return nil, err
+	}
+	for {
+		t, n, err := s.next()
+		if err != nil {
+			return nil, err
+		}
+		if s.inIDAT && t != typeIDAT {
+			s.inIDAT, s.afterIDAT = false, true
+		}
+		switch t {
+		case typeIHDR:
+			return nil, FormatError("more than one IHDR chunk")
+		case typePLTE:
+			err = s.palette(n)
+		case typeTRNS:
+			err = s.transparency(n)
+		case typeIDAT:
+			err = s.imageData(n)
+		case typeACTL:
+			err = s.animationControl(n)
+		case typeFCTL:
+			err = s.frameControl(n)
+		case typeFDAT:
+			err = s.frameData(n)
+		case typeIEND:
+			return s, s.end(n)
+		default:
+			// Section 13.1: an unknown critical chunk is fatal to a
+			// decoder that extracts the image, and an unknown ancillary
+			// chunk is never an error. Bit 5 of the first byte is 0 for a
+			// critical chunk, Section 5.4.
+			if t[0]&0x20 == 0 {
+				return nil, UnsupportedError(fmt.Sprintf("unknown critical chunk %v", t))
+			}
+			err = s.skip(t, n)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// next reads the Length and Chunk Type of the next chunk, Section 5.3, and
+// starts its CRC.
+func (s *scanner) next() (chunkType, uint32, error) {
+	b := s.buf[:8]
+	if _, err := io.ReadFull(s.r, b); err != nil {
+		return chunkType{}, 0, eof(err)
+	}
+	n := binary.BigEndian.Uint32(b)
+	t := chunkType(b[4:8])
+	for _, c := range t {
+		if !isLetter(c) {
+			return chunkType{}, 0, FormatError(fmt.Sprintf("invalid chunk type %q", t.String()))
+		}
+	}
+	if n > maxUint31 {
+		return chunkType{}, 0, FormatError(fmt.Sprintf("%v chunk length %d exceeds 2^31-1", t, n))
+	}
+	// The CRC is taken over b rather than t, which would then escape to
+	// the heap with every chunk.
+	s.crc = crc32.Update(0, crc32.IEEETable, b[4:8])
+	return t, n, nil
+}
+
+// read reads the data of a chunk of type t into b, and the CRC that
+// follows it, which it checks, so that the data is checked before it is
+// processed, Section 13.1.
+func (s *scanner) read(t chunkType, b []byte) error {
+	if _, err := io.ReadFull(s.r, b); err != nil {
+		return eof(err)
+	}
+	s.crc = crc32.Update(s.crc, crc32.IEEETable, b)
+	return s.checkCRC(t)
+}
+
+// checkCRC reads the CRC of a chunk of type t whose data has been read,
+// and checks it against the data, Section 5.5.
+func (s *scanner) checkCRC(t chunkType) error {
+	b := s.crcBuf[:]
+	if _, err := io.ReadFull(s.r, b); err != nil {
+		return eof(err)
+	}
+	if binary.BigEndian.Uint32(b) != s.crc {
+		return FormatError(fmt.Sprintf("%v chunk CRC mismatch", t))
+	}
+	return nil
+}
+
+// skip reads past the n bytes of data of a chunk of type t and its CRC,
+// which it checks.
+func (s *scanner) skip(t chunkType, n uint32) error {
+	for n > 0 {
+		b := s.buf[:min(n, uint32(len(s.buf)))]
+		if _, err := io.ReadFull(s.r, b); err != nil {
+			return eof(err)
+		}
+		s.crc = crc32.Update(s.crc, crc32.IEEETable, b)
+		n -= uint32(len(b))
+	}
+	return s.checkCRC(t)
+}
+
+// appendData reads n bytes of chunk data and appends them to dst. dst
+// grows as the data arrives, so that its size follows the input rather
+// than the chunk's Length.
+func (s *scanner) appendData(dst []byte, n uint32) ([]byte, error) {
+	for n > 0 {
+		k := min(n, 1<<16)
+		dst = slices.Grow(dst, int(k))
+		b := dst[len(dst) : len(dst)+int(k)]
+		if _, err := io.ReadFull(s.r, b); err != nil {
+			return nil, eof(err)
+		}
+		s.crc = crc32.Update(s.crc, crc32.IEEETable, b)
+		dst = dst[:len(dst)+int(k)]
+		n -= k
+	}
+	return dst, nil
+}
+
+// data reads the n bytes of image data of a chunk of type t, appending
+// them to dst when the scanner keeps the image data, and its CRC.
+func (s *scanner) data(t chunkType, dst *[]byte, n uint32) error {
+	if !s.keep {
+		return s.skip(t, n)
+	}
+	d, err := s.appendData(*dst, n)
+	if err != nil {
+		return err
+	}
+	*dst = d
+	return s.checkCRC(t)
+}
+
+// header reads an IHDR chunk of n bytes, Section 11.2.1.
+func (s *scanner) header(n uint32) error {
+	if n != ihdrLength {
+		return FormatError(fmt.Sprintf("IHDR chunk is %d bytes, want %d", n, ihdrLength))
+	}
+	b := s.ihdr[:]
+	if err := s.read(typeIHDR, b); err != nil {
+		return err
+	}
+	w, h := binary.BigEndian.Uint32(b[0:]), binary.BigEndian.Uint32(b[4:])
+	// Zero is an invalid value, and both are four-byte unsigned integers.
+	if w == 0 || h == 0 || w > maxUint31 || h > maxUint31 {
+		return FormatError(fmt.Sprintf("invalid image size %dx%d", w, h))
+	}
+	s.depth, s.colorType = b[8], b[9]
+	// Table 12: the allowed bit depths of each colour type.
+	var ok bool
+	switch s.colorType {
+	case colorGray:
+		ok = s.depth == 1 || s.depth == 2 || s.depth == 4 || s.depth == 8 || s.depth == 16
+	case colorIndexed:
+		ok = s.depth == 1 || s.depth == 2 || s.depth == 4 || s.depth == 8
+	case colorTrueColor, colorGrayAlpha, colorTrueColorAlpha:
+		ok = s.depth == 8 || s.depth == 16
+	}
+	if !ok {
+		return FormatError(fmt.Sprintf("bit depth %d with color type %d", s.depth, s.colorType))
+	}
+	// Section 13.2: decoders shall report an unrecognized compression
+	// method. Only method 0 of each field is defined, Sections 10.1, 9.1
+	// and 8.1.
+	if b[10] != 0 {
+		return FormatError(fmt.Sprintf("unknown compression method %d", b[10]))
+	}
+	if b[11] != 0 {
+		return FormatError(fmt.Sprintf("unknown filter method %d", b[11]))
+	}
+	if b[12] > 1 {
+		return FormatError(fmt.Sprintf("unknown interlace method %d", b[12]))
+	}
+	if uint64(w)*uint64(h) > maxPixels {
+		return UnsupportedError(fmt.Sprintf("image of %dx%d pixels, more than %d", w, h, maxPixels))
+	}
+	s.width, s.height = int(w), int(h)
+	s.pixels = uint64(w) * uint64(h)
+	return nil
+}
+
+// seenIDAT reports whether the IDAT chunks have begun.
+func (s *scanner) seenIDAT() bool { return s.inIDAT || s.afterIDAT }
+
+// palette reads a PLTE chunk of n bytes, Section 11.2.2. It is kept for an
+// indexed-colour image, whose frames use it too, and checked and ignored
+// for a truecolor one, as Section 11.2.2 allows.
+func (s *scanner) palette(n uint32) error {
+	switch {
+	case s.havePLTE:
+		return FormatError("more than one PLTE chunk")
+	case s.seenIDAT():
+		return FormatError("PLTE chunk after IDAT")
+	case s.haveTRNS:
+		// Table 7: tRNS comes after PLTE.
+		return FormatError("PLTE chunk after tRNS")
+	case s.colorType == colorGray || s.colorType == colorGrayAlpha:
+		return FormatError(fmt.Sprintf("PLTE chunk in an image of color type %d", s.colorType))
+	}
+	entries := n / 3
+	maxEntries := uint32(256)
+	if s.colorType == colorIndexed {
+		maxEntries = 1 << s.depth
+	}
+	if n%3 != 0 || entries == 0 || entries > maxEntries {
+		return FormatError(fmt.Sprintf("PLTE chunk of %d bytes", n))
+	}
+	if err := s.read(typePLTE, s.plte[:n]); err != nil {
+		return err
+	}
+	s.havePLTE = true
+	if s.colorType == colorIndexed {
+		s.plteLen = int(n)
+	}
+	return nil
+}
+
+// transparency reads a tRNS chunk of n bytes, Section 11.3.1.1.
+func (s *scanner) transparency(n uint32) error {
+	switch {
+	case s.haveTRNS:
+		return FormatError("more than one tRNS chunk")
+	case s.seenIDAT():
+		return FormatError("tRNS chunk after IDAT")
+	}
+	var want uint32
+	switch s.colorType {
+	case colorGray:
+		want = 2
+	case colorTrueColor:
+		want = 6
+	case colorIndexed:
+		if !s.havePLTE {
+			return FormatError("tRNS chunk before PLTE")
+		}
+		// It shall not contain more alpha values than there are palette
+		// entries.
+		if n > uint32(s.plteLen/3) {
+			return FormatError(fmt.Sprintf("tRNS chunk of %d entries for a palette of %d", n, s.plteLen/3))
+		}
+		want = n
+	default:
+		return FormatError(fmt.Sprintf("tRNS chunk in an image of color type %d", s.colorType))
+	}
+	if n != want {
+		return FormatError(fmt.Sprintf("tRNS chunk is %d bytes, want %d", n, want))
+	}
+	if err := s.read(typeTRNS, s.trns[:n]); err != nil {
+		return err
+	}
+	s.haveTRNS = true
+	s.trnsLen = int(n)
+	return nil
+}
+
+// imageData reads an IDAT chunk of n bytes, Section 11.2.3, which holds
+// the default image.
+func (s *scanner) imageData(n uint32) error {
+	if s.afterIDAT {
+		// Table 7: multiple IDAT chunks shall be consecutive.
+		return FormatError("IDAT chunks are not consecutive")
+	}
+	if s.colorType == colorIndexed && !s.havePLTE {
+		return FormatError("indexed-color image without a PLTE chunk before IDAT")
+	}
+	s.inIDAT = true
+	return s.data(typeIDAT, &s.defaultData, n)
+}
+
+// animationControl reads an acTL chunk of n bytes, Section 11.3.6.1.
+func (s *scanner) animationControl(n uint32) error {
+	switch {
+	case s.animated:
+		return FormatError("more than one acTL chunk")
+	case s.seenIDAT():
+		// Section 4.9.1: an APNG has its acTL chunk before any IDAT
+		// chunk, and Section 13.1 makes an out-of-order APNG chunk an
+		// error.
+		return FormatError("acTL chunk after IDAT")
+	case n != actlLength:
+		return FormatError(fmt.Sprintf("acTL chunk is %d bytes, want %d", n, actlLength))
+	}
+	b := s.buf[:actlLength]
+	if err := s.read(typeACTL, b); err != nil {
+		return err
+	}
+	frames, plays := binary.BigEndian.Uint32(b[0:]), binary.BigEndian.Uint32(b[4:])
+	switch {
+	case frames == 0:
+		return FormatError("acTL chunk declares 0 frames")
+	case frames > maxUint31 || plays > maxUint31:
+		return FormatError(fmt.Sprintf("acTL chunk declares %d frames and %d plays, more than 2^31-1", frames, plays))
+	case frames > maxFrames:
+		return UnsupportedError(fmt.Sprintf("animation of %d frames, more than %d", frames, maxFrames))
+	}
+	s.animated = true
+	s.numFrames, s.numPlays = int(frames), int(plays)
+	return nil
+}
+
+// sequence checks the sequence_number of an fcTL or fdAT chunk of type t,
+// Section 4.9.2: it starts at 0 and counts the chunks of both types in
+// turn, without gaps or duplicates.
+func (s *scanner) sequence(t chunkType, b []byte) error {
+	if seq := binary.BigEndian.Uint32(b); seq != s.seq {
+		return FormatError(fmt.Sprintf("%v chunk has sequence number %d, want %d", t, seq, s.seq))
+	}
+	s.seq++
+	return nil
+}
+
+// endFrame checks that the frame of the last fcTL chunk, if it takes its
+// image from fdAT chunks, has at least one, Section 11.3.6.3.
+func (s *scanner) endFrame() error {
+	if s.fdatFrame && s.fdatChunks == 0 {
+		return FormatError(fmt.Sprintf("frame %d has no fdAT chunk", s.count-1))
+	}
+	return nil
+}
+
+// frameControl reads an fcTL chunk of n bytes, Section 11.3.6.2.
+func (s *scanner) frameControl(n uint32) error {
+	switch {
+	case !s.animated:
+		return FormatError("fcTL chunk without an acTL chunk before it")
+	case n != fctlLength:
+		return FormatError(fmt.Sprintf("fcTL chunk is %d bytes, want %d", n, fctlLength))
+	}
+	b := s.buf[:fctlLength]
+	if err := s.read(typeFCTL, b); err != nil {
+		return err
+	}
+	if err := s.sequence(typeFCTL, b); err != nil {
+		return err
+	}
+	if s.count == s.numFrames {
+		return FormatError(fmt.Sprintf("more fcTL chunks than the %d frames of the acTL chunk", s.numFrames))
+	}
+	if err := s.endFrame(); err != nil {
+		return err
+	}
+	w, h := binary.BigEndian.Uint32(b[4:]), binary.BigEndian.Uint32(b[8:])
+	x, y := binary.BigEndian.Uint32(b[12:]), binary.BigEndian.Uint32(b[16:])
+	f := codedFrame{
+		delayNum: binary.BigEndian.Uint16(b[20:]),
+		delayDen: binary.BigEndian.Uint16(b[22:]),
+		dispose:  DisposalMethod(b[24]),
+		blend:    BlendMethod(b[25]),
+	}
+	switch {
+	case w == 0 || h == 0 || w > maxUint31 || h > maxUint31 || x > maxUint31 || y > maxUint31:
+		return FormatError(fmt.Sprintf("frame %d: invalid size %dx%d or offset (%d,%d)", s.count, w, h, x, y))
+	case uint64(x)+uint64(w) > uint64(s.width) || uint64(y)+uint64(h) > uint64(s.height):
+		// The region may not fall outside the default image.
+		return FormatError(fmt.Sprintf("frame %d: %dx%d at (%d,%d) is outside the %dx%d image", s.count, w, h, x, y, s.width, s.height))
+	case f.dispose > maxDisposeOp:
+		return FormatError(fmt.Sprintf("frame %d: invalid dispose_op %d", s.count, f.dispose))
+	case f.blend > maxBlendOp:
+		return FormatError(fmt.Sprintf("frame %d: invalid blend_op %d", s.count, f.blend))
+	}
+	// Both fit in an int, since the frame is inside the default image.
+	f.rect = image.Rect(int(x), int(y), int(x)+int(w), int(y)+int(h))
+
+	if !s.seenIDAT() {
+		// Table 7: one fcTL chunk may occur before IDAT, and makes the
+		// default image the first frame, Section 4.9.1, with the size and
+		// position of Section 11.3.6.2.
+		if s.count > 0 {
+			return FormatError("more than one fcTL chunk before IDAT")
+		}
+		if f.rect != image.Rect(0, 0, s.width, s.height) {
+			return FormatError(fmt.Sprintf("frame 0 of the default image is %dx%d at (%d,%d), not the %dx%d image", w, h, x, y, s.width, s.height))
+		}
+		s.defaultIsFrame = true
+		s.fdatFrame = false
+	} else {
+		s.pixels += uint64(w) * uint64(h)
+		if s.pixels > maxPixels {
+			return UnsupportedError(fmt.Sprintf("images of more than %d pixels in all", maxPixels))
+		}
+		s.fdatFrame, s.fdatChunks = true, 0
+	}
+	s.count++
+	if s.keep {
+		s.frames = append(s.frames, f)
+	}
+	return nil
+}
+
+// frameData reads an fdAT chunk of n bytes, Section 11.3.6.3.
+func (s *scanner) frameData(n uint32) error {
+	switch {
+	case !s.animated:
+		return FormatError("fdAT chunk without an acTL chunk before it")
+	case !s.seenIDAT():
+		// Table 7: fdAT comes after IDAT.
+		return FormatError("fdAT chunk before IDAT")
+	case !s.fdatFrame:
+		// Only a frame whose fcTL chunk follows IDAT has fdAT chunks.
+		return FormatError("fdAT chunk without an fcTL chunk after IDAT before it")
+	case n < seqLength:
+		return FormatError(fmt.Sprintf("fdAT chunk of %d bytes, shorter than its sequence number", n))
+	}
+	b := s.buf[:seqLength]
+	if _, err := io.ReadFull(s.r, b); err != nil {
+		return eof(err)
+	}
+	s.crc = crc32.Update(s.crc, crc32.IEEETable, b)
+	if err := s.sequence(typeFDAT, b); err != nil {
+		return err
+	}
+	s.fdatChunks++
+	var dst *[]byte
+	if s.keep {
+		dst = &s.frames[len(s.frames)-1].data
+	}
+	return s.data(typeFDAT, dst, n-seqLength)
+}
+
+// end reads an IEND chunk of n bytes, Section 11.2.4, and checks that the
+// datastream before it is complete.
+func (s *scanner) end(n uint32) error {
+	if n != 0 {
+		return FormatError(fmt.Sprintf("IEND chunk of %d bytes", n))
+	}
+	if err := s.checkCRC(typeIEND); err != nil {
+		return err
+	}
+	if !s.seenIDAT() {
+		return FormatError("no IDAT chunk")
+	}
+	if !s.animated {
+		return nil
+	}
+	if err := s.endFrame(); err != nil {
+		return err
+	}
+	// Section 11.3.6.1: num_frames must equal the number of fcTL chunks.
+	if s.count != s.numFrames {
+		return FormatError(fmt.Sprintf("acTL chunk declares %d frames, found %d", s.numFrames, s.count))
+	}
+	return nil
+}

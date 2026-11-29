@@ -72,6 +72,20 @@ The audit is repeated whenever a new format, bitstream feature, or licence docum
 - **The licence text is shipped.** It is reproduced verbatim in [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE), and README.md tells users that a binary embedding the `avif` package carries that text in its legal notices.
 - **Claims outside the licence are not licensed by the project.** The licence binds only its licensors. Third parties have announced patent pools claiming patents essential to AV1, and the HEIF, MIAF and ISO Base Media File Format standards that AVIF builds on are ISO/IEC standards with their own patent declarations. The project takes no licence from them and takes no position on those claims; users who need certainty about them decide for themselves. The `avif` package implements only the parts of those container standards that AVIF requires.
 
+## APNG
+
+### Sources
+
+- **Specification.** The [PNG Specification (Third Edition)](https://www.w3.org/TR/png-3/), a W3C Recommendation of 24 June 2025, defines PNG and, in Section 4.9 and the `acTL`, `fcTL` and `fdAT` chunks of Section 11.3.6, the animation that APNG adds to it. Its image data is a zlib datastream (RFC 1950) of deflate data (RFC 1951), Section 10.
+- **W3C Patent Policy.** The Recommendation was produced by the Portable Network Graphics (PNG) Working Group under the [W3C Patent Policy](https://www.w3.org/policies/patent-policy/), and, as its status section says, "has commitments from Working Group members to royalty-free licensing for implementations". The commitment covers the participants' essential claims for implementations of the Recommendation, on the W3C Royalty-Free licensing terms, and is not tied to any codebase.
+- **Disclosures.** The Working Group's [patent disclosure page](https://www.w3.org/groups/wg/png/ipr/) listed no patent disclosure for any of its specifications on 29 November 2026. A participant may exclude a claim from its commitment only after disclosing the patent, so no claim is excluded either.
+- **Deflate.** RFC 1951 says that its format "can be implemented readily in a manner not covered by patents, and hence can be practiced freely" (Section 1.1), and that the patented variations of LZ77 concern compressors (Section 4).
+
+### Decisions
+
+- **Decoding relies on the W3C commitments and is written from the specification.** `apng.DecodeAll` reads and checks the chunks that PNG Third Edition defines, and decodes the default image and each frame with the standard library's `image/png` and `compress/zlib`, which carry out the decoding of Sections 7 to 10 that the specification requires of every decoder. `Canvases` carries out the composition of Sections 4.9 and 11.3.6.2: a transparent black output buffer, the three disposal methods, and the OVER operation of Section 13.16. The only choices the package makes are ones the specification leaves to the decoder, and none is an encoder-side search: resource limits, which reject a datastream rather than decode it differently; returning an error rather than the default image for a malformed animation, which Section 13.1 lets a decoder decide; extending the OVER operation of Section 13.16 to a translucent output buffer with the general Porter–Duff OVER operator, published in 1984; and compositing the coded values, rounded to the nearest integer, rather than intensity samples, since colour management is out of scope. The package adds no decompression of its own, and the deflate decoder it uses is the standard library's.
+- **Encoding repeats the check.** An APNG encoder makes encoder-side choices that the specification leaves open, such as reducing a frame to the region that changes or choosing its blending and disposal, so the encoder's pull request checks them against this section before it adds them.
+
 ## Required notices
 
 - [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE): the AOMedia Patent License 1.0, required by its Section 1.2.1 for an AV1 or AVIF implementation.
