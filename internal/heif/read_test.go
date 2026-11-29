@@ -751,6 +751,40 @@ func TestReadLargeDeclaredSize(t *testing.T) {
 	}
 }
 
+// TestReadManyAuxiliaryReferences checks that the aux_type of auxiliary
+// images is read once per property, however many 'auxl' references and
+// items lead to it, so that a long aux_type does not make the work grow
+// with their product.
+func TestReadManyAuxiliaryReferences(t *testing.T) {
+	const items, repeats = 1000, 1000
+	tr := newTree(t, testFile(true))
+	ipco := tr.find(t, "meta", "iprp", "ipco")
+	ipco.kids = append(ipco.kids, leaf("auxC", fullBox(0, 0), bytes.Repeat([]byte("x"), 64<<10), []byte{0}))
+	index := byte(len(ipco.kids))
+	ipma := tr.find(t, "meta", "iprp", "ipma")
+	iref := tr.find(t, "meta", "iref")
+	for id := uint16(3); id < 3+items; id++ {
+		ipma.data = cat(ipma.data, u16(id), []byte{1, index})
+		iref.kids = append(iref.kids, leaf("auxl", u16(id), u16(1), u16(1)))
+	}
+	binary.BigEndian.PutUint32(ipma.data[4:], 2+items)
+	for range repeats {
+		iref.kids = append(iref.kids, leaf("auxl", u16(3), u16(1), u16(1)))
+	}
+	b := tr.bytes(t)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	f, err := Read(bytes.NewReader(b), false)
+	runtime.ReadMemStats(&after)
+	if err != nil || f.Alpha == nil {
+		t.Fatalf("Read returned %+v, %v", f, err)
+	}
+	if grown := after.TotalAlloc - before.TotalAlloc; grown > 32*uint64(len(b)) {
+		t.Errorf("Read allocated %d bytes for a %d-byte file", grown, len(b))
+	}
+}
+
 // FuzzRead checks that Read returns a documented error or a File, and
 // that a File it returns is returned again, without data too, and can be
 // written and read back unchanged.

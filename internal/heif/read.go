@@ -674,18 +674,24 @@ func (m *meta) resolve(file []byte, data bool) (*File, error) {
 
 	// AVIF Section 4.1: an alpha image is an auxiliary image, linked to
 	// its master by an 'auxl' reference from the auxiliary image, with
-	// the aux_type of alpha.
+	// the aux_type of alpha. Each item is inspected once however often
+	// it refers to the primary item, and each 'auxC' property is read
+	// once however many items share it, so that the work is linear in
+	// the size of the 'meta' box.
 	var alpha uint32
 	found := false
+	inspected := make(map[uint32]bool)
+	auxTypes := make(map[uint16]string)
 	for _, r := range m.auxl {
-		if !contains(r.to, m.primary) {
+		if inspected[r.from] || !contains(r.to, m.primary) {
 			continue
 		}
-		t, err := m.auxType(r.from)
+		inspected[r.from] = true
+		t, err := m.auxType(r.from, auxTypes)
 		if err != nil {
 			return nil, err
 		}
-		if t != AlphaAuxType || (found && r.from == alpha) {
+		if t != AlphaAuxType {
 			continue
 		}
 		if found {
@@ -750,11 +756,15 @@ func (m *meta) checkItem(id uint32, what string) error {
 }
 
 // auxType returns the aux_type of the 'auxC' property of an item, or ""
-// if it has none.
-func (m *meta) auxType(id uint32) (string, error) {
+// if it has none. cache holds the aux_type of the properties read so
+// far, by their index.
+func (m *meta) auxType(id uint32, cache map[uint16]string) (string, error) {
 	for _, a := range m.assocs[id] {
 		if a.index == 0 || m.props[a.index-1].typ != cc("auxC") {
 			continue
+		}
+		if t, ok := cache[a.index]; ok {
+			return t, nil
 		}
 		c := cursor{b: m.props[a.index-1].payload}
 		if v, _ := c.fullBox(); c.short {
@@ -766,6 +776,7 @@ func (m *meta) auxType(id uint32) (string, error) {
 		if !ok {
 			return "", FormatError("'auxC' aux_type is not terminated")
 		}
+		cache[a.index] = t
 		return t, nil
 	}
 	return "", nil
