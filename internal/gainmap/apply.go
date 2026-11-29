@@ -37,7 +37,7 @@ type recovery struct {
 	eightBit bool
 }
 
-// checkDimensions checks the size of a gain map against that of the base
+// CheckDimensions checks the size of a gain map against that of the base
 // image. Ultra HDR v1.1, "Gain map generation", lets the gain map have any
 // resolution, which a decoder samples "over the range of the primary image
 // width and height", and says that it "needs a similar aspect ratio to the
@@ -47,7 +47,11 @@ type recovery struct {
 // by one factor in both directions and each dimension rounded to a whole
 // pixel: there must be a scale s with |mw - w/s| < 1 and |mh - h/s| < 1,
 // which holds exactly when |w·mh - h·mw| < w + h.
-func checkDimensions(w, h, mw, mh int) error {
+//
+// Apply checks it, and the Ultra HDR decoder checks it from the headers of
+// the gain map image before decoding it, so that a gain map it would
+// reject costs no memory.
+func CheckDimensions(w, h, mw, mh int) error {
 	if mw > w || mh > h {
 		return UnsupportedError(fmt.Sprintf("gain map %dx%d is larger than the %dx%d base image", mw, mh, w, h))
 	}
@@ -243,7 +247,7 @@ func Apply(base *Image, gainMap image.Image, md *Metadata, maxDisplayBoost float
 	}
 	w, h := base.Rect.Dx(), base.Rect.Dy()
 	mb := gainMap.Bounds()
-	if err := checkDimensions(w, h, mb.Dx(), mb.Dy()); err != nil {
+	if err := CheckDimensions(w, h, mb.Dx(), mb.Dy()); err != nil {
 		return nil, err
 	}
 	rec := newRecovery(gainMap)

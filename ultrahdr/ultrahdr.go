@@ -1,0 +1,284 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package ultrahdr
+
+import (
+	"errors"
+	"fmt"
+	"image"
+	"strings"
+
+	"manael.org/x/image/internal/gainmap"
+)
+
+// FormatError reports that the input is not a valid JPEG image, or that
+// its gain map or the metadata that describes it is invalid.
+type FormatError string
+
+func (e FormatError) Error() string { return "ultrahdr: invalid format: " + string(e) }
+
+// UnsupportedError reports that the input is valid but uses a feature
+// that the package does not decode, such as a gain map that is larger
+// than the base image or a JPEG encoding that image/jpeg does not read.
+type UnsupportedError string
+
+func (e UnsupportedError) Error() string { return "ultrahdr: unsupported feature: " + string(e) }
+
+// ErrNoGainMap is returned by Image.HDR for an image without a gain map,
+// which a display shows as its base image.
+var ErrNoGainMap = errors.New("ultrahdr: image has no gain map")
+
+// Primaries names the red, green and blue primaries of an image. All of
+// them have the D65 white point.
+type Primaries uint8
+
+// The primaries that the package recognises in a colour profile.
+const (
+	// BT709 is the primaries of ITU-R BT.709, which sRGB also uses.
+	BT709 Primaries = iota + 1
+	// DisplayP3 is the primaries of Display P3, which Ultra HDR v1.1,
+	// "Color profile", recommends for the base image.
+	DisplayP3
+	// BT2100 is the primaries of ITU-R BT.2100, the same as those of
+	// ITU-R BT.2020.
+	BT2100
+)
+
+func (p Primaries) String() string {
+	if p == 0 {
+		return "unknown"
+	}
+	return gainmap.Primaries(p).String()
+}
+
+// valid reports whether p is one of the named primaries.
+func (p Primaries) valid() bool { return p >= BT709 && p <= BT2100 }
+
+// ReferenceWhite is the luminance, in cd/m², that LinearImage.PQ and
+// LinearImage.HLG usually give to a sample of 1.0, the SDR white point:
+// the HDR Reference White of ITU-R BT.2100 and Report ITU-R BT.2408,
+// which libultrahdr also uses.
+const ReferenceWhite = gainmap.ReferenceWhite
+
+// Metadata describes how a gain map turns the base image into the HDR
+// rendition, with the fields and units of the hdrgm XMP metadata of Ultra
+// HDR v1.1, "HDR Gain map metadata". GainMapMin, GainMapMax,
+// HDRCapacityMin and HDRCapacityMax are base-2 logarithms of boosts, not
+// the boosts themselves.
+//
+// The per-channel fields hold the red, green and blue values in that
+// order. Metadata that gives one value for every channel repeats it.
+type Metadata struct {
+	// GainMapMin and GainMapMax are log2 of the minimum and maximum
+	// content boost, the gains that a gain map sample of 0 and 255 stands
+	// for.
+	GainMapMin, GainMapMax [3]float64
+	// Gamma is the gamma that the gain map samples are encoded with.
+	Gamma [3]float64
+	// OffsetSDR and OffsetHDR are added to the base image and subtracted
+	// from the result, so that black pixels have a gain.
+	OffsetSDR, OffsetHDR [3]float64
+	// HDRCapacityMin and HDRCapacityMax are log2 of the display boosts
+	// at which the gain map starts to be applied and is applied in full.
+	HDRCapacityMin, HDRCapacityMax float64
+}
+
+func (md *Metadata) internal() gainmap.Metadata {
+	return gainmap.Metadata{
+		GainMapMin: md.GainMapMin, GainMapMax: md.GainMapMax, Gamma: md.Gamma,
+		OffsetSDR: md.OffsetSDR, OffsetHDR: md.OffsetHDR,
+		HDRCapacityMin: md.HDRCapacityMin, HDRCapacityMax: md.HDRCapacityMax,
+	}
+}
+
+func publicMetadata(md *gainmap.Metadata) *Metadata {
+	return &Metadata{
+		GainMapMin: md.GainMapMin, GainMapMax: md.GainMapMax, Gamma: md.Gamma,
+		OffsetSDR: md.OffsetSDR, OffsetHDR: md.OffsetHDR,
+		HDRCapacityMin: md.HDRCapacityMin, HDRCapacityMax: md.HDRCapacityMax,
+	}
+}
+
+// Image is an Ultra HDR JPEG file as DecodeAll reads it: the base image,
+// which is the SDR rendition, and the gain map that turns it into the HDR
+// rendition, with its metadata.
+type Image struct {
+	// Base is the primary image of the file, as image/jpeg decodes it:
+	// the SDR rendition, which a decoder without gain map support also
+	// displays.
+	Base image.Image
+	// ICCProfile is the ICC profile of the primary image, which defines
+	// the colour space of both renditions (Ultra HDR v1.1, "Gain map
+	// generation"), or nil if it has none.
+	ICCProfile []byte
+	// Primaries are the primaries that ICCProfile names, or 0 when it
+	// names none that the package recognises or there is none. HDR then
+	// takes BT709, the primaries of sRGB, as libultrahdr does.
+	Primaries Primaries
+	// GainMap is the gain map image as image/jpeg decodes it, an
+	// *image.Gray for a single-channel gain map or an *image.YCbCr for a
+	// multi-channel one, with its bounds at the origin. It is nil when
+	// the file has no gain map that can be used, which GainMapError
+	// explains.
+	GainMap image.Image
+	// Metadata describes GainMap, and is nil when it is.
+	Metadata *Metadata
+	// GainMapError reports why a file whose primary image signals a gain
+	// map is returned without one: the gain map or its metadata is
+	// invalid, a FormatError, or uses what the package does not support,
+	// an UnsupportedError, or the gain map image is truncated,
+	// io.ErrUnexpectedEOF. Ultra HDR v1.1, "Handle invalid metadata", has
+	// a display show the base image then. It is nil when GainMap is set,
+	// and for a JPEG file that signals no gain map.
+	GainMapError error
+}
+
+// HDR reconstructs the rendition of m for a display whose max display
+// boost, the ratio of its HDR white point to its SDR white point, is
+// maxDisplayBoost: Ultra HDR v1.1, "Use the gain map to create the adapted
+// HDR rendition". The gain map is applied in full on a display whose boost
+// reaches 2^HDRCapacityMax, not at all at or below 2^HDRCapacityMin, which
+// shows the SDR rendition, and in proportion to log2(maxDisplayBoost) in
+// between. maxDisplayBoost is at least 1, and math.Inf(1) gives the HDR
+// rendition in full.
+//
+// The base image is converted from sRGB-encoded samples to linear light,
+// and the gain map is sampled at each of its pixels with bilinear
+// interpolation and applied in its colour space, as "Gain map generation"
+// says that "the color profile of the SDR image defines the color space of
+// the HDR image". The result has the primaries of m, BT709 when they are
+// 0, and is not clipped or tone-mapped.
+//
+// HDR returns ErrNoGainMap when m has no gain map. It allocates two linear
+// images of 12 bytes per pixel of the base image, and up to 12 bytes per
+// pixel of the gain map, and does a fixed amount of work for each pixel.
+func (m *Image) HDR(maxDisplayBoost float64) (*LinearImage, error) {
+	if m.GainMap == nil || m.Metadata == nil {
+		return nil, ErrNoGainMap
+	}
+	p := m.Primaries
+	if p == 0 {
+		p = BT709
+	}
+	if !p.valid() {
+		return nil, fmt.Errorf("ultrahdr: unknown primaries %d", p)
+	}
+	base, err := gainmap.FromSRGB(m.Base, gainmap.Primaries(p))
+	if err != nil {
+		return nil, publicError(err)
+	}
+	md := m.Metadata.internal()
+	out, err := gainmap.Apply(base, m.GainMap, &md, maxDisplayBoost)
+	if err != nil {
+		return nil, publicError(err)
+	}
+	return &LinearImage{Pix: out.Pix, Stride: out.Stride, Rect: out.Rect, Primaries: p}, nil
+}
+
+// publicError returns an error of internal/gainmap as one of the package.
+func publicError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var fe gainmap.FormatError
+	var ue gainmap.UnsupportedError
+	switch {
+	case errors.As(err, &fe):
+		return FormatError(fe)
+	case errors.As(err, &ue):
+		return UnsupportedError(ue)
+	}
+	if s, ok := strings.CutPrefix(err.Error(), "gainmap: "); ok {
+		return errors.New("ultrahdr: " + s)
+	}
+	return err
+}
+
+// LinearImage is an RGB image of linear-light samples, as HDR returns it.
+// Pix holds three float32 samples per pixel, red, green and blue, in rows
+// of Stride samples; the pixel at (x, y) starts at
+// Pix[(y-Rect.Min.Y)*Stride+(x-Rect.Min.X)*3].
+//
+// A sample is relative to the SDR white point, which is 1.0, and to the
+// primaries that Primaries names. It is not limited to [0, 1]: an HDR
+// rendition goes above 1.0 where it is brighter than SDR white, and the
+// offsets of the metadata can take a sample below 0.
+type LinearImage struct {
+	Pix       []float32
+	Stride    int
+	Rect      image.Rectangle
+	Primaries Primaries
+}
+
+// Bounds returns the image's bounds.
+func (m *LinearImage) Bounds() image.Rectangle { return m.Rect }
+
+// RGB returns the samples of the pixel at (x, y), or zeros outside the
+// bounds.
+func (m *LinearImage) RGB(x, y int) (r, g, b float32) {
+	return m.internal().RGB(x, y)
+}
+
+func (m *LinearImage) internal() *gainmap.Image {
+	return &gainmap.Image{Pix: m.Pix, Stride: m.Stride, Rect: m.Rect, Primaries: gainmap.Primaries(m.Primaries)}
+}
+
+// ConvertPrimaries converts the samples of m, in place, to the primaries
+// p, and sets m.Primaries. Colours outside the gamut of p get negative
+// samples, and are kept rather than clipped. BT.2100 pairs PQ and HLG
+// with its own primaries, so a caller that writes BT.2100 PQ or HLG
+// converts to BT2100 first.
+func (m *LinearImage) ConvertPrimaries(p Primaries) error {
+	g := m.internal()
+	if err := gainmap.ConvertPrimaries(g, gainmap.Primaries(p)); err != nil {
+		return publicError(err)
+	}
+	m.Primaries = p
+	return nil
+}
+
+// SRGB encodes m as SDR, in its primaries: each sample is clipped to
+// [0, 1], from black to SDR white, and encoded with the sRGB transfer
+// function. It returns the image and the number of samples it clipped.
+// Nothing is tone-mapped.
+func (m *LinearImage) SRGB() (*image.RGBA64, int, error) {
+	out, n, err := m.internal().SRGB()
+	return out, n, publicError(err)
+}
+
+// PQ encodes m as a PQ signal, ITU-R BT.2100, Table 4, in its primaries,
+// with a sample of 1.0 at white cd/m², ReferenceWhite being the usual
+// value. Samples outside the range of PQ, below 0 or above 10000 cd/m²,
+// are clipped, and their number returned.
+func (m *LinearImage) PQ(white float64) (*image.RGBA64, int, error) {
+	out, n, err := m.internal().PQ(white)
+	return out, n, publicError(err)
+}
+
+// HLG encodes m as an HLG signal, ITU-R BT.2100, Table 5, in its
+// primaries, with a sample of 1.0 at white cd/m², rendered by the inverse
+// of the HLG OOTF for a display of nominal peak luminance peak; libultrahdr
+// uses ReferenceWhite on a display of 1000 cd/m². Samples that the signal
+// cannot carry are clipped, and their number returned.
+func (m *LinearImage) HLG(white, peak float64) (*image.RGBA64, int, error) {
+	out, n, err := m.internal().HLG(white, peak)
+	return out, n, publicError(err)
+}

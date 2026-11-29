@@ -1,0 +1,194 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package ultrahdr
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+)
+
+// Marker codes, ITU-T T.81, Table B.1.
+const (
+	markerTEM  = 0x01
+	markerRST0 = 0xd0
+	markerRST7 = 0xd7
+	markerSOI  = 0xd8
+	markerEOI  = 0xd9
+	markerSOS  = 0xda
+	markerAPP1 = 0xe1
+	markerAPP2 = 0xe2
+)
+
+// The identifiers that start the payload of the application segments the
+// decoder reads. The XMP and ISO 21496-1 namespaces are those that
+// libultrahdr writes and looks for (kXmpNameSpace and kIsoNameSpace in
+// jpegr.cpp, and jpeg_extract_marker_payload in jpegdecoderhelper.cpp),
+// followed by the NUL that ends them in the segment. The ICC identifier
+// and the two bytes after it are described in icc.h, and the MPF
+// signature in multipictureformat.h.
+const (
+	xmpNamespace = "http://ns.adobe.com/xap/1.0/\x00"
+	isoNamespace = "urn:iso:std:iso:ts:21496:-1\x00"
+	iccSignature = "ICC_PROFILE\x00"
+	mpfSignature = "MPF\x00"
+)
+
+// jpegImage is what the decoder reads from the marker segments of one JPEG
+// image: where it ends, and the payloads of the application segments that
+// Ultra HDR uses, which alias the input.
+type jpegImage struct {
+	// size is the number of bytes from SOI to the end of EOI.
+	size int
+	// xmp is the XMP packet of the first APP1 segment with the XMP
+	// namespace, without the namespace, or nil.
+	xmp []byte
+	// iso is the payload of the first APP2 segment with the ISO 21496-1
+	// namespace, without the namespace, or nil.
+	iso []byte
+	// icc holds the APP2 segments of the ICC profile, without their
+	// signature, in the order they appear; see assembleICC.
+	icc [][]byte
+	// mpf is the payload of the first MPF APP2 segment from its MP endian
+	// field, the origin of the offsets in it, or nil, and mpfPos is the
+	// offset of mpf[0] from the start of the image.
+	mpf    []byte
+	mpfPos int
+}
+
+// scanJPEG reads the JPEG image at the start of b, ITU-T T.81, Annex B,
+// to the end of its EOI marker. It reads the marker segments, B.1.1.4,
+// and skips the entropy-coded data after each scan header by its byte
+// stuffing, B.1.1.5, without decoding it: a 0xFF byte in it is followed by
+// a 0x00 byte, or by an RSTm marker, and any other marker ends it. Fill
+// bytes, 0xFF before a marker (B.1.1.2), are skipped. Only the application
+// segments before the first scan are kept, as libjpeg's jpeg_read_header,
+// which libultrahdr uses, keeps them.
+//
+// A truncated image returns io.ErrUnexpectedEOF and a malformed one a
+// FormatError. The work is linear in the size of the image.
+func scanJPEG(b []byte) (*jpegImage, error) {
+	if len(b) < 2 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if b[0] != 0xff || b[1] != markerSOI {
+		return nil, FormatError("missing SOI marker")
+	}
+	img := &jpegImage{}
+	scanned := false
+	i := 2
+	for {
+		if i >= len(b) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if b[i] != 0xff {
+			return nil, FormatError(fmt.Sprintf("byte 0x%02x at offset %d is not a marker", b[i], i))
+		}
+		for i < len(b) && b[i] == 0xff {
+			i++
+		}
+		if i >= len(b) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		m := b[i]
+		i++
+		switch {
+		case m == markerEOI:
+			if !scanned {
+				return nil, FormatError("EOI marker before any scan")
+			}
+			img.size = i
+			return img, nil
+		case m == markerSOI || m == 0x00:
+			return nil, FormatError(fmt.Sprintf("unexpected marker 0x%02x at offset %d", m, i-2))
+		case m == markerTEM || (m >= markerRST0 && m <= markerRST7):
+			// Markers without a segment, Table B.1.
+			continue
+		}
+		if len(b)-i < 2 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		n := int(b[i])<<8 | int(b[i+1])
+		if n < 2 {
+			return nil, FormatError(fmt.Sprintf("marker 0x%02x has a segment length of %d", m, n))
+		}
+		if len(b)-i < n {
+			return nil, io.ErrUnexpectedEOF
+		}
+		payload := b[i+2 : i+n : i+n]
+		if !scanned {
+			img.addSegment(m, payload, i+2)
+		}
+		i += n
+		if m == markerSOS {
+			scanned = true
+			var err error
+			if i, err = skipEntropyCoded(b, i); err != nil {
+				return nil, err
+			}
+		}
+	}
+}
+
+// skipEntropyCoded returns the offset of the marker that ends the
+// entropy-coded data starting at b[i], ITU-T T.81, B.1.1.5.
+func skipEntropyCoded(b []byte, i int) (int, error) {
+	for {
+		j := bytes.IndexByte(b[i:], 0xff)
+		if j < 0 {
+			return 0, io.ErrUnexpectedEOF
+		}
+		i += j
+		// Skip fill bytes, so that b[i] is the last 0xFF before a code.
+		for i+1 < len(b) && b[i+1] == 0xff {
+			i++
+		}
+		if i+1 >= len(b) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		if c := b[i+1]; c == 0x00 || (c >= markerRST0 && c <= markerRST7) {
+			i += 2
+			continue
+		}
+		return i, nil
+	}
+}
+
+// addSegment keeps the payload of an application segment that Ultra HDR
+// uses; pos is the offset of payload[0] in the image.
+func (img *jpegImage) addSegment(m byte, payload []byte, pos int) {
+	switch m {
+	case markerAPP1:
+		if img.xmp == nil && bytes.HasPrefix(payload, []byte(xmpNamespace)) {
+			img.xmp = payload[len(xmpNamespace):]
+		}
+	case markerAPP2:
+		switch {
+		case bytes.HasPrefix(payload, []byte(iccSignature)):
+			img.icc = append(img.icc, payload[len(iccSignature):])
+		case img.iso == nil && bytes.HasPrefix(payload, []byte(isoNamespace)):
+			img.iso = payload[len(isoNamespace):]
+		case img.mpf == nil && bytes.HasPrefix(payload, []byte(mpfSignature)):
+			img.mpf = payload[len(mpfSignature):]
+			img.mpfPos = pos + len(mpfSignature)
+		}
+	}
+}

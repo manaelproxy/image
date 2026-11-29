@@ -311,19 +311,19 @@ func TestCheckDimensions(t *testing.T) {
 		{4000, 3000, 1000, 749},
 	}
 	for _, d := range ok {
-		if err := checkDimensions(d[0], d[1], d[2], d[3]); err != nil {
+		if err := CheckDimensions(d[0], d[1], d[2], d[3]); err != nil {
 			t.Errorf("%v: %v", d, err)
 		}
 	}
 	var fe FormatError
 	for _, d := range [][4]int{{100, 100, 100, 50}, {1920, 1080, 480, 480}, {64, 48, 16, 4}, {4000, 3000, 1000, 747}} {
-		if err := checkDimensions(d[0], d[1], d[2], d[3]); !errors.As(err, &fe) {
+		if err := CheckDimensions(d[0], d[1], d[2], d[3]); !errors.As(err, &fe) {
 			t.Errorf("%v: %v, want a FormatError", d, err)
 		}
 	}
 	var ue UnsupportedError
 	for _, d := range [][4]int{{100, 100, 101, 101}, {100, 100, 100, 101}, {10, 10, 20, 20}} {
-		if err := checkDimensions(d[0], d[1], d[2], d[3]); !errors.As(err, &ue) {
+		if err := CheckDimensions(d[0], d[1], d[2], d[3]); !errors.As(err, &ue) {
 			t.Errorf("%v: %v, want an UnsupportedError", d, err)
 		}
 	}

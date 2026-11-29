@@ -330,7 +330,7 @@ func TestGenerateScaled(t *testing.T) {
 				if b := gm.Bounds(); b != image.Rect(0, 0, mw, mh) {
 					t.Fatalf("%s: gain map bounds %v, want %dx%d", name, b, mw, mh)
 				}
-				if err := checkDimensions(w, h, mw, mh); err != nil {
+				if err := CheckDimensions(w, h, mw, mh); err != nil {
 					t.Fatalf("%s: %v", name, err)
 				}
 				if err := md.Validate(); err != nil {
