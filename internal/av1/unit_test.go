@@ -260,6 +260,20 @@ func TestParseTemporalUnitErrors(t *testing.T) {
 		{"tile size past the tile group", func(b *unitBuilder) {
 			tileGroupOBU(b.seq(seq).frameHeader(seq, OBUHeader{}, f), false, 0, 0, []byte{0x10, 0x00, 0x01})
 		}, FormatError("")},
+		{"tile size of 2^31", func(b *unitBuilder) {
+			// tile_size_minus_1 of 0x80000000, which an int of 32 bits
+			// cannot hold once one is added.
+			g := keyFrame(seq, 80)
+			g.TileInfo = TileInfo{UniformSpacing: true, TileColsLog2: 1, TileSizeBytes: 4}
+			derive(seq, g)
+			tileGroupOBU(b.seq(seq).frameHeader(seq, OBUHeader{}, g), false, 0, 0, []byte{0x00, 0x00, 0x00, 0x80, 0x80})
+		}, FormatError("")},
+		{"tile size of 2^32", func(b *unitBuilder) {
+			g := keyFrame(seq, 80)
+			g.TileInfo = TileInfo{UniformSpacing: true, TileColsLog2: 1, TileSizeBytes: 4}
+			derive(seq, g)
+			tileGroupOBU(b.seq(seq).frameHeader(seq, OBUHeader{}, g), false, 0, 0, []byte{0xff, 0xff, 0xff, 0xff, 0x80})
+		}, FormatError("")},
 		{"tile size cut short", func(b *unitBuilder) {
 			tileGroupOBU(b.seq(seq).frameHeader(seq, OBUHeader{}, f), false, 0, 0, []byte{0x10})
 		}, FormatError("")},

@@ -186,11 +186,14 @@ func (f *Frame) readTileGroup(data []byte, inFrameOBU bool) error {
 				return FormatError("tile size past the end of the tile group")
 			}
 			r := &bitReader{data: data[:n]}
-			size = int(r.le(n)) + 1
 			data = data[n:]
-			if size > len(data) {
+			// Compared before it becomes an int, which on a 32-bit
+			// platform cannot hold every tile_size_minus_1 + 1.
+			size64 := uint64(r.le(n)) + 1
+			if size64 > uint64(len(data)) {
 				return FormatError("tile larger than its tile group")
 			}
+			size = int(size64)
 		} else if size == 0 {
 			// exit_symbol() requires SymbolMaxBits to stay at least -14,
 			// which needs a byte (Section 8.2.4).
