@@ -136,4 +136,6 @@ func (f *Frame) Duration() time.Duration
 
 ## License
 
-[MIT](LICENSE). The MIT License grants no patent rights; see [PATENTS.md](PATENTS.md) for the patent terms that apply to WebP, AV1 and APNG, and [THIRD_PARTY.md](THIRD_PARTY.md) for the provenance of third-party code and assets.
+[MIT](LICENSE). The MIT License grants no patent rights; see [PATENTS.md](PATENTS.md) for the patent terms that apply to WebP, AV1, APNG and HDR gain maps, and [THIRD_PARTY.md](THIRD_PARTY.md) for the provenance of third-party code and assets.
+
+This product includes Gain Map technology under license by Adobe. The HDR gain map code under `internal/gainmap`, written for Ultra HDR JPEG, carries the notice that Adobe's Gain Map Specification Patent License requires.

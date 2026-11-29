@@ -43,8 +43,9 @@ import (
 // The pinned reference releases. scripts/install-reference-codecs.sh
 // installs exactly these, and is updated with them.
 const (
-	libwebpVersion = "1.6.0"
-	libavifVersion = "1.4.2"
+	libwebpVersion     = "1.6.0"
+	libavifVersion     = "1.4.2"
+	libultrahdrVersion = "2.0.2"
 )
 
 // refTool is one reference executable.
@@ -67,18 +68,26 @@ var (
 	animDump = &refTool{name: "anim_dump", env: "ANIM_DUMP", version: libwebpVersion, verArgs: []string{"-version"}}
 	avifenc  = &refTool{name: "avifenc", env: "AVIFENC", version: libavifVersion, verArgs: []string{"--version"}}
 	avifdec  = &refTool{name: "avifdec", env: "AVIFDEC", version: libavifVersion, verArgs: []string{"--version"}}
+	// ultrahdr_app has no version option; without arguments it prints
+	// its usage, which starts with the library's version.
+	ultrahdrApp = &refTool{name: "ultrahdr_app", env: "ULTRAHDR_APP", version: libultrahdrVersion}
 )
 
-// avifVersionRE matches libavif's "Version: 1.4.2 (codecs...)" line;
-// semverRE matches libwebp's bare "1.6.0".
+// avifVersionRE matches libavif's "Version: 1.4.2 (codecs...)" line,
+// uhdrVersionRE ultrahdr_app's "lib version: v2.0.2", and semverRE
+// libwebp's bare "1.6.0".
 var (
 	avifVersionRE = regexp.MustCompile(`Version:\s*v?(\d+\.\d+\.\d+)`)
+	uhdrVersionRE = regexp.MustCompile(`lib version: v(\d+\.\d+\.\d+)`)
 	semverRE      = regexp.MustCompile(`\b(\d+\.\d+\.\d+)\b`)
 )
 
 // parseVersion returns the first release number in a tool's version output.
 func parseVersion(out []byte) string {
 	if m := avifVersionRE.FindSubmatch(out); m != nil {
+		return string(m[1])
+	}
+	if m := uhdrVersionRE.FindSubmatch(out); m != nil {
 		return string(m[1])
 	}
 	if m := semverRE.FindSubmatch(out); m != nil {
