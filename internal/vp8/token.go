@@ -66,14 +66,6 @@ func (w *tokenWriter) putFixed(b bool, prob uint8) {
 	}
 }
 
-// putExtra writes the extra bits of a dct_cat token, v being the offset
-// from the base of its range, RFC 6386, Section 13.2.
-func (w *tokenWriter) putExtra(v int, probs []uint8) {
-	for i, p := range probs {
-		w.putFixed(v>>(len(probs)-1-i)&1 != 0, p)
-	}
-}
-
 // putBlock writes the coefficients of one block, coeffs being in token
 // order, from position first, RFC 6386, Section 13. ctx is the number of
 // neighbouring blocks above and to the left that have non-zero
@@ -84,13 +76,7 @@ func (w *tokenWriter) putExtra(v int, probs []uint8) {
 // coefficient comes dct_eob, unless the block is full; and since dct_eob
 // cannot follow DCT_0, the first branch is not coded after a zero.
 func (w *tokenWriter) putBlock(coeffs *[16]int16, t, first, ctx int) bool {
-	last := -1
-	for i := 15; i >= first; i-- {
-		if coeffs[i] != 0 {
-			last = i
-			break
-		}
-	}
+	last := lastNonZero(coeffs, first)
 	afterZero := false
 	for i := first; i < 16; i++ {
 		band := int(coeffBands[i])
@@ -105,56 +91,205 @@ func (w *tokenWriter) putBlock(coeffs *[16]int16, t, first, ctx int) bool {
 		if a < 0 {
 			a = -a
 		}
-		w.put(a != 0, t, band, ctx, 1) // DCT_0 is "10".
+		w.putToken(a, t, band, ctx)
 		if a == 0 {
 			afterZero, ctx = true, 0
 			continue
 		}
 		afterZero = false
-		w.put(a > 1, t, band, ctx, 2) // DCT_1 is "110".
-		if a > 1 {
-			w.put(a > 4, t, band, ctx, 3)
-			switch {
-			case a <= 4:
-				w.put(a > 2, t, band, ctx, 4)
-				if a > 2 {
-					w.put(a > 3, t, band, ctx, 5)
-				}
-			case a <= 10:
-				w.put(false, t, band, ctx, 6)
-				w.put(a > 6, t, band, ctx, 7)
-				if a <= 6 {
-					w.putExtra(a-5, pCat1)
-				} else {
-					w.putExtra(a-7, pCat2)
-				}
-			default:
-				w.put(true, t, band, ctx, 6)
-				w.put(a > 34, t, band, ctx, 8)
-				switch {
-				case a <= 18:
-					w.put(false, t, band, ctx, 9)
-					w.putExtra(a-11, pCat3)
-				case a <= 34:
-					w.put(true, t, band, ctx, 9)
-					w.putExtra(a-19, pCat4)
-				case a <= 66:
-					w.put(false, t, band, ctx, 10)
-					w.putExtra(a-35, pCat5)
-				default:
-					w.put(true, t, band, ctx, 10)
-					w.putExtra(a-67, pCat6)
+		w.putExtra(a)
+		w.putFixed(v < 0, 128)
+		ctx = nextContext(a)
+	}
+	return last >= 0
+}
+
+// lastNonZero returns the position of the last non-zero coefficient of
+// coeffs from position first, or -1 if there is none.
+func lastNonZero(coeffs *[16]int16, first int) int {
+	for i := 15; i >= first; i-- {
+		if coeffs[i] != 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+// nextContext returns the context of the token after a coefficient of
+// magnitude a > 0, RFC 6386, Section 13.3.
+func nextContext(a int) int {
+	if a == 1 {
+		return 1
+	}
+	return 2
+}
+
+// putToken writes the branches of coeff_tree below dct_eob, RFC 6386,
+// Section 13.2, for a coefficient of magnitude a: the token DCT_0 to
+// dct_cat6, without the extra bits of a dct_cat token or the sign.
+func (w *tokenWriter) putToken(a, t, band, ctx int) {
+	w.put(a != 0, t, band, ctx, 1) // DCT_0 is "10".
+	if a == 0 {
+		return
+	}
+	w.put(a > 1, t, band, ctx, 2) // DCT_1 is "110".
+	if a == 1 {
+		return
+	}
+	w.put(a > 4, t, band, ctx, 3)
+	switch {
+	case a <= 4:
+		w.put(a > 2, t, band, ctx, 4)
+		if a > 2 {
+			w.put(a > 3, t, band, ctx, 5)
+		}
+	case a <= 10:
+		w.put(false, t, band, ctx, 6)
+		w.put(a > 6, t, band, ctx, 7)
+	default:
+		w.put(true, t, band, ctx, 6)
+		w.put(a > 34, t, band, ctx, 8)
+		switch {
+		case a <= 18:
+			w.put(false, t, band, ctx, 9)
+		case a <= 34:
+			w.put(true, t, band, ctx, 9)
+		case a <= 66:
+			w.put(false, t, band, ctx, 10)
+		default:
+			w.put(true, t, band, ctx, 10)
+		}
+	}
+}
+
+// putExtra writes the extra bits of the dct_cat token of a coefficient of
+// magnitude a, the offset from the base of its range, RFC 6386, Section
+// 13.2. The tokens below dct_cat1 have none.
+func (w *tokenWriter) putExtra(a int) {
+	var base int
+	var probs []uint8
+	switch {
+	case a <= 4:
+		return
+	case a <= 6:
+		base, probs = 5, pCat1
+	case a <= 10:
+		base, probs = 7, pCat2
+	case a <= 18:
+		base, probs = 11, pCat3
+	case a <= 34:
+		base, probs = 19, pCat4
+	case a <= 66:
+		base, probs = 35, pCat5
+	default:
+		base, probs = 67, pCat6
+	}
+	v := a - base
+	for i, p := range probs {
+		w.putFixed(v>>(len(probs)-1-i)&1 != 0, p)
+	}
+}
+
+// Token classes, the magnitudes that share a path through coeff_tree:
+// DCT_0 to DCT_4, and dct_cat1 to dct_cat6, RFC 6386, Section 13.2.
+// classBase holds the smallest magnitude of each.
+var classBase = [11]int{0, 1, 2, 3, 4, 5, 7, 11, 19, 35, 67}
+
+// maxLevel is the largest magnitude a coefficient can be coded with: the
+// base of dct_cat6 plus its 11 extra bits.
+const maxLevel = 67 + 1<<11 - 1
+
+// tokenClass returns the token class of magnitude a.
+func tokenClass(a int) int {
+	switch {
+	case a <= 4:
+		return a
+	case a <= 6:
+		return 5
+	case a <= 10:
+		return 6
+	case a <= 18:
+		return 7
+	case a <= 34:
+		return 8
+	case a <= 66:
+		return 9
+	default:
+		return 10
+	}
+}
+
+// blockCosts holds the cost in 1/256 bit of coding a block's tokens with
+// the default token probabilities of RFC 6386, Section 13.5, by which the
+// encoder estimates the rate of a block before the probabilities of the
+// frame are known. It is what a tokenWriter without enc or counts adds up,
+// in tables.
+type blockCosts struct {
+	// eob and more are the costs of the dct_eob branch, taken and not.
+	eob, more [numBlockTypes][numBands][numContexts]uint32
+	// token is the cost of the branches below it for each token class.
+	token [numBlockTypes][numBands][numContexts][len(classBase)]uint32
+	// extra is the cost of the extra bits and the sign of each non-zero
+	// magnitude.
+	extra [maxLevel + 1]uint32
+}
+
+var defaultBlockCosts = func() *blockCosts {
+	bc := new(blockCosts)
+	w := tokenWriter{probs: &defaultCoeffProbs}
+	for t := range numBlockTypes {
+		for b := range numBands {
+			for c := range numContexts {
+				p := defaultCoeffProbs[t][b][c][0]
+				bc.eob[t][b][c], bc.more[t][b][c] = bitCost(false, p), bitCost(true, p)
+				for k, a := range classBase {
+					w.cost = 0
+					w.putToken(a, t, b, c)
+					bc.token[t][b][c][k] = w.cost
 				}
 			}
 		}
-		w.putFixed(v < 0, 128)
-		if a == 1 {
-			ctx = 1
-		} else {
-			ctx = 2
-		}
 	}
-	return last >= 0
+	for a := 1; a <= maxLevel; a++ {
+		w.cost = 0
+		w.putExtra(a)
+		w.putFixed(false, 128)
+		bc.extra[a] = w.cost
+	}
+	return bc
+}()
+
+// cost returns what putBlock(coeffs, t, first, ctx) would add up with the
+// default token probabilities, and what it would report.
+func (bc *blockCosts) cost(coeffs *[16]int16, t, first, ctx int) (uint32, bool) {
+	last := lastNonZero(coeffs, first)
+	if last < 0 {
+		return bc.eob[t][coeffBands[first]][ctx], false
+	}
+	cost := uint32(0)
+	afterZero := false
+	for i := first; i <= last; i++ {
+		band := coeffBands[i]
+		if !afterZero {
+			cost += bc.more[t][band][ctx]
+		}
+		a := int(coeffs[i])
+		if a < 0 {
+			a = -a
+		}
+		cost += bc.token[t][band][ctx][tokenClass(a)]
+		if a == 0 {
+			afterZero, ctx = true, 0
+			continue
+		}
+		afterZero = false
+		cost += bc.extra[a]
+		ctx = nextContext(a)
+	}
+	if last < 15 {
+		cost += bc.eob[t][coeffBands[last+1]][ctx]
+	}
+	return cost, true
 }
 
 // tokenize writes the residual of every macroblock to w, tracking the

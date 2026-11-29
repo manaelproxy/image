@@ -68,12 +68,12 @@
 // simple: the luma of every macroblock is predicted either as a whole,
 // with the 16x16 mode whose prediction has the least squared error, or
 // with B_PRED as 16 subblocks, each with the subblock mode that costs
-// least, whichever costs less, a cost being the squared error of the
-// reconstruction plus a multiple of the estimated bits; the chroma uses
-// the 8x8 mode with the least squared error; the quantizer and the loop
-// filter level are uniform over the frame; and the token probabilities
-// are adapted to the frame. Segmentation and rate control are left for
-// later.
+// least of the few whose predictions cost least, whichever costs less, a
+// cost being the squared error of the reconstruction plus a multiple of
+// the estimated bits; the chroma uses the 8x8 mode with the least squared
+// error; the quantizer and the loop filter level are uniform over the
+// frame; and the token probabilities are adapted to the frame.
+// Segmentation and rate control are left for later.
 //
 // Alpha is not part of a VP8 frame, but the encoder reads it to spend
 // nothing on the colour of fully transparent pixels and to keep that

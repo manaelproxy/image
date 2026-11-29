@@ -94,8 +94,8 @@ func filterLevelFor(q int) int {
 // 16x16 mode whose prediction has the least squared error, or with B_PRED,
 // each 4x4 subblock with its own mode, whichever costs less, a cost being
 // the squared error of the reconstruction plus the estimated bits weighted
-// by the quantizer step size; each subblock mode is chosen by the same
-// cost. The chroma is predicted with the 8x8 mode with the least squared
+// by the quantizer step size; each subblock takes, of the few modes whose
+// predictions cost least, the one that costs least coded. The chroma is predicted with the 8x8 mode with the least squared
 // error. Every squared error is taken over the pixels whose alpha is not
 // 0.
 func Encode(m image.Image, quality int) ([]byte, error) {
@@ -158,7 +158,7 @@ func (q *quantizer) quantize(c int32, i int) (level, dequant int32) {
 	level = (m*256 + q.bias[k]*q.step[k]) / (256 * q.step[k])
 	// RFC 6386, Section 13.2: dct_cat6 carries 11 extra bits above its
 	// base of 67.
-	level = min(level, 67+1<<11-1)
+	level = min(level, maxLevel)
 	if c < 0 {
 		level = -level
 	}
@@ -237,13 +237,15 @@ func lambdaFor(step int32) int64 {
 }
 
 // lambdaScale is lambda/256 over the square of the step size, so that
-// λ = 3/256 × s² ≈ 0.012 × s². It is the integer that gave the smallest
-// size relative to cwebp at equal SSIM over the benchmark corpus
-// (BenchmarkWebPSize). A 4x4 VP8 coefficient is twice the orthonormal DCT
-// coefficient, so the multiplier of 0.85 × 2^((QP-12)/3) ≈ 0.136 × Qstep²
-// usual in H.264 encoders would be about 0.034 × s² here, but 9/256 gave
-// output about 3% larger than 3/256 over the corpus.
-const lambdaScale = 3
+// λ = 4/256 × s² ≈ 0.016 × s². It was chosen over the benchmark corpus
+// by the size relative to cwebp at equal SSIM (BenchmarkWebPSize): of the
+// integers from 1 to 6, 2 gave the smallest output over the whole corpus,
+// by 0.4% and mostly through the gradients, and 4 the smallest on the
+// photographs. A 4x4 VP8 coefficient is twice the orthonormal DCT
+// coefficient, so the multiplier of 0.85 × 2^((QP-12)/3) ≈ 0.136 ×
+// Qstep² usual in H.264 encoders would be about 0.034 × s² here, which
+// gave output 1.5% larger than 4/256.
+const lambdaScale = 4
 
 // analyze chooses the prediction modes of every macroblock, quantizes its
 // residual and reconstructs it, in raster order, so that each macroblock
@@ -421,15 +423,15 @@ func (e *encoder) codeWholeLuma(w *wholeLuma, mbx, mby int, ctx *lumaContexts) {
 		}
 	}
 
-	var m modeCost
-	putKFYMode(&m, w.mode)
-	tw := tokenWriter{probs: &defaultCoeffProbs, cost: m.cost}
-	w.y2NZ = tw.putBlock(&w.coeffs[blockY2], blockTypeY2, 0, ctxOf(ctx.aboveY2[mbx], ctx.leftY2))
+	rate, nz := defaultBlockCosts.cost(&w.coeffs[blockY2], blockTypeY2, 0, ctxOf(ctx.aboveY2[mbx], ctx.leftY2))
+	rate += kfYModeCosts[w.mode]
+	w.y2NZ = nz
 	copy(w.aboveNZ[:], ctx.aboveNZ[4*mbx:])
 	w.leftNZ = ctx.leftNZ
 	for b := range 16 {
 		c, r := b%4, b/4
-		nz := tw.putBlock(&w.coeffs[blockY+b], blockTypeYAfterY2, 1, ctxOf(w.aboveNZ[c], w.leftNZ[r]))
+		bits, nz := defaultBlockCosts.cost(&w.coeffs[blockY+b], blockTypeYAfterY2, 1, ctxOf(w.aboveNZ[c], w.leftNZ[r]))
+		rate += bits
 		w.aboveNZ[c], w.leftNZ[r] = nz, nz
 	}
 	dist := 0
@@ -442,16 +444,58 @@ func (e *encoder) codeWholeLuma(w *wholeLuma, mbx, mby int, ctx *lumaContexts) {
 			}
 		}
 	}
-	w.cost = e.lumaCost(dist, tw.cost)
+	w.cost = e.lumaCost(dist, rate)
+}
+
+// numCandidates is the number of subblock modes that codeSubblocks codes
+// in full, out of the numBModes whose predictions it ranks. Over the
+// benchmark corpus, coding all 10 gave output 0.3% smaller than coding 4
+// in 55% more time, and coding 3 gave output 0.9% larger.
+const numCandidates = 4
+
+// subblockCandidates predicts the 4x4 luma subblock at (x, y) from edges
+// with every subblock mode, into preds, and returns the numCandidates
+// modes whose predictions cost least by lumaCost, counting their squared
+// error and the bits of the mode, modeCosts. Ties go to the mode that
+// comes first.
+func (e *encoder) subblockCandidates(preds *[numBModes][16]uint8, edges *subblockEdges, modeCosts *[numBModes]uint32, x, y int) [numCandidates]uint8 {
+	var costs [numBModes]int64
+	for mode := range uint8(numBModes) {
+		predictSubblock(preds[mode][:], 4, edges, mode)
+		dist := 0
+		for r := range 4 {
+			off := (y+r)*e.yStride + x
+			for c := range 4 {
+				if e.hidY == nil || !e.hidY[off+c] {
+					d := int(e.srcY[off+c]) - int(preds[mode][4*r+c])
+					dist += d * d
+				}
+			}
+		}
+		costs[mode] = e.lumaCost(dist, modeCosts[mode])
+	}
+	var out [numCandidates]uint8
+	var taken [numBModes]bool
+	for i := range out {
+		best := -1
+		for m, c := range costs {
+			if !taken[m] && (best < 0 || c < costs[best]) {
+				best = m
+			}
+		}
+		out[i], taken[best] = uint8(best), true
+	}
+	return out
 }
 
 // codeSubblocks codes the luma of a macroblock as B_PRED, RFC 6386,
 // Section 12.3, into mb and the reconstruction, and reports whether it
 // costs less than limit, in which case it updates ctx. Each subblock in
-// raster order takes the subblock mode with the least cost by lumaCost,
-// counting the bits of the mode in the context of the subblocks above and
-// to its left, Section 11.3, and is reconstructed before the next is
-// predicted from it. The residual of every subblock is coded in a Y block
+// raster order is coded with each of the numCandidates subblock modes that
+// subblockCandidates ranks first, takes the one with the least cost by
+// lumaCost, counting the bits of the mode in the context of the subblocks
+// above and to its left, Section 11.3, and is reconstructed before the
+// next is predicted from it. The residual of every subblock is coded in a Y block
 // of its own, beginning at the DC coefficient, Section 13. The search
 // stops as soon as the cost reaches limit, leaving mb and the
 // reconstruction of the macroblock for the caller to overwrite.
@@ -472,7 +516,7 @@ func (e *encoder) codeSubblocks(mb *macroblock, mbx, mby int, ctx *lumaContexts,
 		}
 	}
 
-	cost := e.lumaCost(0, bitCost(false, kfYModeProbs[0]))
+	cost := e.lumaCost(0, kfYModeCosts[predB])
 	for b := range 16 {
 		bx, by := b%4, b/4
 		x, y := x0+4*bx, y0+4*by
@@ -489,9 +533,11 @@ func (e *encoder) codeSubblocks(mb *macroblock, mbx, mby int, ctx *lumaContexts,
 			cost   int64
 		}
 		best.cost = -1
-		for mode := range uint8(numBModes) {
-			var pred, rec [16]uint8
-			predictSubblock(pred[:], 4, &edges, mode)
+		var preds [numBModes][16]uint8
+		candidates := e.subblockCandidates(&preds, &edges, modeCosts, x, y)
+		for _, mode := range candidates {
+			pred := &preds[mode]
+			var rec [16]uint8
 			var res, coeffs, deq [16]int32
 			for r := range 4 {
 				for c := range 4 {
@@ -501,12 +547,18 @@ func (e *encoder) codeSubblocks(mb *macroblock, mbx, mby int, ctx *lumaContexts,
 			fillHidden(&res, e.hidY, e.yStride, x, y)
 			fdct(&res, &coeffs)
 			var levels [16]int16
+			nonZero := false
 			for i, z := range zigzag {
 				level, d := e.qY.quantize(coeffs[z], int(z))
 				levels[i] = int16(level)
 				deq[z] = d
+				nonZero = nonZero || level != 0
 			}
-			idct(&deq, &res)
+			if nonZero {
+				idct(&deq, &res)
+			} else {
+				res = [16]int32{}
+			}
 			dist := 0
 			for r := range 4 {
 				off := (y+r)*e.yStride + x
@@ -519,9 +571,8 @@ func (e *encoder) codeSubblocks(mb *macroblock, mbx, mby int, ctx *lumaContexts,
 					}
 				}
 			}
-			tw := tokenWriter{probs: &defaultCoeffProbs, cost: modeCosts[mode]}
-			nz := tw.putBlock(&levels, blockTypeYWithDC, 0, tokenCtx)
-			if c := e.lumaCost(dist, tw.cost); best.cost < 0 || c < best.cost {
+			bits, nz := defaultBlockCosts.cost(&levels, blockTypeYWithDC, 0, tokenCtx)
+			if c := e.lumaCost(dist, modeCosts[mode]+bits); best.cost < 0 || c < best.cost {
 				best.mode, best.levels, best.rec, best.nz, best.cost = mode, levels, rec, nz, c
 			}
 		}
@@ -741,6 +792,17 @@ type modeCost struct {
 func (m *modeCost) putBool(b bool, prob uint8) {
 	m.cost += bitCost(b, prob)
 }
+
+// kfYModeCosts[m] is the cost in 1/256 bit of luma mode m of a key frame,
+// RFC 6386, Section 11.2.
+var kfYModeCosts = func() (t [numPredModes + 1]uint32) {
+	for m := range uint8(len(t)) {
+		var c modeCost
+		putKFYMode(&c, m)
+		t[m] = c.cost
+	}
+	return t
+}()
 
 // bModeCosts[a][l][m] is the cost in 1/256 bit of subblock mode m of a
 // key frame whose subblocks above and to the left have modes a and l,

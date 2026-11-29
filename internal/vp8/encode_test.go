@@ -527,6 +527,52 @@ func TestQuality(t *testing.T) {
 	}
 }
 
+// TestBlockCosts checks that the cost tables by which the encoder
+// estimates the rate of a block add up what a tokenWriter coding it with
+// the default probabilities does, over blocks with runs of zeros and
+// magnitudes in every token class, for every block type, start position
+// and context.
+func TestBlockCosts(t *testing.T) {
+	seed := uint64(1)
+	next := func() uint64 {
+		seed ^= seed << 13
+		seed ^= seed >> 7
+		seed ^= seed << 17
+		return seed
+	}
+	for n := range 2000 {
+		var coeffs [16]int16
+		for i := range coeffs {
+			r := next()
+			switch r % 4 {
+			case 0, 1:
+				// Zero.
+			case 2:
+				coeffs[i] = int16(r>>8%5) - 2
+			default:
+				coeffs[i] = int16(int(r>>8%(2*maxLevel+1)) - maxLevel)
+			}
+		}
+		// Cut the block short at a random position, so that it ends in
+		// dct_eob at every position.
+		for i := int(next() % 17); i < 16; i++ {
+			coeffs[i] = 0
+		}
+		for typ := range numBlockTypes {
+			for first := range 2 {
+				for ctx := range numContexts {
+					w := tokenWriter{probs: &defaultCoeffProbs}
+					wantNZ := w.putBlock(&coeffs, typ, first, ctx)
+					got, gotNZ := defaultBlockCosts.cost(&coeffs, typ, first, ctx)
+					if got != w.cost || gotNZ != wantNZ {
+						t.Fatalf("block %d %v, type %d, first %d, context %d: cost %d, %v, want %d, %v", n, coeffs, typ, first, ctx, got, gotNZ, w.cost, wantNZ)
+					}
+				}
+			}
+		}
+	}
+}
+
 // TestBoolEncoder checks the boolean encoder against the decoder, and
 // that its flush leaves the decoder all the bits it reads.
 func TestBoolEncoder(t *testing.T) {
