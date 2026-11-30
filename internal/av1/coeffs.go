@@ -333,54 +333,6 @@ var coeffBaseCtxOffset = [txSizes][5][5]uint8{
 	},
 }
 
-// sigRefDiffOffset is Sig_Ref_Diff_Offset of Section 9.3, the offsets of
-// the coefficients whose levels form the context of coeff_base, by
-// transform class.
-var sigRefDiffOffset = [3][5][2]int8{
-	{
-		{0, 1},
-		{1, 0},
-		{1, 1},
-		{0, 2},
-		{2, 0},
-	},
-	{
-		{0, 1},
-		{1, 0},
-		{0, 2},
-		{0, 3},
-		{0, 4},
-	},
-	{
-		{0, 1},
-		{1, 0},
-		{2, 0},
-		{3, 0},
-		{4, 0},
-	},
-}
-
-// magRefOffsetWithTxClass is Mag_Ref_Offset_With_Tx_Class of Section
-// 8.3.2, the offsets of the coefficients whose levels form the context
-// of coeff_br, by transform class.
-var magRefOffsetWithTxClass = [3][3][2]int8{
-	{
-		{0, 1},
-		{1, 0},
-		{1, 1},
-	},
-	{
-		{0, 1},
-		{1, 0},
-		{0, 2},
-	},
-	{
-		{0, 1},
-		{1, 0},
-		{2, 0},
-	},
-}
-
 // lumaTxTypes holds the transform types that the encoder can give a
 // luma transform block, by the transform set that transform_type()
 // codes it with: every type of the set, DCT_DCT first.
@@ -597,28 +549,36 @@ func (t *tileCoder) coeffs(plane, startX, startY int, txSz txSize) int {
 		}
 
 		// coeff_base_eob, coeff_base and coeff_br, from the last
-		// coefficient back. quant holds the levels coded so far, at most
-		// NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1, which the contexts read.
+		// coefficient back. ctxLevels holds the levels coded so far, at
+		// most NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1, which the contexts
+		// read, and zeros for the rest of the block and around it.
 		adj := adjustedTxSize[txSz]
 		bwl, height := int(txWidthLog2[adj]), int(txHeight[adj])
+		levels := t.ctxLevels[:(height+ctxPad)*ctxStride]
+		clear(levels)
+		baseCDF := &cdf.coeffBase[txSzCtx][ptype]
+		brCDFs := &cdf.coeffBr[min(txSzCtx, int(tx32x32))][ptype]
 		for c := eob - 1; c >= 0; c-- {
 			pos := int(scan[c])
+			row, col := pos>>bwl, pos&(1<<bwl-1)
+			i := row*ctxStride + col
 			lv := 0
 			if t.enc != nil {
 				if lv = abs32i(want[pos]); lv > maxLevel {
 					panic("av1: encoder chose a level the syntax cannot code")
 				}
 			}
+			n := (*ctxNeighbours)(levels[i:])
 			var level int
 			if c == eob-1 {
 				ctx := coeffBaseEobCtx(c, bwl, height)
 				level = t.symbol(cdf.coeffBaseEob[txSzCtx][ptype][ctx][:], min(lv, 3)-1) + 1
 			} else {
-				ctx := t.coeffBaseCtx(txSz, class, bwl, height, pos)
-				level = t.symbol(cdf.coeffBase[txSzCtx][ptype][ctx][:], min(lv, 3))
+				ctx := coeffBaseCtx(n, txSz, class, row, col)
+				level = t.symbol(baseCDF[ctx][:], min(lv, 3))
 			}
 			if level > numBaseLevels {
-				brCDF := cdf.coeffBr[min(txSzCtx, int(tx32x32))][ptype][t.coeffBrCtx(class, bwl, height, pos)][:]
+				brCDF := brCDFs[coeffBrCtx(n, class, row, col)][:]
 				for range coeffBaseRange / (brCDFSize - 1) {
 					br := t.symbol(brCDF, min(lv-level, brCDFSize-1))
 					level += br
@@ -627,6 +587,7 @@ func (t *tileCoder) coeffs(plane, startX, startY int, txSz txSize) int {
 					}
 				}
 			}
+			levels[i] = uint8(level)
 			quant[pos] = int32(level)
 		}
 
@@ -775,52 +736,75 @@ func coeffBaseEobCtx(c, bwl, height int) int {
 	return 3
 }
 
+// ctxPad is the number of rows and of columns of zeros that
+// tileCoder.ctxLevels holds below and right of the coefficients of a
+// transform block: the farthest coefficient whose level the context of
+// coeff_base or coeff_br reads is 4 rows below or 4 columns right of the
+// one coded, by Sig_Ref_Diff_Offset of Section 9.3. A neighbour outside
+// the block lands on a zero, as get_coeff_base_ctx() and the context of
+// coeff_br in Section 8.3.2 count it.
+const ctxPad = 4
+
+// ctxStride is the distance between the rows of tileCoder.ctxLevels: the
+// widest row of coefficients, 32, and ctxPad zeros. The stride is the
+// same for every transform size, so that the offsets of the neighbours
+// are constants.
+const ctxStride = 32 + ctxPad
+
+// ctxNeighbours holds the levels of the coefficient at the start of it
+// and of those that the contexts of coeff_base and coeff_br read, which
+// are at most ctxPad rows below it.
+type ctxNeighbours [ctxPad*ctxStride + 1]uint8
+
 // coeffBaseCtx returns the context of coeff_base, get_coeff_base_ctx()
-// of Section 8.3.2, for the coefficient at pos of a transform block of
-// size txSz and class class, whose coefficients are height rows of
-// 1 << bwl.
-func (t *tileCoder) coeffBaseCtx(txSz txSize, class txClass, bwl, height, pos int) int {
-	row := pos >> bwl
-	col := pos - row<<bwl
-	width := 1 << bwl
-	mag := 0
-	for _, o := range sigRefDiffOffset[class] {
-		refRow, refCol := row+int(o[0]), col+int(o[1])
-		if refRow >= 0 && refCol >= 0 && refRow < height && refCol < width {
-			mag += min(abs32i(t.quant[refRow<<bwl+refCol]), 3)
-		}
-	}
-	ctx := min((mag+1)>>1, 4)
-	if class == txClass2D {
+// of Section 8.3.2, for the coefficient at row, col of a transform block
+// of size txSz and class class, whose neighbours' levels n holds.
+//
+// The levels summed are those at the offsets of Sig_Ref_Diff_Offset of
+// Section 9.3 by class, each capped at 3: right and below for every
+// class, and then diagonally below and right, two to the right and two
+// below for TX_CLASS_2D, two, three and four to the right for
+// TX_CLASS_HORIZ, and two, three and four below for TX_CLASS_VERT.
+func coeffBaseCtx(n *ctxNeighbours, txSz txSize, class txClass, row, col int) int {
+	mag := min(int(n[1]), 3) + min(int(n[ctxStride]), 3)
+	switch class {
+	case txClass2D:
 		if row == 0 && col == 0 {
 			return 0
 		}
-		return ctx + int(coeffBaseCtxOffset[txSz][min(row, 4)][min(col, 4)])
+		mag += min(int(n[ctxStride+1]), 3) + min(int(n[2]), 3) + min(int(n[2*ctxStride]), 3)
+		return min((mag+1)>>1, 4) + int(coeffBaseCtxOffset[txSz][min(row, 4)][min(col, 4)])
+	case txClassHoriz:
+		mag += min(int(n[2]), 3) + min(int(n[3]), 3) + min(int(n[4]), 3)
+		return min((mag+1)>>1, 4) + int(coeffBasePosCtxOffset[min(col, 2)])
 	}
-	idx := col
-	if class == txClassVert {
-		idx = row
-	}
-	return ctx + int(coeffBasePosCtxOffset[min(idx, 2)])
+	mag += min(int(n[2*ctxStride]), 3) + min(int(n[3*ctxStride]), 3) + min(int(n[4*ctxStride]), 3)
+	return min((mag+1)>>1, 4) + int(coeffBasePosCtxOffset[min(row, 2)])
 }
 
 // coeffBrCtx returns the context of coeff_br, Section 8.3.2, for the
-// coefficient at pos of a transform block of class class, whose
-// coefficients are txh rows of 1 << bwl.
-func (t *tileCoder) coeffBrCtx(class txClass, bwl, txh, pos int) int {
-	row := pos >> bwl
-	col := pos - row<<bwl
-	txw := 1 << bwl
-	mag := 0
-	for _, o := range magRefOffsetWithTxClass[class] {
-		refRow, refCol := row+int(o[0]), col+int(o[1])
-		if refRow >= 0 && refCol >= 0 && refRow < txh && refCol < txw {
-			mag += min(int(t.quant[refRow*txw+refCol]), coeffBaseRange+numBaseLevels+1)
-		}
+// coefficient at row, col of a transform block of class class, whose
+// neighbours' levels n holds.
+//
+// The levels summed are those at the offsets of
+// Mag_Ref_Offset_With_Tx_Class of Section 8.3.2 by class: right and
+// below for every class, and then diagonally below and right for
+// TX_CLASS_2D, two to the right for TX_CLASS_HORIZ and two below for
+// TX_CLASS_VERT. The section caps each at COEFF_BASE_RANGE +
+// NUM_BASE_LEVELS + 1, which no level coded so far exceeds.
+func coeffBrCtx(n *ctxNeighbours, class txClass, row, col int) int {
+	mag := int(n[1]) + int(n[ctxStride])
+	switch class {
+	case txClass2D:
+		mag += int(n[ctxStride+1])
+	case txClassHoriz:
+		mag += int(n[2])
+	default:
+		mag += int(n[2*ctxStride])
 	}
 	mag = min((mag+1)>>1, 6)
 	switch {
-	case pos == 0:
+	case row == 0 && col == 0:
 		return mag
 	case class == txClass2D && row < 2 && col < 2,
 		class == txClassHoriz && col == 0,

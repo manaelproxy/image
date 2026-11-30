@@ -597,3 +597,33 @@ func planesPSNR(want, got image.Image) float64 {
 	}
 	return 10 * math.Log10(255*255*float64(n)/float64(sse))
 }
+
+// BenchmarkDecodeTiles measures the tile decoding of the output of Encode
+// at quality 75, for the images of the corpus of at least 128 × 96
+// pixels, those of the benchmarks in internal/interop, converted to
+// 4:2:0. It is the decoding that BenchmarkAVIFDecode will measure through
+// avif.Decode, which does not exist yet.
+func BenchmarkDecodeTiles(b *testing.B) {
+	for _, c := range imagetest.Corpus() {
+		if r := c.Image.Bounds(); r.Dx()*r.Dy() < 128*96 {
+			continue
+		}
+		b.Run(c.Name, func(b *testing.B) {
+			e, err := Encode(toYCbCr420(c.Image), &Options{Quality: 75})
+			if err != nil {
+				b.Fatal(err)
+			}
+			tu, err := ParseTemporalUnit(e.Data, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			fr := tu.Frames[0]
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := decodeTiles(tu.Sequence, fr.Header, fr.Tiles, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
