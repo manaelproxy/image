@@ -139,6 +139,25 @@
 // MAX_TILE_WIDTH, or larger than MAX_TILE_AREA, is split into the fewest
 // uniformly spaced tiles that the limits allow.
 //
+// The search runs in up to GOMAXPROCS goroutines, and the output is the
+// same whatever their number. As rdEncoder describes, each row of
+// superblocks of a tile is searched by one goroutine, a superblock once
+// the row above has been searched past the superblock above right of
+// it, and the calling goroutine writes the superblocks in order as they
+// are searched. A superblock's search reads only the reconstruction and
+// the contexts of its neighbours, which are then final, and costs the
+// symbols with the default CDFs rather than with those that the writing
+// adapts, so it chooses as it would in one goroutine. The search is what
+// runs in parallel because it takes nearly all the time, and the
+// superblocks because they give work to as many goroutines as a tile has
+// rows of them, or half as many as it has columns, whichever is fewer.
+// The candidates of one block do not depend on each other either, but
+// there are two to four of them at each point of the search, and each
+// would need a copy of the state it codes over. Coding
+// the tiles in parallel would change the output instead: a frame is one
+// tile wherever the limits allow, and splitting it into more resets the
+// contexts and the CDFs at each boundary, which costs compression.
+//
 // # Transforms
 //
 // inverseTransform is the 2D inverse transform process of Section

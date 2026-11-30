@@ -23,6 +23,7 @@
 package av1
 
 // raceEnabled is set when the tests run under the race detector, which
-// makes the encoder about ten times as slow and finds nothing in it, since
-// it runs in one goroutine; see skipUnderRace and encoderCorpus.
+// makes the encoder about ten times as slow, so that the tests that
+// measure its output skip it and the others leave out the large images;
+// see skipUnderRace and encoderCorpus.
 const raceEnabled = true

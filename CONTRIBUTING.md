@@ -78,7 +78,7 @@ $ benchstat size-old.txt size-new.txt
 $ benchstat encode-old.txt encode-new.txt
 ```
 
-For AV1, the same with `-bench AVIFSize` and `-bench 'AVIFEncode$/^av1-'`.
+For AV1, the same with `-bench AVIFSize` and `-bench 'AVIFEncode$/^av1-'`. The AV1 encoder searches in up to `GOMAXPROCS` goroutines, and `BenchmarkAVIFEncode` gives `avifenc` as many threads, so its encode times are reported twice: with `GOMAXPROCS=1` in the environment, and with `GOMAXPROCS` left at the number of cores. Set it in the environment rather than with `-cpu`, under which the testing package takes the first of each sub-benchmark's measurements at the previous setting.
 
 ## Working from specifications
 

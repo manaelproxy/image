@@ -62,7 +62,9 @@ The gap that remains, and the time the encoders take, follow from choices the pr
 - **Encoder-side methods claimed by patents in force are left out.** The WebM bitstream licence covers only what the specifications require, so the encoders keep clear of the claimed ways of making the choices the specifications leave to an encoder, as [PATENTS.md](PATENTS.md) records with the claims. The VP8L encoder finds its backward references in a single greedy pass, compared by match length, and never selects them again from a model of the references it found or by a cost of their distance (US 8,175,403 and US 8,160,372, expected to expire in 2031 and 2030). It chooses each predictor block's mode without weighing the modes of the blocks around it, fits the color transform without an estimate of entropy, and gives prefix code groups to fixed tiles rather than to clusters of blocks with similar statistics (the family of US 8,615,138, expected to expire in 2031 in the US and 2032 in China).
 - **The VP8 encoder uses one quantizer and one loop filter level for the whole frame.** `cwebp` divides a frame into four segments by default, each with its own quantizer and filter level, as `cwebp -v` reports. Segmentation and per-macroblock loop filter adjustment are the features that US 9,924,161 and US 8,897,591 are named after, so adding either first repeats the check of PATENTS.md against their claims. Rate control, which would aim at a file size, is not implemented either.
 - **Maintainability and compression ratio come before peak speed.** Each choice is a plain search whose cost the code states: every macroblock is coded with each 16 × 16 luma mode and with `B_PRED`, and with each chroma mode, and keeps the cheapest; each block's levels are chosen on its own, with the specification's default probabilities, rather than by a trellis over the token contexts; the VP8L transforms and block sizes are chosen by an estimate of entropy, and the prefix code tiles by the exact size of the result. The search costs time, lossy encoding taking about three times as long as with `cwebp`, and `Options` offers no setting that trades size for speed.
-- **No handwritten assembly or experimental SIMD.** The encoders are portable Go, as the [design principles](#design-principles) require, and run in one goroutine, whereas libwebp has SSE2, SSE4.1 and NEON versions of its inner loops. Part of the difference in time is that, and it is not meant to be closed.
+- **No handwritten assembly or experimental SIMD.** The encoders are portable Go, as the [design principles](#design-principles) require, whereas libwebp has SSE2, SSE4.1 and NEON versions of its inner loops. Part of the difference in time is that, and it is not meant to be closed.
+
+The encoders also run in one goroutine, as `cwebp` runs on one thread without `-mt`. That is not a choice: the design principles allow goroutines, and the AV1 encoder searches in several, but the WebP encoders have not been made to.
 
 ### AVIF
 
@@ -80,23 +82,25 @@ The decoder is an AV1 Main profile decoder, because the AOMedia Patent License c
 
 #### Compression
 
-The AV1 encoder that `avif.Encode` will expose was measured against `avifenc` from libavif 1.4.2 with libaom, the pinned reference, on 29 November 2026, and its encode time again on 30 November 2026, over the 10 opaque images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 9 generated images of at most 256 × 192. Until `avif.Encode` exists, the measured encoder is `av1.Encode`, given the image converted to 4:2:0 and its output wrapped in a file by the tests. `avifenc` runs at its default speed, `-s 6`, on one thread, and writes 4:2:0 with `-y 420`, since 4:2:0 is all the encoder codes. Each figure is that of `av1.Encode` divided by that of `avifenc`, so 1.10 means 10% larger or slower.
+The AV1 encoder that `avif.Encode` will expose was measured against `avifenc` from libavif 1.4.2 with libaom, the pinned reference, on 29 November 2026, and its encode time again on 30 November 2026, over the 10 opaque images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 9 generated images of at most 256 × 192. Until `avif.Encode` exists, the measured encoder is `av1.Encode`, given the image converted to 4:2:0 and its output wrapped in a file by the tests. `avifenc` runs at its default speed, `-s 6`, and writes 4:2:0 with `-y 420`, since 4:2:0 is all the encoder codes. Each figure is that of `av1.Encode` divided by that of `avifenc`, so 1.10 means 10% larger or slower.
 
-| Relative to `avifenc`              | Lossy |
-| ---------------------------------- | ----- |
-| Size, geometric mean of the corpus | 1.01  |
-| Size, photograph                   | 0.97  |
-| Encode time, total of the corpus   | 6.5   |
-| Encode time, photograph            | 5.2   |
+| Relative to `avifenc`                        | Lossy |
+| -------------------------------------------- | ----- |
+| Size, geometric mean of the corpus           | 1.01  |
+| Size, photograph                             | 0.97  |
+| Encode time, total of the corpus, one thread | 6.5   |
+| Encode time, photograph, one thread          | 5.2   |
+| Encode time, total of the corpus, 18 threads | 5.6   |
+| Encode time, photograph, 18 threads          | 4.5   |
 
 - **Size** comes from `BenchmarkAVIFSize`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes: the files are compared at equal SSIM, over the range of SSIM that both encoders reach as `Quality` and `-q` run from 5 to 100. On the four photographs, the real one and three generated, the encoder is 2% to 6% smaller; the two illustrations are 11% and 22% larger, and the gradients range from 14% smaller to 18% larger. The images with alpha are left out, since the encoder codes no alpha yet. SSIM is the only measure of quality taken, and it is computed on luma, so the ratio at equal PSNR, or with the chroma weighed, is not known; neither is the ratio against `avifenc`'s slower speeds.
-- **Encode time** is the median of six runs of `BenchmarkAVIFEncode` at quality 75, for both encoders on a single core of an Intel Core Ultra 5 125H. The time of `avifenc` is that of its whole process, including starting it and reading the PNG, so the ratios understate the difference, most for the small generated images. Over the corpus, quality 50 takes 7.9 times as long as `avifenc` and quality 90 5.6 times. The encoder allocates 4.4 MiB per encode of the photograph; the allocations of `avifenc`, a separate process, are not measured.
+- **Encode time** is the median of six runs of `BenchmarkAVIFEncode` at quality 75 on an Intel Core Ultra 5 125H, which has 14 cores and 18 threads: once with both encoders on one thread, `GOMAXPROCS=1` and `avifenc -j 1`, and once with both on all 18, `av1.Encode` searching in up to 18 goroutines and `avifenc` with `-j 18`. The time of `avifenc` is that of its whole process, including starting it and reading the PNG, so the ratios understate the difference, most for the small generated images. Over the corpus, quality 50 takes 8.1 times as long as `avifenc` on one thread and 6.4 times on 18, and quality 90 5.6 and 5.3 times. The encoder searches the rows of 64 × 64 superblocks in a wavefront, each row two superblocks behind the one above, so it runs in no more goroutines than the image has rows of superblocks, or half as many as it has columns: on 18 threads it encodes the photograph, in six, 3.0 times as fast as on one, and the generated images of 256 × 192, in two, 1.4 times as fast, while the gradients take one, as on one thread. `avifenc` encodes the photograph 2.5 times as fast on 18 threads as on one. The encoder allocates 4.8 MiB per encode of the photograph on one thread and 15 MiB on 18, about 2 MiB for each goroutine more; the allocations of `avifenc`, a separate process, are not measured.
 
 Where the encoder falls behind, and the time it takes, follow from choices the project makes on purpose:
 
 - **The in-loop filters and the optional coding tools are off.** At its default speed `avifenc` applies the deblocking filter and CDEF, which remove the blocking and ringing at the edges that the illustrations are full of, may choose each block's transform size, and enables filter intra, the intra edge filter and the screen content tools, palette among them, as its frame headers show. The encoder uses none of them, nor chroma from luma, the extended partitions or 4 × 4 blocks. Using one is a choice that the specification leaves to the encoder, and how an encoder makes such choices is outside what the AOMedia licence covers, so adding one first records its check in [PATENTS.md](PATENTS.md), as the choices made so far are recorded.
 - **The rate-distortion search has fixed bounds.** Each choice is the one that costs least by the squared error plus a multiple of the bits, among a fixed number of candidates: the four partitions of every block from 64 × 64 down to 16 × 16 and three of an 8 × 8 block, the two luma modes and the one chroma mode whose predictions cost least, the angle deltas of one directional mode, and every transform type for the chosen mode only. The work per pixel therefore does not depend on the image, and the documentation of `rdChooser` in `internal/av1` states what each bound saves and costs. The search takes most of the time, and `Options` offers no setting that trades size for speed.
-- **No handwritten assembly or experimental SIMD.** The encoder is portable Go and runs in one goroutine, whereas libaom has SIMD versions of its inner loops. Part of the difference in time is that, and it is not meant to be closed.
+- **No handwritten assembly or experimental SIMD.** The encoder is portable Go, whereas libaom has SIMD versions of its inner loops. Part of the difference in time is that, and it is not meant to be closed.
 
 ### APNG
 
@@ -165,6 +169,8 @@ The `apng` package registers nothing: an APNG file starts with the PNG signature
 `Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`. `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
 
 APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLevel` of `png.Encoder`, applied to every image, and `ReduceFrames`, described with `apng.EncodeAll` below; a nil `*Options` means `png.DefaultCompression` with frames written as they are given.
+
+No `Options` sets how many goroutines an encoder runs in, since the output does not depend on it; see [Concurrency and cancellation](#concurrency-and-cancellation).
 
 ### Image bounds
 
@@ -280,6 +286,8 @@ In both packages `Canvases` draws each frame in time proportional to its region,
 ### Concurrency and cancellation
 
 The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, may run in any number of goroutines at once, each with its own reader or writer. `ultrahdr.Image.HDR`, `ultrahdr.GenerateGainMap` and `ultrahdr.EncodeAll` only read the `Image` and `LinearImage` they are given, so several goroutines may call them on the same ones as long as none of them changes them.
+
+The AV1 encoder that `avif.Encode` will expose searches in up to `GOMAXPROCS` goroutines besides the one that calls it, and writes the same bytes whatever their number, so no option sets it. It runs in fewer when the image is small, as the AVIF results under Compression describe, and each goroutine holds about 2 MiB of scratch space while the encode runs. Every other encoder, and every decoder, runs in the goroutine that calls it. A server that encodes many images at once bounds how many encodes run, as it bounds decodes, and the Go scheduler shares the cores among their goroutines; the only way to keep one encode to fewer goroutines is a lower `GOMAXPROCS` for the whole program.
 
 As in `image/jpeg` and `image/png`, they take no context. A reader that returns an error stops `Decode` or `DecodeAll` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation. `ultrahdr.DecodeAll` reads its input to the end before it decodes either image, so such a reader stops it before it decodes anything, and `ultrahdr.Image.HDR` and `ultrahdr.GenerateGainMap` run to their end once called. `ultrahdr.EncodeAll` compresses both images before it writes the file, so an error from its writer does not stop it early.
 

@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"image"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 
@@ -135,9 +136,14 @@ func webpBenchEncoders() []benchEncoder {
 	return encs
 }
 
-// avifBenchEncoders are avifenc at its default speed on one thread, and
-// av1.Encode at the same quality settings. avifenc writes 4:2:0, which is
-// all that av1.Encode codes, rather than its default of 4:4:4 for a PNG.
+// avifBenchEncoders are avifenc at its default speed, and av1.Encode at
+// the same quality settings, both on GOMAXPROCS threads: av1.Encode
+// searches in up to that many goroutines, and avifenc is given as many
+// with -j, read as each sub-benchmark starts. To compare at a given
+// number, set GOMAXPROCS in the environment rather than with -cpu: the
+// testing package takes the first measurement of a sub-benchmark that
+// uses b.Loop before it applies -cpu. avifenc writes 4:2:0, which is all
+// that av1.Encode codes, rather than its default of 4:4:4 for a PNG.
 // Until avif.Encode exists, av1.Encode is given the image converted to
 // 4:2:0 outside the timed loop, as toYCbCr420 converts it, and its output
 // is wrapped in a file by av1AVIF inside it.
@@ -146,9 +152,12 @@ func avifBenchEncoders() []benchEncoder {
 	var encs []benchEncoder
 	for _, q := range []string{"50", "75", "90"} {
 		encs = append(encs, benchEncoder{
-			name:    "avifenc-q" + q,
-			prepare: avifencEncoder("-q", q, "-y", "420", "-s", "6", "-j", "1"),
-			decode:  decode,
+			name: "avifenc-q" + q,
+			prepare: func(b *testing.B, m image.Image) func() []byte {
+				threads := strconv.Itoa(runtime.GOMAXPROCS(0))
+				return avifencEncoder("-q", q, "-y", "420", "-s", "6", "-j", threads)(b, m)
+			},
+			decode: decode,
 		})
 	}
 	for _, q := range []int{50, 75, 90} {

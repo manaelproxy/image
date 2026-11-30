@@ -123,9 +123,10 @@ const testBaseQIdx = 128
 
 // skipUnderRace skips a test that measures what the encoder produces,
 // rather than checking the syntax it writes, under the race detector:
-// the encoder runs in one goroutine, so the detector has nothing to find
-// in it, and its slowdown would take the package's tests past their
-// time limit. The runs without the detector check the test.
+// the tests that check the syntax already run the encoder's goroutines
+// under it, so the detector would find nothing more, and its slowdown
+// would take the package's tests past their time limit. The runs
+// without the detector check the test.
 func skipUnderRace(t *testing.T) {
 	t.Helper()
 	if raceEnabled {
