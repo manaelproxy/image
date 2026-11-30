@@ -22,10 +22,14 @@ package ultrahdr
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"math"
 	"runtime"
+	"strconv"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -206,5 +210,134 @@ func TestDecodeAllMemory(t *testing.T) {
 				t.Errorf("HDR allocated %d bytes, more than the %d of 36 per pixel", n, limit)
 			}
 		})
+	}
+}
+
+// bufferKinds are JPEG images of each kind whose buffers image/jpeg sizes
+// differently, as zeroJPEG takes them: the sampling factors of each
+// component, the transform of an Adobe segment or -1 for none, and
+// whether the image is progressive. flex marks sampling factors that are
+// none of the subsampling ratios of image.YCbCr, which image/jpeg decodes
+// from Go 1.27 and rejects before then.
+var bufferKinds = map[string]struct {
+	sampling    []byte
+	adobe       int
+	progressive bool
+	flex        bool
+}{
+	"grayscale":             {[]byte{0x11}, -1, false, false},
+	"grayscale 2x2":         {[]byte{0x22}, -1, false, false},
+	"YCbCr 4:2:0":           {[]byte{0x22, 0x11, 0x11}, -1, false, false},
+	"YCbCr 4:2:2":           {[]byte{0x21, 0x11, 0x11}, -1, false, false},
+	"YCbCr 4:1:1":           {[]byte{0x41, 0x11, 0x11}, -1, false, false},
+	"YCbCr 4:4:4":           {[]byte{0x11, 0x11, 0x11}, -1, false, false},
+	"YCbCr flex":            {[]byte{0x21, 0x12, 0x12}, -1, false, true},
+	"progressive grayscale": {[]byte{0x11}, -1, true, false},
+	"progressive YCbCr":     {[]byte{0x22, 0x11, 0x11}, -1, true, false},
+	"Adobe RGB":             {[]byte{0x11, 0x11, 0x11}, 0, false, false},
+	"CMYK":                  {[]byte{0x11, 0x11, 0x11, 0x11}, 0, false, false},
+	"YCbCrK":                {[]byte{0x22, 0x11, 0x11, 0x22}, 2, false, false},
+	"progressive CMYK":      {[]byte{0x11, 0x11, 0x11, 0x11}, 0, true, false},
+}
+
+// TestJPEGBuffers checks the buffers that jpegBuffers counts against what
+// jpeg.Decode allocates, on images whose sides are and are not whole MCUs,
+// so that the check DecodeAll makes follows image/jpeg.
+func TestJPEGBuffers(t *testing.T) {
+	for name, tc := range bufferKinds {
+		for _, size := range []image.Point{{512, 384}, {509, 383}} {
+			t.Run(fmt.Sprintf("%s %dx%d", name, size.X, size.Y), func(t *testing.T) {
+				data := zeroJPEG(size.X, size.Y, tc.sampling, tc.adobe, tc.progressive)
+				img, err := scanJPEG(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var want uint64
+				for _, n := range jpegBuffers(img) {
+					want += n
+				}
+				// The slack covers what does not grow with the pixels:
+				// the decoder and its tables, and the rounding of each
+				// buffer up to whole pages.
+				const slack = 1 << 16
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				_, err = jpeg.Decode(bytes.NewReader(data))
+				runtime.ReadMemStats(&after)
+				var ue jpeg.UnsupportedError
+				if tc.flex && errors.As(err, &ue) {
+					// image/jpeg before Go 1.27 rejects the sampling
+					// factors in the frame header, before allocating
+					// anything, and DecodeAll then rejects the image
+					// too.
+					t.Skipf("jpeg.Decode: %v", err)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n := after.TotalAlloc - before.TotalAlloc; n < want || n > want+slack {
+					t.Errorf("jpeg.Decode allocated %d bytes, want %d to %d", n, want, want+slack)
+				}
+			})
+		}
+	}
+}
+
+// TestDecodeAllBufferLimit checks that DecodeAll returns an
+// UnsupportedError rather than panicking for an image whose buffers an
+// int cannot count in bytes, which image/jpeg would size with int
+// arithmetic that overflows. The largest image that a frame header
+// declares has such buffers where an int is 32 bits, which the 386 job in
+// CI runs, and none where it is 64 bits, where the check is made against
+// the limit of 32 bits instead and DecodeAll is not called, since the
+// image takes gigabytes.
+func TestDecodeAllBufferLimit(t *testing.T) {
+	const side = maxJPEGSide
+	for name, tc := range bufferKinds {
+		t.Run(name, func(t *testing.T) {
+			data := declare(zeroJPEG(8, 8, tc.sampling, tc.adobe, tc.progressive), side, side)
+			img, err := scanJPEG(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ue UnsupportedError
+			if err := checkBuffers(img, math.MaxInt32); !errors.As(err, &ue) {
+				t.Errorf("checkBuffers with a limit of 32 bits: %v, want an UnsupportedError", err)
+			}
+			if err := checkBuffers(img, math.MaxInt64); err != nil {
+				t.Errorf("checkBuffers with a limit of 64 bits: %v", err)
+			}
+			if strconv.IntSize != 32 {
+				return
+			}
+			for _, file := range [][]byte{data, ultraHDR(t, data, zeroJPEG(8, 8, []byte{0x11}, -1, false))} {
+				m, err := DecodeAll(bytes.NewReader(file))
+				if !errors.As(err, &ue) {
+					t.Errorf("DecodeAll of %d bytes = %v, %v, want an UnsupportedError", len(file), m, err)
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeAllGainMapBufferLimit checks the gain map against the same
+// limit: a progressive gain map takes 4 bytes per pixel for its
+// coefficients, more than a baseline primary image of the same size takes
+// at 1, so it can overflow where the primary image does not.
+func TestDecodeAllGainMapBufferLimit(t *testing.T) {
+	const side = 46000 // 46000² bytes fit in an int32, 4 × 46000² do not
+	base := declare(zeroJPEG(8, 8, []byte{0x11}, -1, false), side, side)
+	gainMap := declare(zeroJPEG(8, 8, []byte{0x11}, -1, true), side, side)
+	for _, tc := range []struct {
+		data []byte
+		ok   bool
+	}{{base, true}, {gainMap, false}} {
+		img, err := scanJPEG(tc.data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkBuffers(img, math.MaxInt32); (err == nil) != tc.ok {
+			t.Errorf("checkBuffers of a %s image: %v", map[bool]string{true: "baseline", false: "progressive"}[tc.ok], err)
+		}
 	}
 }

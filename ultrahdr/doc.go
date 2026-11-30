@@ -155,6 +155,19 @@
 //     checks a context, stops DecodeAll before it decodes either image,
 //     but not once it is decoding, and HDR runs to its end once called.
 //
+// image/jpeg sizes the buffers it decodes an image into with int
+// arithmetic, and panics on one that an int cannot count, so DecodeAll
+// checks the frame header of each image before decoding it, and returns
+// an UnsupportedError, for the primary image, or a GainMapError, for the
+// gain map, when one of its buffers would be larger than an int counts in
+// bytes. Where an int is 64 bits no frame header asks for that much, and
+// nothing is rejected; where it is 32 bits, the limit is 2 GiB - 1 for
+// each buffer, so that a progressive image, whose coefficients take 4
+// bytes per sample, and one of three or four components that image/jpeg
+// converts to RGB or CMYK, at 4 bytes per pixel, have fewer than 2^29
+// pixels, and other images fewer than 2^31 bytes at 1 to 3 bytes per
+// pixel.
+//
 // EncodeAll and GenerateGainMap take their input from the caller, not from
 // untrusted bytes, and check it before they write or allocate: the sizes
 // of the images, the metadata against the constraints of "HDR Gain map

@@ -57,11 +57,12 @@ import (
 //
 // Errors in the primary image are returned as the error: a FormatError for
 // a malformed one, an UnsupportedError for an encoding that image/jpeg
-// does not decode, such as arithmetic coding, and io.ErrUnexpectedEOF for
-// a truncated one. Errors in the gain map, its location or its metadata
-// leave the base image usable, as "Handle invalid metadata" says, so they
-// are returned in Image.GainMapError instead, with a nil error. Errors
-// from r are returned as they are.
+// does not decode, such as arithmetic coding, or for an image whose
+// buffers would be larger than an int counts in bytes, and
+// io.ErrUnexpectedEOF for a truncated one. Errors in the gain map, its
+// location or its metadata leave the base image usable, as "Handle invalid
+// metadata" says, so they are returned in Image.GainMapError instead, with
+// a nil error. Errors from r are returned as they are.
 //
 // DecodeAll reads r to its end, keeping the whole file in memory, before
 // it decodes either image. Besides the file, it allocates what image/jpeg
@@ -80,6 +81,9 @@ func DecodeAll(r io.Reader) (*Image, error) {
 func decode(b []byte) (*Image, error) {
 	primary, err := scanJPEG(b)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkBuffers(primary, maxBuffer); err != nil {
 		return nil, err
 	}
 	base, err := jpeg.Decode(bytes.NewReader(b[:primary.size]))
@@ -222,6 +226,11 @@ func readGainMap(b []byte, primary *jpegImage, m *Image) (image.Image, *gainmap.
 	bb := m.Base.Bounds()
 	if err := gainmap.CheckDimensions(bb.Dx(), bb.Dy(), cfg.Width, cfg.Height); err != nil {
 		return nil, nil, publicError(err)
+	}
+	// The gain map is no larger than the primary image, but may be
+	// progressive where the primary image is not.
+	if err := checkBuffers(gm, maxBuffer); err != nil {
+		return nil, nil, err
 	}
 	img, err := jpeg.Decode(bytes.NewReader(data))
 	if err != nil {
