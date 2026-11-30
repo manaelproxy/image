@@ -79,9 +79,13 @@ type jpegImage struct {
 // and skips the entropy-coded data after each scan header by its byte
 // stuffing, B.1.1.5, without decoding it: a 0xFF byte in it is followed by
 // a 0x00 byte, or by an RSTm marker, and any other marker ends it. Fill
-// bytes, 0xFF before a marker (B.1.1.2), are skipped. Only the application
-// segments before the first scan are kept, as libjpeg's jpeg_read_header,
-// which libultrahdr uses, keeps them.
+// bytes, 0xFF before a marker (B.1.1.2), are skipped. So are bytes other
+// than 0xFF where a marker is expected, and a 0xFF followed by 0x00 there,
+// which B.1.1.2 does not allow but image/jpeg skips as extraneous data, as
+// libjpeg's next_marker does with a warning, so that DecodeAll reads every
+// file that image/jpeg reads. Only the application segments before the
+// first scan are kept, as libjpeg's jpeg_read_header, which libultrahdr
+// uses, keeps them.
 //
 // A truncated image returns io.ErrUnexpectedEOF and a malformed one a
 // FormatError. The work is linear in the size of the image.
@@ -96,11 +100,17 @@ func scanJPEG(b []byte) (*jpegImage, error) {
 	scanned := false
 	i := 2
 	for {
-		if i >= len(b) {
+		// Skip extraneous data up to the 0xFF that starts a marker.
+		j := bytes.IndexByte(b[i:], 0xff)
+		if j < 0 {
 			return nil, io.ErrUnexpectedEOF
 		}
-		if b[i] != 0xff {
-			return nil, FormatError(fmt.Sprintf("byte 0x%02x at offset %d is not a marker", b[i], i))
+		i += j + 1
+		if i < len(b) && b[i] == 0x00 {
+			// image/jpeg takes this 0x00, unlike one after fill bytes,
+			// for extraneous data too.
+			i++
+			continue
 		}
 		for i < len(b) && b[i] == 0xff {
 			i++

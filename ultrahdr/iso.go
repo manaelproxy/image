@@ -188,18 +188,22 @@ type fraction struct {
 func (f fraction) float() float64 { return float64(f.n) / float64(f.d) }
 
 // toFraction returns the fraction nearest to v whose numerator and
-// denominator fit their fields: |n| ≤ 2^31-1 for a signed field, and
-// 0 ≤ n ≤ 2^32-1 for an unsigned one. It is found among the convergents
-// and semiconvergents of the continued fraction of v, computed exactly
-// from the float64, which hold the best rational approximation for each
-// bound on the denominator. A value that no fraction of the field can hold
-// within 1 returns false.
+// denominator fit their fields: -2^31 ≤ n ≤ 2^31-1 for a signed field,
+// the range of the int32 that parseISO reads, and 0 ≤ n ≤ 2^32-1 for an
+// unsigned one, so that every value that parseISO returns is held exactly.
+// It is found among the convergents and semiconvergents of the continued
+// fraction of v, computed exactly from the float64, which hold the best
+// rational approximation for each bound on the denominator. A value that
+// no fraction of the field can hold within 1 returns false.
 func toFraction(v float64, signed bool) (fraction, bool) {
+	neg := v < 0
 	maxN := uint64(math.MaxUint32)
 	if signed {
 		maxN = math.MaxInt32
+		if neg {
+			maxN = -math.MinInt32
+		}
 	}
-	neg := v < 0
 	if neg && !signed || math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > float64(maxN) {
 		return fraction{}, false
 	}

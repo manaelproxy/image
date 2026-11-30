@@ -349,6 +349,8 @@ func TestToFraction(t *testing.T) {
 		{1.0 / 3, false, fraction{1, 3}},
 		{math.MaxInt32, true, fraction{math.MaxInt32, 1}},
 		{-math.MaxInt32, true, fraction{-math.MaxInt32, 1}},
+		{math.MinInt32, true, fraction{math.MinInt32, 1}},
+		{math.MinInt32 + 0.75, true, fraction{math.MinInt32 + 1, 1}},
 		{math.MaxUint32, false, fraction{math.MaxUint32, 1}},
 		{1e-12, false, fraction{0, 1}},
 		{3e-10, false, fraction{1, 3333333333}},
@@ -362,7 +364,7 @@ func TestToFraction(t *testing.T) {
 		v      float64
 		signed bool
 	}{
-		{-1, false}, {math.MaxInt32 + 1, true}, {-math.MaxInt32 - 1, true}, {math.MaxUint32 + 1, false},
+		{-1, false}, {math.MaxInt32 + 1, true}, {math.MinInt32 - 1, true}, {math.MaxUint32 + 1, false},
 		{math.NaN(), true}, {math.Inf(1), false},
 	} {
 		if got, ok := toFraction(tc.v, tc.signed); ok {
