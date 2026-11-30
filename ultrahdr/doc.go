@@ -135,12 +135,17 @@
 // per pixel of the gain map, so up to 36 per pixel of the primary image,
 // and takes time in proportion to its size. These counts are of the
 // primary image with its sides rounded up to whole minimum coded units,
-// MCUs, of up to 32 × 32 pixels, as image/jpeg allocates them. A program
+// MCUs, of up to 32 × 32 pixels, as image/jpeg allocates them. Besides the
+// images, DecodeAll joins the ICC profile, which up to 255 segments hold
+// in parts, into Image.ICCProfile, no larger than the file, and parses
+// each XMP packet, of at most 64 KiB, with up to a few MiB that do not add
+// up, since it parses one packet at a time. A program
 // that decodes Ultra HDR files from untrusted sources therefore bounds the
 // work itself, as the package example shows:
 //
 //   - It limits the bytes it reads, for example with io.LimitReader or
-//     http.MaxBytesReader, since DecodeAll reads its input to the end.
+//     http.MaxBytesReader, since DecodeAll reads its input to the end,
+//     and counts that limit twice, for the file and the ICC profile.
 //   - It reads the size of the primary image with jpeg.DecodeConfig
 //     first, which reads only the headers of the primary image, and
 //     rejects an image too large for its budget before calling DecodeAll,

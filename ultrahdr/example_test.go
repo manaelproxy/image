@@ -80,13 +80,15 @@ func ExampleDecodeAll() {
 // both images and HDR applies the gain map. The gain map is no larger
 // than the primary image, so the budget is counted in bytes per pixel of
 // the primary image, as the package documentation gives them: up to 30
-// for DecodeAll and 36 more for HDR. jpeg.DecodeConfig stops at the frame
-// header, so the bytes it reads are kept and read again by DecodeAll
-// rather than read twice from the input.
+// for DecodeAll and 36 more for HDR. The file, which DecodeAll keeps, and
+// the ICC profile, which it copies from the file, take up to maxBytes each
+// besides. jpeg.DecodeConfig stops at the frame header, so the bytes it
+// reads are kept and read again by DecodeAll rather than read twice from
+// the input.
 func Example_untrustedInput() {
 	const (
 		maxBytes  = 16 << 20 // 16 MiB of compressed data
-		maxMemory = 1 << 30  // 1 GiB for DecodeAll and HDR together
+		maxMemory = 1 << 30  // 1 GiB for the images of DecodeAll and HDR together
 		perPixel  = 30 + 36  // bytes per pixel of the primary image, at most
 	)
 	file, err := os.ReadFile("testdata/single-channel.jpg")

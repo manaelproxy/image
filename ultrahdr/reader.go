@@ -68,8 +68,10 @@ import (
 // it decodes either image. Besides the file, it allocates what image/jpeg
 // needs to decode the two images, and the gain map, whose size it checks
 // before decoding it, is no larger than the base image, so that its memory
-// use is at most 30 bytes per pixel of the primary image; see the package
-// documentation for what a caller decoding untrusted input checks first.
+// use is at most 30 bytes per pixel of the primary image, besides a copy
+// of the ICC profile, no larger than the file, and a few MiB to parse the
+// metadata; see the package documentation for what a caller decoding
+// untrusted input checks first.
 func DecodeAll(r io.Reader) (*Image, error) {
 	b, err := io.ReadAll(r)
 	if err != nil {
