@@ -58,13 +58,53 @@ type Options struct {
 	// clamped. Higher quality means a finer quantizer, and so a larger
 	// frame closer to the image; at MaxQuality the frame is lossless.
 	Quality int
+	// Color is the colour description that the sequence header carries,
+	// which says how the samples of the image are to be interpreted. If
+	// it is nil, the colour primaries, transfer characteristics and
+	// matrix coefficients are unspecified and the range is full.
+	Color *Color
+}
+
+// Color is a colour description of the color_config syntax (Section
+// 5.5.2): the code points of ITU-T H.273, Section 8, for the colour
+// primaries, the transfer characteristics and the matrix coefficients,
+// and color_range (Section 6.4.2), the VideoFullRangeFlag of H.273.
+type Color struct {
+	ColorPrimaries          uint8
+	TransferCharacteristics uint8
+	MatrixCoefficients      uint8
+	FullRange               bool
+}
+
+// check reports a colour description that the sequence header of an
+// image with subsampled chroma, as every image that Encode encodes has,
+// cannot carry: Section 6.4.2 requires subsampling_x and subsampling_y
+// to be 0 when matrix_coefficients is MC_IDENTITY, and a monochrome
+// image is subsampled in both directions (Section 5.5.2).
+func (c *Color) check() error {
+	if c.MatrixCoefficients == mcIdentity {
+		return FormatError("MC_IDENTITY with subsampled chroma")
+	}
+	return nil
+}
+
+// apply writes c into cc, with a colour description present unless
+// every code point is unspecified.
+func (c *Color) apply(cc *ColorConfig) {
+	cc.ColorPrimaries, cc.TransferCharacteristics, cc.MatrixCoefficients = c.ColorPrimaries, c.TransferCharacteristics, c.MatrixCoefficients
+	cc.ColorDescriptionPresent = c.ColorPrimaries != cpUnspec || c.TransferCharacteristics != tcUnspec || c.MatrixCoefficients != mcUnspec
+	cc.ColorRange = c.FullRange
 }
 
 // Encode encodes img as an AV1 still picture: an *image.YCbCr with
 // 4:2:0 subsampling as an 8-bit 4:2:0 frame, or an *image.Gray as an
 // 8-bit monochrome frame, with the parameters o, or at DefaultQuality
 // if o is nil. It returns an UnsupportedError for any other image, and
-// for one wider or higher than 65536 samples or empty.
+// for one wider or higher than 65536 samples or empty, and a FormatError
+// for a colour description that the sequence header cannot carry.
+//
+// The samples are coded as they are: Encode converts no colour, and
+// o.Color only describes them.
 //
 // Each chroma sample of a 4:2:0 frame covers two by two luma samples of
 // the frame from its top left corner, so the chroma samples of img are
@@ -90,10 +130,16 @@ type Options struct {
 // segmentation and delta q are left off.
 func Encode(img image.Image, o *Options) (*Encoded, error) {
 	q := DefaultQuality
+	var c *Color
 	if o != nil {
-		q = o.Quality
+		q, c = o.Quality, o.Color
+		if c != nil {
+			if err := c.check(); err != nil {
+				return nil, err
+			}
+		}
 	}
-	return encode(img, encodeParams{baseQIdx: baseQIdxForQuality(q)})
+	return encode(img, encodeParams{baseQIdx: baseQIdxForQuality(q), color: c})
 }
 
 // baseQIdxForQuality returns the base_q_idx for quality, clamped to
@@ -144,6 +190,9 @@ type encodeParams struct {
 	workers int
 	// baseQIdx is base_q_idx.
 	baseQIdx uint8
+	// color, if not nil, is the colour description of the sequence
+	// header, which Encode has checked.
+	color *Color
 	// tileColsLog2 and tileRowsLog2 add to the smallest TileColsLog2 and
 	// TileRowsLog2 that uniform tile spacing allows.
 	tileColsLog2, tileRowsLog2 int
@@ -202,6 +251,9 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 		return nil, err
 	}
 	seq := encoderSequence(src)
+	if p.color != nil {
+		p.color.apply(&seq.ColorConfig)
+	}
 	hdr := encoderFrameHeader(seq, p.baseQIdx, p.tileColsLog2, p.tileRowsLog2)
 	f := newFrameState(seq, hdr)
 	var codeTile func(row, col int) []byte
@@ -262,7 +314,8 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 // src: a reduced still picture header for an 8-bit 4:2:0 or monochrome
 // image in profile 0, with every coding tool that the encoder does not
 // use disabled. The colour description is left unspecified, and the
-// range is the full range of the samples of image.YCbCr and image.Gray.
+// range is the full range of the samples of image.YCbCr and image.Gray,
+// unless Options.Color replaces them.
 func encoderSequence(src *source) *SequenceHeader {
 	return &SequenceHeader{
 		StillPicture:               true,
