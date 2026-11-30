@@ -127,8 +127,14 @@ func (f *frameState) checkTileSyntax() error {
 type blockChooser interface {
 	// partition returns the partition of the block of size bSize at
 	// mode info position r, c, which must be one that decode_partition()
-	// can code there, as validPartition reports.
-	partition(t *tileCoder, r, c int, bSize blockSize, hasRows, hasCols bool) partition
+	// can code there, as validPartition reports, and whether it has
+	// coded the block with it already, as a search may. While t.est is
+	// set, a block it has coded is one whose state and t.bits are those
+	// that coding it leaves, and the syntax codes nothing more for it;
+	// otherwise, it is one whose reconstruction CurrFrame holds, the rest
+	// of the state being as the chooser found it, and the syntax codes
+	// its symbols without predicting or reconstructing it again.
+	partition(t *tileCoder, r, c int, bSize blockSize, hasRows, hasCols bool) (partition, bool)
 	// modes sets the skip flag and the modes of t.b, whose position,
 	// size, availability and transform size are set, to values that
 	// intra_frame_mode_info() can code for it. It may predict and
@@ -254,6 +260,11 @@ type tileCoder struct {
 	// change.
 	est  bool
 	bits uint64
+	// reconstructed is set while the encoder writes blocks whose
+	// reconstruction CurrFrame already holds, because the chooser coded
+	// them to choose them: their transform blocks are neither predicted
+	// nor reconstructed again.
+	reconstructed bool
 }
 
 // newTileCoder returns a coder for the tile at tileRow and tileCol of
@@ -382,9 +393,17 @@ func (t *tileCoder) partition(r, c int, bSize blockSize) {
 	hasCols := c+halfBlock4x4 < f.miCols
 	var p partition
 	if t.enc != nil && bSize >= block8x8 {
-		p = t.choose.partition(t, r, c, bSize, hasRows, hasCols)
+		var coded bool
+		p, coded = t.choose.partition(t, r, c, bSize, hasRows, hasCols)
 		if !validPartition(p, bSize, hasRows, hasCols) {
 			panic("av1: encoder chose a partition the syntax cannot code")
+		}
+		switch {
+		case coded && t.est:
+			return
+		case coded && !t.reconstructed:
+			t.reconstructed = true
+			defer func() { t.reconstructed = false }()
 		}
 	}
 	if bSize >= block8x8 && (hasRows || hasCols) {
@@ -704,7 +723,9 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 	if p > 0 {
 		q.mode, q.angleDelta = b.uvMode, b.angleDeltaUV
 	}
-	predictIntra(&f.cur[p], &q)
+	if !t.reconstructed {
+		predictIntra(&f.cur[p], &q)
+	}
 	if !b.skip {
 		x4, y4 := startX>>2, startY>>2
 		switch {
@@ -728,7 +749,7 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 			if t.enc != nil {
 				t.wantType = t.choose.quantize(t, p, startX, startY, txSz, t.txTypes(p, txSz, x4, y4), t.want[:])
 			}
-			if eob := t.coeffs(p, startX, startY, txSz); eob > 0 {
+			if eob := t.coeffs(p, startX, startY, txSz); eob > 0 && !t.reconstructed {
 				t.reconstruct(p, startX, startY, txSz, t.planeTxType)
 			}
 		}

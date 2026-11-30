@@ -85,7 +85,10 @@ const (
 // full with DCT_DCT, keeping the one that costs least. That one is coded
 // again with every transform type of its set, each transform block
 // taking the type that costs least, or no coefficients at all if that
-// costs less, except in a lossless block. The chroma modes, chroma from
+// costs less, except in a lossless block; DCT_DCT and no coefficients
+// are costed as they were for the candidate, unless a transform block
+// before it in the block chose otherwise than then, which changes what
+// it is predicted from. The chroma modes, chroma from
 // luma left out, are chosen in the same way among chromaCandidates,
 // after the luma mode, which their CDF depends on; the chroma transform
 // type follows from the mode. Each level is the one whose dequantized
@@ -96,8 +99,13 @@ const (
 // of the blocks before it, as the decoder will hold it. The search codes
 // each candidate with the tile syntax itself, with tileCoder.est set so
 // that the symbols are costed rather than written, and restores the
-// frame state between candidates; its choices are recorded for each
-// superblock, and the coding that follows takes them.
+// frame state between candidates. It leaves the state that the partition
+// costing least left, which the search of the block above takes as that
+// partition's coding, so that each block is coded once for each
+// candidate of the smallest block searched that holds it, not again at
+// every level above. Its choices are recorded for each superblock, and
+// the writing that follows takes them, and the reconstruction that the
+// search left, rather than reconstructing the blocks again.
 type rdChooser struct {
 	src *source
 	// lambda is λ in the units of rdCost.
@@ -126,6 +134,13 @@ type rdChooser struct {
 	// coded, and next the index of the next to be coded.
 	replay []savedChoice
 	next   int
+	// reuse, while the luma candidate that won with DCT_DCT is coded
+	// with every transform type, is the list of its choices, whose
+	// firstType results its transform blocks take while reuseOK is set,
+	// reuseNext being the index of the next.
+	reuse     *choiceList
+	reuseOK   bool
+	reuseNext int
 	// sink receives the choices of the candidate being coded; cur, best,
 	// curUV and bestUV are the lists of the luma and chroma candidates
 	// being coded and the best so far.
@@ -137,7 +152,7 @@ type rdChooser struct {
 	allTypes          bool
 	trialRate         uint64
 	trialDist         uint64
-	snapshots         []*snapshot
+	snapshots         []*searchState
 	residual, coeffs  [64 * 64]int32
 	quantBuf          [64 * 64]int32
 	recon             [2 * 64 * 64]int32
@@ -163,13 +178,33 @@ type savedChoice struct {
 }
 
 // choiceList holds the choices of the transform blocks of one candidate
-// of a block.
+// of a block and, while the luma candidates are coded with DCT_DCT
+// alone, what first records of each.
 type choiceList struct {
-	ch []savedChoice
-	lv []int32
+	ch    []savedChoice
+	lv    []int32
+	first []firstType
+	// firstLv and firstRec hold the levels and the Residual of each
+	// firstType.
+	firstLv, firstRec []int32
 }
 
-func (l *choiceList) reset() { l.ch, l.lv = l.ch[:0], l.lv[:0] }
+// firstType is what quantize found for a luma transform block coded with
+// the first of its types alone: the bits and the squared error without
+// coefficients, whether it chose none, and, if any level of the type is
+// not zero, ok, the bits, the squared error, the levels firstLv[lvOff:]
+// and the Residual firstRec[recOff:] with it.
+type firstType struct {
+	zeroRate, predSSE uint64
+	zero, ok          bool
+	rate, sse         uint64
+	lvOff, recOff     int32
+}
+
+func (l *choiceList) reset() {
+	l.ch, l.lv = l.ch[:0], l.lv[:0]
+	l.first, l.firstLv, l.firstRec = l.first[:0], l.firstLv[:0], l.firstRec[:0]
+}
 
 func (l *choiceList) add(typ txType, levels []int32) {
 	l.ch = append(l.ch, savedChoice{typ: typ, off: int32(len(l.lv)), n: int32(len(levels))})
@@ -182,8 +217,20 @@ func newRDChooser(src *source, f *frameState) *rdChooser {
 		src:      src,
 		lambda:   max(lambdaScale*q*q>>6, 1),
 		defaults: newDefaultCDFs(f.hdr.Quantization.BaseQIdx),
-		cur:      new(choiceList), best: new(choiceList),
+		cur:      newLumaChoiceList(), best: newLumaChoiceList(),
 		curUV: new(choiceList), bestUV: new(choiceList),
+	}
+}
+
+// newLumaChoiceList returns a choiceList with room for what first
+// records of the luma of a block of 64 × 64 samples, the largest the
+// encoder codes: one transform block of 64 × 64, or 256 of 4 × 4 in a
+// lossless block.
+func newLumaChoiceList() *choiceList {
+	return &choiceList{
+		first:    make([]firstType, 0, 256),
+		firstLv:  make([]int32, 0, 64*64),
+		firstRec: make([]int32, 0, 64*64),
 	}
 }
 
@@ -201,10 +248,10 @@ func (c *rdChooser) estimate(t *tileCoder) func() {
 	return func() { t.cdf, t.est, t.bits = cdf, est, bits }
 }
 
-func (c *rdChooser) partition(t *tileCoder, r, col int, bSize blockSize, hasRows, hasCols bool) partition {
+func (c *rdChooser) partition(t *tileCoder, r, col int, bSize blockSize, hasRows, hasCols bool) (partition, bool) {
 	if c.forcing && r == c.forceR && col == c.forceC && bSize == c.forceSize {
 		c.forcing = false
-		return c.forceP
+		return c.forceP, false
 	}
 	mask := t.f.sbSize4 - 1
 	if bSize == t.f.sbSize && !t.est {
@@ -214,15 +261,26 @@ func (c *rdChooser) partition(t *tileCoder, r, col int, bSize blockSize, hasRows
 		c.decisions, c.choices, c.levels = c.decisions[:0], c.choices[:0], c.levels[:0]
 	}
 	d := &c.parts[r&mask][col&mask][miWidthLog2[bSize]]
-	if *d == 0 {
-		*d = uint8(c.searchPartition(t, r, col, bSize, hasRows, hasCols)) + 1
+	if *d != 0 {
+		return partition(*d - 1), false
 	}
-	return partition(*d - 1)
+	p, coded := c.searchPartition(t, r, col, bSize, hasRows, hasCols)
+	*d = uint8(p) + 1
+	return p, coded
 }
 
+// searchState holds the frame state over a block whose partition is
+// being searched: before, as the search found it, and best, as the
+// candidate that costs least so far left it.
+type searchState struct{ before, best snapshot }
+
 // searchPartition returns the partition of the block of size bSize at
-// r, c that costs least, and leaves the frame state as it found it.
-func (c *rdChooser) searchPartition(t *tileCoder, r, col int, bSize blockSize, hasRows, hasCols bool) partition {
+// r, c that costs least, and whether it has coded the block with it, as
+// blockChooser.partition reports. It codes the block with each partition
+// it chooses between, and leaves the state that the one it returns
+// leaves: all of it while t.est is set, with t.bits counting its bits,
+// and otherwise CurrFrame alone.
+func (c *rdChooser) searchPartition(t *tileCoder, r, col int, bSize blockSize, hasRows, hasCols bool) (partition, bool) {
 	var buf [4]partition
 	cands := buf[:0]
 	for _, p := range [...]partition{partitionNone, partitionHorz, partitionVert, partitionSplit} {
@@ -235,30 +293,54 @@ func (c *rdChooser) searchPartition(t *tileCoder, r, col int, bSize blockSize, h
 		cands = cands[:len(cands)-1]
 	}
 	if len(cands) == 1 {
-		return cands[0]
+		return cands[0], false
 	}
-	restore := c.estimate(t)
+	writing := !t.est
+	var restore func()
+	if writing {
+		restore = c.estimate(t)
+	}
 	depth := int(miWidthLog2[t.f.sbSize] - miWidthLog2[bSize])
 	for len(c.snapshots) <= depth {
-		c.snapshots = append(c.snapshots, new(snapshot))
+		s := new(searchState)
+		s.before.alloc(t.f, bSize)
+		s.best.alloc(t.f, bSize)
+		c.snapshots = append(c.snapshots, s)
 	}
 	s := c.snapshots[depth]
-	s.save(t, r, col, bSize)
-	best, bestCost := cands[0], int64(math.MaxInt64)
+	s.before.save(t, r, col, bSize)
+	bits := t.bits
+	best, bestCost, bestRate, bestI := cands[0], int64(math.MaxInt64), uint64(0), 0
+	last := len(cands) - 1
 	for i, p := range cands {
 		if i > 0 {
-			s.restore(t)
+			s.before.restore(t)
+			t.bits = bits
 		}
-		bits := t.bits
 		c.forcing, c.forceR, c.forceC, c.forceSize, c.forceP = true, r, col, bSize, p
 		t.partition(r, col, bSize)
-		if cost := c.rdCost(c.areaSSE(t, r, col, bSize), t.bits-bits); cost < bestCost {
-			best, bestCost = p, cost
+		rate := t.bits - bits
+		if cost := c.rdCost(c.areaSSE(t, r, col, bSize), rate); cost < bestCost {
+			best, bestCost, bestRate, bestI = p, cost, rate, i
+			if i < last {
+				// The last candidate leaves its state in place.
+				s.best.save(t, r, col, bSize)
+			}
 		}
 	}
-	s.restore(t)
-	restore()
-	return best
+	if writing {
+		if bestI < last {
+			s.best.restorePixels(t)
+		}
+		s.before.restoreState(t)
+		restore()
+		return best, true
+	}
+	if bestI < last {
+		s.best.restore(t)
+	}
+	t.bits = bits + bestRate
+	return best, true
 }
 
 // areaSSE returns the squared error, inside the image, of the samples
@@ -347,7 +429,9 @@ func (c *rdChooser) searchModes(t *tileCoder) blockDecision {
 	n := c.preselect(t, 0, cands)
 	bestY := c.codeCandidates(t, 0, cands[:n], &c.cur, &c.best, false)
 	win := cands[bestY.i]
+	c.reuse, c.reuseOK, c.reuseNext = c.best, true, 0
 	bestY = c.codeCandidates(t, 0, []modeCand{win}, &c.cur, &c.best, true)
+	c.reuse = nil
 	b.yMode, b.angleDeltaY = win.mode, win.delta
 	predDist := win.sse
 	dist, rate := bestY.dist, bestY.rate
@@ -544,12 +628,26 @@ func (c *rdChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txT
 			predSSE += uint64(d * d)
 		}
 	}
+	// A transform block of the luma candidate that won with the first
+	// type alone, predicted as it was then, takes what was found for that
+	// type.
+	var reused *firstType
+	if c.reuse != nil && c.reuseOK && p == 0 && c.reuseNext < len(c.reuse.first) {
+		reused = &c.reuse.first[c.reuseNext]
+		c.reuseNext++
+	}
+	first := types[0]
 	if !c.allTypes {
 		types = types[:1]
 	}
 	// Without coefficients, unless a lossless block would lose samples.
-	zeroRate := c.coeffBits(t, p, x, y, txSz, types[0], c.zeros[:n])
-	best, bestSSE, bestRate, bestZero := types[0], predSSE, zeroRate, true
+	var zeroRate uint64
+	if reused != nil {
+		zeroRate = reused.zeroRate
+	} else {
+		zeroRate = c.coeffBits(t, p, x, y, txSz, first, c.zeros[:n])
+	}
+	best, bestSSE, bestRate, bestZero := first, predSSE, zeroRate, true
 	bestCost := c.rdCost(predSSE, zeroRate)
 	if t.b.lossless && predSSE > 0 {
 		bestCost = math.MaxInt64
@@ -559,6 +657,22 @@ func (c *rdChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txT
 	// and the next type's computed in the other, cand.
 	var bestRec []int32
 	cand := 0
+	if reused != nil {
+		if reused.ok {
+			if cost := c.rdCost(reused.sse, reused.rate); cost < bestCost {
+				best, bestSSE, bestRate, bestZero, bestCost = first, reused.sse, reused.rate, false, cost
+				copy(c.bestLevels[:n], c.reuse.firstLv[reused.lvOff:][:n])
+				bestRec = c.recon[:w*h]
+				copy(bestRec, c.reuse.firstRec[reused.recOff:][:w*h])
+				cand = 1
+			}
+		}
+		types = types[1:]
+	}
+	// What the first type gives, while the candidates are coded with it
+	// alone.
+	var firstLevels []int32
+	var firstRate, firstSSE uint64
 	for _, typ := range types {
 		forwardTransformScratch(&c.fwd, c.coeffs[:], res, txSz, typ, t.b.lossless)
 		if !quantize(c.quantBuf[:], c.coeffs[:], txSz, f.dcQ[p], f.acQ[p], f.bitDepth) {
@@ -575,6 +689,10 @@ func (c *rdChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txT
 			}
 		}
 		rate := c.coeffBits(t, p, x, y, txSz, typ, c.quantBuf[:n])
+		if !c.allTypes && p == 0 {
+			firstLevels, firstRate, firstSSE = c.quantBuf[:n], rate, sse
+			c.sink.firstRec = append(c.sink.firstRec, rec...)
+		}
 		if cost := c.rdCost(sse, rate); cost < bestCost {
 			best, bestSSE, bestRate, bestZero, bestCost = typ, sse, rate, false, cost
 			copy(c.bestLevels[:n], c.quantBuf[:n])
@@ -584,6 +702,20 @@ func (c *rdChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txT
 	levels := c.bestLevels[:n]
 	if bestZero {
 		levels = c.zeros[:n]
+	}
+	switch {
+	case !c.allTypes && p == 0:
+		ft := firstType{zeroRate: zeroRate, predSSE: predSSE, zero: bestZero}
+		if firstLevels != nil {
+			ft.ok, ft.rate, ft.sse = true, firstRate, firstSSE
+			ft.lvOff, ft.recOff = int32(len(c.sink.firstLv)), int32(len(c.sink.firstRec)-w*h)
+			c.sink.firstLv = append(c.sink.firstLv, firstLevels...)
+		}
+		c.sink.first = append(c.sink.first, ft)
+	case reused != nil && (bestZero != reused.zero || best != first):
+		// The transform blocks after this one are predicted from another
+		// reconstruction than the candidate's were.
+		c.reuseOK = false
 	}
 	c.sink.add(best, levels)
 	t.trialResidual = bestRec
@@ -634,6 +766,27 @@ type snapshot struct {
 	planeW, planeH [3]int
 }
 
+// alloc gives s room for the state over a block of size bSize, so that
+// save does not grow it piece by piece.
+func (s *snapshot) alloc(f *frameState, bSize blockSize) {
+	bw4, bh4 := int(numW4[bSize]), int(numH4[bSize])
+	for p := range f.numPlanes {
+		subX, subY := f.planeSubsampling(p)
+		s.pix[p] = make([]uint16, 0, blockWidth(bSize)>>subX*(blockHeight(bSize)>>subY))
+		for k := range s.ctx[p] {
+			n := bw4 >> subX
+			if k >= 2 {
+				n = bh4 >> subY
+			}
+			s.ctx[p][k] = make([]uint8, 0, n)
+		}
+	}
+	s.miSizes = make([]blockSize, 0, bw4*bh4)
+	s.yModes = make([]predMode, 0, bw4*bh4)
+	s.skips = make([]bool, 0, bw4*bh4)
+	s.txTypes = make([]txType, 0, bw4*bh4)
+}
+
 // save records the state over the block of size bSize at r, c.
 func (s *snapshot) save(t *tileCoder, r, c int, bSize blockSize) {
 	f := t.f
@@ -670,17 +823,31 @@ func (s *snapshot) save(t *tileCoder, r, c int, bSize blockSize) {
 
 // restore sets the state back to what save recorded.
 func (s *snapshot) restore(t *tileCoder) {
+	s.restorePixels(t)
+	s.restoreState(t)
+}
+
+// restorePixels sets CurrFrame back to what save recorded.
+func (s *snapshot) restorePixels(t *tileCoder) {
+	f := t.f
+	for p := range f.numPlanes {
+		subX, subY := f.planeSubsampling(p)
+		w, h := s.planeW[p], s.planeH[p]
+		cp := &f.cur[p]
+		x0, y0 := s.c*4>>subX, s.r*4>>subY
+		for y := range h {
+			copy(cp.pix[(y0+y)*cp.stride+x0:][:w], s.pix[p][y*w:])
+		}
+	}
+}
+
+// restoreState sets the state but CurrFrame back to what save recorded.
+func (s *snapshot) restoreState(t *tileCoder) {
 	f := t.f
 	r, c := s.r, s.c
 	bw4, bh4 := int(numW4[s.bSize]), int(numH4[s.bSize])
 	for p := range f.numPlanes {
 		subX, subY := f.planeSubsampling(p)
-		w, h := s.planeW[p], s.planeH[p]
-		cp := &f.cur[p]
-		x0, y0 := c*4>>subX, r*4>>subY
-		for y := range h {
-			copy(cp.pix[(y0+y)*cp.stride+x0:][:w], s.pix[p][y*w:])
-		}
 		x4, y4 := c>>subX, r>>subY
 		w4, h4 := bw4>>subX, bh4>>subY
 		copy(t.aboveLevel[p][x4:x4+w4], s.ctx[p][0])
