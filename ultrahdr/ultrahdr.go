@@ -168,9 +168,12 @@ type Image struct {
 // the HDR image". The result has the primaries of m, BT709 when they are
 // 0, and is not clipped or tone-mapped.
 //
-// HDR returns ErrNoGainMap when m has no gain map. It allocates two linear
-// images of 12 bytes per pixel of the base image, and up to 12 bytes per
-// pixel of the gain map, and does a fixed amount of work for each pixel.
+// HDR returns ErrNoGainMap when m has no gain map, and an UnsupportedError,
+// before it reads a pixel, when one of its buffers would take more bytes
+// than an int counts, as the package documentation describes under
+// "Untrusted input". It allocates two linear images of 12 bytes per pixel
+// of the base image, and up to 12 bytes per pixel of the gain map, and
+// does a fixed amount of work for each pixel.
 func (m *Image) HDR(maxDisplayBoost float64) (*LinearImage, error) {
 	if m.GainMap == nil || m.Metadata == nil {
 		return nil, ErrNoGainMap

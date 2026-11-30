@@ -71,13 +71,22 @@ func CheckDimensions(w, h, mw, mh int) error {
 // specification stores it, and the value divided by 65535 for a 16-bit
 // one. *image.Gray and *image.Gray16 are single-channel gain maps; any
 // other image is a multi-channel gain map of its red, green and blue
-// samples, with a *image.YCbCr converted without rounding to 8 bits.
-func newRecovery(gm image.Image) *recovery {
+// samples, with a *image.YCbCr converted without rounding to 8 bits. It
+// returns an UnsupportedError, before reading any pixel, when the recovery
+// values take more than maxBuffer bytes.
+func newRecovery(gm image.Image) (*recovery, error) {
 	b := gm.Bounds()
 	r := &recovery{w: b.Dx(), h: b.Dy(), channels: 3}
+	switch gm.(type) {
+	case *image.Gray, *image.Gray16:
+		r.channels = 1
+	}
+	if err := checkBuffer(r.w, r.h, 4*r.channels, maxBuffer); err != nil {
+		return nil, err
+	}
 	switch s := gm.(type) {
 	case *image.Gray:
-		r.channels, r.eightBit = 1, true
+		r.eightBit = true
 		r.pix = make([]float32, r.w*r.h)
 		for y := range r.h {
 			row := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
@@ -86,7 +95,6 @@ func newRecovery(gm image.Image) *recovery {
 			}
 		}
 	case *image.Gray16:
-		r.channels = 1
 		r.pix = make([]float32, r.w*r.h)
 		for y := range r.h {
 			row := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
@@ -129,7 +137,7 @@ func newRecovery(gm image.Image) *recovery {
 			}
 		}
 	}
-	return r
+	return r, nil
 }
 
 // tap is where one output coordinate samples the gain map along one
@@ -229,8 +237,9 @@ func (g *channelGain) gain(r float64) float64 {
 //
 // Apply returns a FormatError for invalid metadata or a gain map whose
 // aspect ratio is not that of base, and an UnsupportedError for a gain map
-// larger than base or a result that a float32 cannot hold, such as an
-// infinite gain from a GainMapMax of a thousand.
+// larger than base, a result that a float32 cannot hold, such as an
+// infinite gain from a GainMapMax of a thousand, or a result or recovery
+// values that take more bytes than an int counts.
 func Apply(base *Image, gainMap image.Image, md *Metadata, maxDisplayBoost float64) (*Image, error) {
 	if err := base.check(); err != nil {
 		return nil, err
@@ -250,7 +259,10 @@ func Apply(base *Image, gainMap image.Image, md *Metadata, maxDisplayBoost float
 	if err := CheckDimensions(w, h, mb.Dx(), mb.Dy()); err != nil {
 		return nil, err
 	}
-	rec := newRecovery(gainMap)
+	rec, err := newRecovery(gainMap)
+	if err != nil {
+		return nil, err
+	}
 	var gains [3]channelGain
 	for c := range gains {
 		gains[c] = newChannelGain(md, c, weight, rec.eightBit)
@@ -259,7 +271,10 @@ func Apply(base *Image, gainMap image.Image, md *Metadata, maxDisplayBoost float
 	// gives every channel the same gain, computed once.
 	shared := rec.channels == 1 && md.uniform()
 	xt, yt := taps(w, rec.w), taps(h, rec.h)
-	out := NewImage(base.Rect, base.Primaries)
+	out, err := newImage(base.Rect, base.Primaries)
+	if err != nil {
+		return nil, err
+	}
 	var r [3]float64
 	for y := range h {
 		ty := yt[y]

@@ -95,7 +95,11 @@ func DefaultGainMapOptions() GainMapOptions {
 // calling EncodeAll.
 //
 // GenerateGainMap returns an error for invalid options, renditions of
-// different sizes, or samples outside those ranges. It converts sdr, and
+// different sizes, or samples outside those ranges, and an
+// UnsupportedError, before it reads a pixel, when the linear version of
+// sdr or the accumulators of the gain map would take more bytes than an
+// int counts, as the package documentation describes under "Untrusted
+// input". It converts sdr, and
 // hdr when its primaries differ, to linear images of 12 bytes per pixel,
 // and takes time in proportion to the number of pixels.
 func GenerateGainMap(sdr image.Image, hdr *LinearImage, o *GainMapOptions) (*Image, error) {
@@ -141,7 +145,9 @@ func GenerateGainMap(sdr image.Image, hdr *LinearImage, o *GainMapOptions) (*Ima
 // Table 4, in the primaries p, to linear light with a sample of 1.0 at
 // white cd/m², ReferenceWhite being the usual value, for GenerateGainMap.
 // It is the inverse of LinearImage.PQ. white is from 1 to 10^7. Alpha is
-// ignored.
+// ignored. FromPQ returns an UnsupportedError, before it reads a pixel,
+// for an image whose linear version, of 12 bytes per pixel, would take
+// more bytes than an int counts.
 func FromPQ(m image.Image, p Primaries, white float64) (*LinearImage, error) {
 	if !p.valid() {
 		return nil, errors.New("ultrahdr: unknown primaries")
@@ -159,6 +165,9 @@ func FromPQ(m image.Image, p Primaries, white float64) (*LinearImage, error) {
 // peak luminance peak, for GenerateGainMap. It is the inverse of
 // LinearImage.HLG; libultrahdr uses ReferenceWhite on a display of
 // 1000 cd/m². white and peak are from 1 to 10^7. Alpha is ignored.
+// FromHLG returns an UnsupportedError, before it reads a pixel, for an
+// image whose linear version, of 12 bytes per pixel, would take more bytes
+// than an int counts.
 func FromHLG(m image.Image, p Primaries, white, peak float64) (*LinearImage, error) {
 	if !p.valid() {
 		return nil, errors.New("ultrahdr: unknown primaries")
