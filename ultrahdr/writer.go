@@ -108,10 +108,11 @@ const maxJPEGSide = 0xffff
 // 255 segments or that names other primaries than m.Primaries, and a file
 // of 4 GiB or more, which MPF cannot locate. It returns an
 // UnsupportedError for what DecodeAll would not read back, a gain map
-// larger than the base image, and for Primaries other than BT709 without
-// an ICC profile, since the package generates none and a JPEG file without
-// one is read as sRGB. Errors from image/jpeg and from w are returned as
-// they are.
+// larger than the base image, for Primaries other than BT709 without an
+// ICC profile, since the package generates none and a JPEG file without
+// one is read as sRGB, and, where an int is 32 bits, for a file of 2 GiB
+// or more, which a byte slice cannot hold for it to keep in memory.
+// Errors from image/jpeg and from w are returned as they are.
 //
 // EncodeAll keeps the whole file in memory before writing it, since the
 // primary image records the size of the gain map image and its own size:
@@ -181,9 +182,13 @@ func encode(m *Image, o *Options) ([]byte, error) {
 		return nil, err
 	}
 	if m.GainMap == nil {
-		out := make([]byte, 0, len(base)+len(m.ICCProfile)+64)
-		out = append(out, base[:2]...)
-		out = appendICC(out, m.ICCProfile)
+		p := appendICC(append([]byte(nil), base[:2]...), m.ICCProfile)
+		n, err := fileSize(maxBuffer, false, len(p), len(base)-2)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, 0, n)
+		out = append(out, p...)
 		out = append(out, base[2:]...)
 		return out, nil
 	}
@@ -206,18 +211,43 @@ func encode(m *Image, o *Options) ([]byte, error) {
 	p = appendICC(p, m.ICCProfile)
 	// The MP endian field follows the marker, the length and "MPF\0".
 	mpfPos := len(p) + 4 + len(mpfSignature)
-	primarySize := uint64(mpfPos) + mpfSize + uint64(len(base)-2)
-	total := primarySize + uint64(len(gainMap))
-	if total > math.MaxUint32 {
-		return nil, FormatError(fmt.Sprintf("a file of %d bytes, which MPF cannot locate the gain map in", total))
+	n, err := fileSize(maxBuffer, true, mpfPos, mpfSize, len(base)-2, len(gainMap))
+	if err != nil {
+		return nil, err
 	}
+	// fileSize has checked that the sizes, and so these sums, fit in an
+	// int and in 32 bits.
+	primarySize := mpfPos + mpfSize + len(base) - 2
 	p = appendSegment(p, markerAPP2, mpfSignature,
-		appendMPF(nil, uint32(primarySize), uint32(primarySize)-uint32(mpfPos), uint32(len(gainMap))))
-	out := make([]byte, 0, total)
+		appendMPF(nil, uint32(primarySize), uint32(primarySize-mpfPos), uint32(len(gainMap))))
+	out := make([]byte, 0, n)
 	out = append(out, p...)
 	out = append(out, base[2:]...)
 	out = append(out, gainMap...)
 	return out, nil
+}
+
+// fileSize returns the size of a file that encode joins from parts of the
+// given sizes, which it adds in uint64 so that the sum does not overflow
+// an int. A file with an MPF segment, mpf, must be smaller than 4 GiB,
+// since the segment locates the gain map image by 32-bit offsets and
+// sizes, or fileSize returns a FormatError. A file of more than limit
+// bytes, maxBuffer in encode, is one that a []byte cannot hold, and
+// fileSize returns an UnsupportedError for it. Where an int is 64 bits no
+// file that holds both images in memory is that large; where it is 32 bits
+// the parts can each be in memory and their sum not fit in an int.
+func fileSize(limit uint64, mpf bool, sizes ...int) (uint64, error) {
+	var total uint64
+	for _, n := range sizes {
+		total += uint64(n)
+	}
+	if mpf && total > math.MaxUint32 {
+		return 0, FormatError(fmt.Sprintf("a file of %d bytes, which MPF cannot locate the gain map in", total))
+	}
+	if total > limit {
+		return 0, UnsupportedError(fmt.Sprintf("a file of %d bytes, more than the %d that a byte slice holds", total, limit))
+	}
+	return total, nil
 }
 
 // checkColour checks the ICC profile and the primaries of m against each

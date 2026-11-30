@@ -93,6 +93,34 @@ func TestParseMPF(t *testing.T) {
 			binary.BigEndian.PutUint16(d[8+2+12:], 0x1234) // the MP Entry tag
 			return d
 		}(),
+		// Offsets and counts whose sums wrap around in 32 bits, to within
+		// the segment, and a number of images that is negative as an
+		// int32, which parseMPF must not take for an absent one.
+		"ifd-wraps": func() []byte {
+			d := mpfSegment(binary.BigEndian, entries, 3)
+			binary.BigEndian.PutUint32(d[4:], 0xffffffff)
+			return d
+		}(),
+		"ifd-count-max": func() []byte {
+			d := mpfSegment(binary.BigEndian, entries, 3)
+			binary.BigEndian.PutUint16(d[8:], 0xffff)
+			return d
+		}(),
+		"entries-offset-wraps": func() []byte {
+			d := mpfSegment(binary.BigEndian, entries, 3)
+			binary.BigEndian.PutUint32(d[8+2+12+8:], 0xfffffff0) // the MP Entry offset
+			return d
+		}(),
+		"entries-count-wraps": func() []byte {
+			d := mpfSegment(binary.BigEndian, entries, 3)
+			binary.BigEndian.PutUint32(d[8+2+12+4:], 0xfffffff0) // the MP Entry count
+			return d
+		}(),
+		"count-max": func() []byte {
+			d := mpfSegment(binary.BigEndian, entries, 3)
+			binary.BigEndian.PutUint32(d[8+2+8:], 0xffffffff) // the number of images
+			return d
+		}(),
 	} {
 		if _, err := parseMPF(d); !errors.As(err, &fe) {
 			t.Errorf("%s: %v, want a FormatError", name, err)
@@ -117,6 +145,9 @@ func TestMPFCandidates(t *testing.T) {
 		"overlap":      {{size: 100}, {size: 60, offset: 180}, {size: 10, offset: 230}},
 		"same":         {{size: 100}, {size: 60, offset: 180}, {size: 60, offset: 180}},
 		"offset-large": {{size: 100}, {size: 10, offset: 0xffffffff}},
+		"size-large":   {{size: 100}, {size: 0xffffffff, offset: 180}},
+		// An offset and size whose sum wraps around in 32 bits.
+		"wraps": {{size: 100}, {size: 0x80000000, offset: 0x80000000}},
 	} {
 		if _, err := mpfCandidates(es, 20, 100, 400); !errors.As(err, &fe) {
 			t.Errorf("%s: %v, want a FormatError", name, err)

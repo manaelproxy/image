@@ -27,9 +27,12 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"io"
 	"math"
+	"reflect"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -382,5 +385,137 @@ func TestHugeImage(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestFileSize checks the size of the file that EncodeAll joins against
+// the 4 GiB that MPF locates and against the most that a byte slice holds,
+// for parts of sizes that an int of 32 bits holds and whose sum it does
+// not, on every platform, against both a 32-bit and a 64-bit limit. Where
+// an int is 32 bits it checks the limit that EncodeAll uses too.
+func TestFileSize(t *testing.T) {
+	const max32, max64 = math.MaxInt32, math.MaxInt64
+	for _, tc := range []struct {
+		mpf   bool
+		sizes []int
+		limit uint64
+		want  uint64 // the size, or 0 for an UnsupportedError, 1 for a FormatError
+	}{
+		{true, []int{100, mpfSize, 1 << 20, 1 << 10}, max32, 100 + mpfSize + 1<<20 + 1<<10},
+		{true, []int{max32 - 1, 1}, max32, max32},
+		{true, []int{max32, 1}, max32, 0},
+		{true, []int{100, mpfSize, 1 << 30, 1 << 30}, max32, 0},
+		{true, []int{100, mpfSize, 1 << 30, 1 << 30}, max64, 100 + mpfSize + 1<<31},
+		// The largest file that MPF locates, and one byte more.
+		{true, []int{max32, max32, 1}, max64, math.MaxUint32},
+		{true, []int{max32, max32, 2}, max64, 1},
+		{true, []int{max32, max32, 2}, max32, 1},
+		// A file without MPF has no limit of its own.
+		{false, []int{max32, max32, 2}, max64, math.MaxUint32 + 1},
+		{false, []int{max32, max32, 2}, max32, 0},
+	} {
+		n, err := fileSize(tc.limit, tc.mpf, tc.sizes...)
+		var fe FormatError
+		var ue UnsupportedError
+		switch tc.want {
+		case 0:
+			if !errors.As(err, &ue) {
+				t.Errorf("fileSize(%d, %t, %v) = %d, %v, want an UnsupportedError", tc.limit, tc.mpf, tc.sizes, n, err)
+			}
+		case 1:
+			if !errors.As(err, &fe) {
+				t.Errorf("fileSize(%d, %t, %v) = %d, %v, want a FormatError", tc.limit, tc.mpf, tc.sizes, n, err)
+			}
+		default:
+			if err != nil || n != tc.want {
+				t.Errorf("fileSize(%d, %t, %v) = %d, %v, want %d", tc.limit, tc.mpf, tc.sizes, n, err, tc.want)
+			}
+		}
+	}
+	if math.MaxInt == math.MaxInt32 {
+		var ue UnsupportedError
+		if _, err := fileSize(maxBuffer, true, 1<<30, 1<<30); !errors.As(err, &ue) {
+			t.Errorf("fileSize of 2 GiB: %v, want an UnsupportedError", err)
+		}
+	}
+}
+
+// TestIntLimits checks where mpfCandidates and gainMapSpan locate the gain
+// map image in a file of the largest size that an int of 32 bits holds,
+// with offsets and lengths whose sums, in an int of 32 bits, would wrap
+// around to within the file. The sizes fit in an int of 32 bits, so the
+// 386 job in CI checks them where they are at its limit.
+func TestIntLimits(t *testing.T) {
+	const n = math.MaxInt32
+	const mpfPos, primarySize = 1 << 30, 1<<30 + 100
+	ok := []mpEntry{{size: 100}, {size: 1 << 20, offset: 200}, {size: 1, offset: n - mpfPos - 1}}
+	got, err := mpfCandidates(ok, mpfPos, primarySize, n)
+	if want := []span{{1<<30 + 200, 1 << 20}, {n - 1, 1}}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("mpfCandidates = %v, %v, want %v", got, err, want)
+	}
+	var fe FormatError
+	for name, es := range map[string][]mpEntry{
+		"past-end":       {{size: 100}, {size: 2, offset: n - mpfPos - 1}},
+		"offset-past":    {{size: 100}, {size: 1, offset: n - mpfPos + 10}},
+		"offset-max":     {{size: 100}, {size: 1, offset: 0xffffffff}},
+		"size-max":       {{size: 100}, {size: 0xffffffff, offset: 200}},
+		"wraps":          {{size: 100}, {size: 0x80000000, offset: 0x80000000}},
+		"overlap-at-end": {{size: 100}, {size: 10, offset: n - mpfPos - 10}, {size: 5, offset: n - mpfPos - 5}},
+	} {
+		if s, err := mpfCandidates(es, mpfPos, primarySize, n); !errors.As(err, &fe) {
+			t.Errorf("mpfCandidates %s: %v, %v, want a FormatError", name, s, err)
+		}
+	}
+
+	// The primary image's XMP packet with the GainMap item's length, which
+	// may not fit in an int of 32 bits, and the Primary item's padding.
+	padded := func(padding, length int64) string {
+		x := strings.Replace(imagetest.PrimaryXMP(0), `Item:Length="0"`, fmt.Sprintf(`Item:Length="%d"`, length), 1)
+		return strings.Replace(x, `Item:Mime="image/jpeg"/>`, fmt.Sprintf(`Item:Mime="image/jpeg" Item:Padding="%d"/>`, padding), 1)
+	}
+	for _, tc := range []struct {
+		xmp  string
+		want span // the zero span for a FormatError
+	}{
+		{padded(0, n-primarySize), span{primarySize, n - primarySize}},
+		{padded(100, n-primarySize-100), span{primarySize + 100, n - primarySize - 100}},
+		{padded(0, n-primarySize+1), span{}},
+		{padded(n, 1), span{}},
+		// Lengths that wrap around in 32 bits, and the largest and one
+		// more than the largest that gainMapSpan reads.
+		{padded(0, 1<<32+1), span{}},
+		{padded(1<<32-primarySize, 1), span{}},
+		{padded(0, 1<<40), span{}},
+		{padded(1<<40, 1), span{}},
+		{padded(0, 1<<40+1), span{}},
+	} {
+		p, err := parseXMP([]byte(tc.xmp))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, found, err := p.gainMapSpan(primarySize, n)
+		if tc.want == (span{}) {
+			if !errors.As(err, &fe) {
+				t.Errorf("gainMapSpan = %v, %t, %v, want a FormatError for\n%s", s, found, err, tc.xmp)
+			}
+		} else if err != nil || !found || s != tc.want {
+			t.Errorf("gainMapSpan = %v, %t, %v, want %v for\n%s", s, found, err, tc.want, tc.xmp)
+		}
+	}
+}
+
+// TestScanJPEGLongestSegment checks that scanJPEG reads a segment of the
+// largest length that its 16-bit field holds, ITU-T T.81, B.1.1.4, and
+// returns io.ErrUnexpectedEOF for one cut short by a byte.
+func TestScanJPEGLongestSegment(t *testing.T) {
+	base := testBase(t, 16, 8)
+	payload := append([]byte(xmpNamespace), bytes.Repeat([]byte{' '}, maxSegment-len(xmpNamespace))...)
+	b := append(appendSegment(bytes.Clone(base[:2]), markerAPP1, "", payload), base[2:]...)
+	img, err := scanJPEG(b)
+	if err != nil || img.size != len(b) || len(img.xmp) != maxSegment-len(xmpNamespace) {
+		t.Fatalf("scanJPEG: %v", err)
+	}
+	if _, err := scanJPEG(b[:2+2+0xffff-1]); err != io.ErrUnexpectedEOF {
+		t.Errorf("scanJPEG of a segment cut short: %v, want io.ErrUnexpectedEOF", err)
 	}
 }
