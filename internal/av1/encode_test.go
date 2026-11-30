@@ -121,8 +121,39 @@ func checkRoundTrip(t *testing.T, img image.Image, p encodeParams) *Encoded {
 // middle of the range.
 const testBaseQIdx = 128
 
-func TestEncodeCorpus(t *testing.T) {
+// skipUnderRace skips a test that measures what the encoder produces,
+// rather than checking the syntax it writes, under the race detector:
+// the encoder runs in one goroutine, so the detector has nothing to find
+// in it, and its slowdown would take the package's tests past their
+// time limit. The runs without the detector check the test.
+func skipUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("measures the encoder's output, which the race detector only slows down")
+	}
+}
+
+// largeImage is the number of pixels from which an image counts as
+// large for encoderCorpus: more than any generated image of the corpus
+// has, so that only the photograph of 750 × 562 pixels is large.
+const largeImage = 256 * 256
+
+// encoderCorpus returns the corpus that the round trip of the encoder is
+// checked over: all of it, or without the large images under the race
+// detector, where the photograph alone would take minutes to encode, as
+// skipUnderRace explains.
+func encoderCorpus() []imagetest.Case {
+	var cs []imagetest.Case
 	for _, c := range imagetest.Corpus() {
+		if b := c.Image.Bounds(); !raceEnabled || b.Dx()*b.Dy() < largeImage {
+			cs = append(cs, c)
+		}
+	}
+	return cs
+}
+
+func TestEncodeCorpus(t *testing.T) {
+	for _, c := range encoderCorpus() {
 		for _, mono := range []bool{false, true} {
 			name := c.Name + "/420"
 			var img image.Image = toYCbCr420(c.Image)
@@ -498,9 +529,17 @@ func TestPredChooserBest(t *testing.T) {
 // exactly, and that a finer quantizer gives a reconstruction closer to
 // the image, over the corpus. The images with alpha are left out of the
 // second check: the colour of some is uniform, which a coarse quantizer
-// can happen to reproduce more closely than a finer one.
+// can happen to reproduce more closely than a finer one. The large
+// photograph is left out of both, whose five encodings would take more
+// time than the rest of the package's tests; TestEncodeCorpus checks its
+// round trip, and internal/interop its lossless and lossy encodings
+// against the reference decoder.
 func TestEncodeQuality(t *testing.T) {
+	skipUnderRace(t)
 	for _, c := range imagetest.Corpus() {
+		if b := c.Image.Bounds(); b.Dx()*b.Dy() >= largeImage {
+			continue
+		}
 		for _, mono := range []bool{false, true} {
 			name := c.Name + "/420"
 			var img image.Image = toYCbCr420(c.Image)

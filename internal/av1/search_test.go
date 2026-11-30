@@ -117,6 +117,7 @@ func TestBaseQIdxForQuality(t *testing.T) {
 // TestEncodeQualitySetting checks that Encode at a higher quality gives
 // a larger frame closer to the image, and at MaxQuality reproduces it.
 func TestEncodeQualitySetting(t *testing.T) {
+	skipUnderRace(t)
 	var img *image.YCbCr
 	for _, c := range imagetest.Corpus() {
 		if c.Name == "photo-rgba" {
@@ -176,6 +177,7 @@ func TestEncodeFlat(t *testing.T) {
 // weighs no bits, over the photographs of the corpus at several
 // quantizer indices.
 func TestRDChooserCost(t *testing.T) {
+	skipUnderRace(t)
 	for _, c := range imagetest.Corpus() {
 		if c.Kind != imagetest.Photo || c.Image.Bounds().Dx() > 300 {
 			continue
