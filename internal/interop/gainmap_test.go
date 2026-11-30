@@ -35,6 +35,7 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
 )
 
@@ -193,13 +194,13 @@ func ultrahdrApply(tb testing.TB, baseJPEG, mapJPEG []byte, md *gainmap.Metadata
 // there, and the 1024-entry table that libultrahdr converts the base from
 // sRGB with (USE_SRGB_INVOETF_LUT in gainmapmath.h). It costs the base a
 // rounding to half floats, which uhdrRelTol covers.
-func ultrahdrBase(tb testing.TB, baseJPEG []byte, w, h int) *gainmap.Image {
+func ultrahdrBase(tb testing.TB, baseJPEG []byte, w, h int) *hdrcolor.Image {
 	tb.Helper()
 	md := gainmap.Uniform(1)
 	md.OffsetSDR, md.OffsetHDR = [3]float64{}, [3]float64{}
 	zeros := encodeJPEG(tb, image.NewGray(image.Rect(0, 0, w, h)))
 	lin := ultrahdrApply(tb, baseJPEG, zeros, &md, w, h)
-	base := gainmap.NewImage(image.Rect(0, 0, w, h), gainmap.BT709)
+	base := hdrcolor.NewImage(image.Rect(0, 0, w, h), hdrcolor.BT709)
 	copy(base.Pix, lin)
 	return base
 }
@@ -322,7 +323,7 @@ func applyOne(md *gainmap.Metadata, c int, base, recovery, k float64) float64 {
 	return (base+md.OffsetSDR[c])*math.Exp2(md.GainMapMin[c]*(1-lr)+md.GainMapMax[c]*lr)*k - md.OffsetHDR[c]
 }
 
-func checkAgainstUltrahdr(t *testing.T, base, got *gainmap.Image, gm image.Image, md *gainmap.Metadata, want []float32, exact bool) {
+func checkAgainstUltrahdr(t *testing.T, base, got *hdrcolor.Image, gm image.Image, md *gainmap.Metadata, want []float32, exact bool) {
 	t.Helper()
 	w, h := base.Rect.Dx(), base.Rect.Dy()
 	mb := gm.Bounds()

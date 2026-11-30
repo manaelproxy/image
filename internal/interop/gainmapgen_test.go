@@ -38,6 +38,7 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
 )
 
@@ -74,7 +75,7 @@ func toFloat16(v float32) uint16 {
 // differs from the exact curve by up to a few percent in the shadows.
 func uhdrLinearSDR(v uint8) float32 {
 	i := int(float32(v)/255*1023 + 0.5)
-	return float32(gainmap.SRGBToLinear(float64(i) / 1023))
+	return float32(hdrcolor.SRGBToLinear(float64(i) / 1023))
 }
 
 // generatePair returns the inputs of TestGainMapGenerateUltrahdrApp for
@@ -84,11 +85,11 @@ func uhdrLinearSDR(v uint8) float32 {
 // the SDR one times a gain that brightens the highlights up to 16 times
 // and darkens some darker colours, different for each channel when multi
 // is set, so that the gains span both sides of 1.0.
-func generatePair(m *image.RGBA, multi bool) (sdrRaw []byte, sdr *gainmap.Image, hdrRaw []byte, hdr *gainmap.Image) {
+func generatePair(m *image.RGBA, multi bool) (sdrRaw []byte, sdr *hdrcolor.Image, hdrRaw []byte, hdr *hdrcolor.Image) {
 	b := m.Rect
 	w, h := b.Dx(), b.Dy()
-	sdr = gainmap.NewImage(image.Rect(0, 0, w, h), gainmap.BT709)
-	hdr = gainmap.NewImage(image.Rect(0, 0, w, h), gainmap.BT709)
+	sdr = hdrcolor.NewImage(image.Rect(0, 0, w, h), hdrcolor.BT709)
+	hdr = hdrcolor.NewImage(image.Rect(0, 0, w, h), hdrcolor.BT709)
 	sdrRaw = make([]byte, 4*w*h)
 	hdrRaw = make([]byte, 8*w*h)
 	for y := range h {
@@ -402,7 +403,7 @@ func TestGainMapGenerateApplyUltrahdrApp(t *testing.T) {
 			draw.Draw(opaque, opaque.Rect, cs.Image, b.Min, draw.Src)
 			baseJPEG := encodeJPEG(t, opaque)
 			base := ultrahdrBase(t, baseJPEG, w, h)
-			hdr := gainmap.NewImage(base.Rect, base.Primaries)
+			hdr := hdrcolor.NewImage(base.Rect, base.Primaries)
 			for y := range h {
 				for x := range w {
 					i := 3 * (y*w + x)

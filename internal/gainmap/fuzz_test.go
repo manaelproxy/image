@@ -26,6 +26,8 @@ import (
 	"image"
 	"math"
 	"testing"
+
+	"manael.org/x/image/internal/hdrcolor"
 )
 
 // fuzzMaxSide bounds the images the fuzz target builds, so that each input
@@ -90,7 +92,7 @@ func FuzzApply(f *testing.F) {
 			}
 			return pix[i%len(pix)]
 		}
-		base := NewImage(image.Rect(3, -2, 3+w, h-2), BT709)
+		base := hdrcolor.NewImage(image.Rect(3, -2, 3+w, h-2), hdrcolor.BT709)
 		for i := range base.Pix {
 			// Linear samples from 0 to about 4, so that the base is
 			// sometimes brighter than SDR white, as an HDR base is.
@@ -175,7 +177,7 @@ func FuzzGenerate(f *testing.F) {
 			}
 			return v
 		}
-		sdr := NewImage(image.Rect(-2, 5, w-2, h+5), BT709)
+		sdr := hdrcolor.NewImage(image.Rect(-2, 5, w-2, h+5), hdrcolor.BT709)
 		valid := true
 		for i := range sdr.Pix {
 			if rawSDR {
@@ -187,7 +189,7 @@ func FuzzGenerate(f *testing.F) {
 				valid = false
 			}
 		}
-		hdr := NewImage(image.Rect(0, 0, w, h), BT709)
+		hdr := hdrcolor.NewImage(image.Rect(0, 0, w, h), hdrcolor.BT709)
 		for i := range hdr.Pix {
 			hdr.Pix[i] = math.Float32frombits(word(hdrBytes, i))
 			if v := float64(hdr.Pix[i]); math.IsNaN(v) || math.IsInf(v, 0) {

@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-package gainmap
+package hdrcolor
 
 import (
 	"errors"
@@ -42,7 +42,7 @@ const ReferenceWhite = 203.0
 //
 // A sample is relative to the SDR white point, which is 1.0, and to the
 // red, green and blue primaries that Primaries names. It is not limited to
-// [0, 1].
+// [0, 1]. An Image has no alpha channel.
 type Image struct {
 	Pix       []float32
 	Stride    int
@@ -50,20 +50,26 @@ type Image struct {
 	Primaries Primaries
 }
 
-// maxBuffer is the largest buffer, in bytes, that the package allocates:
-// the largest that an int counts, 2 GiB - 1 where an int is 32 bits. The
-// package sizes its buffers with int arithmetic, which overflows beyond
-// it, so it checks every buffer sized from an image's bounds before
-// allocating it. Where an int is 64 bits, no image that can be held in
-// memory is that large.
-const maxBuffer = math.MaxInt
+// UnsupportedError reports an image that the package does not convert
+// because a buffer for it would take more bytes than an int counts.
+type UnsupportedError string
 
-// checkBuffer returns an UnsupportedError when a buffer of size bytes for
+func (e UnsupportedError) Error() string { return "hdrcolor: unsupported feature: " + string(e) }
+
+// MaxBuffer is the largest buffer, in bytes, that the package allocates,
+// and the limit that its callers pass to CheckBuffer: the largest that an
+// int counts, 2 GiB - 1 where an int is 32 bits. Buffers are sized with
+// int arithmetic, which overflows beyond it, so every buffer sized from an
+// image's bounds is checked before it is allocated. Where an int is 64
+// bits, no image that can be held in memory is that large.
+const MaxBuffer = math.MaxInt
+
+// CheckBuffer returns an UnsupportedError when a buffer of size bytes for
 // each of w × h pixels takes more than limit bytes, or when w or h is
 // negative, as Dx and Dy are for bounds whose width or height overflows
 // an int. The product is computed in 128 bits, so that it cannot overflow
 // for any w, h and size.
-func checkBuffer(w, h, size int, limit uint64) error {
+func CheckBuffer(w, h, size int, limit uint64) error {
 	if w < 0 || h < 0 {
 		return UnsupportedError(fmt.Sprintf("image of %dx%d pixels", w, h))
 	}
@@ -77,17 +83,17 @@ func checkBuffer(w, h, size int, limit uint64) error {
 	return nil
 }
 
-// sampleSize is the size in bytes of the three float32 samples of a pixel
+// SampleSize is the size in bytes of the three float32 samples of a pixel
 // of an Image.
-const sampleSize = 3 * 4
+const SampleSize = 3 * 4
 
-// newImage returns NewImage(r, p), or an UnsupportedError for bounds whose
-// samples take more than maxBuffer bytes, which NewImage would panic on.
-// The conversions to an Image allocate it with newImage, so that an image
-// too large for an int, which a JPEG decoder can return where an int is
+// NewChecked returns NewImage(r, p), or an UnsupportedError for bounds
+// whose samples take more than MaxBuffer bytes, which NewImage would panic
+// on. The conversions to an Image allocate it with NewChecked, so that an
+// image too large for an int, which a decoder can return where an int is
 // 32 bits, is rejected before any of its pixels is read.
-func newImage(r image.Rectangle, p Primaries) (*Image, error) {
-	if err := checkBuffer(r.Dx(), r.Dy(), sampleSize, maxBuffer); err != nil {
+func NewChecked(r image.Rectangle, p Primaries) (*Image, error) {
+	if err := CheckBuffer(r.Dx(), r.Dy(), SampleSize, MaxBuffer); err != nil {
 		return nil, err
 	}
 	return NewImage(r, p), nil
@@ -95,7 +101,7 @@ func newImage(r image.Rectangle, p Primaries) (*Image, error) {
 
 // NewImage returns an Image of the given bounds and primaries, with every
 // sample 0. Like image.NewRGBA, it panics for bounds whose samples take
-// more bytes than an int counts; newImage checks them first.
+// more bytes than an int counts; NewChecked checks them first.
 func NewImage(r image.Rectangle, p Primaries) *Image {
 	w, h := r.Dx(), r.Dy()
 	if w < 0 || h < 0 {
@@ -135,22 +141,53 @@ func (m *Image) SetRGB(x, y int, r, g, b float32) {
 	s[0], s[1], s[2] = r, g, b
 }
 
-// check reports whether the image is one the package can read: non-empty,
+// Check reports whether the image is one that can be read: non-empty,
 // with known primaries, and with Pix and Stride large enough for its
-// bounds, so that indexing it cannot panic.
-func (m *Image) check() error {
+// bounds, so that indexing it cannot panic. It does not read the samples;
+// the functions that need them finite check them as they read them.
+func (m *Image) Check() error {
 	if m == nil {
-		return errors.New("gainmap: nil image")
+		return errors.New("hdrcolor: nil image")
 	}
 	if m.Rect.Empty() {
-		return errors.New("gainmap: empty image")
+		return errors.New("hdrcolor: empty image")
 	}
-	if !m.Primaries.valid() {
-		return fmt.Errorf("gainmap: unknown primaries %d", m.Primaries)
+	if !m.Primaries.Valid() {
+		return fmt.Errorf("hdrcolor: unknown primaries %d", m.Primaries)
 	}
 	w, h := m.Rect.Dx(), m.Rect.Dy()
 	if m.Stride < 3*w || int64(m.Stride)*int64(h-1)+3*int64(w) > int64(len(m.Pix)) {
-		return fmt.Errorf("gainmap: %d samples with stride %d cannot hold a %dx%d image", len(m.Pix), m.Stride, w, h)
+		return fmt.Errorf("hdrcolor: %d samples with stride %d cannot hold a %dx%d image", len(m.Pix), m.Stride, w, h)
+	}
+	return nil
+}
+
+// row returns the samples of row y of m, counted from the top of its
+// bounds.
+func (m *Image) row(y int) []float32 {
+	return m.Pix[y*m.Stride : y*m.Stride+3*m.Rect.Dx()]
+}
+
+// Finite reports whether v is neither NaN nor infinite.
+func Finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+// notFinite returns the error for a sample v of m that is NaN or
+// infinite, at index i of row y.
+func (m *Image) notFinite(v float64, i, y int) error {
+	return fmt.Errorf("hdrcolor: sample %g at (%d, %d) is not finite", v, m.Rect.Min.X+i/3, m.Rect.Min.Y+y)
+}
+
+// checkFinite returns an error for the first sample of m that is NaN or
+// infinite. A NaN is no colour, and an infinite sample no light, so the
+// functions that change samples in place reject them before they change
+// any.
+func (m *Image) checkFinite() error {
+	for y := range m.Rect.Dy() {
+		for i, v := range m.row(y) {
+			if !Finite(float64(v)) {
+				return m.notFinite(float64(v), i, y)
+			}
+		}
 	}
 	return nil
 }

@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-package gainmap
+package hdrcolor
 
 import (
 	"image"
@@ -117,7 +117,7 @@ func TestHLG(t *testing.T) {
 			t.Fatalf("round trip of %g = %.17g", e, got)
 		}
 	}
-	lum := BT2100.luminance()
+	lum := BT2100.Luminance()
 	if g := hlgGamma(1000); g != 1.2 {
 		t.Errorf("hlgGamma(1000) = %g", g)
 	}
@@ -150,7 +150,7 @@ func TestPrimaries(t *testing.T) {
 		{BT709, [3]float64{0.2126, 0.7152, 0.0722}},
 		{BT2100, [3]float64{0.2627, 0.6780, 0.0593}},
 	} {
-		got := tt.p.luminance()
+		got := tt.p.Luminance()
 		for i := range 3 {
 			if !near(got[i], tt.want[i], 5e-5) {
 				t.Errorf("%v luminance = %v, want %v", tt.p, got, tt.want)
@@ -296,9 +296,9 @@ func TestYCbCrToRGB(t *testing.T) {
 		{29, 255, 107, 0, 0, 1}, // blue: Y = 0.114·255, Cb = 255
 		{150, 44, 21, 0, 1, 0},  // green
 	} {
-		r, g, b := ycbcrToRGB(tt.y, tt.cb, tt.cr)
+		r, g, b := YCbCrToRGB(tt.y, tt.cb, tt.cr)
 		if !near(r, tt.r, 0.01) || !near(g, tt.g, 0.01) || !near(b, tt.b, 0.01) {
-			t.Errorf("ycbcrToRGB(%d, %d, %d) = %g %g %g, want %g %g %g", tt.y, tt.cb, tt.cr, r, g, b, tt.r, tt.g, tt.b)
+			t.Errorf("YCbCrToRGB(%d, %d, %d) = %g %g %g, want %g %g %g", tt.y, tt.cb, tt.cr, r, g, b, tt.r, tt.g, tt.b)
 		}
 	}
 }
@@ -329,7 +329,7 @@ func TestEncode(t *testing.T) {
 	copy(hdr.Pix, []float32{
 		1, 1, 1, // reference white
 		60, 0, -1, // 12180 cd/m² is above PQ, and -1 below
-		float32(math.Inf(1)), 0, 0,
+		math.MaxFloat32, 0, 0, // the greatest float32
 	})
 	pq, n, err := hdr.PQ(ReferenceWhite)
 	if err != nil {

@@ -105,9 +105,15 @@ HDR gain maps and the metadata that describes them are specified by ISO 21496-1,
 
 Other descriptions of gain maps, such as Adobe's Gain Map Specification, are used only once they are added to this list, after their terms have been checked for use with AI assistance.
 
-The colour science around the gain map comes from free specifications, cited by section or table: [ITU-R BT.2100](https://www.itu.int/rec/R-REC-BT.2100) for the PQ and HLG transfer functions and the BT.2100 primaries, [ITU-T H.273](https://www.itu.int/rec/T-REC-H.273) for the code points of colour primaries, [ITU-R BT.709](https://www.itu.int/rec/R-REC-BT.709) for the BT.709 primaries, [Report ITU-R BT.2408](https://www.itu.int/pub/R-REP-BT.2408) for the 203 cd/m² of HDR Reference White, and [CSS Color Module Level 4](https://www.w3.org/TR/css-color-4/) for the sRGB transfer function and the Display P3 primaries.
+The colour science around the gain map is that of `internal/hdrcolor`, from the sources listed under [HDR colour](#hdr-colour).
 
 Without the normative text, conformance to ISO 21496-1 is not claimed. Correctness is established by numerical tests derived from the equations of the Android specification and by differential tests: every gain map and Ultra HDR decoder and encoder joins `internal/interop`, which checks it against the pinned libultrahdr tools. A disagreement with libultrahdr is treated as a bug here unless the Android specification shows that libultrahdr is wrong.
+
+### HDR colour
+
+`internal/hdrcolor` holds the colour handling that HDR images share, for gain maps and for native HDR codecs alike. It comes from free specifications, cited by section or table: [ITU-R BT.2100](https://www.itu.int/rec/R-REC-BT.2100) for the PQ and HLG transfer functions and the BT.2100 primaries, [ITU-T H.273](https://www.itu.int/rec/T-REC-H.273) for the code points of colour primaries, [ITU-R BT.709](https://www.itu.int/rec/R-REC-BT.709) for the BT.709 primaries, [Report ITU-R BT.2408](https://www.itu.int/pub/R-REP-BT.2408) for the 203 cd/m² of HDR Reference White, [CSS Color Module Level 4](https://www.w3.org/TR/css-color-4/) for the sRGB transfer function and the Display P3 primaries, and [ITU-T T.871](https://www.itu.int/rec/T-REC-T.871) for the YCbCr of JFIF.
+
+Tone mapping to SDR, which none of them defines, uses the global operator of equation 4 of Reinhard, Stark, Shirley and Ferwerda, [Photographic Tone Reproduction for Digital Images](https://www.cs.utah.edu/docs/techreports/2002/pdf/UUCS-02-001.pdf) (University of Utah, UUCS-02-01, 2002), cited by equation. libultrahdr, which applies the same curve, is read for comparison only; a new algorithm is checked against [PATENTS.md](PATENTS.md) before it is added, as the tone mapping was.
 
 ## Dependencies
 

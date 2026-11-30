@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-package gainmap
+package hdrcolor
 
 import (
 	"errors"
@@ -64,12 +64,12 @@ func srgbToLinearUnit(t *[srgbSegments + 1]float64, v float64) float32 {
 	return float32(t[i] + f*(t[i+1]-t[i]))
 }
 
-// ycbcrToRGB converts full-range 8-bit YCbCr to R'G'B' in [0, 1] without
+// YCbCrToRGB converts full-range 8-bit YCbCr to R'G'B' in [0, 1] without
 // rounding to 8 bits in between: the conversion of JFIF, ITU-T T.871,
-// Section 7, which libultrahdr also uses for the base image of an Ultra
-// HDR file (p3YuvToRgb in gainmapmath.cpp). The result is clamped to
-// [0, 1], as T.871 clamps it to [0, 255].
-func ycbcrToRGB(y, cb, cr uint8) (r, g, b float64) {
+// Section 7, which image/color also uses and libultrahdr uses for the base
+// image of an Ultra HDR file (p3YuvToRgb in gainmapmath.cpp). The result
+// is clamped to [0, 1], as T.871 clamps it to [0, 255].
+func YCbCrToRGB(y, cb, cr uint8) (r, g, b float64) {
 	yy := float64(y)
 	u := float64(cb) - 128
 	v := float64(cr) - 128
@@ -80,26 +80,27 @@ func ycbcrToRGB(y, cb, cr uint8) (r, g, b float64) {
 }
 
 // FromSRGB converts an image whose samples are encoded with the sRGB
-// transfer function, the encoding of an SDR base image in both sRGB and
-// Display P3, to linear light relative to primaries p. Ultra HDR v1.1,
-// "Use the gain map to create the adapted HDR rendition", applies the gain
-// map to this linear version of the base image. Alpha is ignored.
+// transfer function, the encoding of an SDR image in both sRGB and
+// Display P3, to linear light relative to primaries p, with a sample of
+// 1.0 at SDR white. Ultra HDR v1.1, "Use the gain map to create the
+// adapted HDR rendition", applies a gain map to this linear version of the
+// base image. Alpha is dropped, as the package documentation describes.
 //
 // It returns an UnsupportedError, before reading any pixel, for an image
 // whose samples, 12 bytes per pixel, take more bytes than an int counts,
 // and so do FromPQ and FromHLG.
 //
 // A *image.YCbCr, as image/jpeg returns, is converted to RGB without
-// rounding to 8 bits first; see ycbcrToRGB.
+// rounding to 8 bits first; see YCbCrToRGB.
 func FromSRGB(src image.Image, p Primaries) (*Image, error) {
 	if src == nil || src.Bounds().Empty() {
-		return nil, errors.New("gainmap: empty image")
+		return nil, errors.New("hdrcolor: empty image")
 	}
-	if !p.valid() {
-		return nil, fmt.Errorf("gainmap: unknown primaries %d", p)
+	if !p.Valid() {
+		return nil, fmt.Errorf("hdrcolor: unknown primaries %d", p)
 	}
 	b := src.Bounds()
-	m, err := newImage(b, p)
+	m, err := NewChecked(b, p)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +130,7 @@ func FromSRGB(src image.Image, p Primaries) (*Image, error) {
 			o := m.PixOffset(b.Min.X, y)
 			for x := b.Min.X; x < b.Max.X; x++ {
 				c := s.COffset(x, y)
-				r, g, bb := ycbcrToRGB(s.Y[s.YOffset(x, y)], s.Cb[c], s.Cr[c])
+				r, g, bb := YCbCrToRGB(s.Y[s.YOffset(x, y)], s.Cb[c], s.Cr[c])
 				i := o + 3*(x-b.Min.X)
 				m.Pix[i] = srgbToLinearUnit(t, r)
 				m.Pix[i+1] = srgbToLinearUnit(t, g)
@@ -140,7 +141,7 @@ func FromSRGB(src image.Image, p Primaries) (*Image, error) {
 		for y := b.Min.Y; y < b.Max.Y; y++ {
 			o := m.PixOffset(b.Min.X, y)
 			for x := b.Min.X; x < b.Max.X; x++ {
-				c := color.NRGBA64Model.Convert(src.At(x, y)).(color.NRGBA64)
+				c := straight(src, x, y)
 				i := o + 3*(x-b.Min.X)
 				m.Pix[i] = srgbToLinearUnit(t, float64(c.R)/0xffff)
 				m.Pix[i+1] = srgbToLinearUnit(t, float64(c.G)/0xffff)
@@ -163,33 +164,50 @@ const (
 // maxNits].
 func checkNits(name string, v float64) error {
 	if !(v >= minNits && v <= maxNits) {
-		return fmt.Errorf("gainmap: %s %g cd/m² is not in [%g, %g]", name, v, minNits, maxNits)
+		return fmt.Errorf("hdrcolor: %s %g cd/m² is not in [%g, %g]", name, v, minNits, maxNits)
 	}
 	return nil
+}
+
+// straight returns the colour of the pixel at (x, y) of src without its
+// alpha: the stored colour of an *image.NRGBA or *image.NRGBA64, whose
+// colour is not premultiplied, and otherwise the colour that
+// color.NRGBA64Model divides out of the premultiplied one, which a
+// transparent pixel has none of.
+func straight(src image.Image, x, y int) color.NRGBA64 {
+	switch s := src.(type) {
+	case *image.NRGBA:
+		c := s.NRGBAAt(x, y)
+		return color.NRGBA64{uint16(c.R) * 0x101, uint16(c.G) * 0x101, uint16(c.B) * 0x101, uint16(c.A) * 0x101}
+	case *image.NRGBA64:
+		return s.NRGBA64At(x, y)
+	}
+	return color.NRGBA64Model.Convert(src.At(x, y)).(color.NRGBA64)
 }
 
 // signal returns the samples of the pixel at (x, y) of src as values in
 // [0, 1], for the PQ and HLG conversions.
 func signal(src image.Image, x, y int) [3]float64 {
-	c := color.NRGBA64Model.Convert(src.At(x, y)).(color.NRGBA64)
+	c := straight(src, x, y)
 	return [3]float64{float64(c.R) / 0xffff, float64(c.G) / 0xffff, float64(c.B) / 0xffff}
 }
 
 // FromPQ converts an image whose samples are a PQ signal, ITU-R BT.2100,
 // Table 4, to linear light relative to primaries p, with a sample of 1.0
-// at white cd/m², for a base rendition that is HDR. Alpha is ignored.
+// at white cd/m², ReferenceWhite being the usual value. white is from 1
+// to 10^7. Alpha is dropped.
 func FromPQ(src image.Image, p Primaries, white float64) (*Image, error) {
 	if src == nil || src.Bounds().Empty() {
-		return nil, errors.New("gainmap: empty image")
+		return nil, errors.New("hdrcolor: empty image")
 	}
-	if !p.valid() {
-		return nil, fmt.Errorf("gainmap: unknown primaries %d", p)
+	if !p.Valid() {
+		return nil, fmt.Errorf("hdrcolor: unknown primaries %d", p)
 	}
 	if err := checkNits("white", white); err != nil {
 		return nil, err
 	}
 	b := src.Bounds()
-	m, err := newImage(b, p)
+	m, err := NewChecked(b, p)
 	if err != nil {
 		return nil, err
 	}
@@ -207,15 +225,17 @@ func FromPQ(src image.Image, p Primaries, white float64) (*Image, error) {
 
 // FromHLG converts an image whose samples are an HLG signal, ITU-R
 // BT.2100, Table 5, to linear light relative to primaries p, with a sample
-// of 1.0 at white cd/m², for a base rendition that is HDR. The HLG OOTF
-// renders the scene light for a display of nominal peak luminance peak,
-// with its luminance taken from the primaries p. Alpha is ignored.
+// of 1.0 at white cd/m². The HLG OOTF renders the scene light for a
+// display of nominal peak luminance peak, with its luminance taken from
+// the primaries p; ReferenceWhite on a 1000 cd/m² display is the usual
+// choice, as BT.2408 places it. white and peak are from 1 to 10^7. Alpha
+// is dropped.
 func FromHLG(src image.Image, p Primaries, white, peak float64) (*Image, error) {
 	if src == nil || src.Bounds().Empty() {
-		return nil, errors.New("gainmap: empty image")
+		return nil, errors.New("hdrcolor: empty image")
 	}
-	if !p.valid() {
-		return nil, fmt.Errorf("gainmap: unknown primaries %d", p)
+	if !p.Valid() {
+		return nil, fmt.Errorf("hdrcolor: unknown primaries %d", p)
 	}
 	if err := checkNits("white", white); err != nil {
 		return nil, err
@@ -223,9 +243,9 @@ func FromHLG(src image.Image, p Primaries, white, peak float64) (*Image, error) 
 	if err := checkNits("peak", peak); err != nil {
 		return nil, err
 	}
-	lum := p.luminance()
+	lum := p.Luminance()
 	b := src.Bounds()
-	m, err := newImage(b, p)
+	m, err := NewChecked(b, p)
 	if err != nil {
 		return nil, err
 	}
@@ -247,47 +267,55 @@ func FromHLG(src image.Image, p Primaries, white, peak float64) (*Image, error) 
 
 // encode returns an opaque *image.RGBA64 of m's bounds whose samples are
 // f of each pixel, quantised to 16 bits, and the number of samples that f
-// clipped.
+// clipped. It returns an error for a sample that is NaN or infinite, which
+// no signal can carry and which clipping would turn into a colour.
 func (m *Image) encode(f func(s [3]float64) ([3]float64, int)) (*image.RGBA64, int, error) {
-	if err := m.check(); err != nil {
+	if err := m.Check(); err != nil {
 		return nil, 0, err
 	}
 	out := image.NewRGBA64(m.Rect)
 	clipped := 0
-	for y := m.Rect.Min.Y; y < m.Rect.Max.Y; y++ {
-		for x := m.Rect.Min.X; x < m.Rect.Max.X; x++ {
-			i := m.PixOffset(x, y)
-			e, n := f([3]float64{float64(m.Pix[i]), float64(m.Pix[i+1]), float64(m.Pix[i+2])})
+	for y := range m.Rect.Dy() {
+		row := m.row(y)
+		o := out.PixOffset(m.Rect.Min.X, m.Rect.Min.Y+y)
+		for i := 0; i < len(row); i += 3 {
+			var s [3]float64
+			for c := range 3 {
+				s[c] = float64(row[i+c])
+				if !Finite(s[c]) {
+					return nil, 0, m.notFinite(s[c], i, y)
+				}
+			}
+			e, n := f(s)
 			clipped += n
-			o := out.PixOffset(x, y)
 			for c := range 3 {
 				v := uint16(min(max(e[c], 0), 1)*0xffff + 0.5)
 				out.Pix[o+2*c], out.Pix[o+2*c+1] = uint8(v>>8), uint8(v)
 			}
 			out.Pix[o+6], out.Pix[o+7] = 0xff, 0xff
+			o += 8
 		}
 	}
 	return out, clipped, nil
 }
 
-// clip clamps v to [lo, hi], with NaN at lo, and reports whether it
-// changed it.
+// clip clamps v to [lo, hi] and reports whether it changed it.
 func clip(v, lo, hi float64) (float64, int) {
 	switch {
-	case v >= lo && v <= hi:
-		return v, 0
+	case v < lo:
+		return lo, 1
 	case v > hi:
 		return hi, 1
 	}
-	return lo, 1
+	return v, 0
 }
 
 // SRGB converts m to SDR: each sample is clipped to [0, 1], the range of
 // SDR from black to SDR white, and encoded with LinearToSRGB, in m's
 // primaries. It returns the image and the number of samples it clipped,
 // which is 0 only when m fits SDR exactly. Nothing is tone-mapped: a
-// caller that wants to keep the highlights of an HDR rendition maps them
-// into range first.
+// caller that wants to keep the highlights of an HDR rendition calls
+// ToneMap first, and one that wants other primaries ConvertPrimaries.
 func (m *Image) SRGB() (*image.RGBA64, int, error) {
 	return m.encode(func(s [3]float64) ([3]float64, int) {
 		n := 0
@@ -302,11 +330,11 @@ func (m *Image) SRGB() (*image.RGBA64, int, error) {
 }
 
 // PQ converts m to a PQ signal, ITU-R BT.2100, Table 4, in m's primaries,
-// with a sample of 1.0 at white cd/m²; ReferenceWhite is the usual value.
-// Samples whose luminance is negative or above 10000 cd/m², the range of
-// PQ, are clipped, and their number returned. BT.2100 pairs PQ with its
-// own primaries, so a caller producing BT.2100 PQ calls ConvertPrimaries
-// first.
+// with a sample of 1.0 at white cd/m²; ReferenceWhite is the usual value,
+// and white is from 1 to 10^7. Samples whose luminance is negative or
+// above 10000 cd/m², the range of PQ, are clipped, and their number
+// returned. BT.2100 pairs PQ with its own primaries, so a caller
+// producing BT.2100 PQ calls ConvertPrimaries first.
 func (m *Image) PQ(white float64) (*image.RGBA64, int, error) {
 	if err := checkNits("white", white); err != nil {
 		return nil, 0, err
@@ -328,7 +356,7 @@ func (m *Image) PQ(white float64) (*image.RGBA64, int, error) {
 // of the HLG OOTF for a display of nominal peak luminance peak. Negative
 // samples, and scene light above the range of the OETF, are clipped, and
 // their number returned. ReferenceWhite on a 1000 cd/m² display is the
-// usual choice, as in libultrahdr.
+// usual choice, as in libultrahdr; white and peak are from 1 to 10^7.
 func (m *Image) HLG(white, peak float64) (*image.RGBA64, int, error) {
 	if err := checkNits("white", white); err != nil {
 		return nil, 0, err
@@ -336,16 +364,14 @@ func (m *Image) HLG(white, peak float64) (*image.RGBA64, int, error) {
 	if err := checkNits("peak", peak); err != nil {
 		return nil, 0, err
 	}
-	if err := m.check(); err != nil {
+	if err := m.Check(); err != nil {
 		return nil, 0, err
 	}
-	lum := m.Primaries.luminance()
+	lum := m.Primaries.Luminance()
 	return m.encode(func(s [3]float64) ([3]float64, int) {
 		var k [3]int
 		for c := range 3 {
-			// Limiting the sample to the float32 range, which only
-			// changes +Inf, keeps the luminance finite.
-			s[c], k[c] = clip(s[c], 0, math.MaxFloat32)
+			s[c], k[c] = clip(s[c], 0, math.Inf(1))
 			s[c] *= white
 		}
 		e := hlgInverseOOTF(s, lum, peak)

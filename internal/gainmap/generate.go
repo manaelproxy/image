@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"image"
 	"math"
+
+	"manael.org/x/image/internal/hdrcolor"
 )
 
 // DefaultScale is the factor by which DefaultOptions makes the gain map
@@ -83,10 +85,10 @@ func (o *Options) validate() error {
 	if o.Scale < 1 {
 		return fmt.Errorf("gainmap: scale %d is less than 1", o.Scale)
 	}
-	if !(o.Gamma > 0) || !finite(o.Gamma) {
+	if !(o.Gamma > 0) || !hdrcolor.Finite(o.Gamma) {
 		return fmt.Errorf("gainmap: gamma %g is not a finite number greater than 0", o.Gamma)
 	}
-	if !(o.OffsetSDR >= 0) || !finite(o.OffsetSDR) || !(o.OffsetHDR >= 0) || !finite(o.OffsetHDR) {
+	if !(o.OffsetSDR >= 0) || !hdrcolor.Finite(o.OffsetSDR) || !(o.OffsetHDR >= 0) || !hdrcolor.Finite(o.OffsetHDR) {
 		return fmt.Errorf("gainmap: offsets %g and %g are not finite numbers of 0 or greater", o.OffsetSDR, o.OffsetHDR)
 	}
 	return nil
@@ -125,17 +127,19 @@ func boxTaps(n, m int) []boxTap {
 // Generate computes a gain map, and the metadata that describes it, from
 // an SDR rendition and an HDR rendition of the same image, as Ultra HDR
 // v1.1, "Gain map generation", defines it. sdr is the linear SDR
-// rendition, which becomes the base image, as FromSRGB returns it; hdr is
-// the linear HDR rendition, with 1.0 at the SDR white point, as FromPQ and
-// FromHLG return it. o may be nil for DefaultOptions.
+// rendition, which becomes the base image, as hdrcolor.FromSRGB returns
+// it; hdr is the linear HDR rendition, with 1.0 at the SDR white point, as
+// hdrcolor.FromPQ and hdrcolor.FromHLG return it. o may be nil for
+// DefaultOptions.
 //
 // The two must have the same dimensions and the same primaries, since
 // "the color profile of the SDR image defines the color space of the HDR
 // image": a caller with an HDR rendition in other primaries converts it
-// with ConvertPrimaries first. SDR samples must lie in [0, 1], the range
-// of SDR. HDR samples may be anything finite; a negative one, which
-// ConvertPrimaries gives a colour outside the gamut, counts as 0, as
-// libultrahdr clips it (clipNegatives in generateGainMap, jpegr.cpp).
+// with hdrcolor.ConvertPrimaries first. SDR samples must lie in [0, 1],
+// the range of SDR. HDR samples may be anything finite; a negative one,
+// which hdrcolor.ConvertPrimaries gives a colour outside the gamut, counts
+// as 0, as libultrahdr clips it (clipNegatives in generateGainMap,
+// jpegr.cpp).
 // Generate returns an error for a sample that breaks these rules and for
 // invalid options, and an UnsupportedError for a gain map whose
 // accumulators take more bytes than an int counts.
@@ -191,11 +195,11 @@ func boxTaps(n, m int) []boxTap {
 // proportional to the size of the base image and its memory to that of
 // the gain map. The package documentation describes the error of the
 // result.
-func Generate(sdr, hdr *Image, o *Options) (image.Image, *Metadata, error) {
-	if err := sdr.check(); err != nil {
+func Generate(sdr, hdr *hdrcolor.Image, o *Options) (image.Image, *Metadata, error) {
+	if err := sdr.Check(); err != nil {
 		return nil, nil, err
 	}
-	if err := hdr.check(); err != nil {
+	if err := hdr.Check(); err != nil {
 		return nil, nil, err
 	}
 	opts := DefaultOptions()
@@ -220,13 +224,13 @@ func Generate(sdr, hdr *Image, o *Options) (image.Image, *Metadata, error) {
 
 	// The accumulators take 8 bytes for each sample of the gain map,
 	// more than the gain map image itself, of at most 4.
-	if err := checkBuffer(mw, mh, 8*ch, maxBuffer); err != nil {
+	if err := checkBuffer(mw, mh, 8*ch, hdrcolor.MaxBuffer); err != nil {
 		return nil, nil, err
 	}
 
 	// Accumulate both renditions over the area of each gain map pixel,
 	// one row of the base image at a time.
-	lum := sdr.Primaries.luminance()
+	lum := sdr.Primaries.Luminance()
 	xt, yt := boxTaps(w, mw), boxTaps(h, mh)
 	accS := make([]float64, mw*mh*ch)
 	accH := make([]float64, mw*mh*ch)
@@ -245,7 +249,7 @@ func Generate(sdr, hdr *Image, o *Options) (image.Image, *Metadata, error) {
 					return nil, nil, fmt.Errorf("gainmap: sample %g of the SDR rendition at (%d, %d) is not in [0, 1]",
 						s[c], sdr.Rect.Min.X+x, sdr.Rect.Min.Y+y)
 				}
-				if !finite(a[c]) {
+				if !hdrcolor.Finite(a[c]) {
 					return nil, nil, fmt.Errorf("gainmap: sample %g of the HDR rendition at (%d, %d) is not finite",
 						a[c], hdr.Rect.Min.X+x, hdr.Rect.Min.Y+y)
 				}

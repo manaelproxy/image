@@ -23,6 +23,8 @@ package gainmap
 import (
 	"fmt"
 	"math"
+
+	"manael.org/x/image/internal/hdrcolor"
 )
 
 // FormatError reports metadata, or a gain map, that the format does not
@@ -38,6 +40,16 @@ func (e FormatError) Error() string { return "gainmap: invalid format: " + strin
 type UnsupportedError string
 
 func (e UnsupportedError) Error() string { return "gainmap: unsupported feature: " + string(e) }
+
+// checkBuffer is hdrcolor.CheckBuffer, for the buffers of the gain map, with
+// its error as an UnsupportedError of this package.
+func checkBuffer(w, h, size int, limit uint64) error {
+	err := hdrcolor.CheckBuffer(w, h, size, limit)
+	if ue, ok := err.(hdrcolor.UnsupportedError); ok {
+		return UnsupportedError(ue)
+	}
+	return err
+}
 
 // Metadata describes how a gain map relates the base rendition to the
 // alternate one. The fields are those of the hdrgm XMP metadata, Ultra HDR
@@ -122,7 +134,7 @@ func (md *Metadata) Validate() error {
 			{"OffsetSDR", md.OffsetSDR[c]},
 			{"OffsetHDR", md.OffsetHDR[c]},
 		} {
-			if !finite(f.v) {
+			if !hdrcolor.Finite(f.v) {
 				return FormatError(fmt.Sprintf("%s of the %s channel is not finite", f.name, names[c]))
 			}
 		}
@@ -140,7 +152,7 @@ func (md *Metadata) Validate() error {
 			return FormatError(fmt.Sprintf("OffsetHDR %g of the %s channel is negative", md.OffsetHDR[c], names[c]))
 		}
 	}
-	if !finite(md.HDRCapacityMin) || !finite(md.HDRCapacityMax) {
+	if !hdrcolor.Finite(md.HDRCapacityMin) || !hdrcolor.Finite(md.HDRCapacityMax) {
 		return FormatError("HDRCapacityMin or HDRCapacityMax is not finite")
 	}
 	if md.HDRCapacityMin < 0 {
@@ -196,5 +208,3 @@ func (md *Metadata) Weight(maxDisplayBoost float64) (float64, error) {
 	}
 	return w, nil
 }
-
-func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
