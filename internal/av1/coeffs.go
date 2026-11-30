@@ -867,7 +867,7 @@ func (t *tileCoder) resetBlockContext() {
 func (t *tileCoder) inverseResidual(residual, quant []int32, plane int, txSz txSize, typ txType) {
 	f := t.f
 	dequantize(t.dequant[:], quant, txSz, f.dcQ[plane], f.acQ[plane], f.bitDepth)
-	inverseTransform(residual, t.dequant[:], txSz, typ, f.bitDepth, t.b.lossless)
+	inverseTransformScratch(&t.inverseScratch, residual, t.dequant[:], txSz, typ, f.bitDepth, t.b.lossless)
 }
 
 // reconstruct is the reconstruct process of Section 7.12.3 for the

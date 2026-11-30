@@ -29,7 +29,7 @@ import (
 	"testing"
 )
 
-var updateForward = flag.Bool("update", false, "rewrite forward_gen.go")
+var updateGenerated = flag.Bool("update", false, "rewrite forward_gen.go and inverse_gen.go")
 
 // forwardGenFile is the file that TestForwardGenerated writes.
 const forwardGenFile = "forward_gen.go"
@@ -250,7 +250,7 @@ func generateForward() []byte {
 //	go test ./internal/av1 -run TestForwardGenerated -update
 func TestForwardGenerated(t *testing.T) {
 	want := generateForward()
-	if *updateForward {
+	if *updateGenerated {
 		if err := os.WriteFile(forwardGenFile, want, 0o644); err != nil {
 			t.Fatal(err)
 		}

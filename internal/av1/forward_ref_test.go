@@ -150,7 +150,7 @@ func refBuildForwardGains() (gains [4][7][]int64) {
 			for k := range size {
 				var t [64]int64
 				t[k] = 1 << scale
-				inverse1D(t[:size], kind, n, 62)
+				refInverse1D(t[:size], kind, n, 62)
 				var norm int64
 				for _, v := range t[:size] {
 					norm += v * v

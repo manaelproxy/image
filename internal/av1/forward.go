@@ -36,11 +36,12 @@ import "math"
 //
 // The transposes of the DCT and of the ADST8 and ADST16 networks are
 // unrolled into a function for each length in forward_gen.go, which
-// TestForwardGenerated writes from the networks of transform.go: each
-// step becomes an assignment with its constants, the permutations
-// become the naming of the values, and what a 64-point transform does
-// not code is left out. Each function computes what applying the steps
-// one by one computes, rounding for rounding.
+// TestForwardGenerated writes from the networks of
+// transform_ref_test.go: each step becomes an assignment with its
+// constants, the permutations become the naming of the values, and what
+// a 64-point transform does not code is left out. Each function
+// computes what applying the steps one by one computes, rounding for
+// rounding.
 
 // forwardHeadroom is the number of bits the input of the forward
 // transforms is scaled up by, so that the rounding of their steps is
@@ -70,6 +71,8 @@ const forwardGainBits = 20
 // the forward 1D transform of x is N / 2 times x up to the small
 // differences between the basis functions that remain. The norms are
 // computed from the inverse transforms in integers, at a scale of 2^24.
+// There are gains for the outputs that a transform codes, the first 32
+// of a 64-point one.
 var forwardGains = buildForwardGains()
 
 func buildForwardGains() (gains [4][7][]int64) {
@@ -77,11 +80,11 @@ func buildForwardGains() (gains [4][7][]int64) {
 	for kind := tx1DCT; kind <= tx1Identity; kind++ {
 		for n := 2; n <= kind.maxLog2(); n++ {
 			size := 1 << n
-			gains[kind][n] = make([]int64, size)
-			for k := range size {
+			gains[kind][n] = make([]int64, min(size, 32))
+			for k := range gains[kind][n] {
 				var t [64]int64
 				t[k] = 1 << scale
-				inverse1D(t[:size], kind, n, 62)
+				inverse1D(&t, kind, n, 62)
 				var norm int64
 				for _, v := range t[:size] {
 					norm += v * v

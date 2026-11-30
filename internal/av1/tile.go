@@ -222,6 +222,8 @@ type tileCoder struct {
 	// coded; residualBuf holds its Residual.
 	quant, dequant [1024]int32
 	residualBuf    [64 * 64]int32
+	// inverseScratch is the scratch space of inverseTransformScratch.
+	inverseScratch [64 * 64]int64
 	// ctxLevels holds the levels of Quant that the contexts of
 	// coeff_base and coeff_br read while coeffs codes them, in rows of
 	// ctxStride with ctxPad rows of zeros below.
