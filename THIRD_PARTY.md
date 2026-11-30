@@ -43,4 +43,4 @@ The licences of libultrahdr and libjpeg-turbo apply to their source code, which 
 
 ## Reference codecs
 
-The reference codecs that the interoperability tests run are downloaded, and in the case of libultrahdr built from source, by `scripts/install-reference-codecs.sh`, which pins each release by version and SHA-256, and are not part of the repository.
+The reference codecs that the interoperability tests run are downloaded, and in the case of libultrahdr and FFmpeg built from source, by `scripts/install-reference-codecs.sh`, which pins each release by version and SHA-256, and are not part of the repository.

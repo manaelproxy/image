@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"manael.org/x/image/internal/apngtest"
 	"manael.org/x/image/internal/imagetest"
 )
 
@@ -44,8 +45,8 @@ func TestSequences(t *testing.T) {
 	for _, s := range imagetest.Sequences() {
 		for _, hidden := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/hidden=%v", s.Name, hidden), func(t *testing.T) {
-				fx := sequenceAnimation(t, &s, hidden, 3)
-				a := decode(t, fx.file(t))
+				fx := apngtest.SequenceAnimation(&s, hidden, 3)
+				a := decode(t, fx.File())
 
 				if a.Config != (image.Config{ColorModel: color.NRGBAModel, Width: s.Width, Height: s.Height}) {
 					t.Errorf("Config = %+v", a.Config)
@@ -53,7 +54,7 @@ func TestSequences(t *testing.T) {
 				if a.LoopCount != 3 || a.DefaultIsFrame == hidden || len(a.Frames) != len(s.Frames) {
 					t.Fatalf("LoopCount %d, DefaultIsFrame %v, %d frames", a.LoopCount, a.DefaultIsFrame, len(a.Frames))
 				}
-				wantDefault := image.Image(fx.hidden)
+				wantDefault := image.Image(fx.Hidden)
 				if !hidden {
 					wantDefault = s.Frames[0].Image
 				}
@@ -98,78 +99,15 @@ func TestSequences(t *testing.T) {
 // frame, and that APNG_DISPOSE_OP_PREVIOUS on the first frame is treated
 // as APNG_DISPOSE_OP_BACKGROUND.
 func TestDisposal(t *testing.T) {
-	var (
-		red   = color.NRGBA{0xff, 0, 0, 0xff}
-		green = color.NRGBA{0, 0xff, 0, 0xff}
-		blue  = color.NRGBA{0, 0, 0xff, 0xff}
-		none  = color.NRGBA{}
-	)
-	px := func(x int) image.Rectangle { return image.Rect(x, 0, x+1, 1) }
-	all := image.Rect(0, 0, 3, 1)
-	tests := []struct {
-		name   string
-		frames []frame
-		hidden image.Image
-		want   [][3]color.NRGBA
-	}{{
-		name: "none",
-		frames: []frame{
-			{m: solid(all, red)},
-			{m: solid(px(1), green), dispose: 0},
-			{m: solid(px(2), blue)},
-		},
-		want: [][3]color.NRGBA{{red, red, red}, {red, green, red}, {red, green, blue}},
-	}, {
-		name: "background",
-		frames: []frame{
-			{m: solid(all, red)},
-			{m: solid(px(1), green), dispose: 1},
-			{m: solid(px(2), blue)},
-		},
-		want: [][3]color.NRGBA{{red, red, red}, {red, green, red}, {red, none, blue}},
-	}, {
-		name: "previous",
-		frames: []frame{
-			{m: solid(all, red)},
-			{m: solid(px(1), green), dispose: 2},
-			{m: solid(px(2), blue), dispose: 2},
-			{m: solid(px(0), green)},
-		},
-		want: [][3]color.NRGBA{{red, red, red}, {red, green, red}, {red, red, blue}, {green, red, red}},
-	}, {
-		name: "previous after background",
-		frames: []frame{
-			{m: solid(all, red), dispose: 1},
-			{m: solid(px(1), green), dispose: 2},
-			{m: solid(px(2), blue)},
-		},
-		want: [][3]color.NRGBA{{red, red, red}, {none, green, none}, {none, none, blue}},
-	}, {
-		name: "previous on the first frame",
-		frames: []frame{
-			{m: solid(all, red), dispose: 2},
-			{m: solid(px(1), green)},
-		},
-		want: [][3]color.NRGBA{{red, red, red}, {none, green, none}},
-	}, {
-		name:   "previous on the first frame after a hidden default image",
-		hidden: solid(all, blue),
-		frames: []frame{
-			{m: solid(px(0), red), dispose: 2},
-			{m: solid(px(1), green)},
-		},
-		want: [][3]color.NRGBA{{red, none, none}, {none, green, none}},
-	}}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fx := &animation{f: rgba8, width: 3, height: 1, frames: tt.frames, hidden: tt.hidden}
-			a := decode(t, fx.file(t))
+	for _, tt := range apngtest.DisposalCases() {
+		t.Run(tt.Name, func(t *testing.T) {
+			a := decode(t, tt.Animation.File())
 			got := canvases(a)
-			if len(got) != len(tt.want) {
-				t.Fatalf("%d canvases, want %d", len(got), len(tt.want))
+			if len(got) != len(tt.Want) {
+				t.Fatalf("%d canvases, want %d", len(got), len(tt.Want))
 			}
 			for i, c := range got {
-				for x, want := range tt.want[i] {
+				for x, want := range tt.Want[i] {
 					if c := c.(*image.NRGBA).NRGBAAt(x, 0); c != want {
 						t.Errorf("canvas %d: pixel %d is %v, want %v", i, x, c, want)
 					}
@@ -250,7 +188,7 @@ func TestBlendOver(t *testing.T) {
 // TestCanvasesBreak checks that the iterator stops when the loop does.
 func TestCanvasesBreak(t *testing.T) {
 	s := imagetest.Sequences()[0]
-	a := decode(t, sequenceAnimation(t, &s, false, 0).file(t))
+	a := decode(t, apngtest.SequenceAnimation(&s, false, 0).File())
 	n := 0
 	for i := range a.Canvases() {
 		n++

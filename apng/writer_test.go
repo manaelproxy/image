@@ -136,7 +136,7 @@ func checkDatastream(t testing.TB, data []byte, a *Animation) {
 	}
 	var head []chunk
 	for len(cs) > 0 && (cs[0].typ == "PLTE" || cs[0].typ == "tRNS") {
-		head = append(head, chunk{typ: cs[0].typ, data: cs[0].data})
+		head = append(head, chunk{Type: cs[0].typ, Data: cs[0].data})
 		cs = cs[1:]
 	}
 	var seq uint32
@@ -153,9 +153,9 @@ func checkDatastream(t testing.TB, data []byte, a *Animation) {
 		sequence("fcTL", b)
 		r := f.Image.Bounds()
 		want := fctl(0, control{
-			w: uint32(r.Dx()), h: uint32(r.Dy()), x: uint32(r.Min.X), y: uint32(r.Min.Y),
-			delayNum: f.DelayNum, delayDen: f.DelayDen, dispose: uint8(f.Dispose), blend: uint8(f.Blend),
-		}).data
+			W: uint32(r.Dx()), H: uint32(r.Dy()), X: uint32(r.Min.X), Y: uint32(r.Min.Y),
+			DelayNum: f.DelayNum, DelayDen: f.DelayDen, Dispose: uint8(f.Dispose), Blend: uint8(f.Blend),
+		}).Data
 		if !bytes.Equal(b[4:], want[4:]) {
 			t.Fatalf("fcTL %x, want %x", b[4:], want[4:])
 		}
@@ -166,7 +166,7 @@ func checkDatastream(t testing.TB, data []byte, a *Animation) {
 		h := bytes.Clone(ihdr)
 		binary.BigEndian.PutUint32(h, uint32(b.Dx()))
 		binary.BigEndian.PutUint32(h[4:], uint32(b.Dy()))
-		cs := append([]chunk{{typ: "IHDR", data: h}}, head...)
+		cs := append([]chunk{{Type: "IHDR", Data: h}}, head...)
 		got, err := png.Decode(bytes.NewReader(pngFile(append(cs, idat(img), iend())...)))
 		if err != nil {
 			t.Fatalf("%s: image/png: %v", name, err)

@@ -1,9 +1,9 @@
 #!/bin/sh
 # Installs the pinned reference codecs for the interoperability tests in
 # internal/interop: cwebp, dwebp, img2webp, webpmux and anim_dump from
-# libwebp, avifenc and avifdec from libavif, and ultrahdr_app from
-# libultrahdr. Each archive is checked against its SHA-256 before it is
-# unpacked. The tools are for development and CI only; the module never
+# libwebp, avifenc and avifdec from libavif, ultrahdr_app from
+# libultrahdr, and ffmpeg from FFmpeg. Each archive is checked against its
+# SHA-256 before it is unpacked. The tools are for development and CI only; the module never
 # runs them outside the interop build tag.
 #
 # Usage: scripts/install-reference-codecs.sh [DIR]
@@ -15,7 +15,11 @@
 # AVIFDEC at them. libultrahdr publishes no prebuilt tools, so ultrahdr_app
 # is built here from the pinned source releases of libultrahdr and of the
 # libjpeg-turbo it links, which needs CMake and a C and C++ compiler;
-# ULTRAHDR_APP points the tests at another build.
+# ULTRAHDR_APP points the tests at another build. FFmpeg publishes source
+# releases only too, so ffmpeg is built here, with nothing but its PNG and
+# APNG codecs and the zlib they need, from the pinned source releases of
+# FFmpeg and zlib, which needs a C compiler and make; FFMPEG points the
+# tests at another build.
 #
 # When updating a version, update its checksums here and the matching
 # constant in internal/interop/tools_test.go.
@@ -33,6 +37,11 @@ LIBULTRAHDR_VERSION=2.0.2
 LIBULTRAHDR_SHA256=aa8d193bb887c348c419780511dd03b374f4e07af8812b6d3f80c8537cf1ef2c
 LIBJPEG_TURBO_VERSION=3.1.2
 LIBJPEG_TURBO_SHA256=8f0012234b464ce50890c490f18194f913a7b1f4e6a03d6644179fa0f867d0cf
+
+FFMPEG_VERSION=9.1
+FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+ZLIB_VERSION=1.3.2
+ZLIB_SHA256=bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 dest=${1:-"$root/.tools"}
@@ -113,3 +122,28 @@ cmake -S "$work/libultrahdr-$LIBULTRAHDR_VERSION" -B "$work/uhdr-build" \
 cmake --build "$work/uhdr-build" --parallel "$jobs" --target ultrahdr_app >/dev/null
 install -m 0755 "$work/uhdr-build/ultrahdr_app" "$dest/bin/"
 echo "Installed ultrahdr_app $LIBULTRAHDR_VERSION (libjpeg-turbo $LIBJPEG_TURBO_VERSION) into $dest/bin"
+
+# ffmpeg, with only the APNG demuxer and muxer, the PNG and APNG decoders
+# and encoders, the image2 and rawvideo formats the tests read and write
+# frames with, and file input and output. It is built against a static
+# zlib and without assembly, so that neither the system's libraries nor an
+# assembler is needed, and nothing is detected from the system.
+fetch "https://github.com/madler/zlib/releases/download/v$ZLIB_VERSION/zlib-$ZLIB_VERSION.tar.gz" \
+	"$ZLIB_SHA256" "$work/zlib.tar.gz"
+fetch "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" \
+	"$FFMPEG_SHA256" "$work/ffmpeg.tar.xz"
+tar -xzf "$work/zlib.tar.gz" -C "$work"
+tar -xJf "$work/ffmpeg.tar.xz" -C "$work"
+(cd "$work/zlib-$ZLIB_VERSION" && ./configure --static --prefix="$work/zlib" >/dev/null &&
+	make -j"$jobs" >/dev/null && make install >/dev/null)
+mkdir "$work/ffmpeg-build"
+(cd "$work/ffmpeg-build" && "$work/ffmpeg-$FFMPEG_VERSION/configure" \
+	--disable-everything --disable-autodetect --disable-asm --disable-doc \
+	--disable-network --disable-ffplay --disable-ffprobe --disable-debug \
+	--enable-zlib --extra-cflags="-I$work/zlib/include" --extra-ldflags="-L$work/zlib/lib" \
+	--enable-protocol=file --enable-demuxer=apng,image2,rawvideo \
+	--enable-muxer=apng,image2,rawvideo --enable-decoder=apng,png,rawvideo \
+	--enable-encoder=apng,png,rawvideo >/dev/null &&
+	make -j"$jobs" ffmpeg >/dev/null)
+install -m 0755 "$work/ffmpeg-build/ffmpeg" "$dest/bin/"
+echo "Installed ffmpeg $FFMPEG_VERSION (zlib $ZLIB_VERSION) into $dest/bin"
