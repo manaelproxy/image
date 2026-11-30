@@ -137,7 +137,10 @@ type blockChooser interface {
 	// size, availability and transform size are set, to values that
 	// intra_frame_mode_info() can code for it. It may predict and
 	// reconstruct the block to choose them, saving and restoring
-	// t.blockDecoded, with t.trial set while it reconstructs.
+	// t.blockDecoded, with t.trial set while it reconstructs. While t.est
+	// is set, it may set t.b.reconstructed, if the block is not skipped
+	// and it has left CurrFrame holding the reconstruction of the block
+	// with those modes and the levels that quantize will give.
 	modes(t *tileCoder)
 	// quantize chooses the coefficients of the transform block of plane
 	// of size txSz at x, y in samples in a block that is not skipped,
@@ -184,6 +187,12 @@ type block struct {
 	yMode, uvMode              predMode
 	angleDeltaY, angleDeltaUV  int
 	txSize                     txSize
+	// reconstructed is set while the encoder estimates a block that is
+	// not skipped and whose reconstruction CurrFrame already holds, since
+	// the chooser made it to choose the block's modes and levels: its
+	// transform blocks are neither predicted nor reconstructed again, as
+	// with tileCoder.reconstructed.
+	reconstructed bool
 }
 
 // tileCoder codes the syntax of one tile, decode_tile() of Section
@@ -733,7 +742,8 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 	if p > 0 {
 		q.mode, q.angleDelta = b.uvMode, b.angleDeltaUV
 	}
-	if !t.reconstructed {
+	reconstructed := t.reconstructed || b.reconstructed
+	if !reconstructed {
 		predictIntra(&f.cur[p], &q)
 	}
 	if !b.skip {
@@ -759,7 +769,7 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 			if t.enc != nil {
 				t.wantType = t.choose.quantize(t, p, startX, startY, txSz, t.txTypes(p, txSz, x4, y4), t.want[:])
 			}
-			if eob := t.coeffs(p, startX, startY, txSz); eob > 0 && !t.reconstructed {
+			if eob := t.coeffs(p, startX, startY, txSz); eob > 0 && !reconstructed {
 				t.reconstruct(p, startX, startY, txSz, t.planeTxType)
 			}
 		}
