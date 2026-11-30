@@ -182,8 +182,11 @@ type scanner struct {
 // 2^28-1 pixels, so that an output buffer of 8 bytes per pixel can be
 // indexed by an int. A larger datastream returns an UnsupportedError
 // before anything is decoded. Memory use is thus bounded by the size of
-// the input and of the images. DecodeAllConfig reports the number and the pixels of the
-// frames, so that a caller can check them against a smaller budget first.
+// the input and of the images: image/png holds each image in up to 8
+// bytes per pixel, and allocates as much again for an interlaced one while
+// it decodes it, an image for each pass that it merges into the result.
+// DecodeAllConfig reports the number and the pixels of the frames, so that
+// a caller can check them against a smaller budget first.
 //
 // A truncated datastream returns io.ErrUnexpectedEOF and a malformed one a
 // FormatError; Section 13.1 makes an out-of-order APNG chunk an error. An
