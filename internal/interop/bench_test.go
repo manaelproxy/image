@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"testing"
 
+	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/webp"
 )
@@ -44,8 +45,8 @@ import (
 // and compare runs with golang.org/x/perf/cmd/benchstat. Compare encoders by
 // size against SSIM rather than by their quality settings, which mean
 // different things to different encoders; BenchmarkWebPSize does so for
-// webp.Encode against cwebp, and gives the ratio of their sizes at equal
-// SSIM. The time of a reference tool includes starting its process and
+// webp.Encode against cwebp, and BenchmarkAVIFSize for av1.Encode against
+// avifenc, and each gives the ratio of their sizes at equal SSIM. The time of a reference tool includes starting its process and
 // reading and writing files, so it is an upper bound, and its allocations
 // are those of the harness only.
 
@@ -134,18 +135,44 @@ func webpBenchEncoders() []benchEncoder {
 	return encs
 }
 
+// avifBenchEncoders are avifenc at its default speed on one thread, and
+// av1.Encode at the same quality settings. avifenc writes 4:2:0, which is
+// all that av1.Encode codes, rather than its default of 4:4:4 for a PNG.
+// Until avif.Encode exists, av1.Encode is given the image converted to
+// 4:2:0 outside the timed loop, as toYCbCr420 converts it, and its output
+// is wrapped in a file by av1AVIF inside it.
 func avifBenchEncoders() []benchEncoder {
 	decode := func(b *testing.B, data []byte) image.Image { return avifdecDecode(b, data) }
 	var encs []benchEncoder
 	for _, q := range []string{"50", "75", "90"} {
 		encs = append(encs, benchEncoder{
 			name:    "avifenc-q" + q,
-			prepare: avifencEncoder("-q", q, "-s", "6", "-j", "1"),
+			prepare: avifencEncoder("-q", q, "-y", "420", "-s", "6", "-j", "1"),
 			decode:  decode,
 		})
 	}
-	// manael.org/x/image/avif.Encode is added here once it exists.
+	for _, q := range []int{50, 75, 90} {
+		encs = append(encs, benchEncoder{
+			name: fmt.Sprintf("av1-q%d", q),
+			prepare: func(b *testing.B, m image.Image) func() []byte {
+				img := toYCbCr420(m)
+				return func() []byte { return encodeAV1(b, img, q) }
+			},
+			decode: decode,
+		})
+	}
 	return encs
+}
+
+// encodeAV1 encodes img with av1.Encode at quality and wraps the output in
+// an AVIF file.
+func encodeAV1(tb testing.TB, img image.Image, quality int) []byte {
+	tb.Helper()
+	e, err := av1.Encode(img, &av1.Options{Quality: quality})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return av1AVIF(tb, e)
 }
 
 func runEncodeBenchmarks(b *testing.B, encs []benchEncoder) {
@@ -169,8 +196,9 @@ func BenchmarkWebPEncode(b *testing.B) { runEncodeBenchmarks(b, webpBenchEncoder
 
 func BenchmarkAVIFEncode(b *testing.B) { runEncodeBenchmarks(b, avifBenchEncoders()) }
 
-// sizeQualities are the quality settings at which BenchmarkWebPSize samples
-// each lossy encoder, the same for webp.Encode and cwebp. The curves are
+// sizeQualities are the quality settings at which BenchmarkWebPSize and
+// BenchmarkAVIFSize sample each lossy encoder, the same for both encoders
+// of a format. The curves are
 // compared at equal SSIM, not at equal setting, so the settings only need
 // to cover both encoders' range of quality densely enough for linear
 // interpolation between them.
@@ -240,6 +268,58 @@ func BenchmarkWebPSize(b *testing.B) {
 			b.ReportMetric(lo, "SSIM-min")
 			b.ReportMetric(hi, "SSIM-max")
 			b.ReportMetric(lossless, "lossless-size/cwebp")
+		})
+	}
+}
+
+// BenchmarkAVIFSize reports, for each opaque image of the benchmark corpus,
+// the size of av1.Encode output, in the file that av1AVIF wraps it in,
+// relative to that of libavif's avifenc as "lossy-size/avifenc": 1.25
+// means 25% larger. The ratio is taken at equal SSIM, as BenchmarkWebPSize
+// takes it, over the curves that sizeQualities samples with Quality and
+// with -q, every file decoded by avifdec; "SSIM-min" and "SSIM-max" are the
+// range of SSIM over which it is the mean. avifenc runs at its default
+// speed and writes 4:2:0, as avifBenchEncoders runs it. The images with
+// alpha are left out: av1.Encode codes no alpha, while avifenc adds an
+// alpha image to the file.
+//
+// As for BenchmarkWebPSize, one iteration is enough:
+//
+//	go test -tags interop -run '^$' -bench AVIFSize -benchtime 1x ./internal/interop/
+func BenchmarkAVIFSize(b *testing.B) {
+	for _, c := range benchCorpus() {
+		if c.Kind == imagetest.Alpha {
+			continue
+		}
+		b.Run(c.Name, func(b *testing.B) {
+			dir := b.TempDir()
+			writeInputPNG(b, dir, "in.png", c.Image)
+			img := toYCbCr420(c.Image)
+			point := func(data []byte) imagetest.RatePoint {
+				ssim, err := imagetest.SSIM(c.Image, avifdecDecode(b, data))
+				if err != nil {
+					b.Fatal(err)
+				}
+				return imagetest.RatePoint{Bytes: len(data), SSIM: ssim}
+			}
+			var ratio, lo, hi float64
+			for b.Loop() {
+				var ours, ref []imagetest.RatePoint
+				for _, q := range sizeQualities {
+					ours = append(ours, point(encodeAV1(b, img, q)))
+					avifenc.run(b, dir, "-q", strconv.Itoa(q), "-y", "420", "-s", "6", "-j", "1", "in.png", "out.avif")
+					ref = append(ref, point(readFile(b, filepath.Join(dir, "out.avif"))))
+				}
+				var err error
+				ratio, lo, hi, err = imagetest.SizeRatio(ours, ref)
+				if err != nil {
+					b.Fatalf("av1.Encode %v against avifenc %v: %v", ours, ref, err)
+				}
+			}
+			b.ReportMetric(0, "ns/op")
+			b.ReportMetric(ratio, "lossy-size/avifenc")
+			b.ReportMetric(lo, "SSIM-min")
+			b.ReportMetric(hi, "SSIM-max")
 		})
 	}
 }

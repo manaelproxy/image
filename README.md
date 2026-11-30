@@ -78,6 +78,26 @@ The decoder is an AV1 Main profile decoder, because the AOMedia Patent License c
 | Image sequences (`avis`)                                 | Not in scope | Not in scope |
 | Metadata (ICC, Exif, XMP)                                | Skipped      | Not written  |
 
+#### Compression
+
+The AV1 encoder that `avif.Encode` will expose was measured against `avifenc` from libavif 1.4.2 with libaom, the pinned reference, on 29 November 2026, over the 10 opaque images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 9 generated images of at most 256 × 192. Until `avif.Encode` exists, the measured encoder is `av1.Encode`, given the image converted to 4:2:0 and its output wrapped in a file by the tests. `avifenc` runs at its default speed, `-s 6`, on one thread, and writes 4:2:0 with `-y 420`, since 4:2:0 is all the encoder codes. Each figure is that of `av1.Encode` divided by that of `avifenc`, so 1.10 means 10% larger or slower.
+
+| Relative to `avifenc`              | Lossy |
+| ---------------------------------- | ----- |
+| Size, geometric mean of the corpus | 1.01  |
+| Size, photograph                   | 0.97  |
+| Encode time, total of the corpus   | 11    |
+| Encode time, photograph            | 9.4   |
+
+- **Size** comes from `BenchmarkAVIFSize`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes: the files are compared at equal SSIM, over the range of SSIM that both encoders reach as `Quality` and `-q` run from 5 to 100. On the four photographs, the real one and three generated, the encoder is 2% to 6% smaller; the two illustrations are 11% and 22% larger, and the gradients range from 14% smaller to 18% larger. The images with alpha are left out, since the encoder codes no alpha yet. SSIM is the only measure of quality taken, and it is computed on luma, so the ratio at equal PSNR, or with the chroma weighed, is not known; neither is the ratio against `avifenc`'s slower speeds.
+- **Encode time** is the median of six runs of `BenchmarkAVIFEncode` at quality 75, for both encoders on a single core of an Intel Core Ultra 5 125H. The time of `avifenc` is that of its whole process, including starting it and reading the PNG, so the ratios understate the difference, most for the small generated images. Over the corpus, quality 50 takes 14 times as long as `avifenc` and quality 90 10 times. The encoder allocates 4.3 MiB per encode of the photograph; the allocations of `avifenc`, a separate process, are not measured.
+
+Where the encoder falls behind, and the time it takes, follow from choices the project makes on purpose:
+
+- **The in-loop filters and the optional coding tools are off.** At its default speed `avifenc` applies the deblocking filter and CDEF, which remove the blocking and ringing at the edges that the illustrations are full of, may choose each block's transform size, and enables filter intra, the intra edge filter and the screen content tools, palette among them, as its frame headers show. The encoder uses none of them, nor chroma from luma, the extended partitions or 4 × 4 blocks. Using one is a choice that the specification leaves to the encoder, and how an encoder makes such choices is outside what the AOMedia licence covers, so adding one first records its check in [PATENTS.md](PATENTS.md), as the choices made so far are recorded.
+- **The rate-distortion search has fixed bounds.** Each choice is the one that costs least by the squared error plus a multiple of the bits, among a fixed number of candidates: the four partitions of every block from 64 × 64 down to 16 × 16 and three of an 8 × 8 block, the two luma modes and the one chroma mode whose predictions cost least, the angle deltas of one directional mode, and every transform type for the chosen mode only. The work per pixel therefore does not depend on the image, and the documentation of `rdChooser` in `internal/av1` states what each bound saves and costs. The search takes most of the time, and `Options` offers no setting that trades size for speed.
+- **No handwritten assembly or experimental SIMD.** The encoder is portable Go and runs in one goroutine, whereas libaom has SIMD versions of its inner loops. Part of the difference in time is that, and it is not meant to be closed.
+
 ### APNG
 
 | Feature                                                                               | Decode    | Encode                                        |

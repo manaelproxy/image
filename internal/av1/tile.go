@@ -192,7 +192,9 @@ type tileCoder struct {
 	dec    *symbolDecoder
 	enc    *symbolEncoder
 	choose blockChooser
-	cdf    cdfs
+	// cdf holds the CDFs the tile is coded with, which the symbol coder
+	// adapts.
+	cdf *cdfs
 	// The tile, in mode info units: MiRowStart, MiRowEnd, MiColStart
 	// and MiColEnd.
 	miRowStart, miRowEnd, miColStart, miColEnd int
@@ -235,6 +237,17 @@ type tileCoder struct {
 	// no context changes. trialNonzero reports whether any level was
 	// not zero.
 	trial, trialNonzero bool
+	// trialResidual, if the chooser sets it while choosing the levels
+	// of a transform block in a trial, is their Residual, which the
+	// trial adds to the prediction rather than computing it again.
+	trialResidual []int32
+	// est is set while the encoder estimates the bits of its choices:
+	// the syntax is coded as for writing, with the values the chooser
+	// gives, and each symbol adds its cost to bits, in 1/costScale bit,
+	// rather than being written. Neither the CDFs nor trace nor levels
+	// change.
+	est  bool
+	bits uint64
 }
 
 // newTileCoder returns a coder for the tile at tileRow and tileCol of
@@ -243,11 +256,10 @@ type tileCoder struct {
 func newTileCoder(f *frameState, tileRow, tileCol int) *tileCoder {
 	ti := &f.hdr.TileInfo
 	t := &tileCoder{
-		f: f, cdf: defaultCDFs,
+		f: f, cdf: newDefaultCDFs(f.hdr.Quantization.BaseQIdx),
 		miRowStart: ti.MiRowStarts[tileRow], miRowEnd: ti.MiRowStarts[tileRow+1],
 		miColStart: ti.MiColStarts[tileCol], miColEnd: ti.MiColStarts[tileCol+1],
 	}
-	t.cdf.coeff = defaultCoeffCDFs[coeffCDFIndex(f.hdr.Quantization.BaseQIdx)]
 	// A block of 128 × 128 samples that starts inside the frame ends
 	// up to 31 units of 4 samples past it.
 	const pad = 32
@@ -258,6 +270,15 @@ func newTileCoder(f *frameState, tileRow, tileCol int) *tileCoder {
 		t.leftDc[p] = make([]uint8, f.miRows+pad)
 	}
 	return t
+}
+
+// newDefaultCDFs returns a copy of the default CDFs that init_symbol()
+// starts a tile with, those of the coefficients chosen for baseQIdx.
+func newDefaultCDFs(baseQIdx uint8) *cdfs {
+	c := new(cdfs)
+	*c = defaultCDFs
+	c.coeff = defaultCoeffCDFs[coeffCDFIndex(baseQIdx)]
+	return c
 }
 
 // coeffCDFIndex is the idx of init_coeff_cdfs(), Section 6.8.2, which
@@ -274,9 +295,14 @@ func coeffCDFIndex(baseQIdx uint8) int {
 	return 3
 }
 
-// symbol codes a symbol with the CDF cdf: it reads one, or writes v.
+// symbol codes a symbol with the CDF cdf: it reads one, or writes v,
+// or while the encoder estimates adds the bits v would take to t.bits.
 // It returns the symbol.
 func (t *tileCoder) symbol(cdf []uint16, v int) int {
+	if t.est {
+		t.bits += uint64(symbolCost(cdf, v))
+		return v
+	}
 	if t.dec != nil {
 		v = t.dec.readSymbol(cdf)
 	} else {
@@ -508,44 +534,72 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 // deltas are coded. read_cdef() reads nothing in a frame whose cdef_bits
 // is 0, which checkTileSyntax requires.
 func (t *tileCoder) intraFrameModeInfo() {
-	f, b := t.f, &t.b
-	r, c := b.miRow, b.miCol
+	b := &t.b
 	if t.enc != nil {
 		t.choose.modes(t)
 	}
-	ctx := 0
-	if b.availU && f.skips[t.mi(r-1, c)] {
-		ctx++
-	}
-	if b.availL && f.skips[t.mi(r, c-1)] {
-		ctx++
-	}
-	b.skip = t.symbol(t.cdf.skip[ctx][:], b2i(b.skip)) == 1
-	above, left := dcPred, dcPred
-	if b.availU {
-		above = f.yModes[t.mi(r-1, c)]
-	}
-	if b.availL {
-		left = f.yModes[t.mi(r, c-1)]
-	}
-	cdf := t.cdf.intraFrameYMode[intraModeContext[above]][intraModeContext[left]][:]
-	b.yMode = predMode(t.symbol(cdf, int(b.yMode)))
+	b.skip = t.symbol(t.skipCDF(), b2i(b.skip)) == 1
+	b.yMode = predMode(t.symbol(t.yModeCDF(), int(b.yMode)))
 	b.angleDeltaY = t.angleInfo(b.yMode, b.angleDeltaY)
 	if !b.hasChroma {
 		return
 	}
-	if b.lossless && subsampledSize[b.miSize][f.subX][f.subY] == block4x4 ||
-		!b.lossless && max(blockWidth(b.miSize), blockHeight(b.miSize)) <= 32 {
-		cdf = t.cdf.uvModeCflAllowed[b.yMode][:]
-	} else {
-		cdf = t.cdf.uvModeCflNotAllowed[b.yMode][:]
-	}
-	b.uvMode = predMode(t.symbol(cdf, int(b.uvMode)))
+	b.uvMode = predMode(t.symbol(t.uvModeCDF(), int(b.uvMode)))
 	if b.uvMode == uvCflPred {
 		t.err = UnsupportedError("chroma from luma")
 		return
 	}
 	b.angleDeltaUV = t.angleInfo(b.uvMode, b.angleDeltaUV)
+}
+
+// skipCDF returns the CDF of skip for the current block, with the
+// context of Section 8.3.2.
+func (t *tileCoder) skipCDF() []uint16 {
+	f, b := t.f, &t.b
+	ctx := 0
+	if b.availU && f.skips[t.mi(b.miRow-1, b.miCol)] {
+		ctx++
+	}
+	if b.availL && f.skips[t.mi(b.miRow, b.miCol-1)] {
+		ctx++
+	}
+	return t.cdf.skip[ctx][:]
+}
+
+// yModeCDF returns the CDF of intra_frame_y_mode for the current block,
+// with the context of Section 8.3.2.
+func (t *tileCoder) yModeCDF() []uint16 {
+	f, b := t.f, &t.b
+	above, left := dcPred, dcPred
+	if b.availU {
+		above = f.yModes[t.mi(b.miRow-1, b.miCol)]
+	}
+	if b.availL {
+		left = f.yModes[t.mi(b.miRow, b.miCol-1)]
+	}
+	return t.cdf.intraFrameYMode[intraModeContext[above]][intraModeContext[left]][:]
+}
+
+// uvModeCDF returns the CDF of uv_mode for the current block, whose
+// YMode is set, with or without chroma from luma as Section 5.11.7
+// allows it.
+func (t *tileCoder) uvModeCDF() []uint16 {
+	f, b := t.f, &t.b
+	if b.lossless && subsampledSize[b.miSize][f.subX][f.subY] == block4x4 ||
+		!b.lossless && max(blockWidth(b.miSize), blockHeight(b.miSize)) <= 32 {
+		return t.cdf.uvModeCflAllowed[b.yMode][:]
+	}
+	return t.cdf.uvModeCflNotAllowed[b.yMode][:]
+}
+
+// angleDeltaCost returns the bits, in 1/costScale bit, of the angle delta
+// that intra_angle_info_y() or intra_angle_info_uv() codes for the mode m
+// of the current block, none if the syntax codes none.
+func (t *tileCoder) angleDeltaCost(m predMode, delta int) uint32 {
+	if t.b.miSize < block8x8 || !isDirectional(m) {
+		return 0
+	}
+	return symbolCost(t.cdf.angleDelta[m-vPred][:], delta+maxAngleDelta)
 }
 
 // angleInfo codes intra_angle_info_y() or intra_angle_info_uv(),
@@ -649,12 +703,17 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 		x4, y4 := startX>>2, startY>>2
 		switch {
 		case t.trial:
+			t.trialResidual = nil
 			typ := t.choose.quantize(t, p, startX, startY, txSz, t.txTypes(p, txSz, x4, y4), t.want[:])
 			n := min(int(txWidth[txSz]), 32) * min(int(txHeight[txSz]), 32)
 			for _, v := range t.want[:n] {
 				if v != 0 {
-					copy(t.quant[:n], t.want[:n])
-					t.reconstruct(p, startX, startY, txSz, typ)
+					if t.trialResidual != nil {
+						t.addResidual(p, startX, startY, txSz, t.trialResidual)
+					} else {
+						copy(t.quant[:n], t.want[:n])
+						t.reconstruct(p, startX, startY, txSz, typ)
+					}
 					t.trialNonzero = true
 					break
 				}

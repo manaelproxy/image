@@ -67,7 +67,9 @@ Benchmarks that run a reference tool measure the whole process, so their time is
 
 `BenchmarkWebPSize` reports the size of `webp.Encode` output relative to `cwebp` for each image, lossy as `lossy-size/cwebp` and lossless as `lossless-size/cwebp`, where 1.25 means 25% larger. The lossy ratio is taken at equal SSIM rather than at equal quality setting: both encoders are run over a range of settings, and the ratio is the mean of the difference of their logarithmic sizes over the range of SSIM both reach, which `SSIM-min` and `SSIM-max` report (the Bjøntegaard delta rate with SSIM as the quality axis). The lossless ratio is against `cwebp -lossless -exact`, which keeps the colour under alpha 0 as `webp.Encode` does. The figures depend only on the encoders and the corpus, so one iteration is enough, and benchstat's geomean of each is the ratio over the corpus.
 
-A pull request that changes what an encoder produces reports, from runs before and after the change, the size relative to `cwebp` and the time and allocations of `BenchmarkWebPEncode`, so that a gain in size is weighed against what it costs in speed and memory:
+`BenchmarkAVIFSize` reports the size of `av1.Encode` output, in the AVIF file the tests wrap it in, relative to `avifenc` as `lossy-size/avifenc`, taken at equal SSIM in the same way. `avifenc` runs at its default speed and writes 4:2:0, the only chroma format the encoder codes, and the images with alpha are left out until the encoder codes alpha.
+
+A pull request that changes what an encoder produces reports, from runs before and after the change, the size relative to the reference encoder and the time and allocations of the encode benchmark, so that a gain in size is weighed against what it costs in speed and memory. For WebP:
 
 ```console
 $ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -run '^$' -bench WebPSize -benchtime 1x ./internal/interop/ | tee size-new.txt
@@ -75,6 +77,8 @@ $ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -run '^$' -bench 'WebPEncod
 $ benchstat size-old.txt size-new.txt
 $ benchstat encode-old.txt encode-new.txt
 ```
+
+For AV1, the same with `-bench AVIFSize` and `-bench 'AVIFEncode$/^av1-'`.
 
 ## Working from specifications
 

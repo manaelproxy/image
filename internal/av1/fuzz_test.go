@@ -330,7 +330,7 @@ func fuzzImage(w, h int, mono bool, data []byte) image.Image {
 // wrote, and decodes to its reconstruction, for images of any small
 // size, tiles and any base_q_idx, lossless at 0.
 func FuzzEncode(f *testing.F) {
-	f.Add(uint8(1), uint8(1), uint8(0), uint8(DefaultBaseQIdx), uint64(0), []byte{0})
+	f.Add(uint8(1), uint8(1), uint8(0), uint8(testBaseQIdx), uint64(0), []byte{0})
 	f.Add(uint8(17), uint8(13), uint8(1), uint8(0), uint64(1), []byte{1, 2, 3, 200})
 	f.Add(uint8(130), uint8(70), uint8(2), uint8(30), uint64(2), []byte{9, 80, 160, 240})
 	f.Add(uint8(70), uint8(40), uint8(0x0b), uint8(255), uint64(3), []byte{0, 255, 7})
@@ -352,7 +352,7 @@ func FuzzEncode(f *testing.F) {
 // panics or loops.
 func FuzzDecodeTiles(f *testing.F) {
 	for _, flags := range []uint8{0, 1, 6} {
-		e, err := encode(fuzzImage(40, 24, flags&1 != 0, []byte{3, 50, 200}), encodeParams{baseQIdx: DefaultBaseQIdx, tileColsLog2: int(flags >> 1 & 3)})
+		e, err := encode(fuzzImage(40, 24, flags&1 != 0, []byte{3, 50, 200}), encodeParams{baseQIdx: testBaseQIdx, tileColsLog2: int(flags >> 1 & 3)})
 		if err != nil {
 			f.Fatal(err)
 		}
@@ -365,7 +365,7 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, byte(len(tile.Data)))
 			tiles = append(tiles, tile.Data...)
 		}
-		f.Add(uint8(40), uint8(24), flags, uint8(DefaultBaseQIdx), tiles)
+		f.Add(uint8(40), uint8(24), flags, uint8(testBaseQIdx), tiles)
 	}
 	f.Fuzz(func(t *testing.T, w, h, flags, q uint8, data []byte) {
 		if w == 0 || h == 0 {

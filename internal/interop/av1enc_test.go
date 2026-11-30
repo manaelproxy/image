@@ -44,9 +44,9 @@ func TestAV1EncodeAvifdec(t *testing.T) {
 	}
 	inputs = append(inputs, input{"two-tile-columns/420", wide})
 	for _, in := range inputs {
-		for _, q := range []uint8{0, 40, av1.DefaultBaseQIdx, 200} {
+		for _, q := range []uint8{0, 40, 128, 200} {
 			t.Run(fmt.Sprintf("%s/q%d", in.name, q), func(t *testing.T) {
-				e, err := av1.Encode(in.img, &av1.Options{BaseQIdx: q})
+				e, err := av1.EncodeBaseQIdx(in.img, q)
 				if err != nil {
 					t.Fatalf("Encode: %v", err)
 				}

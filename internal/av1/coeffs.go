@@ -463,9 +463,13 @@ func (t *tileCoder) transformType(x4, y4 int, txSz txSize) {
 	t.setTxTypes(x4, y4, txSz, typ)
 }
 
-// bit codes a literal bit, L(1): it reads one, or writes v. It returns
-// the bit.
+// bit codes a literal bit, L(1): it reads one, or writes v, or adds its
+// cost to t.bits while the encoder estimates. It returns the bit.
 func (t *tileCoder) bit(v bool) bool {
+	if t.est {
+		t.bits += costScale
+		return v
+	}
 	if t.dec != nil {
 		v = t.dec.readBool()
 	} else {
@@ -687,7 +691,7 @@ func (t *tileCoder) coeffs(plane, startX, startY int, txSz txSize) int {
 		t.leftLevel[plane][y4+i] = uint8(culLevel)
 		t.leftDc[plane][y4+i] = uint8(dcCategory)
 	}
-	if t.levels != nil {
+	if t.levels != nil && !t.est {
 		if t.enc != nil {
 			*t.levels = append(*t.levels, want...)
 		} else {
@@ -890,6 +894,14 @@ func (t *tileCoder) reconstruct(plane, x, y int, txSz txSize, typ txType) {
 	w, h := int(txWidth[txSz]), int(txHeight[txSz])
 	res := t.residualBuf[:w*h]
 	t.inverseResidual(res, t.quant[:], plane, txSz, typ)
+	t.addResidual(plane, x, y, txSz, res)
+}
+
+// addResidual adds res, the Residual of the transform block of plane at
+// x, y of size txSz, to its prediction in CurrFrame, as the reconstruct
+// process of Section 7.12.3 does.
+func (t *tileCoder) addResidual(plane, x, y int, txSz txSize, res []int32) {
+	w, h := int(txWidth[txSz]), int(txHeight[txSz])
 	cp := &t.f.cur[plane]
 	maxV := int32(1)<<t.f.bitDepth - 1
 	for i := range h {

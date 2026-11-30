@@ -117,15 +117,50 @@ func checkRoundTrip(t *testing.T, img image.Image, p encodeParams) *Encoded {
 	return e
 }
 
-func TestEncodeCorpus(t *testing.T) {
+// testBaseQIdx is the base_q_idx of the tests that need one, in the
+// middle of the range.
+const testBaseQIdx = 128
+
+// skipUnderRace skips a test that measures what the encoder produces,
+// rather than checking the syntax it writes, under the race detector:
+// the encoder runs in one goroutine, so the detector has nothing to find
+// in it, and its slowdown would take the package's tests past their
+// time limit. The runs without the detector check the test.
+func skipUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("measures the encoder's output, which the race detector only slows down")
+	}
+}
+
+// largeImage is the number of pixels from which an image counts as
+// large for encoderCorpus: more than any generated image of the corpus
+// has, so that only the photograph of 750 × 562 pixels is large.
+const largeImage = 256 * 256
+
+// encoderCorpus returns the corpus that the round trip of the encoder is
+// checked over: all of it, or without the large images under the race
+// detector, where the photograph alone would take minutes to encode, as
+// skipUnderRace explains.
+func encoderCorpus() []imagetest.Case {
+	var cs []imagetest.Case
 	for _, c := range imagetest.Corpus() {
+		if b := c.Image.Bounds(); !raceEnabled || b.Dx()*b.Dy() < largeImage {
+			cs = append(cs, c)
+		}
+	}
+	return cs
+}
+
+func TestEncodeCorpus(t *testing.T) {
+	for _, c := range encoderCorpus() {
 		for _, mono := range []bool{false, true} {
 			name := c.Name + "/420"
 			var img image.Image = toYCbCr420(c.Image)
 			if mono {
 				name, img = c.Name+"/400", toGray(c.Image)
 			}
-			t.Run(name, func(t *testing.T) { checkRoundTrip(t, img, encodeParams{baseQIdx: DefaultBaseQIdx}) })
+			t.Run(name, func(t *testing.T) { checkRoundTrip(t, img, encodeParams{baseQIdx: testBaseQIdx}) })
 		}
 	}
 }
@@ -199,7 +234,7 @@ func TestEncodeRandomChoices(t *testing.T) {
 			SubImage(image.Rectangle) image.Image
 		}).SubImage(image.Rect(0, 0, w, h))
 	}
-	q := uint8(DefaultBaseQIdx)
+	q := uint8(testBaseQIdx)
 	for _, tc := range []struct {
 		name   string
 		w, h   int
@@ -243,7 +278,7 @@ func TestEncodeTiles(t *testing.T) {
 	for i := range img.Y {
 		img.Y[i] = uint8(i * 7)
 	}
-	e := checkRoundTrip(t, img, encodeParams{baseQIdx: DefaultBaseQIdx})
+	e := checkRoundTrip(t, img, encodeParams{baseQIdx: testBaseQIdx})
 	tu, err := ParseTemporalUnit(e.Data, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +388,7 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := encoderSequence(src)
-			h := encoderFrameHeader(s, DefaultBaseQIdx, 0, 0)
+			h := encoderFrameHeader(s, testBaseQIdx, 0, 0)
 			tc.mutate(s, h)
 			_, err := decodeTiles(s, h, []Tile{{Data: []byte{0}}}, nil)
 			var ue UnsupportedError
@@ -364,7 +399,7 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 	}
 	// A block that uses chroma from luma is rejected as it is read.
 	s := encoderSequence(src)
-	h := encoderFrameHeader(s, DefaultBaseQIdx, 0, 0)
+	h := encoderFrameHeader(s, testBaseQIdx, 0, 0)
 	for _, tc := range []struct {
 		name  string
 		write func(e *symbolEncoder, c *cdfs)
@@ -455,7 +490,7 @@ func TestPredChooserBest(t *testing.T) {
 				s[i] = uint8(120 + r.IntN(17))
 			}
 		}
-		e, err := encode(img, encodeParams{baseQIdx: DefaultBaseQIdx, choose: func(src *source) blockChooser {
+		e, err := encode(img, encodeParams{baseQIdx: testBaseQIdx, choose: func(src *source) blockChooser {
 			return &predictionOnly{predChooser{src: src, target: block8x8}}
 		}})
 		if err != nil {
@@ -469,7 +504,7 @@ func TestPredChooserBest(t *testing.T) {
 				deltas = maxAngleDelta
 			}
 			for d := -deltas; d <= deltas; d++ {
-				f, err := encode(img, encodeParams{baseQIdx: DefaultBaseQIdx, choose: func(src *source) blockChooser {
+				f, err := encode(img, encodeParams{baseQIdx: testBaseQIdx, choose: func(src *source) blockChooser {
 					return &forcedModes{predChooser: predChooser{src: src, target: block8x8}, yMode: m, uvMode: m, angleDeltaY: d, angleDeltaUV: d}
 				}})
 				if err != nil {
@@ -494,9 +529,17 @@ func TestPredChooserBest(t *testing.T) {
 // exactly, and that a finer quantizer gives a reconstruction closer to
 // the image, over the corpus. The images with alpha are left out of the
 // second check: the colour of some is uniform, which a coarse quantizer
-// can happen to reproduce more closely than a finer one.
+// can happen to reproduce more closely than a finer one. The large
+// photograph is left out of both, whose five encodings would take more
+// time than the rest of the package's tests; TestEncodeCorpus checks its
+// round trip, and internal/interop its lossless and lossy encodings
+// against the reference decoder.
 func TestEncodeQuality(t *testing.T) {
+	skipUnderRace(t)
 	for _, c := range imagetest.Corpus() {
+		if b := c.Image.Bounds(); b.Dx()*b.Dy() >= largeImage {
+			continue
+		}
 		for _, mono := range []bool{false, true} {
 			name := c.Name + "/420"
 			var img image.Image = toYCbCr420(c.Image)
@@ -504,7 +547,7 @@ func TestEncodeQuality(t *testing.T) {
 				name, img = c.Name+"/400", toGray(c.Image)
 			}
 			t.Run(name, func(t *testing.T) {
-				e, err := Encode(img, &Options{BaseQIdx: 0})
+				e, err := encode(img, encodeParams{baseQIdx: 0})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -513,7 +556,7 @@ func TestEncodeQuality(t *testing.T) {
 				}
 				prev := math.Inf(1)
 				for _, q := range []uint8{20, 80, 160, 255} {
-					e, err := Encode(img, &Options{BaseQIdx: q})
+					e, err := encode(img, encodeParams{baseQIdx: q})
 					if err != nil {
 						t.Fatal(err)
 					}

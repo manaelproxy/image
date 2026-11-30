@@ -90,7 +90,9 @@
 // reconstruct the frame as the decoding process does, so that the
 // encoder predicts from the samples the decoder will hold, and the
 // decoder (#10) can extend the reading direction rather than repeat the
-// syntax. It codes partitions, skip, the luma and chroma modes and their
+// syntax. The encoder's search runs it in a third way, which takes the
+// values as writing does but adds the cost of each symbol to a count
+// of bits rather than writing it. It codes partitions, skip, the luma and chroma modes and their
 // angle deltas, predicts each transform block with the intra prediction
 // process of Section 7.11.2, and codes its coefficients, coeffs() and
 // transform_type() of Sections 5.11.39 and 5.11.47 with the scans of
@@ -111,22 +113,27 @@
 //
 // Encode writes an 8-bit 4:2:0 or monochrome image as a still picture:
 // a sequence header and one frame OBU, as an AV1 image item holds them,
-// with the frame's reconstruction, at a base_q_idx that the caller
-// gives. At 0 the frame is lossless and reproduces the image.
+// with the frame's reconstruction. Its quality setting, from 1 to 100,
+// maps onto base_q_idx through a fixed table, fitted once so that a
+// setting gives about the SSIM that libavif's avifenc gives at the same
+// setting; at 100 the frame is lossless and reproduces the image.
 //
-// The encoder splits each superblock down to 8 × 8 blocks, and gives
-// each block the luma and chroma modes and angle deltas whose prediction
-// has the least squared error against the source. It then codes the
-// residual of each transform block, which is the largest the block
-// allows: it quantizes the forward transform of the residual to the
-// nearest levels, and gives a luma transform block the type, among every
-// type of its transform set, whose reconstruction has the least squared
-// error. A chroma transform block's type follows from its mode. A block
-// whose levels are all zero is skipped. The choices weigh no bits; the
-// encoder reconstructs each block once to find its skip flag, which is
-// coded before its coefficients, and codes the same choices again. A
-// frame wider than MAX_TILE_WIDTH, or larger than MAX_TILE_AREA, is
-// split into the fewest uniformly spaced tiles that the limits allow.
+// The encoder chooses the partitions, the luma and chroma modes and
+// their angle deltas, the transform types and the skip flags by a
+// rate-distortion search: each choice is the one, among those tried,
+// whose reconstruction has the least squared error against the source
+// plus λ times the bits it takes with the default CDFs, λ being
+// proportional to the square of the quantizer step. The search codes
+// each candidate with the tile syntax itself in a mode that costs the
+// symbols rather than writing them, as the decoder would reconstruct
+// it, and restores the frame state between candidates; the coding that
+// follows takes the choices it recorded. Its bounds are fixed counts of
+// candidates, so that the work per sample does not depend on the image,
+// and rdChooser documents each with what it trades. Every transform is
+// the largest the block allows, and each level is the one whose
+// dequantized value is nearest the coefficient. A frame wider than
+// MAX_TILE_WIDTH, or larger than MAX_TILE_AREA, is split into the fewest
+// uniformly spaced tiles that the limits allow.
 //
 // # Transforms
 //
