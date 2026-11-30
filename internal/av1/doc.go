@@ -155,7 +155,10 @@
 // leaves up to 7e-4 from that, and scales the result so that
 // inverseTransform returns the residual up to rounding. Its
 // Walsh-Hadamard transform undoes the inverse's steps, so that a
-// lossless block returns exactly.
+// lossless block returns exactly. The reversed lists are unrolled into
+// a function for each 1D transform and length in forward_gen.go, which
+// a test writes from the lists and checks against applying them step
+// by step.
 //
 // # Untrusted input
 //

@@ -43,6 +43,7 @@ reviews:
     - "!.devcontainer/devcontainer-lock.json"
     - "!AOM_PATENT_LICENSE"
     - "!CHANGELOG.md"
+    - "!internal/av1/forward_gen.go"
 
   path_instructions:
     - path: "**/*.go"

@@ -80,17 +80,17 @@ The decoder is an AV1 Main profile decoder, because the AOMedia Patent License c
 
 #### Compression
 
-The AV1 encoder that `avif.Encode` will expose was measured against `avifenc` from libavif 1.4.2 with libaom, the pinned reference, on 29 November 2026, over the 10 opaque images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 9 generated images of at most 256 × 192. Until `avif.Encode` exists, the measured encoder is `av1.Encode`, given the image converted to 4:2:0 and its output wrapped in a file by the tests. `avifenc` runs at its default speed, `-s 6`, on one thread, and writes 4:2:0 with `-y 420`, since 4:2:0 is all the encoder codes. Each figure is that of `av1.Encode` divided by that of `avifenc`, so 1.10 means 10% larger or slower.
+The AV1 encoder that `avif.Encode` will expose was measured against `avifenc` from libavif 1.4.2 with libaom, the pinned reference, on 29 November 2026, and its encode time again on 30 November 2026, over the 10 opaque images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 9 generated images of at most 256 × 192. Until `avif.Encode` exists, the measured encoder is `av1.Encode`, given the image converted to 4:2:0 and its output wrapped in a file by the tests. `avifenc` runs at its default speed, `-s 6`, on one thread, and writes 4:2:0 with `-y 420`, since 4:2:0 is all the encoder codes. Each figure is that of `av1.Encode` divided by that of `avifenc`, so 1.10 means 10% larger or slower.
 
 | Relative to `avifenc`              | Lossy |
 | ---------------------------------- | ----- |
 | Size, geometric mean of the corpus | 1.01  |
 | Size, photograph                   | 0.97  |
-| Encode time, total of the corpus   | 11    |
-| Encode time, photograph            | 9.4   |
+| Encode time, total of the corpus   | 9.1   |
+| Encode time, photograph            | 7.5   |
 
 - **Size** comes from `BenchmarkAVIFSize`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes: the files are compared at equal SSIM, over the range of SSIM that both encoders reach as `Quality` and `-q` run from 5 to 100. On the four photographs, the real one and three generated, the encoder is 2% to 6% smaller; the two illustrations are 11% and 22% larger, and the gradients range from 14% smaller to 18% larger. The images with alpha are left out, since the encoder codes no alpha yet. SSIM is the only measure of quality taken, and it is computed on luma, so the ratio at equal PSNR, or with the chroma weighed, is not known; neither is the ratio against `avifenc`'s slower speeds.
-- **Encode time** is the median of six runs of `BenchmarkAVIFEncode` at quality 75, for both encoders on a single core of an Intel Core Ultra 5 125H. The time of `avifenc` is that of its whole process, including starting it and reading the PNG, so the ratios understate the difference, most for the small generated images. Over the corpus, quality 50 takes 14 times as long as `avifenc` and quality 90 10 times. The encoder allocates 4.3 MiB per encode of the photograph; the allocations of `avifenc`, a separate process, are not measured.
+- **Encode time** is the median of six runs of `BenchmarkAVIFEncode` at quality 75, for both encoders on a single core of an Intel Core Ultra 5 125H. The time of `avifenc` is that of its whole process, including starting it and reading the PNG, so the ratios understate the difference, most for the small generated images. Over the corpus, quality 50 takes 11 times as long as `avifenc` and quality 90 8.0 times. The encoder allocates 4.3 MiB per encode of the photograph; the allocations of `avifenc`, a separate process, are not measured.
 
 Where the encoder falls behind, and the time it takes, follow from choices the project makes on purpose:
 

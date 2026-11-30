@@ -81,7 +81,7 @@ func TestInverse1DFloat(t *testing.T) {
 	}
 }
 
-// TestTranspose1D checks that each transpose1D is the
+// TestTranspose1D checks that each refTranspose1D is the
 // transpose of the inverse 1D transform: that <inverse(x), y> = <x, forward(y)> up to
 // the rounding of each.
 func TestTranspose1D(t *testing.T) {
@@ -99,7 +99,7 @@ func TestTranspose1D(t *testing.T) {
 				}
 				ix, fy := slices.Clone(x), slices.Clone(y)
 				inverse1D(ix, kind, n, 40)
-				transpose1D(fy, kind, n)
+				refTranspose1D(fy, kind, n)
 				var a, b float64
 				for i := range x {
 					a += float64(ix[i]) * float64(y[i])
