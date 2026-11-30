@@ -102,7 +102,11 @@ const (
 // frame state between candidates. The levels it tries for a transform
 // block are counted by coeffCosts from the costs of the symbols with the
 // default CDFs, computed once, without coding them, which gives the
-// count that coding them would. It leaves the state that the partition
+// count that coding them would. Once the modes are chosen, the block is
+// coded with them to count its bits in the contexts that each transform
+// block leaves the next, but, unless it is skipped, not predicted or
+// reconstructed again: the candidates chosen, coded last or saved when
+// a later one was coded, have left its reconstruction. It leaves the state that the partition
 // costing least left, which the search of the block above takes as that
 // partition's coding, so that each block is coded once for each
 // candidate of the smallest block searched that holds it, not again at
@@ -165,6 +169,10 @@ type rdChooser struct {
 	recon             [2 * 64 * 64]int32
 	fwd               [64 * 64]int64
 	bestLevels, zeros [1024]int32
+	// bestPix holds the samples of the best candidate so far of the planes
+	// that codeCandidates codes with every transform type, while a later
+	// candidate is coded.
+	bestPix [2][64 * 64]uint16
 	// ctxLevels is the scratch space of coeffBits.
 	ctxLevels [(32 + ctxPad) * ctxStride]uint8
 }
@@ -403,6 +411,10 @@ func (c *rdChooser) modes(t *tileCoder) {
 	c.decisions = append(c.decisions, d)
 	c.blocks[key] = int32(len(c.decisions))
 	c.apply(t, &c.decisions[len(c.decisions)-1])
+	// The search has left the reconstruction of the modes and levels it
+	// chose, unless the block is skipped, whose reconstruction is its
+	// prediction alone, which the trials overwrote.
+	b.reconstructed = !d.skip
 }
 
 // apply gives the current block the choices of d.
@@ -419,7 +431,9 @@ func (d *blockDecision) setModes(b *block) {
 
 // searchModes chooses the modes, the transform types and levels, and the
 // skip flag of the current block, and records them. It leaves
-// blockDecoded as it found it.
+// blockDecoded as it found it, and CurrFrame holding the reconstruction
+// of the block with the modes, transform types and levels it chose, as
+// if the block were not skipped.
 func (c *rdChooser) searchModes(t *tileCoder) blockDecision {
 	b := &t.b
 	saved := t.blockDecoded
@@ -565,7 +579,10 @@ type coded struct {
 // current block with each of cands, choosing the transform types and
 // levels of its transform blocks, and returns the one that costs least,
 // whose choices it leaves in *best; *cur is scratch. The bits of the
-// mode are those preselect counted.
+// mode are those preselect counted. With allTypes, which codes the
+// planes for the last time, it leaves CurrFrame holding the
+// reconstruction of the candidate it returns, which it saves while a
+// later candidate overwrites it.
 func (c *rdChooser) codeCandidates(t *tileCoder, plane int, cands []modeCand, cur, best **choiceList, allTypes bool) coded {
 	c.allTypes = allTypes
 	b := &t.b
@@ -580,6 +597,7 @@ func (c *rdChooser) codeCandidates(t *tileCoder, plane int, cands []modeCand, cu
 	}
 	var out coded
 	bestCost := int64(math.MaxInt64)
+	last := len(cands) - 1
 	for i, m := range cands {
 		if plane == 0 {
 			b.yMode, b.angleDeltaY = m.mode, m.delta
@@ -598,9 +616,37 @@ func (c *rdChooser) codeCandidates(t *tileCoder, plane int, cands []modeCand, cu
 			bestCost = cost
 			out = coded{i: i, dist: c.trialDist, rate: c.trialRate, nonzero: t.trialNonzero}
 			*cur, *best = *best, *cur
+			if allTypes && i < last {
+				c.copyBlock(t, first, end, true)
+			}
 		}
 	}
+	if allTypes && out.i < last {
+		c.copyBlock(t, first, end, false)
+	}
 	return out
+}
+
+// copyBlock copies the samples of the current block in the planes from
+// first to before end, at most two, from CurrFrame to bestPix if save is
+// set, and back otherwise.
+func (c *rdChooser) copyBlock(t *tileCoder, first, end int, save bool) {
+	f, b := t.f, &t.b
+	for p := first; p < end; p++ {
+		subX, subY := f.planeSubsampling(p)
+		planeSz := subsampledSize[b.miSize][subX][subY]
+		w, h := blockWidth(planeSz), blockHeight(planeSz)
+		cp := &f.cur[p]
+		pix := cp.pix[b.miRow>>subY*4*cp.stride+b.miCol>>subX*4:]
+		buf := c.bestPix[p-first][:w*h]
+		for y := range h {
+			if save {
+				copy(buf[y*w:][:w], pix[y*cp.stride:][:w])
+			} else {
+				copy(pix[y*cp.stride:][:w], buf[y*w:][:w])
+			}
+		}
+	}
 }
 
 // quantize chooses the transform type and the levels of a transform
