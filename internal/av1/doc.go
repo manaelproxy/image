@@ -128,7 +128,10 @@
 // symbols rather than writing them, as the decoder would reconstruct
 // it, and restores the frame state between candidates, keeping the one
 // that the candidate chosen leaves; the writing that follows takes the
-// choices it recorded and the reconstruction it left. Its bounds are fixed counts of
+// choices it recorded and the reconstruction it left. The levels it
+// tries for a transform block are counted from the costs of the
+// symbols, computed once, rather than coded, which gives the same count.
+// Its bounds are fixed counts of
 // candidates, so that the work per sample does not depend on the image,
 // and rdChooser documents each with what it trades. Every transform is
 // the largest the block allows, and each level is the one whose

@@ -99,7 +99,10 @@ const (
 // of the blocks before it, as the decoder will hold it. The search codes
 // each candidate with the tile syntax itself, with tileCoder.est set so
 // that the symbols are costed rather than written, and restores the
-// frame state between candidates. It leaves the state that the partition
+// frame state between candidates. The levels it tries for a transform
+// block are counted by coeffCosts from the costs of the symbols with the
+// default CDFs, computed once, without coding them, which gives the
+// count that coding them would. It leaves the state that the partition
 // costing least left, which the search of the block above takes as that
 // partition's coding, so that each block is coded once for each
 // candidate of the smallest block searched that holds it, not again at
@@ -111,8 +114,10 @@ type rdChooser struct {
 	// lambda is λ in the units of rdCost.
 	lambda int64
 	// defaults are the default CDFs, which the search costs symbols
-	// with.
+	// with, and costs the costs of the symbols of the coefficients with
+	// them.
 	defaults *cdfs
+	costs    *coeffCosts
 	// force, when forcing is set, is the partition that the search is
 	// coding the block at forceR, forceC of size forceSize with.
 	forcing        bool
@@ -158,6 +163,8 @@ type rdChooser struct {
 	recon             [2 * 64 * 64]int32
 	fwd               [64 * 64]int64
 	bestLevels, zeros [1024]int32
+	// ctxLevels is the scratch space of coeffBits.
+	ctxLevels [(32 + ctxPad) * ctxStride]uint8
 }
 
 // blockDecision is what the search chose for a block: its modes, its
@@ -213,10 +220,12 @@ func (l *choiceList) add(typ txType, levels []int32) {
 
 func newRDChooser(src *source, f *frameState) *rdChooser {
 	q := int64(f.acQ[0])
+	defaults := newDefaultCDFs(f.hdr.Quantization.BaseQIdx)
 	return &rdChooser{
 		src:      src,
 		lambda:   max(lambdaScale*q*q>>6, 1),
-		defaults: newDefaultCDFs(f.hdr.Quantization.BaseQIdx),
+		defaults: defaults,
+		costs:    newCoeffCosts(defaults),
 		cur:      newLumaChoiceList(), best: newLumaChoiceList(),
 		curUV: new(choiceList), bestUV: new(choiceList),
 	}
@@ -727,27 +736,10 @@ func (c *rdChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txT
 
 // coeffBits returns the bits, in 1/costScale bit, that coeffs() takes to
 // code levels with the transform type typ for the transform block of
-// plane at x, y of size txSz, in the contexts the blocks coded before it
-// leave, and leaves the contexts as it found them.
+// plane at x, y of size txSz, with the default CDFs, in the contexts the
+// blocks coded before it leave, which it does not change.
 func (c *rdChooser) coeffBits(t *tileCoder, p, x, y int, txSz txSize, typ txType, levels []int32) uint64 {
-	copy(t.want[:len(levels)], levels)
-	t.wantType = typ
-	x4, y4 := x>>2, y>>2
-	w4, h4 := int(txWidth[txSz])>>2, int(txHeight[txSz])>>2
-	var above, aboveDc, left, leftDc [16]uint8
-	copy(above[:w4], t.aboveLevel[p][x4:])
-	copy(aboveDc[:w4], t.aboveDc[p][x4:])
-	copy(left[:h4], t.leftLevel[p][y4:])
-	copy(leftDc[:h4], t.leftDc[p][y4:])
-	bits := t.bits
-	t.coeffs(p, x, y, txSz)
-	rate := t.bits - bits
-	t.bits = bits
-	copy(t.aboveLevel[p][x4:], above[:w4])
-	copy(t.aboveDc[p][x4:], aboveDc[:w4])
-	copy(t.leftLevel[p][y4:], left[:h4])
-	copy(t.leftDc[p][y4:], leftDc[:h4])
-	return rate
+	return c.costs.coeffBits(t, &c.ctxLevels, p, x, y, txSz, typ, levels)
 }
 
 // snapshot holds the frame state that coding a block can change, over
