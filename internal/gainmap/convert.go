@@ -85,6 +85,10 @@ func ycbcrToRGB(y, cb, cr uint8) (r, g, b float64) {
 // "Use the gain map to create the adapted HDR rendition", applies the gain
 // map to this linear version of the base image. Alpha is ignored.
 //
+// It returns an UnsupportedError, before reading any pixel, for an image
+// whose samples, 12 bytes per pixel, take more bytes than an int counts,
+// and so do FromPQ and FromHLG.
+//
 // A *image.YCbCr, as image/jpeg returns, is converted to RGB without
 // rounding to 8 bits first; see ycbcrToRGB.
 func FromSRGB(src image.Image, p Primaries) (*Image, error) {
@@ -95,7 +99,10 @@ func FromSRGB(src image.Image, p Primaries) (*Image, error) {
 		return nil, fmt.Errorf("gainmap: unknown primaries %d", p)
 	}
 	b := src.Bounds()
-	m := NewImage(b, p)
+	m, err := newImage(b, p)
+	if err != nil {
+		return nil, err
+	}
 	t8, t := srgbTables()
 	switch s := src.(type) {
 	case *image.Gray:
@@ -182,7 +189,10 @@ func FromPQ(src image.Image, p Primaries, white float64) (*Image, error) {
 		return nil, err
 	}
 	b := src.Bounds()
-	m := NewImage(b, p)
+	m, err := newImage(b, p)
+	if err != nil {
+		return nil, err
+	}
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		for x := b.Min.X; x < b.Max.X; x++ {
 			e := signal(src, x, y)
@@ -215,7 +225,10 @@ func FromHLG(src image.Image, p Primaries, white, peak float64) (*Image, error) 
 	}
 	lum := p.luminance()
 	b := src.Bounds()
-	m := NewImage(b, p)
+	m, err := newImage(b, p)
+	if err != nil {
+		return nil, err
+	}
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		for x := b.Min.X; x < b.Max.X; x++ {
 			e := signal(src, x, y)

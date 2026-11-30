@@ -136,8 +136,9 @@ func boxTaps(n, m int) []boxTap {
 // of SDR. HDR samples may be anything finite; a negative one, which
 // ConvertPrimaries gives a colour outside the gamut, counts as 0, as
 // libultrahdr clips it (clipNegatives in generateGainMap, jpegr.cpp).
-// Generate returns an error for a sample that breaks these rules, and for
-// invalid options.
+// Generate returns an error for a sample that breaks these rules and for
+// invalid options, and an UnsupportedError for a gain map whose
+// accumulators take more bytes than an int counts.
 //
 // A single-channel gain map, the default, holds the gain of the luminance
 // of each pixel, from the luminance coefficients of the primaries; a
@@ -215,6 +216,12 @@ func Generate(sdr, hdr *Image, o *Options) (image.Image, *Metadata, error) {
 	ch := 1
 	if opts.MultiChannel {
 		ch = 3
+	}
+
+	// The accumulators take 8 bytes for each sample of the gain map,
+	// more than the gain map image itself, of at most 4.
+	if err := checkBuffer(mw, mh, 8*ch, maxBuffer); err != nil {
+		return nil, nil, err
 	}
 
 	// Accumulate both renditions over the area of each gain map pixel,

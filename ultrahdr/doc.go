@@ -168,6 +168,19 @@
 // pixels, and other images fewer than 2^31 bytes at 1 to 3 bytes per
 // pixel.
 //
+// HDR, GenerateGainMap, FromPQ and FromHLG size their buffers with int
+// arithmetic too: the linear images, of 12 bytes per pixel, the recovery
+// values of the gain map, of up to 12 bytes per pixel of the gain map, and
+// the accumulators of GenerateGainMap, of 8 bytes per sample of the gain
+// map. They return an UnsupportedError, before reading a pixel, for an
+// image whose buffers would be larger than an int counts in bytes.
+// Nothing is rejected where an int is 64 bits; where it is 32 bits, the
+// image has fewer than 2^31/12 pixels, about 1.79 × 10^8, or 13377 × 13377,
+// and a multi-channel gain map at a Scale of 1 half as many. A primary
+// image that DecodeAll decodes within its limit can therefore be too large
+// for HDR: a grayscale one of 20000 × 20000 pixels takes 400 MB, and its
+// linear version 4.8 GB.
+//
 // EncodeAll and GenerateGainMap take their input from the caller, not from
 // untrusted bytes, and check it before they write or allocate: the sizes
 // of the images, the metadata against the constraints of "HDR Gain map

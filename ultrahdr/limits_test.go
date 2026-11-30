@@ -341,3 +341,46 @@ func TestDecodeAllGainMapBufferLimit(t *testing.T) {
 		}
 	}
 }
+
+// TestHugeImage checks that HDR, FromPQ, FromHLG and GenerateGainMap
+// return an UnsupportedError, rather than panic, for an image whose linear
+// version, of 12 bytes per pixel, takes more bytes than an int counts. An
+// image.Rectangle is an image.Image without pixels, so nothing is
+// allocated for it, and the check comes before any pixel is read. Where an
+// int is 32 bits, the test includes a grayscale base image that DecodeAll
+// decodes into 400 MB, which HDR's buffers of 4.8 GB overflowed.
+func TestHugeImage(t *testing.T) {
+	sizes := []image.Rectangle{image.Rect(0, 0, 1<<30, 1<<30)}
+	if math.MaxInt == math.MaxInt32 {
+		sizes = append(sizes, image.Rect(0, 0, 20000, 20000))
+	}
+	for _, m := range sizes {
+		for name, f := range map[string]func() error{
+			"HDR": func() error {
+				img := &Image{Base: m, GainMap: image.NewGray(image.Rect(0, 0, 1, 1)), Metadata: publicMetadata(&testMetadata)}
+				_, err := img.HDR(math.Inf(1))
+				return err
+			},
+			"FromPQ": func() error {
+				_, err := FromPQ(m, BT2100, ReferenceWhite)
+				return err
+			},
+			"FromHLG": func() error {
+				_, err := FromHLG(m, BT2100, ReferenceWhite, 1000)
+				return err
+			},
+			"GenerateGainMap": func() error {
+				hdr := &LinearImage{Pix: make([]float32, 3), Stride: 3, Rect: image.Rect(0, 0, 1, 1), Primaries: BT709}
+				_, err := GenerateGainMap(m, hdr, nil)
+				return err
+			},
+		} {
+			t.Run(name+"/"+m.String(), func(t *testing.T) {
+				var ue UnsupportedError
+				if err := f(); !errors.As(err, &ue) {
+					t.Errorf("got %v, want an UnsupportedError", err)
+				}
+			})
+		}
+	}
+}

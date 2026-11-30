@@ -24,6 +24,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
+	"math/bits"
 )
 
 // ReferenceWhite is the luminance, in cd/m², of the SDR white point that a
@@ -48,8 +50,52 @@ type Image struct {
 	Primaries Primaries
 }
 
+// maxBuffer is the largest buffer, in bytes, that the package allocates:
+// the largest that an int counts, 2 GiB - 1 where an int is 32 bits. The
+// package sizes its buffers with int arithmetic, which overflows beyond
+// it, so it checks every buffer sized from an image's bounds before
+// allocating it. Where an int is 64 bits, no image that can be held in
+// memory is that large.
+const maxBuffer = math.MaxInt
+
+// checkBuffer returns an UnsupportedError when a buffer of size bytes for
+// each of w × h pixels takes more than limit bytes, or when w or h is
+// negative, as Dx and Dy are for bounds whose width or height overflows
+// an int. The product is computed in 128 bits, so that it cannot overflow
+// for any w, h and size.
+func checkBuffer(w, h, size int, limit uint64) error {
+	if w < 0 || h < 0 {
+		return UnsupportedError(fmt.Sprintf("image of %dx%d pixels", w, h))
+	}
+	hi, n := bits.Mul64(uint64(w), uint64(h))
+	if hi == 0 {
+		hi, n = bits.Mul64(n, uint64(size))
+	}
+	if hi != 0 || n > limit {
+		return UnsupportedError(fmt.Sprintf("%dx%d image, whose buffer of %d bytes per pixel takes more than %d bytes", w, h, size, limit))
+	}
+	return nil
+}
+
+// sampleSize is the size in bytes of the three float32 samples of a pixel
+// of an Image.
+const sampleSize = 3 * 4
+
+// newImage returns NewImage(r, p), or an UnsupportedError for bounds whose
+// samples take more than maxBuffer bytes, which NewImage would panic on.
+// The conversions to an Image allocate it with newImage, so that an image
+// too large for an int, which a JPEG decoder can return where an int is
+// 32 bits, is rejected before any of its pixels is read.
+func newImage(r image.Rectangle, p Primaries) (*Image, error) {
+	if err := checkBuffer(r.Dx(), r.Dy(), sampleSize, maxBuffer); err != nil {
+		return nil, err
+	}
+	return NewImage(r, p), nil
+}
+
 // NewImage returns an Image of the given bounds and primaries, with every
-// sample 0.
+// sample 0. Like image.NewRGBA, it panics for bounds whose samples take
+// more bytes than an int counts; newImage checks them first.
 func NewImage(r image.Rectangle, p Primaries) *Image {
 	w, h := r.Dx(), r.Dy()
 	if w < 0 || h < 0 {
