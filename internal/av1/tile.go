@@ -222,6 +222,10 @@ type tileCoder struct {
 	// coded; residualBuf holds its Residual.
 	quant, dequant [1024]int32
 	residualBuf    [64 * 64]int32
+	// ctxLevels holds the levels of Quant that the contexts of
+	// coeff_base and coeff_br read while coeffs codes them, in rows of
+	// ctxStride with ctxPad rows of zeros below.
+	ctxLevels [(32 + ctxPad) * ctxStride]uint8
 	// planeTxType is PlaneTxType.
 	planeTxType txType
 	// want and wantType are the levels and the transform type that the
