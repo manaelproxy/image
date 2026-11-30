@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/internal/hdrcolor"
 )
 
 // FormatError reports that the input is not a valid JPEG image, or that
@@ -66,7 +67,7 @@ func (p Primaries) String() string {
 	if p == 0 {
 		return "unknown"
 	}
-	return gainmap.Primaries(p).String()
+	return hdrcolor.Primaries(p).String()
 }
 
 // valid reports whether p is one of the named primaries.
@@ -76,7 +77,7 @@ func (p Primaries) valid() bool { return p >= BT709 && p <= BT2100 }
 // LinearImage.HLG usually give to a sample of 1.0, the SDR white point:
 // the HDR Reference White of ITU-R BT.2100 and Report ITU-R BT.2408,
 // which libultrahdr also uses.
-const ReferenceWhite = gainmap.ReferenceWhite
+const ReferenceWhite = hdrcolor.ReferenceWhite
 
 // Metadata describes how a gain map turns the base image into the HDR
 // rendition, with the fields and units of the hdrgm XMP metadata of Ultra
@@ -185,7 +186,7 @@ func (m *Image) HDR(maxDisplayBoost float64) (*LinearImage, error) {
 	if !p.valid() {
 		return nil, fmt.Errorf("ultrahdr: unknown primaries %d", p)
 	}
-	base, err := gainmap.FromSRGB(m.Base, gainmap.Primaries(p))
+	base, err := hdrcolor.FromSRGB(m.Base, hdrcolor.Primaries(p))
 	if err != nil {
 		return nil, publicError(err)
 	}
@@ -197,21 +198,27 @@ func (m *Image) HDR(maxDisplayBoost float64) (*LinearImage, error) {
 	return &LinearImage{Pix: out.Pix, Stride: out.Stride, Rect: out.Rect, Primaries: p}, nil
 }
 
-// publicError returns an error of internal/gainmap as one of the package.
+// publicError returns an error of internal/gainmap or internal/hdrcolor
+// as one of the package.
 func publicError(err error) error {
 	if err == nil {
 		return nil
 	}
 	var fe gainmap.FormatError
 	var ue gainmap.UnsupportedError
+	var ce hdrcolor.UnsupportedError
 	switch {
 	case errors.As(err, &fe):
 		return FormatError(fe)
 	case errors.As(err, &ue):
 		return UnsupportedError(ue)
+	case errors.As(err, &ce):
+		return UnsupportedError(ce)
 	}
-	if s, ok := strings.CutPrefix(err.Error(), "gainmap: "); ok {
-		return errors.New("ultrahdr: " + s)
+	for _, prefix := range []string{"gainmap: ", "hdrcolor: "} {
+		if s, ok := strings.CutPrefix(err.Error(), prefix); ok {
+			return errors.New("ultrahdr: " + s)
+		}
 	}
 	return err
 }
@@ -241,28 +248,52 @@ func (m *LinearImage) RGB(x, y int) (r, g, b float32) {
 	return m.internal().RGB(x, y)
 }
 
-func (m *LinearImage) internal() *gainmap.Image {
-	return &gainmap.Image{Pix: m.Pix, Stride: m.Stride, Rect: m.Rect, Primaries: gainmap.Primaries(m.Primaries)}
+func (m *LinearImage) internal() *hdrcolor.Image {
+	return &hdrcolor.Image{Pix: m.Pix, Stride: m.Stride, Rect: m.Rect, Primaries: hdrcolor.Primaries(m.Primaries)}
 }
 
 // ConvertPrimaries converts the samples of m, in place, to the primaries
 // p, and sets m.Primaries. Colours outside the gamut of p get negative
 // samples, and are kept rather than clipped. BT.2100 pairs PQ and HLG
 // with its own primaries, so a caller that writes BT.2100 PQ or HLG
-// converts to BT2100 first.
+// converts to BT2100 first. It returns an error, and changes nothing, for
+// a sample that is NaN or infinite or that the conversion takes beyond
+// the range of float32.
 func (m *LinearImage) ConvertPrimaries(p Primaries) error {
 	g := m.internal()
-	if err := gainmap.ConvertPrimaries(g, gainmap.Primaries(p)); err != nil {
+	if err := hdrcolor.ConvertPrimaries(g, hdrcolor.Primaries(p)); err != nil {
 		return publicError(err)
 	}
 	m.Primaries = p
 	return nil
 }
 
+// ToneMap compresses the samples of m, in place, from black to a peak of
+// headroom times SDR white into the range of SDR, so that SRGB keeps the
+// highlights below that peak rather than clip them. headroom is the ratio
+// of the peak luminance of the content to that of SDR white, from 1 to
+// 10^7, such as 1000/ReferenceWhite for content mastered to 1000 cd/m².
+//
+// The curve is the global operator of Reinhard et al. (2002): the
+// luminance Y of each pixel becomes Y·(1 + Y/headroom²)/(1 + Y), and its
+// channels are scaled with it, which keeps its chromaticity. It maps the
+// peak to 1.0, leaves the shadows nearly as they are, and is the same for
+// every image; a headroom of 1 changes nothing. ToneMap clips nothing:
+// a channel of a saturated colour can stay above 1.0, and one outside
+// the gamut below 0.
+//
+// The SDR rendition of an HDR image is ToneMap, ConvertPrimaries to the
+// primaries of the SDR image, then SRGB, which clips what remains and
+// counts it. ToneMap returns an error, and changes nothing, for a headroom
+// outside its range or a sample that is NaN or infinite.
+func (m *LinearImage) ToneMap(headroom float64) error {
+	return publicError(hdrcolor.ToneMap(m.internal(), headroom))
+}
+
 // SRGB encodes m as SDR, in its primaries: each sample is clipped to
 // [0, 1], from black to SDR white, and encoded with the sRGB transfer
 // function. It returns the image and the number of samples it clipped.
-// Nothing is tone-mapped.
+// Nothing is tone-mapped; ToneMap does that first.
 func (m *LinearImage) SRGB() (*image.RGBA64, int, error) {
 	out, n, err := m.internal().SRGB()
 	return out, n, publicError(err)

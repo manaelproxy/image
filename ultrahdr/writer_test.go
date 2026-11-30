@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
 )
 
@@ -394,7 +395,7 @@ func TestToFraction(t *testing.T) {
 func TestGenerateGainMap(t *testing.T) {
 	const w, h = 96, 64
 	sdr := testRGBA(image.Rect(0, 0, w, h))
-	lin, err := gainmap.FromSRGB(sdr, gainmap.BT709)
+	lin, err := hdrcolor.FromSRGB(sdr, hdrcolor.BT709)
 	if err != nil {
 		t.Fatal(err)
 	}

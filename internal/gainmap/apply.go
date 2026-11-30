@@ -26,6 +26,8 @@ import (
 	"image"
 	"image/color"
 	"math"
+
+	"manael.org/x/image/internal/hdrcolor"
 )
 
 // recovery is a gain map image as recovery values in [0, 1], one or three
@@ -73,7 +75,7 @@ func CheckDimensions(w, h, mw, mh int) error {
 // other image is a multi-channel gain map of its red, green and blue
 // samples, with a *image.YCbCr converted without rounding to 8 bits. It
 // returns an UnsupportedError, before reading any pixel, when the recovery
-// values take more than maxBuffer bytes.
+// values take more than hdrcolor.MaxBuffer bytes.
 func newRecovery(gm image.Image) (*recovery, error) {
 	b := gm.Bounds()
 	r := &recovery{w: b.Dx(), h: b.Dy(), channels: 3}
@@ -81,7 +83,7 @@ func newRecovery(gm image.Image) (*recovery, error) {
 	case *image.Gray, *image.Gray16:
 		r.channels = 1
 	}
-	if err := checkBuffer(r.w, r.h, 4*r.channels, maxBuffer); err != nil {
+	if err := checkBuffer(r.w, r.h, 4*r.channels, hdrcolor.MaxBuffer); err != nil {
 		return nil, err
 	}
 	switch s := gm.(type) {
@@ -108,7 +110,7 @@ func newRecovery(gm image.Image) (*recovery, error) {
 			for x := range r.w {
 				px, py := b.Min.X+x, b.Min.Y+y
 				c := s.COffset(px, py)
-				cr, cg, cb := ycbcrToRGB(s.Y[s.YOffset(px, py)], s.Cb[c], s.Cr[c])
+				cr, cg, cb := hdrcolor.YCbCrToRGB(s.Y[s.YOffset(px, py)], s.Cb[c], s.Cr[c])
 				i := 3 * (y*r.w + x)
 				r.pix[i], r.pix[i+1], r.pix[i+2] = float32(cr), float32(cg), float32(cb)
 			}
@@ -219,7 +221,7 @@ func (g *channelGain) gain(r float64) float64 {
 //	          - offset_hdr
 //
 // channel by channel, with the weight that Weight returns. base is the
-// linear base rendition, as FromSRGB returns it for an SDR base; the
+// linear base rendition, as hdrcolor.FromSRGB returns it for an SDR base; the
 // result has its bounds and primaries, since "the color profile of the
 // SDR image defines the color space of the HDR image". When
 // md.BaseRenditionIsHDR is set, base is the HDR rendition and the result
@@ -240,8 +242,8 @@ func (g *channelGain) gain(r float64) float64 {
 // larger than base, a result that a float32 cannot hold, such as an
 // infinite gain from a GainMapMax of a thousand, or a result or recovery
 // values that take more bytes than an int counts.
-func Apply(base *Image, gainMap image.Image, md *Metadata, maxDisplayBoost float64) (*Image, error) {
-	if err := base.check(); err != nil {
+func Apply(base *hdrcolor.Image, gainMap image.Image, md *Metadata, maxDisplayBoost float64) (*hdrcolor.Image, error) {
+	if err := base.Check(); err != nil {
 		return nil, err
 	}
 	if md == nil {
@@ -271,10 +273,8 @@ func Apply(base *Image, gainMap image.Image, md *Metadata, maxDisplayBoost float
 	// gives every channel the same gain, computed once.
 	shared := rec.channels == 1 && md.uniform()
 	xt, yt := taps(w, rec.w), taps(h, rec.h)
-	out, err := newImage(base.Rect, base.Primaries)
-	if err != nil {
-		return nil, err
-	}
+	// base holds as many samples as out, so out is not too large.
+	out := hdrcolor.NewImage(base.Rect, base.Primaries)
 	var r [3]float64
 	for y := range h {
 		ty := yt[y]
@@ -308,7 +308,7 @@ func Apply(base *Image, gainMap image.Image, md *Metadata, maxDisplayBoost float
 				v := (s+md.OffsetSDR[c])*gain - md.OffsetHDR[c]
 				f := float32(v)
 				if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
-					if !finite(s) {
+					if !hdrcolor.Finite(s) {
 						return nil, fmt.Errorf("gainmap: sample %g of the base image at (%d, %d) is not finite",
 							s, base.Rect.Min.X+x, base.Rect.Min.Y+y)
 					}

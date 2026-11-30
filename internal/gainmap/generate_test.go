@@ -27,6 +27,7 @@ import (
 	"strings"
 	"testing"
 
+	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
 )
 
@@ -51,9 +52,9 @@ func targetGain(s [3]float64, lum [3]float64, x, y, c int, multi bool) float64 {
 // a single-channel gain map every channel of a pixel has the same gain,
 // so that the luminance has it too and a gain map can reproduce the HDR
 // rendition up to its quantisation.
-func syntheticHDR(sdr *Image, o float64, multi bool) *Image {
-	hdr := NewImage(sdr.Rect, sdr.Primaries)
-	lum := sdr.Primaries.luminance()
+func syntheticHDR(sdr *hdrcolor.Image, o float64, multi bool) *hdrcolor.Image {
+	hdr := hdrcolor.NewImage(sdr.Rect, sdr.Primaries)
+	lum := sdr.Primaries.Luminance()
 	w, h := sdr.Rect.Dx(), sdr.Rect.Dy()
 	for y := range h {
 		for x := range w {
@@ -73,12 +74,12 @@ func syntheticHDR(sdr *Image, o float64, multi bool) *Image {
 // specification lists it, in float64, with the choices of min and max
 // content boost that Generate documents. It returns the encoded recovery
 // values, ch per pixel, and the range of each channel.
-func referenceGenerate(sdr, hdr *Image, o *Options) (enc []float64, lo, hi [3]float64) {
+func referenceGenerate(sdr, hdr *hdrcolor.Image, o *Options) (enc []float64, lo, hi [3]float64) {
 	ch := 1
 	if o.MultiChannel {
 		ch = 3
 	}
-	lum := sdr.Primaries.luminance()
+	lum := sdr.Primaries.Luminance()
 	w, h := sdr.Rect.Dx(), sdr.Rect.Dy()
 	logGains := make([]float64, 0, w*h*ch)
 	for y := range h {
@@ -179,7 +180,7 @@ func opaqueCorpus() []imagetest.Case {
 // rounding boundary, where the order of float64 operations decides it.
 func TestGenerateFormula(t *testing.T) {
 	for _, cs := range opaqueCorpus() {
-		for _, p := range []Primaries{BT709, DisplayP3} {
+		for _, p := range []hdrcolor.Primaries{hdrcolor.BT709, hdrcolor.DisplayP3} {
 			sdr := baseImage(t, cs.Image, p)
 			for _, gc := range generateCases() {
 				t.Run(fmt.Sprintf("%s/%v/%s", cs.Name, p, gc.name), func(t *testing.T) {
@@ -249,7 +250,7 @@ func recoveryError(lo, hi, gamma float64) float64 {
 func TestGenerateRoundTrip(t *testing.T) {
 	worst := map[string]float64{}
 	for _, cs := range opaqueCorpus() {
-		sdr := baseImage(t, cs.Image, DisplayP3)
+		sdr := baseImage(t, cs.Image, hdrcolor.DisplayP3)
 		for _, gc := range generateCases() {
 			o := gc.o
 			// The single-channel cases have equal offsets, so that the
@@ -314,7 +315,7 @@ func overlap(a0, a1, b0, b1 float64) float64 { return max(min(a1, b1)-max(a0, b0
 // shares with that rectangle.
 func TestGenerateScaled(t *testing.T) {
 	for _, cs := range opaqueCorpus() {
-		sdr := baseImage(t, cs.Image, BT709)
+		sdr := baseImage(t, cs.Image, hdrcolor.BT709)
 		w, h := sdr.Rect.Dx(), sdr.Rect.Dy()
 		for _, scale := range []int{2, 3, 4, 16, 1000} {
 			for _, multi := range []bool{false, true} {
@@ -336,7 +337,7 @@ func TestGenerateScaled(t *testing.T) {
 				if err := md.Validate(); err != nil {
 					t.Fatalf("%s: %v", name, err)
 				}
-				lum := sdr.Primaries.luminance()
+				lum := sdr.Primaries.Luminance()
 				ch := 1
 				if multi {
 					ch = 3
@@ -383,14 +384,14 @@ func TestGenerateScaled(t *testing.T) {
 // everywhere: every gain map sample, at every scale, is then the gain's
 // encoding, and applying the gain map gives back the HDR rendition.
 func TestGenerateUniform(t *testing.T) {
-	sdr := baseImage(t, imagetest.Corpus()[0].Image, BT709)
+	sdr := baseImage(t, imagetest.Corpus()[0].Image, hdrcolor.BT709)
 	for _, gain := range []float64{1, 0.5, 4} {
 		for _, scale := range []int{1, 4, 7} {
 			// An OffsetHDR of OffsetSDR·gain makes HDR = SDR·gain,
 			// which is never negative.
 			o := DefaultOptions()
 			o.Scale, o.OffsetHDR = scale, o.OffsetSDR*gain
-			hdr := NewImage(sdr.Rect, sdr.Primaries)
+			hdr := hdrcolor.NewImage(sdr.Rect, sdr.Primaries)
 			for i, v := range sdr.Pix {
 				hdr.Pix[i] = float32((float64(v)+o.OffsetSDR)*gain - o.OffsetHDR)
 			}
@@ -433,11 +434,11 @@ func TestGenerateUniform(t *testing.T) {
 // pixel without an offset, and gains beyond the limit.
 func TestGenerateExtremes(t *testing.T) {
 	r := image.Rect(0, 0, 4, 1)
-	sdr := NewImage(r, BT709)
-	hdr := NewImage(r, BT709)
+	sdr := hdrcolor.NewImage(r, hdrcolor.BT709)
+	hdr := hdrcolor.NewImage(r, hdrcolor.BT709)
 	// Pixel 0: both black. 1: SDR black, HDR not. 2: HDR black, SDR
 	// not. 3: HDR 2^20 times brighter.
-	set := func(m *Image, x int, v float32) { m.SetRGB(x, 0, v, v, v) }
+	set := func(m *hdrcolor.Image, x int, v float32) { m.SetRGB(x, 0, v, v, v) }
 	set(hdr, 1, 1)
 	set(sdr, 2, 0.5)
 	set(sdr, 3, 1.0/64)
@@ -484,32 +485,32 @@ func TestGenerateExtremes(t *testing.T) {
 // reported.
 func TestGenerateErrors(t *testing.T) {
 	r := image.Rect(0, 0, 4, 3)
-	good := func() *Image {
-		m := NewImage(r, BT709)
+	good := func() *hdrcolor.Image {
+		m := hdrcolor.NewImage(r, hdrcolor.BT709)
 		for i := range m.Pix {
 			m.Pix[i] = 0.5
 		}
 		return m
 	}
-	with := func(f func(m *Image)) *Image { m := good(); f(m); return m }
+	with := func(f func(m *hdrcolor.Image)) *hdrcolor.Image { m := good(); f(m); return m }
 	nan, inf := float32(math.NaN()), float32(math.Inf(1))
 	for _, tc := range []struct {
 		name     string
-		sdr, hdr *Image
+		sdr, hdr *hdrcolor.Image
 		o        Options
 		want     string
 	}{
 		{"nil SDR", nil, good(), DefaultOptions(), "nil image"},
 		{"nil HDR", good(), nil, DefaultOptions(), "nil image"},
-		{"empty", NewImage(image.Rectangle{}, BT709), good(), DefaultOptions(), "empty image"},
-		{"short Pix", with(func(m *Image) { m.Pix = m.Pix[:5] }), good(), DefaultOptions(), "cannot hold"},
-		{"size", good(), NewImage(image.Rect(0, 0, 4, 4), BT709), DefaultOptions(), "does not have the size"},
-		{"primaries", good(), with(func(m *Image) { m.Primaries = BT2100 }), DefaultOptions(), "primaries"},
-		{"SDR above 1", with(func(m *Image) { m.Pix[7] = 1.0001 }), good(), DefaultOptions(), "not in [0, 1]"},
-		{"SDR negative", with(func(m *Image) { m.Pix[7] = -1e-9 }), good(), DefaultOptions(), "not in [0, 1]"},
-		{"SDR NaN", with(func(m *Image) { m.Pix[0] = nan }), good(), DefaultOptions(), "not in [0, 1]"},
-		{"HDR NaN", good(), with(func(m *Image) { m.Pix[35] = nan }), DefaultOptions(), "not finite"},
-		{"HDR Inf", good(), with(func(m *Image) { m.Pix[2] = -inf }), DefaultOptions(), "not finite"},
+		{"empty", hdrcolor.NewImage(image.Rectangle{}, hdrcolor.BT709), good(), DefaultOptions(), "empty image"},
+		{"short Pix", with(func(m *hdrcolor.Image) { m.Pix = m.Pix[:5] }), good(), DefaultOptions(), "cannot hold"},
+		{"size", good(), hdrcolor.NewImage(image.Rect(0, 0, 4, 4), hdrcolor.BT709), DefaultOptions(), "does not have the size"},
+		{"primaries", good(), with(func(m *hdrcolor.Image) { m.Primaries = hdrcolor.BT2100 }), DefaultOptions(), "primaries"},
+		{"SDR above 1", with(func(m *hdrcolor.Image) { m.Pix[7] = 1.0001 }), good(), DefaultOptions(), "not in [0, 1]"},
+		{"SDR negative", with(func(m *hdrcolor.Image) { m.Pix[7] = -1e-9 }), good(), DefaultOptions(), "not in [0, 1]"},
+		{"SDR NaN", with(func(m *hdrcolor.Image) { m.Pix[0] = nan }), good(), DefaultOptions(), "not in [0, 1]"},
+		{"HDR NaN", good(), with(func(m *hdrcolor.Image) { m.Pix[35] = nan }), DefaultOptions(), "not finite"},
+		{"HDR Inf", good(), with(func(m *hdrcolor.Image) { m.Pix[2] = -inf }), DefaultOptions(), "not finite"},
 		{"scale", good(), good(), Options{Scale: 0, Gamma: 1}, "scale"},
 		{"gamma 0", good(), good(), Options{Scale: 1}, "gamma"},
 		{"gamma NaN", good(), good(), Options{Scale: 1, Gamma: math.NaN()}, "gamma"},
@@ -527,7 +528,7 @@ func TestGenerateErrors(t *testing.T) {
 		})
 	}
 	// A negative HDR sample, outside the gamut, counts as 0.
-	hdr := with(func(m *Image) { m.Pix[4] = -3 })
+	hdr := with(func(m *hdrcolor.Image) { m.Pix[4] = -3 })
 	if _, _, err := Generate(good(), hdr, nil); err != nil {
 		t.Errorf("negative HDR sample: %v", err)
 	}
@@ -537,7 +538,7 @@ func TestGenerateErrors(t *testing.T) {
 // the origin, nor be the same, as long as their sizes are.
 func TestGenerateBounds(t *testing.T) {
 	cs := imagetest.Corpus()[1]
-	sdr := baseImage(t, cs.Image, BT709)
+	sdr := baseImage(t, cs.Image, hdrcolor.BT709)
 	hdr := syntheticHDR(sdr, DefaultOffset, false)
 	want, wantMD, err := Generate(sdr, hdr, nil)
 	if err != nil {
@@ -545,7 +546,7 @@ func TestGenerateBounds(t *testing.T) {
 	}
 	moved := *hdr
 	moved.Rect = hdr.Rect.Add(image.Pt(-7, 13))
-	sub := NewImage(sdr.Rect.Add(image.Pt(3, 2)).Inset(-1), sdr.Primaries)
+	sub := hdrcolor.NewImage(sdr.Rect.Add(image.Pt(3, 2)).Inset(-1), sdr.Primaries)
 	for y := range sdr.Rect.Dy() {
 		for x := range sdr.Rect.Dx() {
 			r, g, b := sdr.RGB(sdr.Rect.Min.X+x, sdr.Rect.Min.Y+y)
@@ -571,7 +572,7 @@ func bytesEqual(a, b []byte) bool { return string(a) == string(b) }
 
 func BenchmarkGenerate(b *testing.B) {
 	cs := imagetest.Corpus()[0] // the photograph
-	sdr := baseImage(b, cs.Image, DisplayP3)
+	sdr := baseImage(b, cs.Image, hdrcolor.DisplayP3)
 	hdr := syntheticHDR(sdr, DefaultOffset, true)
 	for _, bc := range []struct {
 		name  string

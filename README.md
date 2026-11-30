@@ -139,7 +139,7 @@ Measured on 29 November 2026 with `BenchmarkUltraHDREncode` over the 11 opaque i
 
 - `Decode` and `DecodeConfig` reject animated WebP and AVIF image sequences with an unsupported-feature error rather than decode them as their first frame, so callers can tell them apart from a still image. Animated WebP is decoded by `webp.DecodeAll` instead.
 - A binary that includes the `avif` package must carry [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE) in its legal notices, as Section 1.2.1 of that licence requires.
-- Colour management is out of scope: ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space. The `ultrahdr` package returns the primary image's ICC profile and the primaries it names, which an HDR rendition shares, and converts between BT.709, Display P3 and BT.2100 primaries on request, but applies no profile.
+- Colour management is limited to what HDR renditions need, described under [HDR colour](#hdr-colour): ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space. The `ultrahdr` package returns the primary image's ICC profile and the primaries it names, which an HDR rendition shares, and on request converts an HDR rendition between BT.709, Display P3 and BT.2100 primaries, tone-maps it to SDR and encodes it as sRGB, PQ or HLG, but applies no profile.
 - The WebP encoders' size, speed and memory against `cwebp`, and the trade-offs behind them, are described under [Compression](#compression). The AVIF encoder targets correct, conformant output first; compression efficiency and speed come after.
 
 ## API conventions
@@ -247,6 +247,7 @@ The `ultrahdr` package has no `Decode`, `DecodeConfig` or `Encode` of its own, s
 func DecodeAll(r io.Reader) (*Image, error)
 func (m *Image) HDR(maxDisplayBoost float64) (*LinearImage, error)
 func (m *LinearImage) ConvertPrimaries(p Primaries) error
+func (m *LinearImage) ToneMap(headroom float64) error
 func (m *LinearImage) PQ(white float64) (*image.RGBA64, int, error)
 func (m *LinearImage) HLG(white, peak float64) (*image.RGBA64, int, error)
 func (m *LinearImage) SRGB() (*image.RGBA64, int, error)
@@ -261,9 +262,20 @@ func FromHLG(m image.Image, p Primaries, white, peak float64) (*LinearImage, err
 
 The SDR fallback that the specification asks for is explicit, and departs from the error convention below. A gain map or metadata that is invalid or unsupported makes the specification display the SDR image, so `DecodeAll` returns the primary image with a nil error and a nil `GainMap`, and the reason in `Image.GainMapError`, a `FormatError`, an `UnsupportedError` or `io.ErrUnexpectedEOF`. Only an error in the primary image, or from the reader, is returned as the error. `Image.HDR` returns `ErrNoGainMap` for an image without a gain map rather than the SDR rendition, so that a missing gain map is not mistaken for one that does nothing.
 
-`Image.HDR` returns a `LinearImage` of float32 linear-light samples, with 1.0 at SDR white, since the HDR rendition has no standard library type. It is not clipped or tone-mapped; `PQ`, `HLG` and `SRGB` encode it as an `*image.RGBA64` and report how many samples they clipped.
+`Image.HDR` returns a `LinearImage` of float32 linear-light samples, with 1.0 at SDR white, since the HDR rendition has no standard library type. It is not clipped or tone-mapped; `PQ`, `HLG` and `SRGB` encode it as an `*image.RGBA64` and report how many samples they clipped, and `ToneMap` maps it to SDR first, as [HDR colour](#hdr-colour) describes.
 
 `EncodeAll` writes an `Image`, the one that `DecodeAll` returns or the one that `GenerateGainMap` returns, so that a file read is written again with its metadata and ICC profile, both images encoded anew. `GenerateGainMap` takes the SDR rendition as an `image.Image` and the HDR one as a `LinearImage`, which `FromPQ` and `FromHLG` make from a BT.2100 PQ or HLG image, the inverses of `PQ` and `HLG`; it returns an `Image` with the gain map and the metadata that the specification derives from the two renditions. `GainMapOptions` holds the choices the specification leaves to the encoder, and a nil `*GainMapOptions` means `DefaultGainMapOptions`, the specification's tips. `Options` follows the convention below with two qualities, `Quality` for the base image and `GainMapQuality` for the gain map, and a nil `*Options` means `DefaultQuality`, 75, and `DefaultGainMapQuality`, 85, the lower end of the 85 to 90 that the specification suggests for the gain map. An `Image` without a gain map is written as a JPEG file with its ICC profile. `EncodeAll` returns a `FormatError`, before writing anything, for what the format cannot hold, such as invalid metadata or a gain map of another aspect ratio than the base image, and an `UnsupportedError` for a gain map larger than the base image, which `DecodeAll` would not read, or for primaries other than BT.709 without an ICC profile.
+
+### HDR colour
+
+The colour handling that HDR renditions share, whatever format holds them, is in `internal/hdrcolor`, which `ultrahdr.LinearImage` exposes and which a native HDR codec is meant to use as well. It is written from ITU-R BT.2100, BT.709 and Report ITU-R BT.2408, CSS Color Module Level 4, ITU-T T.871 and, for its tone curve, Reinhard et al. (2002), as CONTRIBUTING.md lists under "HDR colour". A `LinearImage` has these semantics:
+
+- Samples are linear light, relative to SDR white, which is 1.0, and to one of three sets of primaries, BT.709, Display P3 and BT.2100, all with the D65 white point. Other primaries are rejected with an error. PQ and HLG carry absolute luminance, so `PQ`, `HLG`, `FromPQ` and `FromHLG` take the luminance of SDR white, usually `ReferenceWhite`, 203 cd/m², the HDR Reference White of BT.2100 and BT.2408; `HLG` and `FromHLG` also take the nominal peak of the display that the HLG OOTF renders for, usually 1000 cd/m².
+- Nothing happens implicitly. `ConvertPrimaries` converts the gamut by a matrix in linear light and keeps colours outside the new gamut as samples below 0 or above white; `ToneMap` compresses luminance into the range of SDR without clipping; `SRGB`, `PQ` and `HLG` clip to what their signal carries and return how many samples they clipped. The SDR rendition of an HDR image is `ToneMap`, then `ConvertPrimaries` to the SDR primaries, then `SRGB`.
+- `ToneMap(headroom)` applies the global operator of Reinhard et al. (2002) to the luminance of each pixel, `Y·(1 + Y/headroom²)/(1 + Y)`, and scales its channels with it, which keeps its chromaticity; the peak, `headroom` times SDR white, becomes white. The curve is the same for every image and adapts to no display or metadata. libultrahdr applies the same curve to the greatest channel instead, which PATENTS.md explains this package does not.
+- A sample that is NaN or infinite is an error, not a colour. `ConvertPrimaries` and `ToneMap` check every sample, and every result, before changing any, so that an error leaves the image as it was.
+- Samples are computed in float64 and stored as float32; the encoders quantise to 16 bits, and `FromPQ` and `FromHLG` invert them to within that.
+- A `LinearImage` has no alpha. `FromPQ`, `FromHLG` and the conversion of an SDR image take the colour of each pixel without its alpha, the stored colour of an `*image.NRGBA` or `*image.NRGBA64` and the colour divided out of a premultiplied image otherwise, and the encoders return opaque images.
 
 ### Resource limits
 

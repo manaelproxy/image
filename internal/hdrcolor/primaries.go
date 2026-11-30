@@ -18,19 +18,22 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-package gainmap
+package hdrcolor
 
 import (
 	"fmt"
+	"math"
 )
 
 // Primaries names the red, green and blue primaries of an Image. All three
 // share the D65 white point, so converting between them changes no white.
 type Primaries uint8
 
-// The primaries that Ultra HDR images use. Ultra HDR v1.1, "Color
-// profile", recommends Display P3 for the base image, and BT.2100 is the
-// colorimetry of PQ and HLG.
+// The primaries that the package converts between. Ultra HDR v1.1, "Color
+// profile", recommends Display P3 for an SDR image, and BT.2100 is the
+// colorimetry of PQ and HLG. Primaries of another value are an unsupported
+// colour description, which every function of the package rejects with an
+// error.
 const (
 	// BT709 is the primaries of ITU-R BT.709-6, item 1.3, which sRGB
 	// also uses (CSS Color 4, Section 10.2).
@@ -43,7 +46,8 @@ const (
 	BT2100
 )
 
-func (p Primaries) valid() bool { return p >= BT709 && p <= BT2100 }
+// Valid reports whether p is one of the named primaries.
+func (p Primaries) Valid() bool { return p >= BT709 && p <= BT2100 }
 
 func (p Primaries) String() string {
 	switch p {
@@ -74,7 +78,7 @@ func (p Primaries) chromaticities() [3]chromaticity {
 	case BT2100:
 		return [3]chromaticity{{0.708, 0.292}, {0.170, 0.797}, {0.131, 0.046}}
 	}
-	panic("gainmap: unknown primaries")
+	panic("hdrcolor: unknown primaries")
 }
 
 // mat3 is a 3 × 3 matrix in row-major order.
@@ -146,9 +150,12 @@ func (p Primaries) toXYZ() mat3 {
 	return m
 }
 
-// luminance returns the coefficients that give the relative luminance Y
-// of linear RGB of primaries p, the middle row of toXYZ.
-func (p Primaries) luminance() [3]float64 { return p.toXYZ()[1] }
+// Luminance returns the coefficients that give the relative luminance Y
+// of linear RGB of primaries p, the middle row of the matrix to CIE XYZ.
+// They are derived from the chromaticities, and for BT709 and BT2100 they
+// round to the coefficients that ITU-R BT.709-6, item 3.2, and ITU-R
+// BT.2100, Table 5, state. p must be Valid.
+func (p Primaries) Luminance() [3]float64 { return p.toXYZ()[1] }
 
 // conversion returns the matrix that converts linear RGB of primaries from
 // to linear RGB of primaries to.
@@ -157,26 +164,54 @@ func conversion(from, to Primaries) mat3 {
 }
 
 // ConvertPrimaries converts the samples of m, in place, to the primaries
-// to, and sets m.Primaries. Colours outside the gamut of the new primaries
-// get negative samples, and are kept rather than clipped, so that
-// converting back restores them.
+// to, and sets m.Primaries. The conversion is the gamut conversion of the
+// package, a 3 × 3 matrix in linear light computed in float64, and does
+// nothing else: colours outside the gamut of the new primaries get
+// negative samples, or samples above those of white, and are kept rather
+// than clipped, so that converting back restores them. SRGB, PQ and HLG
+// clip them, and count what they clip.
+//
+// It returns an error, before it changes any sample, for a sample that is
+// NaN or infinite, or one that the conversion takes beyond the range of
+// float32.
 func ConvertPrimaries(m *Image, to Primaries) error {
-	if err := m.check(); err != nil {
+	if err := m.Check(); err != nil {
 		return err
 	}
-	if !to.valid() {
-		return fmt.Errorf("gainmap: unknown primaries %d", to)
+	if !to.Valid() {
+		return fmt.Errorf("hdrcolor: unknown primaries %d", to)
 	}
 	if to == m.Primaries {
-		return nil
+		return m.checkFinite()
 	}
 	c := conversion(m.Primaries, to)
-	w := m.Rect.Dx()
+	convert := func(s []float32) [3]float64 {
+		return c.apply([3]float64{float64(s[0]), float64(s[1]), float64(s[2])})
+	}
+	// The first pass checks every result, so that an error leaves m as
+	// it was; the second writes them.
 	for y := range m.Rect.Dy() {
-		row := m.Pix[y*m.Stride : y*m.Stride+3*w]
+		row := m.row(y)
 		for i := 0; i < len(row); i += 3 {
 			s := row[i : i+3 : i+3]
-			v := c.apply([3]float64{float64(s[0]), float64(s[1]), float64(s[2])})
+			for _, v := range s {
+				if !Finite(float64(v)) {
+					return m.notFinite(float64(v), i, y)
+				}
+			}
+			for _, v := range convert(s) {
+				if math.Abs(v) > math.MaxFloat32 {
+					return fmt.Errorf("hdrcolor: the pixel at (%d, %d) is beyond the range of float32 in %v primaries",
+						m.Rect.Min.X+i/3, m.Rect.Min.Y+y, to)
+				}
+			}
+		}
+	}
+	for y := range m.Rect.Dy() {
+		row := m.row(y)
+		for i := 0; i < len(row); i += 3 {
+			s := row[i : i+3 : i+3]
+			v := convert(s)
 			s[0], s[1], s[2] = float32(v[0]), float32(v[1]), float32(v[2])
 		}
 	}

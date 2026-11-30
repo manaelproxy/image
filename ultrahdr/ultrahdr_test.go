@@ -30,7 +30,7 @@ import (
 	"sync"
 	"testing"
 
-	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/internal/hdrcolor"
 )
 
 // TestConcurrentUse runs DecodeAll, Image.HDR, EncodeAll, GenerateGainMap,
@@ -80,7 +80,7 @@ func TestConcurrentUse(t *testing.T) {
 	// converts, with the gain maps of both kinds that it generates from
 	// them.
 	sdr := testRGBA(image.Rect(0, 0, 40, 24))
-	lin, err := gainmap.FromSRGB(sdr, gainmap.BT709)
+	lin, err := hdrcolor.FromSRGB(sdr, hdrcolor.BT709)
 	if err != nil {
 		t.Fatal(err)
 	}

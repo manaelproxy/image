@@ -35,6 +35,7 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/ultrahdr"
 )
@@ -153,7 +154,7 @@ func checkSame(t *testing.T, what string, got image.Image, file []byte) {
 // The gain map is then applied to libultrahdr's own linear base and
 // compared with ultrahdr_app's decoding as TestGainMapUltrahdrApp does, so
 // that what DecodeAll returns reconstructs the HDR rendition libultrahdr
-// does; Image.HDR is gainmap.Apply on the base that gainmap.FromSRGB
+// does; Image.HDR is gainmap.Apply on the base that hdrcolor.FromSRGB
 // converts, which the ultrahdr tests check.
 func TestUltraHDRDecodeUltrahdrApp(t *testing.T) {
 	ultrahdrApp.resolve(t)
@@ -166,7 +167,7 @@ func TestUltraHDRDecodeUltrahdrApp(t *testing.T) {
 		opaque := image.NewRGBA(image.Rect(0, 0, w, h))
 		draw.Draw(opaque, opaque.Rect, cs.Image, b.Min, draw.Src)
 		baseJPEG := encodeJPEG(t, opaque)
-		var base *gainmap.Image
+		var base *hdrcolor.Image
 		for _, gc := range gainMapCases {
 			for _, scale := range []int{1, 4} {
 				mw, mh := (w+scale-1)/scale, (h+scale-1)/scale

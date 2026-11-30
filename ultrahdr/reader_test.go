@@ -35,6 +35,7 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
 )
 
@@ -575,7 +576,7 @@ func TestHDR(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err := gainmap.FromSRGB(m.Base, gainmap.BT709)
+	base, err := hdrcolor.FromSRGB(m.Base, hdrcolor.BT709)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -617,6 +618,26 @@ func TestHDR(t *testing.T) {
 	}
 	if _, _, err := hdr.PQ(0); err == nil || !strings.HasPrefix(err.Error(), "ultrahdr: ") {
 		t.Errorf("PQ(0): %v", err)
+	}
+
+	// The SDR rendition of the HDR one: tone-mapped to its greatest
+	// gain, 2^GainMapMax, it is clipped less than before.
+	if err := hdr.ConvertPrimaries(BT709); err != nil {
+		t.Fatal(err)
+	}
+	_, before, _ := hdr.SRGB()
+	if err := hdr.ToneMap(math.Exp2(m.Metadata.GainMapMax[0])); err != nil {
+		t.Fatal(err)
+	}
+	if _, n, err := hdr.SRGB(); err != nil || n >= before {
+		t.Errorf("SRGB after ToneMap: %d clipped, %v; want fewer than %d", n, err, before)
+	}
+	if err := hdr.ToneMap(0.5); err == nil || !strings.HasPrefix(err.Error(), "ultrahdr: ") {
+		t.Errorf("ToneMap(0.5): %v", err)
+	}
+	hdr.Pix[4] = float32(math.NaN())
+	if _, _, err := hdr.SRGB(); err == nil || !strings.HasPrefix(err.Error(), "ultrahdr: ") {
+		t.Errorf("SRGB of a NaN sample: %v", err)
 	}
 }
 

@@ -27,8 +27,11 @@ import (
 	"math"
 	"testing"
 
+	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
 )
+
+func near(a, b, tol float64) bool { return math.Abs(a-b) <= tol }
 
 // reference is the Display formula of Ultra HDR v1.1, "Use the gain map to
 // create the adapted HDR rendition", written out for one sample in
@@ -46,9 +49,9 @@ func reference(sdr, encodedRecovery float64, md *Metadata, c int, maxDisplayBoos
 }
 
 // baseImage returns the linear version of a corpus image.
-func baseImage(t testing.TB, m image.Image, p Primaries) *Image {
+func baseImage(t testing.TB, m image.Image, p hdrcolor.Primaries) *hdrcolor.Image {
 	t.Helper()
-	b, err := FromSRGB(m, p)
+	b, err := hdrcolor.FromSRGB(m, p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +96,7 @@ func TestApplyFormula(t *testing.T) {
 		if cs.Image.Bounds().Dx()*cs.Image.Bounds().Dy() > 128*128 {
 			continue
 		}
-		base := baseImage(t, cs.Image, DisplayP3)
+		base := baseImage(t, cs.Image, hdrcolor.DisplayP3)
 		b := cs.Image.Bounds()
 		single := grayMap(b)
 		multi := image.NewNRGBA(b)
@@ -110,7 +113,7 @@ func TestApplyFormula(t *testing.T) {
 					if err != nil {
 						t.Fatalf("%s: Apply: %v", name, err)
 					}
-					if got.Rect != base.Rect || got.Primaries != DisplayP3 {
+					if got.Rect != base.Rect || got.Primaries != hdrcolor.DisplayP3 {
 						t.Fatalf("%s: bounds %v, primaries %v", name, got.Rect, got.Primaries)
 					}
 					for y := b.Min.Y; y < b.Max.Y; y++ {
@@ -151,7 +154,7 @@ func TestApplySpecNote(t *testing.T) {
 	// The tip of "HDR Gain map metadata": HDRCapacityMax = GainMapMax and
 	// HDRCapacityMin = max(GainMapMin, 0).
 	md.HDRCapacityMin, md.HDRCapacityMax = 0, 2
-	base := NewImage(image.Rect(0, 0, 1, 1), BT709)
+	base := hdrcolor.NewImage(image.Rect(0, 0, 1, 1), hdrcolor.BT709)
 	base.SetRGB(0, 0, 0.5, 0.5, 0.5)
 	darkest := image.NewGray(image.Rect(0, 0, 1, 1)) // recovery 0: min content boost
 	for _, tt := range []struct{ boost, attenuation float64 }{
@@ -177,7 +180,7 @@ func TestApplyWeightZero(t *testing.T) {
 	md.HDRCapacityMin = 1
 	md.OffsetHDR = [3]float64{0.25, 0.25, 0.25}
 	cs := imagetest.Corpus()[1]
-	base := baseImage(t, cs.Image, BT709)
+	base := baseImage(t, cs.Image, hdrcolor.BT709)
 	got, err := Apply(base, grayMap(cs.Image.Bounds()), &md, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +224,7 @@ func TestTaps(t *testing.T) {
 func TestApplyResampled(t *testing.T) {
 	md := Uniform(4)
 	md.OffsetSDR, md.OffsetHDR = [3]float64{}, [3]float64{}
-	base := NewImage(image.Rect(0, 0, 8, 6), BT709)
+	base := hdrcolor.NewImage(image.Rect(0, 0, 8, 6), hdrcolor.BT709)
 	for i := range base.Pix {
 		base.Pix[i] = 1
 	}
@@ -264,7 +267,7 @@ func TestApplyInputs(t *testing.T) {
 	b := image.Rect(0, 0, 9, 7)
 	base := baseImage(t, imagetest.Corpus()[1].Image.(interface {
 		SubImage(image.Rectangle) image.Image
-	}).SubImage(b), BT709)
+	}).SubImage(b), hdrcolor.BT709)
 	md := specExample()
 	g8 := grayMap(b)
 	g16 := image.NewGray16(b)
@@ -331,7 +334,7 @@ func TestCheckDimensions(t *testing.T) {
 
 func TestApplyErrors(t *testing.T) {
 	md := Uniform(2)
-	base := NewImage(image.Rect(0, 0, 4, 4), BT709)
+	base := hdrcolor.NewImage(image.Rect(0, 0, 4, 4), hdrcolor.BT709)
 	gm := image.NewGray(image.Rect(0, 0, 4, 4))
 	var fe FormatError
 	var ue UnsupportedError
@@ -359,12 +362,12 @@ func TestApplyErrors(t *testing.T) {
 	if _, err := Apply(base, image.NewGray(image.Rect(0, 0, 8, 8)), &md, 2); !errors.As(err, &ue) {
 		t.Errorf("larger gain map: %v", err)
 	}
-	for name, b := range map[string]*Image{
+	for name, b := range map[string]*hdrcolor.Image{
 		"nil base":          nil,
-		"empty base":        NewImage(image.Rect(0, 0, 0, 0), BT709),
+		"empty base":        hdrcolor.NewImage(image.Rect(0, 0, 0, 0), hdrcolor.BT709),
 		"unknown primaries": {Pix: make([]float32, 48), Stride: 12, Rect: image.Rect(0, 0, 4, 4)},
-		"short Pix":         {Pix: make([]float32, 47), Stride: 12, Rect: image.Rect(0, 0, 4, 4), Primaries: BT709},
-		"short stride":      {Pix: make([]float32, 48), Stride: 11, Rect: image.Rect(0, 0, 4, 4), Primaries: BT709},
+		"short Pix":         {Pix: make([]float32, 47), Stride: 12, Rect: image.Rect(0, 0, 4, 4), Primaries: hdrcolor.BT709},
+		"short stride":      {Pix: make([]float32, 48), Stride: 11, Rect: image.Rect(0, 0, 4, 4), Primaries: hdrcolor.BT709},
 	} {
 		if _, err := Apply(b, gm, &md, 2); err == nil {
 			t.Errorf("%s: no error", name)
@@ -381,7 +384,7 @@ func TestApplyErrors(t *testing.T) {
 	if _, err := Apply(base, full, &huge, math.Inf(1)); !errors.As(err, &ue) {
 		t.Errorf("overflow: %v, want an UnsupportedError", err)
 	}
-	nan := NewImage(image.Rect(0, 0, 4, 4), BT709)
+	nan := hdrcolor.NewImage(image.Rect(0, 0, 4, 4), hdrcolor.BT709)
 	nan.SetRGB(2, 3, 0, float32(math.NaN()), 0)
 	if _, err := Apply(nan, gm, &md, 2); err == nil || errors.As(err, &ue) {
 		t.Errorf("NaN base sample: %v, want an error about the base", err)
@@ -390,7 +393,7 @@ func TestApplyErrors(t *testing.T) {
 
 func BenchmarkApply(b *testing.B) {
 	cs := imagetest.Corpus()[0] // the photograph
-	base := baseImage(b, cs.Image, DisplayP3)
+	base := baseImage(b, cs.Image, hdrcolor.DisplayP3)
 	r := cs.Image.Bounds()
 	md := specExample()
 	for _, bc := range []struct {

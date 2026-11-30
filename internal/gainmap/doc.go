@@ -34,21 +34,17 @@
 //
 // # Samples
 //
-// An Image holds linear-light RGB samples as float32, with the colour
-// primaries they are relative to. A sample value of 1.0 is the SDR white
-// point, the brightest white of an SDR rendition: the gain map formulas
-// relate the two renditions to each other, not to an absolute luminance.
-// The conversions to and from PQ and HLG, which do carry absolute
-// luminance, take the luminance of that white as a parameter, and
-// ReferenceWhite, 203 cd/m², is the HDR Reference White of ITU-R BT.2100
-// and BT.2408, which libultrahdr also uses.
+// The renditions are hdrcolor.Image values: linear-light RGB samples as
+// float32, relative to their primaries and to the SDR white point, which
+// is 1.0, so that the gain map formulas relate the two renditions to each
+// other rather than to an absolute luminance. internal/hdrcolor converts
+// them to and from sRGB, PQ and HLG, converts their primaries, and
+// tone-maps them; this package does none of that.
 //
 // Samples are not clipped. A reconstructed HDR rendition goes above 1.0
 // where it is brighter than SDR white, and can go below 0.0 where the
-// offsets make it so, or outside the gamut after ConvertPrimaries.
-// Image.SRGB, Image.PQ and Image.HLG clip to the range their signal can
-// carry, and return how many samples they clipped, so that the caller
-// knows; none of them tone-maps.
+// offsets make it so. The encoders of internal/hdrcolor clip, and count
+// what they clip.
 //
 // # Application
 //

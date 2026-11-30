@@ -26,6 +26,7 @@ import (
 	"slices"
 
 	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/internal/hdrcolor"
 )
 
 // GainMapOptions are the choices that Ultra HDR v1.1, "Gain map
@@ -117,7 +118,7 @@ func GenerateGainMap(sdr image.Image, hdr *LinearImage, o *GainMapOptions) (*Ima
 	if sdr == nil || hdr == nil {
 		return nil, errors.New("ultrahdr: no SDR or HDR rendition")
 	}
-	s, err := gainmap.FromSRGB(sdr, gainmap.Primaries(p))
+	s, err := hdrcolor.FromSRGB(sdr, hdrcolor.Primaries(p))
 	if err != nil {
 		return nil, publicError(err)
 	}
@@ -126,8 +127,8 @@ func GenerateGainMap(sdr image.Image, hdr *LinearImage, o *GainMapOptions) (*Ima
 		if !hdr.Primaries.valid() {
 			return nil, errors.New("ultrahdr: unknown primaries of the HDR rendition")
 		}
-		h = &gainmap.Image{Pix: slices.Clone(hdr.Pix), Stride: hdr.Stride, Rect: hdr.Rect, Primaries: gainmap.Primaries(hdr.Primaries)}
-		if err := gainmap.ConvertPrimaries(h, gainmap.Primaries(p)); err != nil {
+		h = &hdrcolor.Image{Pix: slices.Clone(hdr.Pix), Stride: hdr.Stride, Rect: hdr.Rect, Primaries: hdrcolor.Primaries(hdr.Primaries)}
+		if err := hdrcolor.ConvertPrimaries(h, hdrcolor.Primaries(p)); err != nil {
 			return nil, publicError(err)
 		}
 	}
@@ -152,7 +153,7 @@ func FromPQ(m image.Image, p Primaries, white float64) (*LinearImage, error) {
 	if !p.valid() {
 		return nil, errors.New("ultrahdr: unknown primaries")
 	}
-	out, err := gainmap.FromPQ(m, gainmap.Primaries(p), white)
+	out, err := hdrcolor.FromPQ(m, hdrcolor.Primaries(p), white)
 	if err != nil {
 		return nil, publicError(err)
 	}
@@ -172,7 +173,7 @@ func FromHLG(m image.Image, p Primaries, white, peak float64) (*LinearImage, err
 	if !p.valid() {
 		return nil, errors.New("ultrahdr: unknown primaries")
 	}
-	out, err := gainmap.FromHLG(m, gainmap.Primaries(p), white, peak)
+	out, err := hdrcolor.FromHLG(m, hdrcolor.Primaries(p), white, peak)
 	if err != nil {
 		return nil, publicError(err)
 	}

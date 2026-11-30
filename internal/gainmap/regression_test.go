@@ -29,6 +29,8 @@ import (
 	"math"
 	"slices"
 	"testing"
+
+	"manael.org/x/image/internal/hdrcolor"
 )
 
 // regressionHash is the SHA-256 of every result that TestRegression
@@ -44,17 +46,17 @@ func TestRegression(t *testing.T) {
 	h := sha256.New()
 	f32 := func(s []float32) {
 		for _, v := range s {
-			binary.Write(h, binary.LittleEndian, math.Float32bits(v))
+			h.Write(binary.LittleEndian.AppendUint32(nil, math.Float32bits(v)))
 		}
 	}
 	f64 := func(s ...float64) {
 		for _, v := range s {
-			binary.Write(h, binary.LittleEndian, math.Float64bits(v))
+			h.Write(binary.LittleEndian.AppendUint64(nil, math.Float64bits(v)))
 		}
 	}
 	cs := opaqueCorpus()
 	for _, cs := range cs[:min(len(cs), 4)] {
-		base := baseImage(t, cs.Image, DisplayP3)
+		base := baseImage(t, cs.Image, hdrcolor.DisplayP3)
 		f32(base.Pix)
 		for _, gc := range generateCases() {
 			hdr := syntheticHDR(base, gc.o.OffsetHDR, gc.o.MultiChannel)
@@ -81,29 +83,29 @@ func TestRegression(t *testing.T) {
 				}
 				writeImage(h, sdr)
 				f64(float64(n))
-				conv := &Image{Pix: slices.Clone(out.Pix), Stride: out.Stride, Rect: out.Rect, Primaries: out.Primaries}
-				if err := ConvertPrimaries(conv, BT2100); err != nil {
+				conv := &hdrcolor.Image{Pix: slices.Clone(out.Pix), Stride: out.Stride, Rect: out.Rect, Primaries: out.Primaries}
+				if err := hdrcolor.ConvertPrimaries(conv, hdrcolor.BT2100); err != nil {
 					t.Fatal(err)
 				}
 				f32(conv.Pix)
-				pq, n, err := conv.PQ(ReferenceWhite)
+				pq, n, err := conv.PQ(hdrcolor.ReferenceWhite)
 				if err != nil {
 					t.Fatal(err)
 				}
 				writeImage(h, pq)
 				f64(float64(n))
-				hlg, n, err := conv.HLG(ReferenceWhite, 1000)
+				hlg, n, err := conv.HLG(hdrcolor.ReferenceWhite, 1000)
 				if err != nil {
 					t.Fatal(err)
 				}
 				writeImage(h, hlg)
 				f64(float64(n))
-				back, err := FromPQ(pq, BT2100, ReferenceWhite)
+				back, err := hdrcolor.FromPQ(pq, hdrcolor.BT2100, hdrcolor.ReferenceWhite)
 				if err != nil {
 					t.Fatal(err)
 				}
 				f32(back.Pix)
-				back, err = FromHLG(hlg, BT2100, ReferenceWhite, 1000)
+				back, err = hdrcolor.FromHLG(hlg, hdrcolor.BT2100, hdrcolor.ReferenceWhite, 1000)
 				if err != nil {
 					t.Fatal(err)
 				}
