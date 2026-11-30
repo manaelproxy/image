@@ -63,11 +63,12 @@ import (
 // are returned in Image.GainMapError instead, with a nil error. Errors
 // from r are returned as they are.
 //
-// DecodeAll reads r to its end, keeping the whole file in memory. Besides
-// the file, it allocates the two images that image/jpeg decodes, and the
-// gain map, whose size it checks before decoding it, is no larger than the
-// base image, so its memory use is at most that of decoding the primary
-// image twice; see the package documentation.
+// DecodeAll reads r to its end, keeping the whole file in memory, before
+// it decodes either image. Besides the file, it allocates what image/jpeg
+// needs to decode the two images, and the gain map, whose size it checks
+// before decoding it, is no larger than the base image, so that its memory
+// use is at most 30 bytes per pixel of the primary image; see the package
+// documentation for what a caller decoding untrusted input checks first.
 func DecodeAll(r io.Reader) (*Image, error) {
 	b, err := io.ReadAll(r)
 	if err != nil {

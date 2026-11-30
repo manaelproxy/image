@@ -34,29 +34,6 @@ import (
 	"manael.org/x/image/ultrahdr"
 )
 
-// The budget of the example: at most 16 MiB of input, and images of at
-// most 2^24 pixels.
-const (
-	maxBytes  = 16 << 20
-	maxPixels = 1 << 24
-)
-
-// decode reads an Ultra HDR file from an untrusted source within the
-// budget, as the package documentation describes: it limits the bytes it
-// reads, checks the size of the primary image from its headers before
-// decoding, and keeps the bytes it has read for DecodeAll.
-func decode(r io.Reader) (*ultrahdr.Image, error) {
-	var buf bytes.Buffer
-	c, err := jpeg.DecodeConfig(io.TeeReader(io.LimitReader(r, maxBytes), &buf))
-	if err != nil {
-		return nil, err
-	}
-	if c.Width*c.Height > maxPixels {
-		return nil, fmt.Errorf("image of %d × %d pixels is over the budget", c.Width, c.Height)
-	}
-	return ultrahdr.DecodeAll(io.MultiReader(&buf, io.LimitReader(r, maxBytes-int64(buf.Len()))))
-}
-
 // DecodeAll returns the SDR base image of every JPEG file and the gain map
 // of an Ultra HDR one. A program that can display HDR applies it for the
 // display's boost, and displays the base image when there is no gain map.
@@ -65,7 +42,7 @@ func ExampleDecodeAll() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	m, err := decode(bytes.NewReader(file))
+	m, err := ultrahdr.DecodeAll(bytes.NewReader(file))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -95,6 +72,60 @@ func ExampleDecodeAll() {
 	// base (17,13), gain map (5,4), BT.709 primaries
 	// gain map applied in full from a display boost of 5.7
 	// PQ image (17,13), 0 samples clipped
+}
+
+// A program that decodes Ultra HDR files from untrusted sources limits the
+// bytes it reads and checks the size of the primary image, which
+// jpeg.DecodeConfig reads from its frame header, before DecodeAll decodes
+// both images and HDR applies the gain map. The gain map is no larger
+// than the primary image, so the budget is counted in bytes per pixel of
+// the primary image, as the package documentation gives them: up to 30
+// for DecodeAll and 36 more for HDR. jpeg.DecodeConfig stops at the frame
+// header, so the bytes it reads are kept and read again by DecodeAll
+// rather than read twice from the input.
+func Example_untrustedInput() {
+	const (
+		maxBytes  = 16 << 20 // 16 MiB of compressed data
+		maxMemory = 1 << 30  // 1 GiB for DecodeAll and HDR together
+		perPixel  = 30 + 36  // bytes per pixel of the primary image, at most
+	)
+	file, err := os.ReadFile("testdata/single-channel.jpg")
+	if err != nil {
+		log.Fatal(err)
+	}
+	upload := bytes.NewReader(file) // stands for a request body or a file
+
+	r := io.LimitReader(upload, maxBytes)
+	var head bytes.Buffer
+	c, err := jpeg.DecodeConfig(io.TeeReader(r, &head))
+	if err != nil {
+		log.Fatal(err)
+	}
+	// image/jpeg allocates whole MCUs, of up to 32 × 32 pixels, so the
+	// sides are rounded up to them. Their product, up to 2^32, is checked
+	// by division so that an int of 32 bits does not overflow.
+	w, h := (c.Width+31)/32*32, (c.Height+31)/32*32
+	if h > 0 && w > maxMemory/perPixel/h {
+		log.Fatalf("image of %dx%d pixels is over the limit", c.Width, c.Height)
+	}
+	// A file larger than maxBytes is cut short by the LimitReader:
+	// DecodeAll returns io.ErrUnexpectedEOF for a primary image cut short,
+	// and the reason in GainMapError for a gain map.
+	m, err := ultrahdr.DecodeAll(io.MultiReader(&head, r))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if m.GainMap == nil {
+		// Display m.Base, the SDR rendition.
+		fmt.Println("no gain map:", m.GainMapError)
+		return
+	}
+	hdr, err := m.HDR(4)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(m.Base.Bounds().Size(), m.GainMap.Bounds().Size(), hdr.Rect.Size())
+	// Output: (17,13) (5,4) (17,13)
 }
 
 // GenerateGainMap and EncodeAll write an Ultra HDR file from an SDR

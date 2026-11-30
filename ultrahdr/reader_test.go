@@ -491,26 +491,10 @@ func TestDecodeAllGainMapErrors(t *testing.T) {
 }
 
 // cmykJPEG returns a 16 × 12 baseline JPEG of four components, which
-// image/jpeg decodes as *image.CMYK, since image/jpeg writes none: one
-// quantisation table, an Adobe segment that marks it CMYK, a DC and an AC Huffman table of one code each, and
-// blocks whose DC difference and AC coefficients are all 0.
+// image/jpeg decodes as *image.CMYK, since image/jpeg writes none.
 func cmykJPEG(t *testing.T, _ []byte) []byte {
 	t.Helper()
-	b := []byte{0xff, 0xd8}
-	seg := func(m byte, p ...byte) {
-		b = append(b, 0xff, m, byte((len(p)+2)>>8), byte(len(p)+2))
-		b = append(b, p...)
-	}
-	seg(0xee, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0) // transform 0: CMYK
-	seg(0xdb, append([]byte{0}, bytes.Repeat([]byte{1}, 64)...)...)
-	seg(0xc0, 8, 0, 12, 0, 16, 4, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0)
-	one := append([]byte{1}, make([]byte, 15)...) // one code of length 1
-	seg(0xc4, append(append([]byte{0x00}, one...), 0)...)
-	seg(0xc4, append(append([]byte{0x10}, one...), 0)...)
-	seg(0xda, 4, 1, 0, 2, 0, 3, 0, 4, 0, 0, 63, 0)
-	// 2 × 2 blocks of four components, two bits each: 32 bits.
-	b = append(b, 0, 0, 0, 0)
-	b = append(b, 0xff, 0xd9)
+	b := zeroJPEG(16, 12, []byte{0x11, 0x11, 0x11, 0x11}, 0, false)
 	m, err := jpeg.Decode(bytes.NewReader(b))
 	if err != nil {
 		t.Fatalf("CMYK fixture: %v", err)
