@@ -142,13 +142,23 @@ func checkAV1Quality(t *testing.T, src, decoded image.Image) {
 // heif.Write.
 func av1AVIF(tb testing.TB, e *av1.Encoded) []byte {
 	tb.Helper()
+	var buf bytes.Buffer
+	if err := heif.Write(&buf, &heif.File{Primary: av1Item(tb, e)}); err != nil {
+		tb.Fatalf("heif.Write: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// av1Item returns the AV1 image item of the output of av1.Encode.
+func av1Item(tb testing.TB, e *av1.Encoded) heif.Image {
+	tb.Helper()
 	seqOBU, n, err := av1.ReadOBU(e.Data)
 	if err != nil || seqOBU.Header.Type != av1.OBUSequenceHeader {
 		tb.Fatalf("first OBU: type %d, %v; want a sequence header", seqOBU.Header.Type, err)
 	}
 	s, cc := e.Sequence, &e.Sequence.ColorConfig
 	b := e.Reconstruction.Bounds()
-	f := &heif.File{Primary: heif.Image{
+	return heif.Image{
 		Width: uint32(b.Dx()), Height: uint32(b.Dy()),
 		Config: heif.AV1Config{
 			SeqProfile: s.Profile, SeqLevelIdx0: s.OperatingPoints[0].SeqLevelIdx, SeqTier0: s.OperatingPoints[0].SeqTier == 1,
@@ -157,12 +167,7 @@ func av1AVIF(tb testing.TB, e *av1.Encoded) []byte {
 			ConfigOBUs: e.Data[:n],
 		},
 		Data: e.Data,
-	}}
-	var buf bytes.Buffer
-	if err := heif.Write(&buf, f); err != nil {
-		tb.Fatalf("heif.Write: %v", err)
 	}
-	return buf.Bytes()
 }
 
 // avifdecDecodeY4M decodes data with avifdec to its decoded planes, as a

@@ -9,12 +9,12 @@ Pure Go image codecs for WebP, AVIF, animated PNG and Ultra HDR JPEG, written fr
 
 ## Packages
 
-| Package                       | Format         | Specification                                                                                                                                  |
-| ----------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `manael.org/x/image/webp`     | WebP           | [RFC 9649](https://www.rfc-editor.org/rfc/rfc9649.html)                                                                                        |
-| `manael.org/x/image/avif`     | AVIF           | [AV1 Image File Format](https://aomediacodec.github.io/av1-avif/), [AV1 Bitstream](https://aomediacodec.github.io/av1-spec/)                   |
-| `manael.org/x/image/apng`     | APNG           | [PNG Specification (Third Edition)](https://www.w3.org/TR/png-3/)                                                                              |
-| `manael.org/x/image/ultrahdr` | Ultra HDR JPEG | [Ultra HDR Image Format v1.1](https://developer.android.com/media/platform/hdr-image-format), [ITU-T T.81](https://www.itu.int/rec/T-REC-T.81) |
+| Package                       | Format         | Specification                                                                                                                                                                    |
+| ----------------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `manael.org/x/image/webp`     | WebP           | [RFC 9649](https://www.rfc-editor.org/rfc/rfc9649.html)                                                                                                                          |
+| `manael.org/x/image/avif`     | AVIF           | [AV1 Image File Format](https://aomediacodec.github.io/av1-avif/), [AV1 Bitstream](https://aomediacodec.github.io/av1-spec/), [ITU-T H.273](https://www.itu.int/rec/T-REC-H.273) |
+| `manael.org/x/image/apng`     | APNG           | [PNG Specification (Third Edition)](https://www.w3.org/TR/png-3/)                                                                                                                |
+| `manael.org/x/image/ultrahdr` | Ultra HDR JPEG | [Ultra HDR Image Format v1.1](https://developer.android.com/media/platform/hdr-image-format), [ITU-T T.81](https://www.itu.int/rec/T-REC-T.81)                                   |
 
 All live in a single module, `manael.org/x/image`, and are versioned together. Code shared between them, or too specific to export, goes under `internal/`.
 

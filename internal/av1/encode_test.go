@@ -368,6 +368,52 @@ func TestEncodeHeaders(t *testing.T) {
 	}
 }
 
+// TestEncodeColor checks that Options.Color reaches the sequence header
+// as it is read back from the output, and that a description the header
+// cannot carry is rejected.
+func TestEncodeColor(t *testing.T) {
+	ycc := image.NewYCbCr(image.Rect(0, 0, 9, 7), image.YCbCrSubsampleRatio420)
+	gray := image.NewGray(image.Rect(0, 0, 9, 7))
+	for _, tc := range []struct {
+		name        string
+		img         image.Image
+		color       *Color
+		want        ColorConfig
+		wantPresent bool
+	}{
+		{"nil", ycc, nil, ColorConfig{ColorPrimaries: cpUnspec, TransferCharacteristics: tcUnspec, MatrixCoefficients: mcUnspec, ColorRange: true}, false},
+		{"unspecified limited", ycc, &Color{ColorPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: 2}, ColorConfig{ColorPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: 2}, false},
+		{"sRGB BT.601 full", ycc, &Color{1, 13, 6, true}, ColorConfig{ColorPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: 6, ColorRange: true}, true},
+		{"BT.709 limited", ycc, &Color{1, 1, 1, false}, ColorConfig{ColorPrimaries: 1, TransferCharacteristics: 1, MatrixCoefficients: 1}, true},
+		{"monochrome BT.2020 limited", gray, &Color{9, 14, 9, false}, ColorConfig{ColorPrimaries: 9, TransferCharacteristics: 14, MatrixCoefficients: 9}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := Encode(tc.img, &Options{Quality: 50, Color: tc.color})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tu, err := ParseTemporalUnit(e.Data, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range []ColorConfig{e.Sequence.ColorConfig, tu.Sequence.ColorConfig} {
+				got := [5]any{c.ColorPrimaries, c.TransferCharacteristics, c.MatrixCoefficients, c.ColorRange, c.ColorDescriptionPresent}
+				want := [5]any{tc.want.ColorPrimaries, tc.want.TransferCharacteristics, tc.want.MatrixCoefficients, tc.want.ColorRange, tc.wantPresent}
+				if got != want {
+					t.Errorf("colour description %v, want %v", got, want)
+				}
+			}
+		})
+	}
+	for _, img := range []image.Image{ycc, gray} {
+		_, err := Encode(img, &Options{Color: &Color{1, 13, 0, true}})
+		var fe FormatError
+		if !errors.As(err, &fe) {
+			t.Errorf("MC_IDENTITY for %T: error %v, want a FormatError", img, err)
+		}
+	}
+}
+
 // TestDecodeTilesUnsupported checks that the reading direction rejects
 // the syntax it does not read rather than misreading it.
 func TestDecodeTilesUnsupported(t *testing.T) {
