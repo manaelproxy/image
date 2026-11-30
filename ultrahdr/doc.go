@@ -120,29 +120,40 @@
 // is read at most once more when they are searched for the gain map.
 //
 // DecodeAll keeps the whole file in memory, and image/jpeg allocates the
-// primary image from the size in its frame header, as jpeg.Decode does: a
-// file of a few hundred bytes can declare an image of 65535 × 65535
-// pixels, which takes 6 GiB as YCbCr 4:2:0 and 12 GiB at 4:4:4. The gain
-// map image is decoded only once its frame header shows that it is no
-// larger than the primary image and has its aspect ratio, so it at most
-// doubles that. HDR then allocates 12 bytes per pixel of the primary
-// image, twice, and up to 12 per pixel of the gain map, and takes time in
-// proportion to the size of the primary image. A program that decodes
-// Ultra HDR files from untrusted sources therefore bounds the work
-// itself, as the package example shows:
+// primary image from the size in its frame header, as jpeg.Decode does,
+// together with what it needs to decode it: 1.5 bytes per pixel for a
+// baseline image subsampled 4:2:0, as image/jpeg writes it, 3 at 4:4:4,
+// and up to 24 for a progressive image of four components, whose
+// coefficients image/jpeg keeps until the last scan. A file of a few
+// hundred bytes can declare an image of 65535 × 65535 pixels, which then
+// takes up to 96 GiB. The gain map image is decoded only when the primary
+// image is YCbCr or grayscale, and only once its frame header shows that
+// it is no larger than the primary image and has its aspect ratio; it is
+// YCbCr or grayscale too, so it takes up to 15 bytes more per pixel of the
+// primary image, and DecodeAll up to 30 in all, besides the file. HDR then
+// allocates 12 bytes per pixel of the primary image, twice, and up to 12
+// per pixel of the gain map, so up to 36 per pixel of the primary image,
+// and takes time in proportion to its size. These counts are of the
+// primary image with its sides rounded up to whole minimum coded units,
+// MCUs, of up to 32 × 32 pixels, as image/jpeg allocates them. A program
+// that decodes Ultra HDR files from untrusted sources therefore bounds the
+// work itself, as the package example shows:
 //
 //   - It limits the bytes it reads, for example with io.LimitReader or
 //     http.MaxBytesReader, since DecodeAll reads its input to the end.
 //   - It reads the size of the primary image with jpeg.DecodeConfig
 //     first, which reads only the headers of the primary image, and
 //     rejects an image too large for its budget before calling DecodeAll,
-//     counting the gain map as a second image of that size and, if it
-//     calls HDR, 36 bytes per pixel more. jpeg.DecodeConfig stops at the
-//     frame header, so the program keeps the bytes it reads and gives
-//     them to DecodeAll rather than reading the input twice.
+//     counting 30 bytes per pixel for DecodeAll and, if it calls HDR, 36
+//     more. The size of the gain map need not be read: it is bounded by
+//     that of the primary image. jpeg.DecodeConfig stops at the frame
+//     header, so the program keeps the bytes it reads and gives them to
+//     DecodeAll rather than reading the input twice.
 //   - It bounds how many decodes run at once. Like image/jpeg, DecodeAll
-//     takes no context: a reader that returns an error stops DecodeAll
-//     only while it is still reading, not once it is decoding.
+//     takes no context. It reads its input to the end before it decodes
+//     anything, so a reader that returns an error, such as one that
+//     checks a context, stops DecodeAll before it decodes either image,
+//     but not once it is decoding, and HDR runs to its end once called.
 //
 // EncodeAll and GenerateGainMap take their input from the caller, not from
 // untrusted bytes, and check it before they write or allocate: the sizes
@@ -157,7 +168,10 @@
 // called from any number of goroutines at once, each with its own reader
 // or writer, and HDR, GenerateGainMap and EncodeAll from several
 // goroutines on the same Image or LinearImage, which they only read, as
-// long as none of them changes it.
+// long as none of them changes it. Like DecodeAll and HDR,
+// GenerateGainMap takes no context, and EncodeAll compresses both images
+// before it writes the file, so an error from its writer does not stop it
+// early.
 //
 // # Patents
 //
