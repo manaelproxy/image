@@ -432,6 +432,42 @@ func TestDecodeAllConfigLargestImage(t *testing.T) {
 	}
 }
 
+// TestDecodeAllAllocs checks the memory that DecodeAll documents for the
+// images it decodes: up to 8 bytes per pixel, for 16-bit RGBA, and as much
+// again for an interlaced image, whose passes image/png decodes into
+// images of their own.
+func TestDecodeAllAllocs(t *testing.T) {
+	const side = 512
+	m := image.NewNRGBA64(image.Rect(0, 0, side, side))
+	for _, tc := range []struct {
+		name      string
+		interlace uint8
+		perPixel  uint64
+	}{
+		{"not interlaced", 0, 8},
+		{"interlaced", 1, 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := format{ColorType: 6, Depth: 16, Interlace: tc.interlace}
+			data := pngFile(ihdr(side, side, f), idat(imageData(m, f)), iend())
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			a, err := DecodeAll(bytes.NewReader(data))
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The rest is the compressed data, which DecodeAll keeps, and
+			// image/png's decompressor and rows.
+			const slack = 256 << 10
+			if n, want := after.TotalAlloc-before.TotalAlloc, tc.perPixel*side*side+slack; n > want {
+				t.Errorf("DecodeAll of a %dx%d image allocated %d bytes, more than %d", side, side, n, want)
+			}
+			runtime.KeepAlive(a)
+		})
+	}
+}
+
 // fuzzMaxPixels is the pixel budget of the decoding fuzz targets: the
 // pixels of the images that DecodeAll decodes together with the output
 // buffer that Canvases adds, which DecodeAllConfig reports before

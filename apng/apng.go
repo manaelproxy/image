@@ -143,6 +143,8 @@ type AnimationConfig struct {
 	// FramePixels is the number of pixels of the images that DecodeAll
 	// decodes: the default image, and each frame that does not share it,
 	// at most 2^28 together. DecodeAll holds each in up to 8 bytes per
-	// pixel.
+	// pixel, and allocates as much again for an interlaced image while it
+	// decodes it, since image/png decodes each of the seven passes into an
+	// image of its own and merges them.
 	FramePixels int
 }
