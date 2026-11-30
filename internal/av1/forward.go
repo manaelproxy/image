@@ -33,6 +33,14 @@ import "math"
 // leaves each of its basis functions a gain that differs from that by
 // up to 7e-4, which forwardGains corrects. forwardTransform then scales
 // the 2D result to undo the shifts of Section 7.13.3.
+//
+// The transposes of the DCT and of the ADST8 and ADST16 networks are
+// unrolled into a function for each length in forward_gen.go, which
+// TestForwardGenerated writes from the networks of transform.go: each
+// step becomes an assignment with its constants, the permutations
+// become the naming of the values, and what a 64-point transform does
+// not code is left out. Each function computes what applying the steps
+// one by one computes, rounding for rounding.
 
 // forwardHeadroom is the number of bits the input of the forward
 // transforms is scaled up by, so that the rounding of their steps is
@@ -45,111 +53,21 @@ const forwardHeadroom = 8
 const maxForwardInput = 1<<16 - 1
 
 // round2Signed is Round2Signed of Section 4.7, which rounds halves away
-// from zero.
+// from zero, for n > 0: x >> 63 takes 1 from a negative x, so that its
+// half rounds down.
 func round2Signed(x int64, n uint) int64 {
-	if x < 0 {
-		return -round2Int64(-x, n)
-	}
-	return round2Int64(x, n)
-}
-
-// forwardNetwork applies the transpose of the steps of net to t.
-func forwardNetwork(net txNetwork, t []int64) {
-	for k := len(net) - 1; k >= 0; k-- {
-		op := net[k]
-		a, b := int(op.a), int(op.b)
-		if op.hadamard {
-			// H(a, b, 0) and H(b, a, 0) are both symmetric.
-			if op.flip {
-				a, b = b, a
-			}
-			x, y := t[a], t[b]
-			t[a], t[b] = x+y, x-y
-			continue
-		}
-		if op.flip {
-			t[a], t[b] = t[b], t[a]
-		}
-		ta, tb := t[a], t[b]
-		c, s := int64(op.cos), int64(op.sin)
-		t[a] = round2Signed(ta*c+tb*s, 12)
-		t[b] = round2Signed(tb*c-ta*s, 12)
-	}
-}
-
-// permuteTranspose sets t[perm[i]] to t[i], negated for odd i if
-// negateOdd is set: the transpose of permute.
-func permuteTranspose(t []int64, perm []uint8, negateOdd bool) {
-	var c [64]int64
-	copy(c[:], t)
-	for i, p := range perm {
-		v := c[i]
-		if negateOdd && i&1 != 0 {
-			v = -v
-		}
-		t[p] = v
-	}
-}
-
-// forwardADST4 is the transpose of the inverse ADST4 process of Section
-// 7.13.2.6, whose output is
-//
-//	x0 = SINPI_1_9 T0 + SINPI_3_9 T1 + SINPI_4_9 T2 + SINPI_2_9 T3
-//	x1 = SINPI_2_9 T0 + SINPI_3_9 T1 - SINPI_1_9 T2 - SINPI_4_9 T3
-//	x2 = SINPI_3_9 T0                - SINPI_3_9 T2 + SINPI_3_9 T3
-//	x3 = SINPI_4_9 T0 - SINPI_3_9 T1 + SINPI_2_9 T2 - SINPI_1_9 T3
-//
-// before Round2( x, 12 ), since SINPI_1_9 + SINPI_2_9 = SINPI_4_9.
-func forwardADST4(t []int64) {
-	x0, x1, x2, x3 := t[0], t[1], t[2], t[3]
-	t[0] = round2Signed(sinpi19*x0+sinpi29*x1+sinpi39*x2+sinpi49*x3, 12)
-	t[1] = round2Signed(sinpi39*(x0+x1-x3), 12)
-	t[2] = round2Signed(sinpi49*x0-sinpi19*x1-sinpi39*x2+sinpi29*x3, 12)
-	t[3] = round2Signed(sinpi29*x0-sinpi49*x1+sinpi39*x2-sinpi19*x3, 12)
-}
-
-// transpose1D applies the transpose of the inverse 1D transform kind to
-// t, of length 1 << n.
-func transpose1D(t []int64, kind tx1D, n int) {
-	switch kind {
-	case tx1DCT:
-		forwardNetwork(dctNetworks[n], t)
-		permuteTranspose(t, dctPerm[n], false)
-	case tx1ADST, tx1FlipADST:
-		if n == 2 {
-			forwardADST4(t)
-			return
-		}
-		permuteTranspose(t, adstOutPerm[n], true)
-		forwardNetwork(adstNetworks[n], t)
-		permuteTranspose(t, adstInPerm[n], false)
-	default:
-		// Each identity transform scales by a constant, its own
-		// transpose.
-		for i, x := range t {
-			switch n {
-			case 2:
-				x = round2Signed(x*5793, 12)
-			case 3:
-				x *= 2
-			case 4:
-				x = round2Signed(x*11586, 12)
-			default:
-				x *= 4
-			}
-			t[i] = x
-		}
-	}
+	return (x + 1<<(n-1) + x>>63) >> n
 }
 
 // forwardGainBits is the precision of forwardGains.
 const forwardGainBits = 20
 
 // forwardGains holds, for each 1D transform kind and length 1 << n, the
-// factor in units of 2^-forwardGainBits by which forward1D scales the
-// output k of transpose1D: N / 2 over the squared norm of the basis
-// function k of the inverse transform, its output for the unit input k,
-// so that inverse1D(forward1D(x)) is N / 2 times x up to the small
+// factor in units of 2^-forwardGainBits by which the forward 1D
+// transform scales the output k of the transpose of the inverse: N / 2
+// over the squared norm of the basis function k of the inverse
+// transform, its output for the unit input k, so that the inverse of
+// the forward 1D transform of x is N / 2 times x up to the small
 // differences between the basis functions that remain. The norms are
 // computed from the inverse transforms in integers, at a scale of 2^24.
 var forwardGains = buildForwardGains()
@@ -176,12 +94,99 @@ func buildForwardGains() (gains [4][7][]int64) {
 	return gains
 }
 
-// forward1D applies the forward 1D transform kind to t, of length 1 << n:
-// transpose1D, with the gains of forwardGains.
-func forward1D(t []int64, kind tx1D, n int) {
-	transpose1D(t, kind, n)
-	for k, g := range forwardGains[kind][n] {
-		t[k] = round2Signed(t[k]*g, forwardGainBits)
+// forwardGain returns Round2Signed(x g, forwardGainBits), x scaled by a
+// gain of forwardGains.
+func forwardGain(x, g int64) int64 {
+	return round2Signed(x*g, forwardGainBits)
+}
+
+// forward1D applies the forward 1D transform kind to the first 1 << n
+// elements of t: the transpose of the inverse 1D transform, with the
+// gains of forwardGains. A FLIPADST is the ADST, since forwardTransform
+// reverses the residual instead. The calls are direct, so that t does
+// not escape.
+func forward1D(t *[64]int64, kind tx1D, n int) {
+	switch kind {
+	case tx1DCT:
+		switch n {
+		case 2:
+			forwardDCT4(t)
+		case 3:
+			forwardDCT8(t)
+		case 4:
+			forwardDCT16(t)
+		case 5:
+			forwardDCT32(t)
+		default:
+			forwardDCT64(t)
+		}
+	case tx1ADST, tx1FlipADST:
+		switch n {
+		case 2:
+			forwardADST4(t)
+		case 3:
+			forwardADST8(t)
+		default:
+			forwardADST16(t)
+		}
+	default:
+		switch n {
+		case 2:
+			forwardIdentity4(t)
+		case 3:
+			forwardIdentity8(t)
+		case 4:
+			forwardIdentity16(t)
+		default:
+			forwardIdentity32(t)
+		}
+	}
+}
+
+// forwardADST4 is the forward 1D transform for the ADST of 4 points:
+// the transpose of the inverse ADST4 process of Section 7.13.2.6, whose
+// output is
+//
+//	x0 = SINPI_1_9 T0 + SINPI_3_9 T1 + SINPI_4_9 T2 + SINPI_2_9 T3
+//	x1 = SINPI_2_9 T0 + SINPI_3_9 T1 - SINPI_1_9 T2 - SINPI_4_9 T3
+//	x2 = SINPI_3_9 T0                - SINPI_3_9 T2 + SINPI_3_9 T3
+//	x3 = SINPI_4_9 T0 - SINPI_3_9 T1 + SINPI_2_9 T2 - SINPI_1_9 T3
+//
+// before Round2( x, 12 ), since SINPI_1_9 + SINPI_2_9 = SINPI_4_9.
+func forwardADST4(t *[64]int64) {
+	g := forwardGains[tx1ADST][2][:4]
+	x0, x1, x2, x3 := t[0], t[1], t[2], t[3]
+	t[0] = forwardGain(round2Signed(sinpi19*x0+sinpi29*x1+sinpi39*x2+sinpi49*x3, 12), g[0])
+	t[1] = forwardGain(round2Signed(sinpi39*(x0+x1-x3), 12), g[1])
+	t[2] = forwardGain(round2Signed(sinpi49*x0-sinpi19*x1-sinpi39*x2+sinpi29*x3, 12), g[2])
+	t[3] = forwardGain(round2Signed(sinpi29*x0-sinpi49*x1+sinpi39*x2-sinpi19*x3, 12), g[3])
+}
+
+// The forward 1D transforms for the identity. Each inverse identity
+// transform of Sections 7.13.2.11 to 7.13.2.14 scales by a constant,
+// its own transpose.
+
+func forwardIdentity4(t *[64]int64) {
+	for i, g := range forwardGains[tx1Identity][2][:4] {
+		t[i] = forwardGain(round2Signed(t[i]*5793, 12), g)
+	}
+}
+
+func forwardIdentity8(t *[64]int64) {
+	for i, g := range forwardGains[tx1Identity][3][:8] {
+		t[i] = forwardGain(t[i]*2, g)
+	}
+}
+
+func forwardIdentity16(t *[64]int64) {
+	for i, g := range forwardGains[tx1Identity][4][:16] {
+		t[i] = forwardGain(round2Signed(t[i]*11586, 12), g)
+	}
+}
+
+func forwardIdentity32(t *[64]int64) {
+	for i, g := range forwardGains[tx1Identity][5][:32] {
+		t[i] = forwardGain(t[i]*4, g)
 	}
 }
 
@@ -233,74 +238,107 @@ func forwardTransformScratch(x *[64 * 64]int64, coeffs, residual []int32, txSz t
 	tw, th := min(w, 32), min(h, 32)
 	residual = residual[:w*h]
 	coeffs = coeffs[:tw*th]
+	if lossless {
+		forwardLossless(coeffs, residual, typ)
+		return
+	}
 	kinds := txTypeKinds[typ]
 	flipUD, flipLR := txFlips(typ)
 
-	for i := range h {
-		yy := i
-		if flipUD {
-			yy = h - 1 - i
-		}
-		for j := range w {
-			xx := j
-			if flipLR {
-				xx = w - 1 - j
-			}
-			x[i*w+j] = clip3(-maxForwardInput, maxForwardInput, int64(residual[yy*w+xx]))
-		}
+	// Column j is transformed in place at x[64 j:], from column j of
+	// the residual as the flips of Section 7.12.3 reorder it.
+	start, step := 0, w
+	if flipUD {
+		start, step = (h-1)*w, -w
 	}
-
-	var t [64]int64
 	for j := range w {
-		col := t[:h]
-		for i := range col {
-			col[i] = x[i*w+j]
+		col := (*[64]int64)(x[j*64:])
+		k := start + j
+		if flipLR {
+			k = start + w - 1 - j
 		}
-		if lossless {
-			forwardWHT(col, 0)
-		} else {
-			for i := range col {
-				col[i] <<= forwardHeadroom
-			}
-			forward1D(col, kinds[0], log2H)
+		for i := range h {
+			col[i] = clip3(-maxForwardInput, maxForwardInput, int64(residual[k])) << forwardHeadroom
+			k += step
 		}
-		for i, v := range col[:th] {
-			x[i*w+j] = v
-		}
+		forward1D(col, kinds[0], log2H)
 	}
 
 	// The inverse transform scales by 2^-(rowShift + 4) and, at a 2:1
-	// size, by 2896 / 4096. forward1D scales by w / 2 and h / 2 times
-	// the inverses of the inverse 1D transforms, and the input was
-	// scaled by 1 << forwardHeadroom.
+	// size, by 2896 / 4096. The forward 1D transforms scale by w / 2 and
+	// h / 2 times the inverses of the inverse 1D transforms, and the
+	// input was scaled by 1 << forwardHeadroom.
 	shift := uint(forwardHeadroom + log2W - 1 + log2H - 1 - 4 - int(transformRowShift[txSz]))
 	rect := log2W-log2H == 1 || log2H-log2W == 1
+	var row [64]int64
 	for i := range th {
-		row := t[:w]
-		copy(row, x[i*w:(i+1)*w])
-		if lossless {
-			forwardWHT(row, 2)
-		} else {
-			forward1D(row, kinds[1], log2W)
+		for j := range w {
+			row[j] = x[j*64+i]
 		}
-		for j, v := range row[:tw] {
-			switch {
-			case lossless:
-			case rect:
-				v = divRoundSigned(v*4096, 2896<<shift)
-			default:
-				v = round2Signed(v, shift)
+		forward1D(&row, kinds[1], log2W)
+		out := coeffs[i*tw : (i+1)*tw]
+		if rect {
+			for j := range out {
+				out[j] = saturate32(divRect(row[j], shift))
 			}
-			coeffs[i*tw+j] = int32(clip3(math.MinInt32, math.MaxInt32, v))
+		} else {
+			for j := range out {
+				out[j] = saturate32(round2Signed(row[j], shift))
+			}
 		}
 	}
 }
 
-// divRoundSigned returns x / d, for d > 0, rounded to the nearest
-// integer with halves away from zero.
-func divRoundSigned(x, d int64) int64 {
-	if x < 0 {
-		return -((-x + d/2) / d)
+// forwardLossless is forwardTransformScratch for a lossless TX_4X4,
+// with the Walsh-Hadamard transform.
+func forwardLossless(coeffs, residual []int32, typ txType) {
+	flipUD, flipLR := txFlips(typ)
+	var x [16]int64
+	for i := range 4 {
+		yy := i
+		if flipUD {
+			yy = 3 - i
+		}
+		for j := range 4 {
+			xx := j
+			if flipLR {
+				xx = 3 - j
+			}
+			x[i*4+j] = clip3(-maxForwardInput, maxForwardInput, int64(residual[yy*4+xx]))
+		}
 	}
-	return (x + d/2) / d
+	var t [4]int64
+	for j := range 4 {
+		for i := range 4 {
+			t[i] = x[i*4+j]
+		}
+		forwardWHT(t[:], 0)
+		for i := range 4 {
+			x[i*4+j] = t[i]
+		}
+	}
+	for i := range 4 {
+		row := x[i*4 : i*4+4]
+		forwardWHT(row, 2)
+		for j, v := range row {
+			coeffs[i*4+j] = saturate32(v)
+		}
+	}
+}
+
+// divRect returns x 4096 / (2896 << shift), rounded to the nearest
+// integer with halves away from zero: it undoes the scaling of a 2:1
+// transform by 2896 / 4096 and the shift. Since 2896 is 181 << 4, it
+// divides by 1 << (shift + 4) first, rounding down, which leaves the
+// quotient by 181 as it is, so that the compiler divides by a constant.
+func divRect(x int64, shift uint) int64 {
+	s := x >> 63
+	a := uint64((x ^ s) - s)
+	q := int64((a<<12 + 181<<(shift+3)) >> (shift + 4) / 181)
+	return (q ^ s) - s
+}
+
+// saturate32 returns x clipped to the range of an int32.
+func saturate32(x int64) int32 {
+	return int32(clip3(math.MinInt32, math.MaxInt32, x))
 }
