@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.1.3](https://github.com/manaelproxy/image/compare/v0.1.2...v0.1.3) (2026-11-30)
+
+
+### Features
+
+* **apng:** decode animated PNG images ([#135](https://github.com/manaelproxy/image/issues/135)) ([4df1d03](https://github.com/manaelproxy/image/commit/4df1d03239fdcfa7b9b24c199ca1a545a243d470)), closes [#46](https://github.com/manaelproxy/image/issues/46)
+* **apng:** encode animated PNG images ([#141](https://github.com/manaelproxy/image/issues/141)) ([c4be1ad](https://github.com/manaelproxy/image/commit/c4be1ad1ea1380e40cc3309ba38e47df4b34fe1a)), closes [#47](https://github.com/manaelproxy/image/issues/47)
+* **apng:** reduce frames to the region that changes ([#166](https://github.com/manaelproxy/image/issues/166)) ([d4f66a7](https://github.com/manaelproxy/image/commit/d4f66a71c443eb55a980679600d611af0c740beb)), closes [#140](https://github.com/manaelproxy/image/issues/140)
+* **av1:** add AV1 bitstream primitives and symbol coding ([#146](https://github.com/manaelproxy/image/issues/146)) ([3c551f0](https://github.com/manaelproxy/image/commit/3c551f0116f8384a0bbdf32e5b840c1398876536))
+* **av1:** add the inverse and forward transforms ([#159](https://github.com/manaelproxy/image/issues/159)) ([ff0b8d9](https://github.com/manaelproxy/image/commit/ff0b8d95f995c676f8e1c8bc4024d91d1f25a312))
+* **av1:** choose encoder modes and quantizer from a quality setting ([#168](https://github.com/manaelproxy/image/issues/168)) ([e1d22c9](https://github.com/manaelproxy/image/commit/e1d22c98747623d67a8753618bec8c352693f2d3))
+* **av1:** encode intra frames from block partitioning and intra prediction ([#155](https://github.com/manaelproxy/image/issues/155)) ([77c1c5e](https://github.com/manaelproxy/image/commit/77c1c5e8c66b369147f195f45389019b9fdca856))
+* **av1:** quantize and code transform coefficients in the encoder ([#161](https://github.com/manaelproxy/image/issues/161)) ([1f15e3c](https://github.com/manaelproxy/image/commit/1f15e3c12b96e0d39dd615b524f37d54d492924c)), closes [#152](https://github.com/manaelproxy/image/issues/152)
+* **gainmap:** apply HDR gain maps ([#149](https://github.com/manaelproxy/image/issues/149)) ([00d2c53](https://github.com/manaelproxy/image/commit/00d2c536b6022c3b122ac6c05f2932f82795fea8)), closes [#143](https://github.com/manaelproxy/image/issues/143)
+* **gainmap:** generate HDR gain maps from SDR and HDR renditions ([#158](https://github.com/manaelproxy/image/issues/158)) ([fb1bcea](https://github.com/manaelproxy/image/commit/fb1bcead20c7c0a6e5df071bce91a0c5a033b869)), closes [#144](https://github.com/manaelproxy/image/issues/144)
+* **heif:** read and write the AVIF still-image container ([#134](https://github.com/manaelproxy/image/issues/134)) ([f1f51b2](https://github.com/manaelproxy/image/commit/f1f51b2ee52f62481dfef64e2632ca25f93d039b))
+* **ultrahdr:** decode Ultra HDR JPEG images ([#160](https://github.com/manaelproxy/image/issues/160)) ([34f6df6](https://github.com/manaelproxy/image/commit/34f6df65ec32e1487cf1900391a76e10c6d6415b)), closes [#49](https://github.com/manaelproxy/image/issues/49)
+* **ultrahdr:** encode Ultra HDR JPEG images ([#167](https://github.com/manaelproxy/image/issues/167)) ([d21e235](https://github.com/manaelproxy/image/commit/d21e2356a6ff2519b98d6e0af7d9e6675d0d2383)), closes [#50](https://github.com/manaelproxy/image/issues/50)
+
+
+### Bug Fixes
+
+* **apng:** keep size arithmetic within a 32-bit int and test concurrent use ([#154](https://github.com/manaelproxy/image/issues/154)) ([6e6cb72](https://github.com/manaelproxy/image/commit/6e6cb72f5d6723d0b42896e4b177434921260b46)), closes [#85](https://github.com/manaelproxy/image/issues/85)
+* **ultrahdr:** keep EncodeAll's file size within an int and test concurrent use ([#182](https://github.com/manaelproxy/image/issues/182)) ([2370e77](https://github.com/manaelproxy/image/commit/2370e77620cebb7a681475555e34af8efbe6709c)), closes [#91](https://github.com/manaelproxy/image/issues/91)
+* **ultrahdr:** reject images whose linear buffers overflow an int ([#180](https://github.com/manaelproxy/image/issues/180)) ([1735410](https://github.com/manaelproxy/image/commit/1735410a529aaae469df25ac188b8725bb473a6e)), closes [#179](https://github.com/manaelproxy/image/issues/179)
+* **ultrahdr:** reject JPEG images whose buffers overflow an int ([#178](https://github.com/manaelproxy/image/issues/178)) ([823bd89](https://github.com/manaelproxy/image/commit/823bd899bade8c99511971d6707368453d2c4303)), closes [#174](https://github.com/manaelproxy/image/issues/174)
+* **ultrahdr:** skip stray bytes before markers and fuzz the decoder and encoder ([#171](https://github.com/manaelproxy/image/issues/171)) ([af7615b](https://github.com/manaelproxy/image/commit/af7615b21016ba26041f9b43b802e7155a4b40e9)), closes [#89](https://github.com/manaelproxy/image/issues/89)
+
+
+### Performance Improvements
+
+* **av1:** cost the encoder's coefficient levels without coding them ([#200](https://github.com/manaelproxy/image/issues/200)) ([09c4f0a](https://github.com/manaelproxy/image/commit/09c4f0a4cd28826e0d019ffe6292b28dad3c1978))
+* **av1:** predict intra blocks a row at a time ([#204](https://github.com/manaelproxy/image/issues/204)) ([56548cd](https://github.com/manaelproxy/image/commit/56548cdb2397412337b82172c155167eb36ff909))
+* **av1:** read the coefficient contexts from a padded level array ([#181](https://github.com/manaelproxy/image/issues/181)) ([e346fcd](https://github.com/manaelproxy/image/commit/e346fcd95a1edc30cce5633862a1e28d5fe0ea49))
+* **av1:** search the encoder's superblocks in several goroutines ([#201](https://github.com/manaelproxy/image/issues/201)) ([73988b0](https://github.com/manaelproxy/image/commit/73988b008dfa182954ef741a1b9f171c9a45a856))
+* **av1:** stop the encoder from reconstructing a chosen block again ([#202](https://github.com/manaelproxy/image/issues/202)) ([cdd98f7](https://github.com/manaelproxy/image/commit/cdd98f7e52345440618d2ff18d5837971f4817b6))
+* **av1:** stop the encoder's search from coding chosen blocks again ([#196](https://github.com/manaelproxy/image/issues/196)) ([c59029c](https://github.com/manaelproxy/image/commit/c59029c535202181bc7205d6eb4ab251669936bc))
+* **av1:** stop the encoder's search from copying BlockDecoded for every candidate ([#207](https://github.com/manaelproxy/image/issues/207)) ([b89a2aa](https://github.com/manaelproxy/image/commit/b89a2aa1f3bbafddd354a01f5c57ef69f2316579))
+* **av1:** unroll the encoder's forward transforms for each length ([#175](https://github.com/manaelproxy/image/issues/175)) ([3366820](https://github.com/manaelproxy/image/commit/336682045511edf6e735874c94affd707428de72))
+* **av1:** unroll the inverse transforms for each length ([#183](https://github.com/manaelproxy/image/issues/183)) ([fba9459](https://github.com/manaelproxy/image/commit/fba9459f31e312ecd367513f23b686d485cfd9bb))
+
 ## [0.1.2](https://github.com/manaelproxy/image/compare/v0.1.1...v0.1.2) (2026-11-29)
 
 
