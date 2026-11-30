@@ -29,6 +29,8 @@ import (
 	"image/jpeg"
 	"io"
 	"math"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -284,6 +286,52 @@ func TestDecodeAllPlainJPEG(t *testing.T) {
 				t.Errorf("HDR: %v, want ErrNoGainMap", err)
 			}
 		})
+	}
+}
+
+// TestDecodeAllExtraneousData checks that DecodeAll reads a primary image
+// with bytes other than a marker where one is expected, which image/jpeg
+// skips, and still locates the gain map after it.
+func TestDecodeAllExtraneousData(t *testing.T) {
+	file := xmpFile(t, &testMetadata, false).Assemble()
+	// The end of the APP1 segment of the primary image's XMP packet.
+	app1 := 4 + (int(file[4])<<8 | int(file[5]))
+	for _, tc := range []struct {
+		name string
+		at   int
+		data string
+	}{
+		{"after-soi", 2, "\x00\x12"},
+		{"stuffed-zero", 2, "\xff\x00"},
+		{"between-segments", app1, "0\xff\x00\x00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := slices.Concat(file[:tc.at], []byte(tc.data), file[tc.at:])
+			m, err := DecodeAll(bytes.NewReader(b))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := jpeg.Decode(bytes.NewReader(b))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(m.Base, want) {
+				t.Error("base image is not the one image/jpeg decodes")
+			}
+			if m.GainMap == nil || *m.Metadata != publicOf(testMetadata) {
+				t.Errorf("gain map %v with metadata %v: %v", m.GainMap, m.Metadata, m.GainMapError)
+			}
+		})
+	}
+	// Extraneous data that follows fill bytes is not skipped, by image/jpeg
+	// either.
+	b := slices.Concat(file[:2], []byte("\xff\xff\x00"), file[2:])
+	if _, err := jpeg.Decode(bytes.NewReader(b)); err == nil {
+		t.Fatal("jpeg.Decode read 0x00 after fill bytes")
+	}
+	var fe FormatError
+	if _, err := DecodeAll(bytes.NewReader(b)); !errors.As(err, &fe) {
+		t.Errorf("DecodeAll: %v, want a FormatError", err)
 	}
 }
 
