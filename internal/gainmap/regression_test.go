@@ -18,6 +18,14 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+// The Go compiler may fuse x*y + z into one fused multiply-add, which
+// rounds once instead of twice, on arm64, on amd64 from GOAMD64=v3 and
+// elsewhere, so the last bits of the results depend on the architecture.
+// The hash is pinned where nothing is fused, on amd64 below v3 and on 386,
+// the platforms on which the CI tests run without the race detector.
+
+//go:build (amd64 && !amd64.v3) || 386
+
 package gainmap
 
 import (
@@ -36,7 +44,9 @@ import (
 // regressionHash is the SHA-256 of every result that TestRegression
 // writes. It pins the results of the gain map and colour code, so that
 // moving or restructuring it shows in this test whether any sample
-// changed. A deliberate change to a result updates it.
+// changed. A deliberate change to a result updates it. The other tests
+// check the results against the formulas within a tolerance, on every
+// architecture.
 const regressionHash = "ab085a8a95ae918cbed6f3f5b48572f5d38151cd00d4a6ff86fe346eb4d7bd51"
 
 // TestRegression runs the first images of the corpus through the conversions, Generate and
