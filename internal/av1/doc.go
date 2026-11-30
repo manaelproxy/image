@@ -144,9 +144,14 @@
 // of 4 to 64 points, the ADST of 4, 8 and 16 points, the identity of 4
 // to 32 points, and the Walsh-Hadamard transform of a lossless block.
 // The butterfly steps of the DCT, the ADST8 and the ADST16 are written
-// once, as lists of the steps B and H in the order the specification
-// invokes them. It computes in int32, with the products in 64 bits; the
-// tests run the same code in int64 and check that the results agree.
+// once, in a test, as lists of the steps B and H in the order the
+// specification invokes them. The lists are unrolled into a function
+// for each 1D transform and length in inverse_gen.go, which a test
+// writes from them. The functions compute in int64; the test bounds
+// every value they compute, for the inputs that inverseTransform clips
+// to, well within an int32, so they give what the int32 arithmetic of
+// the specification gives. Other tests check inverseTransform against
+// applying the lists step by step, in int32 and in int64.
 //
 // The specification defines no forward transform. forwardTransform runs
 // each list in reverse with each step transposed, which is close to
@@ -155,10 +160,9 @@
 // leaves up to 7e-4 from that, and scales the result so that
 // inverseTransform returns the residual up to rounding. Its
 // Walsh-Hadamard transform undoes the inverse's steps, so that a
-// lossless block returns exactly. The reversed lists are unrolled into
-// a function for each 1D transform and length in forward_gen.go, which
-// a test writes from the lists and checks against applying them step
-// by step.
+// lossless block returns exactly. The reversed lists are unrolled in
+// the same way, into forward_gen.go, which tests check against applying
+// them step by step.
 //
 // # Untrusted input
 //

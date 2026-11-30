@@ -396,11 +396,11 @@ func FuzzDecodeTiles(f *testing.F) {
 }
 
 // FuzzInverseTransform checks that inverseTransform takes any
-// coefficients at any size and type without panicking, and that its
-// int32 arithmetic gives what the same process gives in int64, so that
-// nothing overflows. Each coefficient is three bytes of data, a signed
-// 24-bit value that may lie beyond the range Section 7.12.3 clips to;
-// the coefficients past the end of data are zero.
+// coefficients at any size and type without panicking, and that it
+// gives what the reference refInverseTransformOf gives in int32 and in
+// int64, so that nothing overflows. Each coefficient is three bytes of
+// data, a signed 24-bit value that may lie beyond the range Section
+// 7.12.3 clips to; the coefficients past the end of data are zero.
 func FuzzInverseTransform(f *testing.F) {
 	f.Add(uint16(0), []byte{0x7f, 0xff, 0xff})
 	f.Add(uint16(4), bytes.Repeat([]byte{0x40, 0x00, 0x00, 0xc0, 0x00, 0x00}, 512))

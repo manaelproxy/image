@@ -1,6 +1,7 @@
 package av1
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -69,7 +70,7 @@ func TestInverse1DFloat(t *testing.T) {
 				}
 				got := slices.Clone(in)
 				// A range this wide clamps nothing.
-				inverse1D(got, kind, n, 40)
+				refInverse1D(got, kind, n, 40)
 				want := floatInverse1D(in, kind, n)
 				for k := range got {
 					if d := math.Abs(float64(got[k]) - want[k]); d > bound {
@@ -98,7 +99,7 @@ func TestTranspose1D(t *testing.T) {
 					y[i] = int64(rnd.IntN(2*amplitude+1) - amplitude)
 				}
 				ix, fy := slices.Clone(x), slices.Clone(y)
-				inverse1D(ix, kind, n, 40)
+				refInverse1D(ix, kind, n, 40)
 				refTranspose1D(fy, kind, n)
 				var a, b float64
 				for i := range x {
@@ -274,19 +275,22 @@ func TestLosslessRoundTrip(t *testing.T) {
 	}
 }
 
-// checkNoOverflow checks that inverseTransform, which computes in int32,
-// gives what the same process gives in int64, so that no int32 has
-// overflowed.
+// checkNoOverflow checks that inverseTransform gives what the reference
+// refInverseTransformOf gives in int32, the arithmetic of the
+// specification, and in int64, so that no int32 has overflowed and
+// unrolling the transforms has changed nothing.
 func checkNoOverflow(t *testing.T, dequant []int32, txSz txSize, typ txType, bitDepth int, lossless bool) {
 	t.Helper()
 	w, h, _ := transformDims(txSz)
 	got := make([]int32, w*h)
 	inverseTransform(got, dequant, txSz, typ, bitDepth, lossless)
-	want := make([]int64, w*h)
-	inverseTransformOf(want, dequant, txSz, typ, bitDepth, lossless)
+	want := make([]int32, w*h)
+	refInverseTransformOf(want, dequant, txSz, typ, bitDepth, lossless)
+	want64 := make([]int64, w*h)
+	refInverseTransformOf(want64, dequant, txSz, typ, bitDepth, lossless)
 	for i, v := range got {
-		if int64(v) != want[i] {
-			t.Fatalf("size %d, type %d, %d bits, lossless %v: sample %d is %d in int32 and %d in int64", txSz, typ, bitDepth, lossless, i, v, want[i])
+		if v != want[i] || int64(v) != want64[i] {
+			t.Fatalf("size %d, type %d, %d bits, lossless %v: sample %d is %d, want %d in int32 and %d in int64", txSz, typ, bitDepth, lossless, i, v, want[i], want64[i])
 		}
 	}
 }
@@ -370,5 +374,159 @@ func TestTransformPanics(t *testing.T) {
 			}()
 			tc.f()
 		})
+	}
+}
+
+// BenchmarkInverseTransform measures inverseTransformScratch at each size, on
+// the coefficients of a random residual, cycling through the types that
+// are valid at the size.
+func BenchmarkInverseTransform(b *testing.B) {
+	rnd := rand.New(rand.NewPCG(17, 18))
+	for txSz := range txSizes {
+		w, h, n := transformDims(txSz)
+		var types []txType
+		for typ := range txTypes {
+			if validTransform(txSz, typ) {
+				types = append(types, typ)
+			}
+		}
+		coeffs := make([]int32, n)
+		forwardTransform(coeffs, testResiduals(rnd, w, h, 8)[3], txSz, dctDCT, false)
+		b.Run(fmt.Sprintf("%dx%d", w, h), func(b *testing.B) {
+			var x [64 * 64]int64
+			residual := make([]int32, w*h)
+			i := 0
+			for b.Loop() {
+				inverseTransformScratch(&x, residual, coeffs, txSz, types[i%len(types)], 8, false)
+				i++
+			}
+		})
+	}
+}
+
+// TestInverse1DReference checks that inverse1D gives what the reference
+// refInverse1D gives, in int32 and in int64, for inputs within the r
+// bits that inverseTransform clips them to, at each r it uses and for
+// the unit impulses of 2^24 that buildForwardGains transforms at an r
+// of 62: random ones, ones at the limits, which make H clamp, small
+// ones and impulses. A 64-point DCT has zeros beyond its first 32
+// inputs.
+func TestInverse1DReference(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(13, 14))
+	for _, kind := range []tx1D{tx1DCT, tx1ADST, tx1Identity} {
+		for n := 2; n <= kind.maxLog2(); n++ {
+			size := 1 << n
+			inputs := min(size, 32)
+			for _, r := range []uint{16, 18, 20, 62} {
+				hi := int64(1)<<(r-1) - 1
+				lo := -hi - 1
+				if r == 62 {
+					lo, hi = -1<<24, 1<<24
+				}
+				var cases [][]int64
+				for k := range inputs {
+					for _, v := range []int64{lo, hi} {
+						impulse := make([]int64, size)
+						impulse[k] = v
+						cases = append(cases, impulse)
+					}
+				}
+				for range 300 {
+					in := make([]int64, size)
+					for i := range inputs {
+						switch len(cases) % 3 {
+						case 0:
+							in[i] = lo + rnd.Int64N(hi-lo+1)
+						case 1:
+							in[i] = [2]int64{lo, hi}[rnd.IntN(2)]
+						default:
+							in[i] = rnd.Int64N(1025) - 512
+						}
+					}
+					cases = append(cases, in)
+				}
+				for _, in := range cases {
+					var got [64]int64
+					copy(got[:], in)
+					inverse1D(&got, kind, n, r)
+					want := slices.Clone(in)
+					refInverse1D(want, kind, n, r)
+					if !slices.Equal(got[:size], want) {
+						t.Fatalf("kind %d, n %d, r %d, input %v: got %v, want %v", kind, n, r, in, got[:size], want)
+					}
+					if r > 32 {
+						continue
+					}
+					want32 := make([]int32, size)
+					for i, v := range in {
+						want32[i] = int32(v)
+					}
+					refInverse1D(want32, kind, n, r)
+					for i, v := range want32 {
+						if int64(v) != got[i] {
+							t.Fatalf("kind %d, n %d, r %d, input %v: output %d is %d, want %d in int32", kind, n, r, in, i, got[i], v)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestForwardGainsReference checks that forwardGains, which inverse1D
+// computes, holds the gains that the reference refInverse1D gives for
+// each output that a transform codes.
+func TestForwardGainsReference(t *testing.T) {
+	for kind := tx1DCT; kind <= tx1Identity; kind++ {
+		for n := 2; n <= kind.maxLog2(); n++ {
+			got, want := forwardGains[kind][n], refForwardGains[kind][n]
+			if !slices.Equal(got, want[:min(len(want), 32)]) {
+				t.Errorf("kind %d, n %d: gains %v, want %v", kind, n, got, want)
+			}
+		}
+	}
+}
+
+// TestInverseTransformReference checks inverseTransform against the
+// reference refInverseTransformOf for random coefficients at every
+// size, type and bit depth, lossless included: small ones, as a coded
+// block has, ones up to the limits of step 1f of Section 7.12.3, ones
+// over the whole int32 range, which it clips, and blocks where only a
+// few are nonzero, so that whole rows are zero.
+// TestInverseTransformLimits checks the coefficients at the limits.
+func TestInverseTransformReference(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(15, 16))
+	for _, bitDepth := range []int{8, 10, 12} {
+		maxCoeff := int32(1) << (7 + bitDepth)
+		values := []func() int32{
+			func() int32 { return rnd.Int32N(257) - 128 },
+			func() int32 { return rnd.Int32N(2*maxCoeff) - maxCoeff },
+			func() int32 { return int32(rnd.Uint32()) },
+		}
+		for txSz := range txSizes {
+			_, _, n := transformDims(txSz)
+			for typ := range txTypes {
+				if !validTransform(txSz, typ) {
+					continue
+				}
+				for k := range 4 * len(values) {
+					value := values[k%len(values)]
+					dequant := make([]int32, n)
+					if k/len(values)%2 == 0 {
+						for i := range dequant {
+							dequant[i] = value()
+						}
+					} else {
+						for range 1 + rnd.IntN(4) {
+							dequant[rnd.IntN(n)] = value()
+						}
+					}
+					checkNoOverflow(t, dequant, txSz, typ, bitDepth, false)
+					if txSz == tx4x4 {
+						checkNoOverflow(t, dequant, txSz, typ, bitDepth, true)
+					}
+				}
+			}
+		}
 	}
 }
