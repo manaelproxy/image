@@ -22,6 +22,7 @@ package ultrahdr
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -517,5 +518,100 @@ func TestScanJPEGLongestSegment(t *testing.T) {
 	}
 	if _, err := scanJPEG(b[:2+2+0xffff-1]); err != io.ErrUnexpectedEOF {
 		t.Errorf("scanJPEG of a segment cut short: %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+// TestDecodeAllMetadataMemory checks what DecodeAll allocates, besides the
+// images, for the largest metadata that a file can hold for a small
+// primary image: an ICC profile in the 255 APP2 segments that its sequence
+// numbers count, which DecodeAll copies into one profile; an XMP packet
+// filling its APP1 segment with elements nested as deep as they go, the
+// most that encoding/xml allocates for one; an MPF segment listing as many
+// images as it holds, each of which DecodeAll scans for gain map metadata;
+// and a gain map whose frame header declares 65535 × 65535 pixels, which
+// DecodeAll rejects before decoding it. Each takes at most the ICC profile
+// and the few MiB that the package documentation gives. decode is called
+// rather than DecodeAll, so that the count leaves out io.ReadAll reading
+// the file.
+func TestDecodeAllMetadataMemory(t *testing.T) {
+	const slack = 8 << 20
+	base := testBase(t, 16, 12)
+	// withSegments returns base with the segments b after its SOI.
+	withSegments := func(b []byte) []byte {
+		return append(append(bytes.Clone(base[:2]), b...), base[2:]...)
+	}
+	for _, tc := range []struct {
+		name string
+		file func() []byte
+		// gainMapError reports whether a GainMapError is expected.
+		gainMapError bool
+	}{
+		{"ICC profile in 255 segments", func() []byte {
+			return withSegments(appendICC(nil, bytes.Repeat([]byte{1}, 255*maxICCChunk)))
+		}, false},
+		{"nested XMP packet", func() []byte {
+			open := `<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:hdrgm="` + nsHDRGM + `">`
+			const end = `</x:xmpmeta>`
+			n := (maxSegment - len(xmpNamespace) - len(open) - len(end)) / len("<a></a>")
+			xmp := open + strings.Repeat("<a>", n) + strings.Repeat("</a>", n) + end
+			return withSegments(appendSegment(nil, markerAPP1, xmpNamespace, []byte(xmp)))
+		}, false},
+		{"MPF segment of most images", func() []byte {
+			// The smallest image that scanJPEG reads: SOI, a scan
+			// header without components, and EOI.
+			tiny := []byte{0xff, 0xd8, 0xff, 0xda, 0, 2, 0xff, 0xd9}
+			const head = 8 + 2 + 12 + 4 // byte order and IFD offset, an IFD of one entry
+			n := (maxSegment - len(mpfSignature) - head) / mpEntrySize
+			iso := appendSegment(nil, markerAPP2, isoNamespace, []byte{0, 0, 0, 0})
+			primarySize := len(base) + len(iso) + 4 + len(mpfSignature) + head + n*mpEntrySize
+			mpfPos := 2 + len(iso) + 4 + len(mpfSignature)
+			le := binary.LittleEndian
+			mpf := append([]byte("II*\x00"), 8, 0, 0, 0, 1, 0)
+			mpf = le.AppendUint16(mpf, tagMPEntry)
+			mpf = le.AppendUint16(mpf, mpTypeUndefined)
+			mpf = le.AppendUint32(mpf, uint32(n*mpEntrySize))
+			mpf = le.AppendUint32(mpf, head)
+			mpf = le.AppendUint32(mpf, 0) // no next IFD
+			for k := range n {
+				off := 0
+				if k > 0 {
+					off = primarySize + (k-1)*len(tiny) - mpfPos
+				}
+				mpf = le.AppendUint32(mpf, 0)
+				mpf = le.AppendUint32(mpf, uint32(len(tiny)))
+				mpf = le.AppendUint32(mpf, uint32(off))
+				mpf = le.AppendUint32(mpf, 0)
+			}
+			b := withSegments(append(iso, appendSegment(nil, markerAPP2, mpfSignature, mpf)...))
+			if len(b) != primarySize {
+				t.Fatalf("primary image of %d bytes, want %d", len(b), primarySize)
+			}
+			return append(b, bytes.Repeat(tiny, n-1)...)
+		}, true},
+		{"gain map of 65535x65535", func() []byte {
+			u := xmpFile(t, &testMetadata, true)
+			u.Base = base
+			u.GainMap = declare(zeroJPEG(8, 8, []byte{0x11, 0x11, 0x11}, -1, true), maxJPEGSide, maxJPEGSide)
+			return u.Assemble()
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := tc.file()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			m, err := decode(data)
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (m.GainMapError != nil) != tc.gainMapError {
+				t.Errorf("GainMapError %v, want one: %v", m.GainMapError, tc.gainMapError)
+			}
+			n := after.TotalAlloc - before.TotalAlloc
+			t.Logf("%d-byte file, %d-byte ICC profile, %d bytes allocated", len(data), len(m.ICCProfile), n)
+			if limit := uint64(len(m.ICCProfile) + slack); n > limit {
+				t.Errorf("decode allocated %d bytes, more than the %d of the ICC profile and %d", n, limit, slack)
+			}
+		})
 	}
 }
