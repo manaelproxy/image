@@ -25,52 +25,14 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
 	"io"
 	"sync"
 	"testing"
 	"time"
 
+	"manael.org/x/image/internal/apngtest"
 	"manael.org/x/image/internal/imagetest"
 )
-
-// sequenceAnimation returns the fixture of s, in 8-bit RGBA, played plays
-// times. When hidden is set, the default image is a separate image, not
-// part of the animation; otherwise it is the first frame, which covers the
-// canvas in every sequence. Durations are coded in milliseconds.
-func sequenceAnimation(t testing.TB, s *imagetest.Sequence, hidden bool, plays uint32) *animation {
-	t.Helper()
-	a := &animation{f: rgba8, width: uint32(s.Width), height: uint32(s.Height), plays: plays, split: 2}
-	for _, f := range s.Frames {
-		fr := frame{m: f.Image, delayNum: uint16(f.DurationMS), delayDen: 1000}
-		if f.Overwrite {
-			fr.blend = 0
-		} else {
-			fr.blend = 1
-		}
-		if f.DisposeBackground {
-			fr.dispose = 1
-		}
-		a.frames = append(a.frames, fr)
-	}
-	if hidden {
-		a.hidden = gradient(s.Width, s.Height)
-	} else if a.frames[0].m.Bounds() != image.Rect(0, 0, s.Width, s.Height) {
-		t.Fatalf("%s: frame 0 does not cover the canvas", s.Name)
-	}
-	return a
-}
-
-// gradient returns a w × h translucent gradient.
-func gradient(w, h int) *image.NRGBA {
-	m := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := range h {
-		for x := range w {
-			m.SetNRGBA(x, y, color.NRGBA{uint8(x * 255 / w), uint8(y * 255 / h), 0x80, uint8(0x40 + x%0x80)})
-		}
-	}
-	return m
-}
 
 // samePixels reports an error unless a and b have the same bounds and
 // the same non-premultiplied 16-bit colour at every pixel.
@@ -137,66 +99,6 @@ func canvases(a *Animation) []image.Image {
 	return out
 }
 
-// solid returns an image of r whose pixels are all c.
-func solid(r image.Rectangle, c color.NRGBA) *image.NRGBA {
-	m := image.NewNRGBA(r)
-	for y := r.Min.Y; y < r.Max.Y; y++ {
-		for x := r.Min.X; x < r.Max.X; x++ {
-			m.SetNRGBA(x, y, c)
-		}
-	}
-	return m
-}
-
-// paletteChunks returns a PLTE chunk of n entries, and a tRNS chunk of
-// the first n/2 alphas when trns is set.
-func paletteChunks(n int, trns bool) ([]chunk, color.Palette) {
-	var plte, alpha []byte
-	var p color.Palette
-	for i := range n {
-		c := color.NRGBA{uint8(i * 37), uint8(255 - i*11), uint8(i * 5), 0xff}
-		if trns && i < n/2 {
-			c.A = uint8(i * 255 / n)
-			alpha = append(alpha, c.A)
-		}
-		plte = append(plte, c.R, c.G, c.B)
-		p = append(p, c)
-	}
-	cs := []chunk{{typ: "PLTE", data: plte}}
-	if trns {
-		cs = append(cs, chunk{typ: "tRNS", data: alpha})
-	}
-	return cs, p
-}
-
-// patterned returns an image of r in format f: an *image.Paletted of p
-// for indexed colour, and otherwise a pattern that varies every sample,
-// grey for the greyscale types.
-func patterned(r image.Rectangle, f format, p color.Palette, seed int) image.Image {
-	if f.colorType == 3 {
-		m := image.NewPaletted(r, p)
-		for i := range m.Pix {
-			m.Pix[i] = uint8((i*7 + seed) % len(p))
-		}
-		return m
-	}
-	m := image.NewNRGBA64(r)
-	for y := r.Min.Y; y < r.Max.Y; y++ {
-		for x := r.Min.X; x < r.Max.X; x++ {
-			v := uint16((x*0x1357 + y*0x2468 + seed*0x0f0f) & 0xffff)
-			c := color.NRGBA64{v, v ^ 0x5555, ^v, 0xffff - v/3}
-			if f.colorType == 0 || f.colorType == 4 {
-				c.G, c.B = c.R, c.R
-			}
-			if f.colorType == 0 || f.colorType == 2 {
-				c.A = 0xffff
-			}
-			m.SetNRGBA64(x, y, c)
-		}
-	}
-	return m
-}
-
 // translated returns an image whose pixel at p+q is m's at q.
 func translated(m image.Image, p image.Point) image.Image {
 	out := image.NewNRGBA64(m.Bounds().Add(p))
@@ -237,9 +139,9 @@ func TestDuration(t *testing.T) {
 func valid(t testing.TB) []byte {
 	t.Helper()
 	s := imagetest.Sequences()[0]
-	fx := sequenceAnimation(t, &s, true, 0)
-	fx.frames = fx.frames[:2]
-	return fx.file(t)
+	fx := apngtest.SequenceAnimation(&s, true, 0)
+	fx.Frames = fx.Frames[:2]
+	return fx.File()
 }
 
 // checkDecodeError reports an error unless err is one that DecodeAll and

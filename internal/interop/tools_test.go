@@ -46,6 +46,7 @@ const (
 	libwebpVersion     = "1.6.0"
 	libavifVersion     = "1.4.2"
 	libultrahdrVersion = "2.0.2"
+	ffmpegVersion      = "9.1"
 )
 
 // refTool is one reference executable.
@@ -71,15 +72,18 @@ var (
 	// ultrahdr_app has no version option; without arguments it prints
 	// its usage, which starts with the library's version.
 	ultrahdrApp = &refTool{name: "ultrahdr_app", env: "ULTRAHDR_APP", version: libultrahdrVersion}
+	ffmpeg      = &refTool{name: "ffmpeg", env: "FFMPEG", version: ffmpegVersion, verArgs: []string{"-version"}}
 )
 
 // avifVersionRE matches libavif's "Version: 1.4.2 (codecs...)" line,
-// uhdrVersionRE ultrahdr_app's "lib version: v2.0.2", and semverRE
-// libwebp's bare "1.6.0".
+// uhdrVersionRE ultrahdr_app's "lib version: v2.0.2", ffmpegVersionRE
+// FFmpeg's "ffmpeg version 9.1", whose releases may have two numbers, and
+// semverRE libwebp's bare "1.6.0".
 var (
-	avifVersionRE = regexp.MustCompile(`Version:\s*v?(\d+\.\d+\.\d+)`)
-	uhdrVersionRE = regexp.MustCompile(`lib version: v(\d+\.\d+\.\d+)`)
-	semverRE      = regexp.MustCompile(`\b(\d+\.\d+\.\d+)\b`)
+	avifVersionRE   = regexp.MustCompile(`Version:\s*v?(\d+\.\d+\.\d+)`)
+	uhdrVersionRE   = regexp.MustCompile(`lib version: v(\d+\.\d+\.\d+)`)
+	ffmpegVersionRE = regexp.MustCompile(`^ffmpeg version n?(\d+\.\d+(?:\.\d+)?)\b`)
+	semverRE        = regexp.MustCompile(`\b(\d+\.\d+\.\d+)\b`)
 )
 
 // parseVersion returns the first release number in a tool's version output.
@@ -88,6 +92,9 @@ func parseVersion(out []byte) string {
 		return string(m[1])
 	}
 	if m := uhdrVersionRE.FindSubmatch(out); m != nil {
+		return string(m[1])
+	}
+	if m := ffmpegVersionRE.FindSubmatch(out); m != nil {
 		return string(m[1])
 	}
 	if m := semverRE.FindSubmatch(out); m != nil {
@@ -126,14 +133,25 @@ func (rt *refTool) resolve(tb testing.TB) string {
 // run runs the tool in dir and returns its standard output.
 func (rt *refTool) run(tb testing.TB, dir string, args ...string) []byte {
 	tb.Helper()
+	out, err := rt.tryRun(tb, dir, args...)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return out
+}
+
+// tryRun runs the tool in dir and returns its standard output, or, when
+// the tool fails, an error that holds its output.
+func (rt *refTool) tryRun(tb testing.TB, dir string, args ...string) ([]byte, error) {
+	tb.Helper()
 	cmd := exec.Command(rt.resolve(tb), args...)
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		tb.Fatalf("%s %s: %v\n%s%s", rt.name, strings.Join(args, " "), err, stdout.Bytes(), stderr.Bytes())
+		return nil, fmt.Errorf("%s %s: %w\n%s%s", rt.name, strings.Join(args, " "), err, stdout.Bytes(), stderr.Bytes())
 	}
-	return stdout.Bytes()
+	return stdout.Bytes(), nil
 }
 
 // writeInputPNG writes m to dir/name as an 8-bit RGBA PNG starting at the
