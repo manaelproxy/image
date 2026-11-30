@@ -28,14 +28,18 @@ import (
 
 // Marker codes, ITU-T T.81, Table B.1.
 const (
-	markerTEM  = 0x01
-	markerRST0 = 0xd0
-	markerRST7 = 0xd7
-	markerSOI  = 0xd8
-	markerEOI  = 0xd9
-	markerSOS  = 0xda
-	markerAPP1 = 0xe1
-	markerAPP2 = 0xe2
+	markerTEM   = 0x01
+	markerSOF0  = 0xc0
+	markerSOF2  = 0xc2
+	markerRST0  = 0xd0
+	markerRST7  = 0xd7
+	markerSOI   = 0xd8
+	markerEOI   = 0xd9
+	markerSOS   = 0xda
+	markerAPP0  = 0xe0
+	markerAPP1  = 0xe1
+	markerAPP2  = 0xe2
+	markerAPP14 = 0xee
 )
 
 // The identifiers that start the payload of the application segments the
@@ -72,6 +76,16 @@ type jpegImage struct {
 	// offset of mpf[0] from the start of the image.
 	mpf    []byte
 	mpfPos int
+	// framed reports whether the image has a frame header that image/jpeg
+	// decodes, sof is its payload, and progressive reports whether it is
+	// SOF2. jfif reports whether the last APP0 segment of at least 5 bytes
+	// is a JFIF one, and adobe whether there is an Adobe APP14 segment,
+	// adobeTransform being the transform of the last one. See
+	// addFrameSegment.
+	framed, progressive bool
+	sof                 []byte
+	jfif, adobe         bool
+	adobeTransform      byte
 }
 
 // scanJPEG reads the JPEG image at the start of b, ITU-T T.81, Annex B,
@@ -147,6 +161,7 @@ func scanJPEG(b []byte) (*jpegImage, error) {
 		if !scanned {
 			img.addSegment(m, payload, i+2)
 		}
+		img.addFrameSegment(m, payload)
 		i += n
 		if m == markerSOS {
 			scanned = true
@@ -200,5 +215,26 @@ func (img *jpegImage) addSegment(m byte, payload []byte, pos int) {
 			img.mpf = payload[len(mpfSignature):]
 			img.mpfPos = pos + len(mpfSignature)
 		}
+	}
+}
+
+// addFrameSegment keeps from a marker segment what image/jpeg reads to
+// size the buffers it decodes the image into: the first frame header of
+// the frames that it decodes, SOF0 to SOF2, since it rejects a second
+// one, and its APP0 and APP14 segments, which decide whether an image of
+// three components is RGB. image/jpeg reads those segments wherever they
+// are, after a scan too, and an APP0 segment shorter than 5 bytes or an
+// APP14 one shorter than 12 does not change what it read from earlier
+// ones (processApp0Marker and processApp14Marker in image/jpeg).
+func (img *jpegImage) addFrameSegment(m byte, payload []byte) {
+	switch {
+	case m >= markerSOF0 && m <= markerSOF2:
+		if !img.framed {
+			img.framed, img.sof, img.progressive = true, payload, m == markerSOF2
+		}
+	case m == markerAPP0 && len(payload) >= 5:
+		img.jfif = string(payload[:5]) == "JFIF\x00"
+	case m == markerAPP14 && len(payload) >= 12 && string(payload[:5]) == "Adobe":
+		img.adobe, img.adobeTransform = true, payload[11]
 	}
 }
