@@ -54,14 +54,15 @@ func frameSize(sof []byte) (w, h int) {
 }
 
 // jpegBuffers returns the size in bytes of each buffer that image/jpeg
-// allocates from the frame header of img to decode it, as the Go 1.27
-// sources of image/jpeg allocate them, or nil for an image that image/jpeg
-// rejects before it allocates any (processSOF in reader.go). The buffers
-// are:
+// allocates from the frame header of img to decode it, as the Go 1.26 and
+// 1.27 sources of image/jpeg allocate them, or nil for an image that
+// image/jpeg rejects before it allocates any (processSOF in reader.go).
+// The buffers are:
 //
 //   - the image, image.Gray or image.YCbCr, whose sides are rounded up to
 //     whole MCUs, with its chroma at 4:4:4 for sampling factors that are
-//     none of the subsampling ratios of image.YCbCr (makeImg in scan.go);
+//     none of the subsampling ratios of image.YCbCr, which Go 1.27 decodes
+//     and Go 1.26 rejects before allocating (makeImg in scan.go);
 //   - for four components, the fourth one, of as many samples as the
 //     first (makeImg);
 //   - for a progressive image, the coefficients of each component, 64

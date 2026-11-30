@@ -216,25 +216,28 @@ func TestDecodeAllMemory(t *testing.T) {
 // bufferKinds are JPEG images of each kind whose buffers image/jpeg sizes
 // differently, as zeroJPEG takes them: the sampling factors of each
 // component, the transform of an Adobe segment or -1 for none, and
-// whether the image is progressive.
+// whether the image is progressive. flex marks sampling factors that are
+// none of the subsampling ratios of image.YCbCr, which image/jpeg decodes
+// from Go 1.27 and rejects before then.
 var bufferKinds = map[string]struct {
 	sampling    []byte
 	adobe       int
 	progressive bool
+	flex        bool
 }{
-	"grayscale":             {[]byte{0x11}, -1, false},
-	"grayscale 2x2":         {[]byte{0x22}, -1, false},
-	"YCbCr 4:2:0":           {[]byte{0x22, 0x11, 0x11}, -1, false},
-	"YCbCr 4:2:2":           {[]byte{0x21, 0x11, 0x11}, -1, false},
-	"YCbCr 4:1:1":           {[]byte{0x41, 0x11, 0x11}, -1, false},
-	"YCbCr 4:4:4":           {[]byte{0x11, 0x11, 0x11}, -1, false},
-	"YCbCr flex":            {[]byte{0x21, 0x12, 0x12}, -1, false},
-	"progressive grayscale": {[]byte{0x11}, -1, true},
-	"progressive YCbCr":     {[]byte{0x22, 0x11, 0x11}, -1, true},
-	"Adobe RGB":             {[]byte{0x11, 0x11, 0x11}, 0, false},
-	"CMYK":                  {[]byte{0x11, 0x11, 0x11, 0x11}, 0, false},
-	"YCbCrK":                {[]byte{0x22, 0x11, 0x11, 0x22}, 2, false},
-	"progressive CMYK":      {[]byte{0x11, 0x11, 0x11, 0x11}, 0, true},
+	"grayscale":             {[]byte{0x11}, -1, false, false},
+	"grayscale 2x2":         {[]byte{0x22}, -1, false, false},
+	"YCbCr 4:2:0":           {[]byte{0x22, 0x11, 0x11}, -1, false, false},
+	"YCbCr 4:2:2":           {[]byte{0x21, 0x11, 0x11}, -1, false, false},
+	"YCbCr 4:1:1":           {[]byte{0x41, 0x11, 0x11}, -1, false, false},
+	"YCbCr 4:4:4":           {[]byte{0x11, 0x11, 0x11}, -1, false, false},
+	"YCbCr flex":            {[]byte{0x21, 0x12, 0x12}, -1, false, true},
+	"progressive grayscale": {[]byte{0x11}, -1, true, false},
+	"progressive YCbCr":     {[]byte{0x22, 0x11, 0x11}, -1, true, false},
+	"Adobe RGB":             {[]byte{0x11, 0x11, 0x11}, 0, false, false},
+	"CMYK":                  {[]byte{0x11, 0x11, 0x11, 0x11}, 0, false, false},
+	"YCbCrK":                {[]byte{0x22, 0x11, 0x11, 0x22}, 2, false, false},
+	"progressive CMYK":      {[]byte{0x11, 0x11, 0x11, 0x11}, 0, true, false},
 }
 
 // TestJPEGBuffers checks the buffers that jpegBuffers counts against what
@@ -261,6 +264,14 @@ func TestJPEGBuffers(t *testing.T) {
 				runtime.ReadMemStats(&before)
 				_, err = jpeg.Decode(bytes.NewReader(data))
 				runtime.ReadMemStats(&after)
+				var ue jpeg.UnsupportedError
+				if tc.flex && errors.As(err, &ue) {
+					// image/jpeg before Go 1.27 rejects the sampling
+					// factors in the frame header, before allocating
+					// anything, and DecodeAll then rejects the image
+					// too.
+					t.Skipf("jpeg.Decode: %v", err)
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
