@@ -368,13 +368,22 @@ func (c *rdChooser) areaSSE(t *tileCoder, r, col int, bSize blockSize) uint64 {
 func (c *rdChooser) rectSSE(t *tileCoder, p, x0, y0, w, h int) uint64 {
 	sp, cp := &c.src.planes[p], &t.f.cur[p]
 	x1, y1 := min(x0+w, sp.width), min(y0+h, sp.height)
+	// A block may start right of the image, where it has no samples.
+	if x1 <= x0 {
+		return 0
+	}
 	var sum uint64
 	for y := y0; y < y1; y++ {
-		s, d := sp.pix[y*sp.stride:], cp.pix[y*cp.stride:]
-		for x := x0; x < x1; x++ {
-			e := int(d[x]) - int(s[x])
-			sum += uint64(e * e)
+		// Slicing each row to the rectangle once lets the loop run
+		// without a bounds check per sample.
+		s := sp.pix[y*sp.stride+x0 : y*sp.stride+x1]
+		d := cp.pix[y*cp.stride+x0:][:len(s)]
+		var row uint64
+		for x, v := range s {
+			e := int64(d[x]) - int64(v)
+			row += uint64(e * e)
 		}
+		sum += row
 	}
 	return sum
 }
