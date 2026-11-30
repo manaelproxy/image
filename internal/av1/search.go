@@ -445,7 +445,6 @@ func (d *blockDecision) setModes(b *block) {
 // if the block were not skipped.
 func (c *rdChooser) searchModes(t *tileCoder) blockDecision {
 	b := &t.b
-	saved := t.blockDecoded
 
 	// Luma.
 	var candsBuf [8]modeCand
@@ -473,7 +472,6 @@ func (c *rdChooser) searchModes(t *tileCoder) blockDecision {
 		dist, rate = dist+bestUV.dist, rate+bestUV.rate
 		nonzero = nonzero || bestUV.nonzero
 	}
-	t.blockDecoded = saved
 
 	// skip, unless the block is lossless and has levels to code.
 	skipCDF := t.skipCDF()
@@ -509,7 +507,6 @@ func (c *rdChooser) searchModes(t *tileCoder) blockDecision {
 // leaves CurrFrame holding one of the predictions.
 func (c *rdChooser) preselect(t *tileCoder, plane int, cands []modeCand) int {
 	b := &t.b
-	saved := t.blockDecoded
 	first, end := 0, 1
 	var cdf []uint16
 	if plane == 0 {
@@ -526,7 +523,7 @@ func (c *rdChooser) preselect(t *tileCoder, plane int, cands []modeCand) int {
 			b.uvMode, b.angleDeltaUV = m, d
 		}
 		t.residual(first, end)
-		t.blockDecoded = saved
+		t.clearDecoded(first, end)
 		var sse uint64
 		for p := first; p < end; p++ {
 			sse += c.planeSSE(t, p)
@@ -595,7 +592,6 @@ type coded struct {
 func (c *rdChooser) codeCandidates(t *tileCoder, plane int, cands []modeCand, cur, best **choiceList, allTypes bool) coded {
 	c.allTypes = allTypes
 	b := &t.b
-	saved := t.blockDecoded
 	first, end := 0, 1
 	var cdf []uint16
 	if plane == 0 {
@@ -619,7 +615,7 @@ func (c *rdChooser) codeCandidates(t *tileCoder, plane int, cands []modeCand, cu
 		t.trial, t.trialNonzero = true, false
 		t.residual(first, end)
 		t.trial = false
-		t.blockDecoded = saved
+		t.clearDecoded(first, end)
 		modeRate := uint64(symbolCost(cdf, int(m.mode)) + t.angleDeltaCost(m.mode, m.delta))
 		if cost := c.rdCost(c.trialDist, c.trialRate+modeRate); cost < bestCost {
 			bestCost = cost
@@ -792,15 +788,19 @@ func (c *rdChooser) coeffBits(t *tileCoder, p, x, y int, txSz txSize, typ txType
 // snapshot holds the frame state that coding a block can change, over
 // the block, so that the search can code it again from the same state.
 type snapshot struct {
-	r, c           int
-	bSize          blockSize
-	pix            [3][]uint16
-	miSizes        []blockSize
-	yModes         []predMode
-	skips          []bool
-	txTypes        []txType
-	ctx            [3][4][]uint8
-	blockDecoded   [3][32 + 2][32 + 2]bool
+	r, c    int
+	bSize   blockSize
+	pix     [3][]uint16
+	miSizes []blockSize
+	yModes  []predMode
+	skips   []bool
+	txTypes []txType
+	ctx     [3][4][]uint8
+	// decoded holds the entries of BlockDecoded of each plane that the
+	// block covers, row by row, and the only ones coding it changes, as
+	// tileCoder.decodedArea describes: at most 32 × 32, in a superblock
+	// of 128 × 128 samples.
+	decoded        [3][32 * 32]bool
 	rows, cols     int
 	planeW, planeH [3]int
 }
@@ -847,6 +847,10 @@ func (s *snapshot) save(t *tileCoder, r, c int, bSize blockSize) {
 		s.ctx[p][1] = append(s.ctx[p][1][:0], t.aboveDc[p][x4:x4+w4]...)
 		s.ctx[p][2] = append(s.ctx[p][2][:0], t.leftLevel[p][y4:y4+h4]...)
 		s.ctx[p][3] = append(s.ctx[p][3][:0], t.leftDc[p][y4:y4+h4]...)
+		dy, dx, dh, dw := t.decodedArea(p, r, c, bSize)
+		for y := range dh {
+			copy(s.decoded[p][y*dw:], t.blockDecoded[p][dy+y][dx:dx+dw])
+		}
 	}
 	s.rows, s.cols = min(bh4, f.miRows-r), min(bw4, f.miCols-c)
 	s.miSizes, s.yModes, s.skips, s.txTypes = s.miSizes[:0], s.yModes[:0], s.skips[:0], s.txTypes[:0]
@@ -857,7 +861,6 @@ func (s *snapshot) save(t *tileCoder, r, c int, bSize blockSize) {
 		s.skips = append(s.skips, f.skips[i:i+s.cols]...)
 		s.txTypes = append(s.txTypes, f.txTypes[i:i+s.cols]...)
 	}
-	s.blockDecoded = t.blockDecoded
 }
 
 // restore sets the state back to what save recorded.
@@ -893,6 +896,10 @@ func (s *snapshot) restoreState(t *tileCoder) {
 		copy(t.aboveDc[p][x4:x4+w4], s.ctx[p][1])
 		copy(t.leftLevel[p][y4:y4+h4], s.ctx[p][2])
 		copy(t.leftDc[p][y4:y4+h4], s.ctx[p][3])
+		dy, dx, dh, dw := t.decodedArea(p, r, c, s.bSize)
+		for y := range dh {
+			copy(t.blockDecoded[p][dy+y][dx:dx+dw], s.decoded[p][y*dw:])
+		}
 	}
 	for y := range s.rows {
 		i := t.mi(r+y, c)
@@ -901,5 +908,4 @@ func (s *snapshot) restoreState(t *tileCoder) {
 		copy(f.skips[i:i+s.cols], s.skips[y*s.cols:])
 		copy(f.txTypes[i:i+s.cols], s.txTypes[y*s.cols:])
 	}
-	t.blockDecoded = s.blockDecoded
 }

@@ -136,8 +136,8 @@ type blockChooser interface {
 	// modes sets the skip flag and the modes of t.b, whose position,
 	// size, availability and transform size are set, to values that
 	// intra_frame_mode_info() can code for it. It may predict and
-	// reconstruct the block to choose them, saving and restoring
-	// t.blockDecoded, with t.trial set while it reconstructs. While t.est
+	// reconstruct the block to choose them, setting t.blockDecoded back
+	// with clearDecoded, with t.trial set while it reconstructs. While t.est
 	// is set, it may set t.b.reconstructed, if the block is not skipped
 	// and it has left CurrFrame holding the reconstruction of the block
 	// with those modes and the levels that quantize will give.
@@ -399,6 +399,35 @@ func (t *tileCoder) clearBlockDecodedFlags(r, c int) {
 			}
 		}
 		bd[sb4>>subY+1][0] = false
+	}
+}
+
+// decodedArea returns the first row and column, offset by one as in
+// blockDecoded, and the number of rows and columns of the entries of
+// BlockDecoded of plane p that the block of size bSize at r, c covers.
+// The transform blocks of the block, which Section 5.11.35 marks
+// decoded, lie inside it, so coding it changes no other entry; in
+// 4:2:0, the chroma of a block narrower or shorter than 8 luma samples
+// covers that of the blocks before it too, which have none.
+func (t *tileCoder) decodedArea(p, r, c int, bSize blockSize) (y0, x0, h, w int) {
+	subX, subY := t.f.planeSubsampling(p)
+	mask := t.f.sbSize4 - 1
+	return (r&mask)>>subY + 1, (c&mask)>>subX + 1, max(1, int(numH4[bSize])>>subY), max(1, int(numW4[bSize])>>subX)
+}
+
+// clearDecoded sets back to false the entries of BlockDecoded that
+// coding the planes from first to before end of the current block set.
+// No block before the current one sets an entry it covers, so they
+// are all false until it is coded, and this leaves BlockDecoded as it
+// was before, without the search saving a copy of it.
+func (t *tileCoder) clearDecoded(first, end int) {
+	b := &t.b
+	for p := first; p < end; p++ {
+		y0, x0, h, w := t.decodedArea(p, b.miRow, b.miCol, b.miSize)
+		bd := &t.blockDecoded[p]
+		for y := y0; y < y0+h; y++ {
+			clear(bd[y][x0 : x0+w])
+		}
 	}
 }
 

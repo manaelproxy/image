@@ -395,13 +395,13 @@ func (c *predChooser) modes(t *tileCoder) {
 	}
 	// Reconstruct the block with its residuals, to skip it if every
 	// level is zero. Its coding takes the same choices again.
-	saved := t.blockDecoded
 	c.choices, c.next = c.choices[:0], 0
 	b.skip = false
 	t.trial, t.trialNonzero = true, false
-	t.residual(0, 1+2*b2i(b.hasChroma))
+	end := 1 + 2*b2i(b.hasChroma)
+	t.residual(0, end)
 	t.trial = false
-	t.blockDecoded = saved
+	t.clearDecoded(0, end)
 	b.skip = !t.trialNonzero
 }
 
@@ -413,7 +413,6 @@ func (c *predChooser) modes(t *tileCoder) {
 // as it was.
 func (c *predChooser) bestModes(t *tileCoder, first, end int) (predMode, int) {
 	b := &t.b
-	saved := t.blockDecoded
 	bestMode, bestDelta, bestSSE := dcPred, 0, uint64(1<<64-1)
 	for m := dcPred; m <= paethPred; m++ {
 		deltas := 0
@@ -427,7 +426,7 @@ func (c *predChooser) bestModes(t *tileCoder, first, end int) (predMode, int) {
 				b.uvMode, b.angleDeltaUV = m, d
 			}
 			t.residual(first, end)
-			t.blockDecoded = saved
+			t.clearDecoded(first, end)
 			var sse uint64
 			for p := first; p < end; p++ {
 				sse += c.sse(t, p)
