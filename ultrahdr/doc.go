@@ -188,7 +188,9 @@
 // allocates 12 bytes per pixel of the base image for its linear version,
 // and as much again for the HDR rendition when it converts its primaries,
 // besides the gain map and its accumulators; EncodeAll keeps the whole
-// file in memory before writing it.
+// file in memory before writing it, and so returns an UnsupportedError,
+// where an int is 32 bits, for a file of 2 GiB or more, which a byte
+// slice cannot hold.
 //
 // The package keeps no mutable state, so DecodeAll and EncodeAll may be
 // called from any number of goroutines at once, each with its own reader

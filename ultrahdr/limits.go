@@ -26,11 +26,12 @@ import (
 )
 
 // maxBuffer is the largest buffer, in bytes, that DecodeAll has image/jpeg
-// allocate to decode an image: the largest that an int counts, 2 GiB - 1
-// where an int is 32 bits. image/jpeg sizes its buffers from the frame
-// header with int arithmetic and panics on one that overflows, so DecodeAll
-// checks them before calling jpeg.Decode. Where an int is 64 bits, no
-// frame header asks for a buffer that large.
+// allocate to decode an image, and that EncodeAll joins a file into: the
+// largest that an int counts, 2 GiB - 1 where an int is 32 bits. image/jpeg
+// sizes its buffers from the frame header with int arithmetic and panics
+// on one that overflows, so DecodeAll checks them before calling
+// jpeg.Decode. Where an int is 64 bits, no frame header asks for a buffer
+// that large.
 const maxBuffer = math.MaxInt
 
 // checkBuffers returns an UnsupportedError for a JPEG image that image/jpeg
