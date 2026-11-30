@@ -107,8 +107,10 @@ const (
 // partition's coding, so that each block is coded once for each
 // candidate of the smallest block searched that holds it, not again at
 // every level above. Its choices are recorded for each superblock, and
-// the writing that follows takes them, and the reconstruction that the
-// search left, rather than reconstructing the blocks again.
+// collect gathers those of the blocks the superblock is coded with, which
+// the writing takes, with the reconstruction that the search left, rather
+// than reconstructing the blocks again. rdEncoder searches different
+// superblocks in different goroutines, each with a chooser of its own.
 type rdChooser struct {
 	src *source
 	// lambda is λ in the units of rdCost.
@@ -221,12 +223,18 @@ func (l *choiceList) add(typ txType, levels []int32) {
 func newRDChooser(src *source, f *frameState) *rdChooser {
 	q := int64(f.acQ[0])
 	defaults := newDefaultCDFs(f.hdr.Quantization.BaseQIdx)
+	c := &rdChooser{src: src, lambda: max(lambdaScale*q*q>>6, 1), defaults: defaults, costs: newCoeffCosts(defaults)}
+	return c.fork()
+}
+
+// fork returns a chooser with the parameters of c and scratch space of
+// its own, which another goroutine can search with while c does. They
+// share the default CDFs and the costs of the coefficients, which
+// neither changes.
+func (c *rdChooser) fork() *rdChooser {
 	return &rdChooser{
-		src:      src,
-		lambda:   max(lambdaScale*q*q>>6, 1),
-		defaults: defaults,
-		costs:    newCoeffCosts(defaults),
-		cur:      newLumaChoiceList(), best: newLumaChoiceList(),
+		src: c.src, lambda: c.lambda, defaults: c.defaults, costs: c.costs,
+		cur: newLumaChoiceList(), best: newLumaChoiceList(),
 		curUV: new(choiceList), bestUV: new(choiceList),
 	}
 }
@@ -263,12 +271,6 @@ func (c *rdChooser) partition(t *tileCoder, r, col int, bSize blockSize, hasRows
 		return c.forceP, false
 	}
 	mask := t.f.sbSize4 - 1
-	if bSize == t.f.sbSize && !t.est {
-		// A new superblock.
-		c.parts = [16][16][5]uint8{}
-		clear(c.blocks[:])
-		c.decisions, c.choices, c.levels = c.decisions[:0], c.choices[:0], c.levels[:0]
-	}
 	d := &c.parts[r&mask][col&mask][miWidthLog2[bSize]]
 	if *d != 0 {
 		return partition(*d - 1), false
@@ -287,8 +289,7 @@ type searchState struct{ before, best snapshot }
 // r, c that costs least, and whether it has coded the block with it, as
 // blockChooser.partition reports. It codes the block with each partition
 // it chooses between, and leaves the state that the one it returns
-// leaves: all of it while t.est is set, with t.bits counting its bits,
-// and otherwise CurrFrame alone.
+// leaves, with t.bits counting its bits.
 func (c *rdChooser) searchPartition(t *tileCoder, r, col int, bSize blockSize, hasRows, hasCols bool) (partition, bool) {
 	var buf [4]partition
 	cands := buf[:0]
@@ -303,11 +304,6 @@ func (c *rdChooser) searchPartition(t *tileCoder, r, col int, bSize blockSize, h
 	}
 	if len(cands) == 1 {
 		return cands[0], false
-	}
-	writing := !t.est
-	var restore func()
-	if writing {
-		restore = c.estimate(t)
 	}
 	depth := int(miWidthLog2[t.f.sbSize] - miWidthLog2[bSize])
 	for len(c.snapshots) <= depth {
@@ -336,14 +332,6 @@ func (c *rdChooser) searchPartition(t *tileCoder, r, col int, bSize blockSize, h
 				s.best.save(t, r, col, bSize)
 			}
 		}
-	}
-	if writing {
-		if bestI < last {
-			s.best.restorePixels(t)
-		}
-		s.before.restoreState(t)
-		restore()
-		return best, true
 	}
 	if bestI < last {
 		s.best.restore(t)
@@ -419,10 +407,14 @@ func (c *rdChooser) modes(t *tileCoder) {
 
 // apply gives the current block the choices of d.
 func (c *rdChooser) apply(t *tileCoder, d *blockDecision) {
-	b := &t.b
+	d.setModes(&t.b)
+	c.replay, c.next = c.choices[d.first:d.first+d.n], 0
+}
+
+// setModes gives b the modes, the angle deltas and the skip flag of d.
+func (d *blockDecision) setModes(b *block) {
 	b.yMode, b.angleDeltaY, b.uvMode, b.angleDeltaUV = d.yMode, int(d.angleDeltaY), d.uvMode, int(d.angleDeltaUV)
 	b.skip = d.skip
-	c.replay, c.next = c.choices[d.first:d.first+d.n], 0
 }
 
 // searchModes chooses the modes, the transform types and levels, and the

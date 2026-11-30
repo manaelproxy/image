@@ -128,12 +128,10 @@ type blockChooser interface {
 	// partition returns the partition of the block of size bSize at
 	// mode info position r, c, which must be one that decode_partition()
 	// can code there, as validPartition reports, and whether it has
-	// coded the block with it already, as a search may. While t.est is
-	// set, a block it has coded is one whose state and t.bits are those
-	// that coding it leaves, and the syntax codes nothing more for it;
-	// otherwise, it is one whose reconstruction CurrFrame holds, the rest
-	// of the state being as the chooser found it, and the syntax codes
-	// its symbols without predicting or reconstructing it again.
+	// coded the block with it already, as a search may while t.est is
+	// set: a block it has coded is one whose state and t.bits are those
+	// that coding it leaves, and the syntax codes nothing more for it.
+	// It reports a block coded only while t.est is set.
 	partition(t *tileCoder, r, c int, bSize blockSize, hasRows, hasCols bool) (partition, bool)
 	// modes sets the skip flag and the modes of t.b, whose position,
 	// size, availability and transform size are set, to values that
@@ -261,9 +259,9 @@ type tileCoder struct {
 	est  bool
 	bits uint64
 	// reconstructed is set while the encoder writes blocks whose
-	// reconstruction CurrFrame already holds, because the chooser coded
-	// them to choose them: their transform blocks are neither predicted
-	// nor reconstructed again.
+	// reconstruction its search has already made, because it coded them
+	// to choose them: their transform blocks are neither predicted nor
+	// reconstructed again, and CurrFrame is not read.
 	reconstructed bool
 }
 
@@ -271,9 +269,15 @@ type tileCoder struct {
 // the frame f, with the CDFs that init_symbol() starts it with, and the
 // contexts that clear_above_context() clears.
 func newTileCoder(f *frameState, tileRow, tileCol int) *tileCoder {
+	return newTileCoderCDFs(f, tileRow, tileCol, newDefaultCDFs(f.hdr.Quantization.BaseQIdx))
+}
+
+// newTileCoderCDFs is newTileCoder with the CDFs cdf, which the coder
+// adapts unless it only estimates.
+func newTileCoderCDFs(f *frameState, tileRow, tileCol int, cdf *cdfs) *tileCoder {
 	ti := &f.hdr.TileInfo
 	t := &tileCoder{
-		f: f, cdf: newDefaultCDFs(f.hdr.Quantization.BaseQIdx),
+		f: f, cdf: cdf,
 		miRowStart: ti.MiRowStarts[tileRow], miRowEnd: ti.MiRowStarts[tileRow+1],
 		miColStart: ti.MiColStarts[tileCol], miColEnd: ti.MiColStarts[tileCol+1],
 	}
@@ -346,19 +350,29 @@ func (t *tileCoder) mi(r, c int) int { return r*t.f.miCols + c }
 func (t *tileCoder) tile() {
 	sb4 := t.f.sbSize4
 	for r := t.miRowStart; r < t.miRowEnd; r += sb4 {
-		// clear_left_context()
-		for p := range t.f.numPlanes {
-			clear(t.leftLevel[p])
-			clear(t.leftDc[p])
-		}
+		t.clearLeftContext()
 		for c := t.miColStart; c < t.miColEnd; c += sb4 {
-			t.clearBlockDecodedFlags(r, c)
-			t.partition(r, c, t.f.sbSize)
+			t.superblock(r, c)
 			if t.err != nil {
 				return
 			}
 		}
 	}
+}
+
+// clearLeftContext is clear_left_context() of Section 5.11.2, for the
+// contexts that the tile syntax of this package reads.
+func (t *tileCoder) clearLeftContext() {
+	for p := range t.f.numPlanes {
+		clear(t.leftLevel[p])
+		clear(t.leftDc[p])
+	}
+}
+
+// superblock codes the superblock at r, c, as decode_tile() codes each.
+func (t *tileCoder) superblock(r, c int) {
+	t.clearBlockDecodedFlags(r, c)
+	t.partition(r, c, t.f.sbSize)
 }
 
 // clearBlockDecodedFlags is clear_block_decoded_flags() of Section
@@ -398,12 +412,8 @@ func (t *tileCoder) partition(r, c int, bSize blockSize) {
 		if !validPartition(p, bSize, hasRows, hasCols) {
 			panic("av1: encoder chose a partition the syntax cannot code")
 		}
-		switch {
-		case coded && t.est:
+		if coded {
 			return
-		case coded && !t.reconstructed:
-			t.reconstructed = true
-			defer func() { t.reconstructed = false }()
 		}
 	}
 	if bSize >= block8x8 && (hasRows || hasCols) {

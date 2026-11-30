@@ -83,9 +83,10 @@ type Options struct {
 // and its residual quantized and coded with the transform of the
 // largest size the block allows. The partitions, the modes and their
 // angle deltas, the transform types and the skip flags are chosen by
-// the rate-distortion search that rdChooser describes. The loop filter,
-// CDEF, loop restoration, chroma from luma, filter intra, the intra
-// edge filter, palette, intra block copy, quantizer matrices,
+// the rate-distortion search that rdChooser describes, which runs in up
+// to GOMAXPROCS goroutines; the output does not depend on how many. The
+// loop filter, CDEF, loop restoration, chroma from luma, filter intra,
+// the intra edge filter, palette, intra block copy, quantizer matrices,
 // segmentation and delta q are left off.
 func Encode(img image.Image, o *Options) (*Encoded, error) {
 	q := DefaultQuality
@@ -136,8 +137,11 @@ var qualityKnots = [...]struct{ quality, baseQIdx int }{
 // encodeParams are the encoder's choices that tests vary.
 type encodeParams struct {
 	// choose, if not nil, makes the choices of the tile syntax instead of
-	// predChooser.
+	// rdChooser, in the calling goroutine.
 	choose func(src *source) blockChooser
+	// workers, if not 0, is how many goroutines rdChooser searches in at
+	// most, rather than GOMAXPROCS.
+	workers int
 	// baseQIdx is base_q_idx.
 	baseQIdx uint8
 	// tileColsLog2 and tileRowsLog2 add to the smallest TileColsLog2 and
@@ -200,20 +204,25 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	seq := encoderSequence(src)
 	hdr := encoderFrameHeader(seq, p.baseQIdx, p.tileColsLog2, p.tileRowsLog2)
 	f := newFrameState(seq, hdr)
-	var choose blockChooser = newRDChooser(src, f)
+	var codeTile func(row, col int) []byte
 	if p.choose != nil {
-		choose = p.choose(src)
+		choose := p.choose(src)
+		codeTile = func(row, col int) []byte {
+			t := newTileCoder(f, row, col)
+			t.enc, t.choose, t.trace, t.levels = &symbolEncoder{}, choose, p.trace, p.levels
+			t.enc.init(hdr.DisableCDFUpdate)
+			t.tile()
+			return t.enc.finish()
+		}
+	} else {
+		codeTile = newRDEncoder(src, f, p).tile
 	}
 	ti := &hdr.TileInfo
 	tiles := make([][]byte, 0, ti.NumTiles())
 	largest := 0
 	for row := range ti.TileRows {
 		for col := range ti.TileCols {
-			t := newTileCoder(f, row, col)
-			t.enc, t.choose, t.trace, t.levels = &symbolEncoder{}, choose, p.trace, p.levels
-			t.enc.init(hdr.DisableCDFUpdate)
-			t.tile()
-			data := t.enc.finish()
+			data := codeTile(row, col)
 			if len(tiles) < ti.NumTiles()-1 {
 				largest = max(largest, len(data))
 			}
