@@ -54,14 +54,14 @@ type variedChooser struct {
 	quant *predChooser
 }
 
-func (c *variedChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) partition {
+func (c *variedChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) (partition, bool) {
 	var ps []partition
 	for p := range numPartitions {
 		if validPartition(p, bSize, hasRows, hasCols) {
 			ps = append(ps, p)
 		}
 	}
-	return ps[c.r.IntN(len(ps))]
+	return ps[c.r.IntN(len(ps))], false
 }
 
 func (c *variedChooser) modes(t *tileCoder) {

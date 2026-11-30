@@ -170,7 +170,7 @@ func TestEncodeCorpus(t *testing.T) {
 // tile syntax is taken.
 type randomChooser struct{ r *rand.Rand }
 
-func (c *randomChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) partition {
+func (c *randomChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) (partition, bool) {
 	var ps []partition
 	for p := range numPartitions {
 		if validPartition(p, bSize, hasRows, hasCols) {
@@ -179,9 +179,9 @@ func (c *randomChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRo
 	}
 	// Split large blocks more often, so that small blocks are common.
 	if bSize >= block32x32 && c.r.IntN(2) == 0 && validPartition(partitionSplit, bSize, hasRows, hasCols) {
-		return partitionSplit
+		return partitionSplit, false
 	}
-	return ps[c.r.IntN(len(ps))]
+	return ps[c.r.IntN(len(ps))], false
 }
 
 func (c *randomChooser) modes(t *tileCoder) {

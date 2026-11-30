@@ -362,18 +362,18 @@ type coeffChoice struct {
 	quant []int32
 }
 
-func (c *predChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) partition {
+func (c *predChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) (partition, bool) {
 	switch {
 	case numW4[bSize] > numW4[c.target]:
-		return partitionSplit
+		return partitionSplit, false
 	case hasRows && hasCols:
-		return partitionNone
+		return partitionNone, false
 	case hasCols:
-		return partitionHorz
+		return partitionHorz, false
 	case hasRows:
-		return partitionVert
+		return partitionVert, false
 	}
-	return partitionSplit
+	return partitionSplit, false
 }
 
 func (c *predChooser) modes(t *tileCoder) {
