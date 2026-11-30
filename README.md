@@ -86,11 +86,11 @@ The AV1 encoder that `avif.Encode` will expose was measured against `avifenc` fr
 | ---------------------------------- | ----- |
 | Size, geometric mean of the corpus | 1.01  |
 | Size, photograph                   | 0.97  |
-| Encode time, total of the corpus   | 7.0   |
-| Encode time, photograph            | 5.7   |
+| Encode time, total of the corpus   | 6.5   |
+| Encode time, photograph            | 5.2   |
 
 - **Size** comes from `BenchmarkAVIFSize`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes: the files are compared at equal SSIM, over the range of SSIM that both encoders reach as `Quality` and `-q` run from 5 to 100. On the four photographs, the real one and three generated, the encoder is 2% to 6% smaller; the two illustrations are 11% and 22% larger, and the gradients range from 14% smaller to 18% larger. The images with alpha are left out, since the encoder codes no alpha yet. SSIM is the only measure of quality taken, and it is computed on luma, so the ratio at equal PSNR, or with the chroma weighed, is not known; neither is the ratio against `avifenc`'s slower speeds.
-- **Encode time** is the median of six runs of `BenchmarkAVIFEncode` at quality 75, for both encoders on a single core of an Intel Core Ultra 5 125H. The time of `avifenc` is that of its whole process, including starting it and reading the PNG, so the ratios understate the difference, most for the small generated images. Over the corpus, quality 50 takes 8.4 times as long as `avifenc` and quality 90 6.1 times. The encoder allocates 4.4 MiB per encode of the photograph; the allocations of `avifenc`, a separate process, are not measured.
+- **Encode time** is the median of six runs of `BenchmarkAVIFEncode` at quality 75, for both encoders on a single core of an Intel Core Ultra 5 125H. The time of `avifenc` is that of its whole process, including starting it and reading the PNG, so the ratios understate the difference, most for the small generated images. Over the corpus, quality 50 takes 7.9 times as long as `avifenc` and quality 90 5.6 times. The encoder allocates 4.4 MiB per encode of the photograph; the allocations of `avifenc`, a separate process, are not measured.
 
 Where the encoder falls behind, and the time it takes, follow from choices the project makes on purpose:
 
