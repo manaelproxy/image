@@ -164,6 +164,15 @@ The `apng` package registers nothing: an APNG file starts with the PNG signature
 
 `Decode` returns the standard library type that matches the coded data, converting only when none does: `*image.YCbCr` for opaque 8-bit lossy data, `*image.NYCbCrA` for 8-bit lossy data with alpha, `*image.Gray` for 8-bit monochrome, and `*image.NRGBA` for WebP lossless. The standard library has no YCbCr type deeper than 8 bits, so 10-bit AVIF is returned as `*image.NRGBA64`, or `*image.Gray16` when monochrome.
 
+The standard library's YCbCr types hold samples that `image/color` converts by the BT.601 matrix in the full range, as JFIF defines them, and `*image.Gray` holds full-range samples. AVIF samples are returned in those types as they are only when they mean the same, and converted otherwise, so that no colour is misread:
+
+- 8-bit 4:2:0 samples coded with the BT.601 matrix (matrix coefficients 5 or 6), or with an unspecified one (2), in the full range are returned as `*image.YCbCr`, or `*image.NYCbCrA` with alpha. With another matrix or in the limited range, they are converted to RGB and returned as `*image.NRGBA`.
+- 8-bit monochrome samples are returned as `*image.Gray`, converted from the limited range if they are coded in it, and as `*image.NRGBA` with alpha.
+- 10-bit samples are converted to `*image.NRGBA64`, or to `*image.Gray16` when monochrome without alpha.
+- Colour premultiplied by alpha, which a 'prem' item reference signals, is returned as `*image.RGBA`, or `*image.RGBA64` for 10-bit samples, the types whose colour the standard library takes to be premultiplied.
+
+The colour description that applies is that of the `colr` property of the image when it has one of type `nclx`, and that of the AV1 sequence header otherwise; an unspecified matrix is read as BT.601, as `image/color` reads a YCbCr image. The conversion inverts the equations of ITU-T H.273, Section 8.3, for BT.709, BT.601 and BT.2020 non-constant luminance in either range, and each pixel takes the chroma sample that covers it, as `image/color` reads `*image.YCbCr`. The colour primaries and transfer characteristics are not converted, so the values are those that the file codes. `Decode` returns an `UnsupportedError` rather than colours it would misread: the PQ and HLG transfer characteristics, other matrices such as YCgCo, ICtCp and the constant luminance ones, and 12-bit, 4:4:4 and 4:2:2 samples.
+
 ### Options
 
 `Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`. `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
