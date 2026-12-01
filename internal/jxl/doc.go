@@ -27,7 +27,8 @@
 // decoders of its groups. It decodes the entropy-coded streams that the
 // ICC profile and a permuted table of contents are, with the entropy
 // decoder that the decoders of the sections will share, and writes them
-// with the entropy encoder that the image encoders will share.
+// with the entropy encoder that the image encoders will share. It decodes
+// the channels of a Modular frame of one group without transforms.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -194,4 +195,49 @@
 // profile is read back, and written with a code of 8 bits a byte if the
 // decoder would refuse it for decoding more than 256 bytes for each byte
 // read.
+//
+// # Modular
+//
+// DecodeModular decodes the channels of a Modular frame (Section 5): the
+// colour channels, one for a greyscale image that is not XYB encoded and
+// three otherwise, and each extra channel. They are coded in the
+// Modular stream that LfGlobal ends with, after the LF dequantisation
+// factors, together with a global MA tree if the frame has one: a
+// header with the parameters of the self-correcting predictor, an MA
+// tree of the stream's own if it does not use the global one, and the
+// residuals of each channel in turn, row by row. For each sample the
+// properties of Section 5.2.1 are computed from the samples decoded
+// around it, from the errors of the self-correcting predictor and from
+// the same position in earlier channels of its size; the tree takes
+// them to a leaf, which gives the context of the residual, a predictor
+// of Section 5.2.3 and a multiplier and offset of the residual. The
+// arithmetic, including where 64-bit values are kept in 32 bits and
+// where the self-correcting predictor divides by a table, is that of
+// libjxl's DecodeModularChannelMAANS, detail::Predict and
+// weighted::State, which a decoder must follow to decode the samples
+// that libjxl's encoder coded.
+//
+// The package decodes frames of one group whose stream has no
+// transforms; it returns an UnsupportedError for a VarDCT frame, one of
+// several groups, one with patches, splines or noise, and a stream with
+// transforms. The decoder takes untrusted input, and returns a
+// FormatError for a malformed stream:
+//
+//   - An MA tree with a property above 255, a predictor above 13, a
+//     multiplier of 2^31 or more, a decision that a node above it on the
+//     same property leaves one side of unreachable, more than 2047 levels,
+//     or more nodes than the limit of libjxl's decoder, one more than
+//     1024 plus a sixteenth of the samples of the frame for a global
+//     tree and than 1024 plus the samples of the stream for a local one,
+//     and at most 2^22 and 2^20, is malformed. So is a stream that asks
+//     for a global tree the frame does not have, an LF dequantisation
+//     factor below 10^-8 and a final ANS state other than the initial
+//     one.
+//   - A tree grows a node at a time with the symbols decoded, as do the
+//     context map of its leaves and its entropy code. The samples of a
+//     channel are allocated when its decoding starts, and are bounded by
+//     the group, at most 1024 × 1024, and the channels by the extra
+//     channels that the level allows. A residual, a multiplier and an
+//     offset can make a sample overflow 32 bits, which then wraps, as in
+//     libjxl.
 package jxl
