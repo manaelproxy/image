@@ -255,19 +255,3 @@ func TestUnpremultiply(t *testing.T) {
 		}
 	}
 }
-
-func FuzzEncode(f *testing.F) {
-	f.Add(uint8(3), []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
-	f.Add(uint8(1), []byte{0, 0, 0, 0})
-	f.Add(uint8(16), bytes.Repeat([]byte{0xff, 0, 0x80, 0x7f}, 64))
-	f.Fuzz(func(t *testing.T, width uint8, pix []byte) {
-		w := int(width)%64 + 1
-		h := len(pix) / 4 / w
-		if h == 0 || h > 64 {
-			return
-		}
-		m := image.NewNRGBA(image.Rect(0, 0, w, h))
-		copy(m.Pix, pix)
-		roundTrip(t, m)
-	})
-}

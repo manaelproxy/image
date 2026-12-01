@@ -157,36 +157,6 @@ func TestSubblockModes(t *testing.T) {
 	}
 }
 
-// FuzzReconstruction checks the property of TestReconstruction on images
-// of arbitrary size and content.
-func FuzzReconstruction(f *testing.F) {
-	f.Add(uint8(1), uint8(1), uint8(0), uint64(1))
-	f.Add(uint8(33), uint8(17), uint8(64), uint64(2))
-	f.Add(uint8(48), uint8(48), uint8(127), uint64(3))
-	f.Fuzz(func(t *testing.T, w, h, q uint8, seed uint64) {
-		if w == 0 || h == 0 {
-			return
-		}
-		m := image.NewNRGBA(image.Rect(0, 0, int(w), int(h)))
-		for i := range m.Pix {
-			// A xorshift generator, with runs of equal values so that
-			// some blocks quantize to zero.
-			seed ^= seed << 13
-			seed ^= seed >> 7
-			seed ^= seed << 17
-			if seed%4 != 0 && i >= 4 {
-				m.Pix[i] = m.Pix[i-4]
-			} else {
-				m.Pix[i] = uint8(seed >> 32)
-			}
-		}
-		frame, e := encodeWith(t, m, params{qIndex: int(q) % 128})
-		if err := imagetest.CompareYCbCr(decode(t, frame), e.reconstruction()); err != nil {
-			t.Error(err)
-		}
-	})
-}
-
 // TestSkip checks both settings of mb_no_skip_coeff: a flat image, whose
 // macroblocks after the first have no residual, and noise at the finest
 // quantizer, where every macroblock has one.

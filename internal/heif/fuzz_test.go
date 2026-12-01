@@ -1,0 +1,130 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package heif
+
+import (
+	"bytes"
+	"reflect"
+	"testing"
+)
+
+// FuzzRead checks that Read returns a documented error or a File, and
+// that a File it returns is returned again, without data too, and can be
+// written and read back unchanged.
+func FuzzRead(f *testing.F) {
+	for _, alpha := range []bool{false, true} {
+		file := testFile(alpha)
+		file.Primary.Transforms = []Transform{{Kind: RotationTransform, Angle: 1}}
+		var buf bytes.Buffer
+		if err := Write(&buf, file); err != nil {
+			f.Fatal(err)
+		}
+		f.Add(buf.Bytes())
+	}
+	for _, fx := range fixtures {
+		b, err := readFixture(fx.name)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(b)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		full, errFull, head, errHead := readBoth(b)
+		for _, err := range []error{errFull, errHead} {
+			if k := errorKind(err); k != "nil" && k != "format" && k != "unsupported" && k != "eof" {
+				t.Fatalf("Read returned %v", err)
+			}
+		}
+		if errFull != nil {
+			return
+		}
+		if errHead != nil || !reflect.DeepEqual(head, withoutData(full)) {
+			t.Fatalf("Read without data returned %+v, %v; with data %+v", head, errHead, full)
+		}
+		var buf bytes.Buffer
+		if err := Write(&buf, full); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		again, err := Read(&buf, true)
+		if err != nil {
+			t.Fatalf("Read of Write's output: %v", err)
+		}
+		if !reflect.DeepEqual(again, full) {
+			t.Fatalf("Read of Write's output returned\n%+v\nwant\n%+v", again, full)
+		}
+	})
+}
+
+func FuzzWrite(f *testing.F) {
+	f.Add(uint32(33), uint32(17), []byte{0x04, 0x0c, 0x00}, []byte{0x04, 0x1c, 0x00}, []byte("data"), []byte("alpha"), uint8(0))
+	f.Add(uint32(1), uint32(1), []byte{0x3f, 0x40, 0x1f}, []byte{}, []byte{0}, []byte{}, uint8(0xff))
+	f.Fuzz(func(t *testing.T, width, height uint32, primary, alpha, data, alphaData []byte, opts uint8) {
+		file := &File{Primary: Image{Width: width, Height: height, Config: fuzzConfig(primary), Data: data}}
+		if opts&1 != 0 {
+			file.Primary.Color = &NCLX{ColourPrimaries: uint16(opts), TransferCharacteristics: uint16(opts) << 3, MatrixCoefficients: 9, FullRange: opts&2 != 0}
+		}
+		if opts&4 != 0 {
+			file.Primary.Transforms = append(file.Primary.Transforms, Transform{Kind: RotationTransform, Angle: opts >> 6})
+		}
+		if opts&8 != 0 {
+			file.Primary.Transforms = append(file.Primary.Transforms, Transform{Kind: MirrorTransform, Axis: opts >> 7})
+		}
+		if len(alpha) > 0 {
+			file.Alpha = &Image{Width: width, Height: height, Config: fuzzConfig(alpha), Data: alphaData}
+			file.Premultiplied = opts&16 != 0
+		}
+		var buf bytes.Buffer
+		err := Write(&buf, file)
+		if err != nil {
+			if k := errorKind(err); k != "format" && k != "unsupported" {
+				t.Fatalf("Write returned %v", err)
+			}
+			if buf.Len() != 0 {
+				t.Fatalf("Write wrote %d bytes before failing", buf.Len())
+			}
+			return
+		}
+		got, err := Read(&buf, true)
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if !reflect.DeepEqual(got, file) {
+			t.Fatalf("Read returned\n%+v\nwant\n%+v", got, file)
+		}
+	})
+}
+
+// fuzzConfig builds an AV1Config from 3 bytes laid out as in an 'av1C'
+// box after its first byte, and ConfigOBUs from the rest.
+func fuzzConfig(b []byte) AV1Config {
+	var obus []byte
+	if len(b) > 3 {
+		obus = b[3:]
+	}
+	b = append(b[:min(len(b), 3):min(len(b), 3)], 0, 0, 0)
+	c, _, err := parseAV1Config(cat([]byte{0x81}, b[:3]))
+	if err != nil {
+		// Keep the invalid fields, so that Write sees them.
+		c = AV1Config{SeqProfile: b[0] >> 5, SeqLevelIdx0: b[0] & 31, Monochrome: b[1]&0x10 != 0, TwelveBit: b[1]&0x20 != 0, ChromaSubsamplingX: b[1]&8 != 0}
+	}
+	c.ConfigOBUs = obus
+	return c
+}

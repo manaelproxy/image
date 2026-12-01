@@ -21,6 +21,7 @@
 package jxl
 
 import (
+	"bytes"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -494,5 +495,47 @@ func FuzzEncodeModular(f *testing.F) {
 		}
 		_, got := decodeEncoded(t, out, level)
 		checkEncoded(t, got, chans)
+	})
+}
+
+// FuzzEntropyEncode checks that writeEntropyStream writes any stream of
+// symbols, in up to 64 contexts, with or without LZ77 and special
+// distances, as one the decoder reads back.
+func FuzzEntropyEncode(f *testing.F) {
+	f.Add([]byte{}, uint8(0), uint8(1))
+	f.Add([]byte("abracadabra abracadabra abracadabra"), uint8(3), uint8(1))
+	f.Add(bytes.Repeat([]byte{0, 1, 2, 3, 255}, 100), uint8(7), uint8(9))
+	f.Add([]byte{31, 255, 31, 255, 0, 0, 17, 3}, uint8(1), uint8(0))
+	f.Fuzz(func(t *testing.T, data []byte, contexts, flags uint8) {
+		n := int(contexts)%64 + 1
+		// Each symbol takes two bytes: the first gives its context and the
+		// shift of the second, which is its value.
+		syms := make([]entropySymbol, len(data)/2)
+		for i := range syms {
+			a, b := data[2*i], data[2*i+1]
+			syms[i] = entropySymbol{ctx: uint32(a) % uint32(n), value: uint32(b) << (a >> 3)}
+		}
+		roundTrip(t, n, syms, entropyOptions{lz77: flags&1 != 0, distanceMultiplier: uint32(flags >> 1)})
+	})
+}
+
+// FuzzWriteICC checks that writeICC writes any profile as a stream that
+// readICC reads back.
+func FuzzWriteICC(f *testing.F) {
+	f.Add(taggedProfile())
+	f.Add([]byte{1})
+	f.Add(make([]byte, 1000))
+	f.Fuzz(func(t *testing.T, profile []byte) {
+		var w bitWriter
+		if err := writeICC(&w, profile); err != nil {
+			if len(profile) != 0 {
+				t.Fatal(err)
+			}
+			return
+		}
+		r := newBitReader(w.b)
+		if got := readICC(r); r.err != nil || !bytes.Equal(got, profile) {
+			t.Fatalf("read back with error %v", r.err)
+		}
 	})
 }

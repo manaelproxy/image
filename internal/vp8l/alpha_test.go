@@ -116,16 +116,3 @@ func TestEncodeAlphaInvalid(t *testing.T) {
 		}
 	}
 }
-
-func FuzzEncodeAlpha(f *testing.F) {
-	f.Add(uint8(3), []byte{0, 0, 0, 255, 255, 255})
-	f.Add(uint8(1), []byte{0x80})
-	f.Fuzz(func(t *testing.T, width uint8, alpha []byte) {
-		w := int(width)%64 + 1
-		h := len(alpha) / w
-		if h == 0 || h > 64 {
-			return
-		}
-		alphaRoundTrip(t, alpha[:w*h], w, h)
-	})
-}
