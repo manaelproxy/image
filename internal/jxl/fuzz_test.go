@@ -27,12 +27,18 @@ import (
 
 // FuzzParseHeaders checks that ParseHeaders returns an error rather than
 // panicking, and that what it accepts is within the level and reads back
-// the same after the test encoder writes it again.
+// the same after the test encoder writes it again. It starts from the
+// test encoder's headers and from the codestreams of the fixtures, which
+// cjxl wrote.
 func FuzzParseHeaders(f *testing.F) {
 	f.Add([]byte{0xff, 0x0a, 0b0001_0011, 0b0000_0111}, false)
 	for _, h := range []*Headers{rich(), xyb(), gray()} {
 		f.Add(encodeHeaders(h), false)
 		f.Add(encodeHeaders(h), true)
+	}
+	codestreams, high := fixtureCodestreams(f)
+	for i, cs := range codestreams {
+		f.Add(cs, high[i])
 	}
 	f.Fuzz(func(t *testing.T, data []byte, high bool) {
 		limits, level := level5, 5
@@ -77,6 +83,10 @@ func FuzzParseFrame(f *testing.F) {
 	for _, s := range sequences(f) {
 		f.Add(s.in, false)
 		f.Add(s.in, true)
+	}
+	codestreams, high := fixtureCodestreams(f)
+	for i, cs := range codestreams {
+		f.Add(cs, high[i])
 	}
 	f.Fuzz(func(t *testing.T, data []byte, high bool) {
 		limits, level := level5, 5

@@ -120,7 +120,7 @@ func checkLossyQuality(t *testing.T, src, decoded image.Image) {
 }
 
 func TestReferenceVersions(t *testing.T) {
-	for _, rt := range []*refTool{cwebp, dwebp, img2webp, webpmux, animDump, avifenc, avifdec} {
+	for _, rt := range []*refTool{cwebp, dwebp, img2webp, webpmux, animDump, avifenc, avifdec, cjxl, djxl, jxlinfo} {
 		t.Run(rt.name, func(t *testing.T) {
 			t.Logf("%s", rt.resolve(t))
 		})
@@ -134,6 +134,7 @@ func TestParseVersion(t *testing.T) {
 		"WebP Decoder version: 1.6.0\n": "1.6.0",
 		"[no output file specified]   [0 frames, 0 bytes].\nWebP Encoder version: 1.6.0\nWebP Mux version: 1.6.0\n": "1.6.0",
 		"Version: 1.4.2 (dav1d [dec]:1.5.1, aom [enc/dec]:v3.12.1)\nlibyuv : available (1909)\n":                    "1.4.2",
+		"cjxl v0.13.0 5a7da83 [_AVX2_,SSE4,SSE2] {Clang 21.1.8}\nCopyright (c) the JPEG XL Project\n":               "0.13.0",
 		"no version": "",
 	} {
 		if got := parseVersion([]byte(out)); got != want {
