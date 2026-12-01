@@ -157,9 +157,8 @@ func av1Item(tb testing.TB, e *av1.Encoded) heif.Image {
 		tb.Fatalf("first OBU: type %d, %v; want a sequence header", seqOBU.Header.Type, err)
 	}
 	s, cc := e.Sequence, &e.Sequence.ColorConfig
-	b := e.Reconstruction.Bounds()
 	return heif.Image{
-		Width: uint32(b.Dx()), Height: uint32(b.Dy()),
+		Width: uint32(s.MaxFrameWidth), Height: uint32(s.MaxFrameHeight),
 		Config: heif.AV1Config{
 			SeqProfile: s.Profile, SeqLevelIdx0: s.OperatingPoints[0].SeqLevelIdx, SeqTier0: s.OperatingPoints[0].SeqTier == 1,
 			HighBitdepth: cc.BitDepth > 8, TwelveBit: cc.BitDepth == 12, Monochrome: cc.MonoChrome,

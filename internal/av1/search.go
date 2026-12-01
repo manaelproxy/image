@@ -728,7 +728,7 @@ func (c *rdChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txT
 	var firstRate, firstSSE uint64
 	for _, typ := range types {
 		forwardTransformScratch(&c.fwd, c.coeffs[:], res, txSz, typ, t.b.lossless)
-		if !quantize(c.quantBuf[:], c.coeffs[:], txSz, t.dcQ[p], t.acQ[p], f.bitDepth) {
+		if !quantize(c.quantBuf[:], c.coeffs[:], txSz, t.dcQ[p], t.acQ[p], nil, f.bitDepth) {
 			continue
 		}
 		rec := c.recon[cand*64*64:][:w*h]

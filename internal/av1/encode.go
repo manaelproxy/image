@@ -23,6 +23,8 @@ package av1
 import (
 	"image"
 	"math"
+
+	"manael.org/x/image/internal/ycbcr"
 )
 
 // maxEncodeSize is the largest width and height that Encode accepts, the
@@ -42,6 +44,12 @@ type Encoded struct {
 	// Data: an *image.YCbCr with 4:2:0 subsampling, or an *image.Gray for
 	// a monochrome image, with bounds at the origin.
 	Reconstruction image.Image
+	// samples holds, at its bit depth, the reconstruction of a frame of
+	// more than 8 bits, which only the tests' choosers code and whose
+	// Reconstruction is nil. It is nil for an 8-bit frame, so that the
+	// output of Encode does not keep CurrFrame, a second and larger copy
+	// of Reconstruction.
+	samples *ycbcr.Planes
 }
 
 // Quality bounds, as in image/jpeg, and the quality that Encode uses
@@ -190,6 +198,12 @@ type encodeParams struct {
 	workers int
 	// baseQIdx is base_q_idx.
 	baseQIdx uint8
+	// bitDepth, if not 0, is BitDepth, 8 or 10, rather than 8, for the
+	// tests' choosers, and only with choose: rdChooser searches over the
+	// 8-bit samples of the source. A chooser that reads the source reads
+	// each sample multiplied by 1 << (bitDepth - 8), the same value in
+	// the larger range.
+	bitDepth int
 	// color, if not nil, is the colour description of the sequence
 	// header, which Encode has checked.
 	color *Color
@@ -270,6 +284,9 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 		return nil, err
 	}
 	seq := encoderSequence(src)
+	if p.bitDepth != 0 {
+		seq.ColorConfig.BitDepth = p.bitDepth
+	}
 	if p.color != nil {
 		p.color.apply(&seq.ColorConfig)
 	}
@@ -340,7 +357,13 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	}
 	data := AppendOBU(nil, OBUHeader{Type: OBUSequenceHeader}, seqPayload)
 	data = AppendOBU(data, frameOBU, payload)
-	return &Encoded{Sequence: seq, Data: data, Reconstruction: f.image(src.width, src.height)}, nil
+	e := &Encoded{Sequence: seq, Data: data}
+	if f.bitDepth == 8 {
+		e.Reconstruction = f.image(src.width, src.height)
+	} else {
+		e.samples = f.planes(src.width, src.height)
+	}
+	return e, nil
 }
 
 // encoderSequence returns the sequence header that Encode writes for
@@ -433,10 +456,12 @@ func (f *frameState) image(width, height int) image.Image {
 // predChooser makes choices that weigh no bits, which EncodeVaried
 // quantizes with and the tests compare the encoder's against: it splits
 // every block down to target, and gives each block the modes and angle
-// deltas whose prediction has the least squared error against src. It
-// quantizes the residual of each transform block with the transform
-// type, among those the block can code, whose reconstruction has the
-// least squared error, and skips a block whose levels are all zero.
+// deltas whose prediction has the least squared error against src,
+// whose samples it scales to the bit depth of the frame. It
+// quantizes the residual of each transform block, scaled by its
+// quantizer matrix if it has one, with the transform type, among those
+// the block can code, whose reconstruction has the least squared error,
+// and skips a block whose levels are all zero.
 type predChooser struct {
 	src    *source
 	target blockSize
@@ -535,10 +560,11 @@ func (c *predChooser) sse(t *tileCoder, p int) uint64 {
 	x0, y0 := b.miCol>>subX*4, b.miRow>>subY*4
 	x1 := min(x0+blockWidth(planeSz), sp.width)
 	y1 := min(y0+blockHeight(planeSz), sp.height)
+	shift := f.bitDepth - 8
 	var sum uint64
 	for y := y0; y < y1; y++ {
 		for x := x0; x < x1; x++ {
-			d := int(cp.pix[y*cp.stride+x]) - int(sp.pix[y*sp.stride+x])
+			d := int(cp.pix[y*cp.stride+x]) - int(sp.pix[y*sp.stride+x])<<shift
 			sum += uint64(d * d)
 		}
 	}
@@ -566,16 +592,17 @@ func (c *predChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []t
 	pw, ph := min(w, max(sp.width-x, 0)), min(h, max(sp.height-y, 0))
 	res := c.residual[:w*h]
 	clear(res)
+	shift := f.bitDepth - 8
 	for i := range ph {
 		for j := range pw {
-			res[i*w+j] = int32(sp.pix[(y+i)*sp.stride+x+j]) - int32(cp.pix[(y+i)*cp.stride+x+j])
+			res[i*w+j] = int32(sp.pix[(y+i)*sp.stride+x+j])<<shift - int32(cp.pix[(y+i)*cp.stride+x+j])
 		}
 	}
 	maxV := int32(1)<<f.bitDepth - 1
 	best, bestSSE := types[0], uint64(math.MaxUint64)
 	for _, typ := range types {
 		forwardTransform(c.coeffs[:], res, txSz, typ, t.b.lossless)
-		nonzero := quantize(c.levels[:], c.coeffs[:], txSz, t.dcQ[p], t.acQ[p], f.bitDepth)
+		nonzero := quantize(c.levels[:], c.coeffs[:], txSz, t.dcQ[p], t.acQ[p], qmatrix(f.hdr, p, t.b.segmentID, txSz, typ), f.bitDepth)
 		rec := c.recon[:w*h]
 		if nonzero {
 			t.inverseResidual(rec, c.levels[:], p, txSz, typ)

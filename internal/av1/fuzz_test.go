@@ -329,8 +329,9 @@ func fuzzImage(w, h int, mono bool, data []byte) image.Image {
 // with random ones, parses, reads back to the symbols and the levels it
 // wrote, and decodes to its reconstruction, for images of any small
 // size, tiles and any base_q_idx, lossless at 0, and with the random
-// choices, with or without filter intra and the intra edge filter, and
-// with or without TX_MODE_SELECT, as the low bit of seed chooses.
+// choices, with or without filter intra and the intra edge filter, with
+// or without TX_MODE_SELECT, as the low bit of seed chooses, and at 8
+// or 10 bits, as the next bit chooses.
 func FuzzEncode(f *testing.F) {
 	f.Add(uint8(1), uint8(1), uint8(0), uint8(testBaseQIdx), uint64(0), []byte{0})
 	f.Add(uint8(17), uint8(13), uint8(1), uint8(0), uint64(1), []byte{1, 2, 3, 200})
@@ -347,6 +348,9 @@ func FuzzEncode(f *testing.F) {
 			p.choose = func(*source) blockChooser { return &randomChooser{r: rand.New(rand.NewPCG(seed, 3))} }
 			p.filterIntra, p.edgeFilter = flags&0x80 != 0, flags&0x80 != 0
 			p.txModeSelect = seed&1 != 0
+			if seed&2 != 0 {
+				p.bitDepth = 10
+			}
 		}
 		checkRoundTrip(t, fuzzImage(int(w), int(h), mono, data), p)
 	})
@@ -357,9 +361,12 @@ func FuzzEncode(f *testing.F) {
 // panics or loops, with or without filter intra and the intra edge
 // filter, and with or without the screen content tools and intra block
 // copy, with or without segmentation, delta q, delta lf and quantizer
-// matrices, as fuzzSegmentation chooses them, and with or without
-// TX_MODE_SELECT. The seeds with them are coded with random choices, so
-// that they use filter intra, chroma from luma, palettes, intra block
+// matrices, as fuzzSegmentation chooses them, with or without
+// TX_MODE_SELECT, and at 8 or 10 bits, as highBitdepth chooses, on
+// which the palettes, the dequantization, the inverse transforms, the
+// prediction and the reconstruction depend; a frame it decodes must
+// hold only samples below 1 << BitDepth. The seeds with them are coded
+// with random choices, so that they use filter intra, chroma from luma, palettes, intra block
 // copy, segments, deltas, matrices and transform sizes smaller than the
 // largest; those with segments, deltas and matrices are small, so that a
 // tile fits in the 255 bytes its length byte allows. Those with intra
@@ -368,18 +375,28 @@ func FuzzEncode(f *testing.F) {
 // varTxSeedChooser few and with no levels, so that a tile fits in the
 // 255 bytes its length byte allows.
 func FuzzDecodeTiles(f *testing.F) {
-	for _, s := range []struct {
+	type seed struct {
 		flags, seg uint8
 		w, h       int
-	}{{0, 0, 40, 24}, {1, 0, 40, 24}, {6, 0, 40, 24}, {0x08, 0, 40, 24}, {0x40, 0, 40, 24}, {0x80, 0, 40, 24}, {0xc0, 0, 40, 24}, {0xc1, 0, 40, 24},
+	}
+	seeds := []seed{{0, 0, 40, 24}, {1, 0, 40, 24}, {6, 0, 40, 24}, {0x08, 0, 40, 24}, {0x40, 0, 40, 24}, {0x80, 0, 40, 24}, {0xc0, 0, 40, 24}, {0xc1, 0, 40, 24},
 		{0x08, 0, 255, 136}, {0x09, 0, 255, 72}, {0xc8, 0, 255, 136},
 		{0, 0x01, 24, 16}, {1, 0x02, 24, 16}, {0, 0x03, 24, 16}, {0, 0x24, 24, 16}, {0, 0x1c, 16, 16}, {1, 0x6d, 24, 16},
 		{2, 0x3e, 24, 16}, {0xc8, 0x05, 24, 16}, {0, 0x80, 24, 16}, {0, 0x82, 24, 16},
-		{0x20, 0, 24, 16}, {0x21, 0, 40, 24}, {0xe0, 0x02, 24, 16}, {0x28, 0, 255, 136}} {
+		{0x20, 0, 24, 16}, {0x21, 0, 40, 24}, {0xe0, 0x02, 24, 16}, {0x28, 0, 255, 136}}
+	// The seeds at 10 bits, after those at 8.
+	eightBit := len(seeds)
+	seeds = append(seeds, seed{0, 0, 40, 24}, seed{1, 0, 40, 24}, seed{0xc0, 0, 24, 16}, seed{0xc1, 0, 24, 16}, seed{0x08, 0, 24, 16},
+		seed{0, 0x81, 24, 16}, seed{1, 0x06, 24, 16}, seed{0x20, 0, 24, 16}, seed{0x09, 0, 255, 72})
+	for i, s := range seeds {
+		high := i >= eightBit
 		flags, seg := s.flags, s.seg
 		p := encodeParams{
 			baseQIdx: testBaseQIdx, tileColsLog2: int(flags >> 1 & 3), filterIntra: flags&0x40 != 0, edgeFilter: flags&0x80 != 0,
 			intrabc: flags&0x08 != 0, header: fuzzSegmentation(seg, flags&0x08 != 0), txModeSelect: flags&0x20 != 0,
+		}
+		if high {
+			p.bitDepth = 10
 		}
 		switch {
 		case s.w > 40 && p.txModeSelect:
@@ -390,7 +407,7 @@ func FuzzDecodeTiles(f *testing.F) {
 			p.choose = func(*source) blockChooser {
 				return &skipSeedChooser{randomChooser{r: rand.New(rand.NewPCG(uint64(flags), 6))}}
 			}
-		case p.filterIntra || p.edgeFilter || p.intrabc || p.txModeSelect || seg != 0:
+		case p.filterIntra || p.edgeFilter || p.intrabc || p.txModeSelect || seg != 0 || high:
 			p.choose = func(*source) blockChooser {
 				return &randomChooser{r: rand.New(rand.NewPCG(uint64(flags)<<8|uint64(seg), 6))}
 			}
@@ -408,9 +425,9 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, byte(len(tile.Data)))
 			tiles = append(tiles, tile.Data...)
 		}
-		f.Add(uint8(s.w), uint8(s.h), flags, seg, uint8(testBaseQIdx), tiles)
+		f.Add(uint8(s.w), uint8(s.h), flags, seg, uint8(testBaseQIdx), high, tiles)
 	}
-	f.Fuzz(func(t *testing.T, w, h, flags, seg, q uint8, data []byte) {
+	f.Fuzz(func(t *testing.T, w, h, flags, seg, q uint8, highBitdepth bool, data []byte) {
 		if w == 0 || h == 0 {
 			return
 		}
@@ -419,6 +436,9 @@ func FuzzDecodeTiles(f *testing.F) {
 			src.numPlanes = 1
 		}
 		seq := encoderSequence(src)
+		if highBitdepth {
+			seq.ColorConfig.BitDepth = 10
+		}
 		seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = flags&0x40 != 0, flags&0x80 != 0
 		hdr := encoderFrameHeader(seq, q, int(flags>>1&3), int(flags>>4&1))
 		hdr.AllowScreenContentTools, hdr.AllowIntraBC = flags&0x08 != 0, flags&0x08 != 0
@@ -442,9 +462,29 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, Tile{Row: i / hdr.TileInfo.TileCols, Col: i % hdr.TileInfo.TileCols, Data: data[:n]})
 			data = data[n:]
 		}
-		_, err := decodeTiles(seq, hdr, tiles, nil)
+		fs, err := decodeTiles(seq, hdr, tiles, nil)
 		if err != nil {
 			checkError(t, err)
+			return
+		}
+		p := fs.planes(hdr.UpscaledWidth, hdr.FrameHeight)
+		type samples struct {
+			pix          []uint16
+			stride, w, h int
+		}
+		planes := []samples{{p.Y, p.YStride, p.Width, p.Height}}
+		if !p.Monochrome {
+			cw, ch := (p.Width+1)/2, (p.Height+1)/2
+			planes = append(planes, samples{p.Cb, p.CStride, cw, ch}, samples{p.Cr, p.CStride, cw, ch})
+		}
+		for _, pl := range planes {
+			for y := range pl.h {
+				for _, v := range pl.pix[y*pl.stride:][:pl.w] {
+					if int(v) >= 1<<p.BitDepth {
+						t.Fatalf("sample %d at %d bits", v, p.BitDepth)
+					}
+				}
+			}
 		}
 	})
 }

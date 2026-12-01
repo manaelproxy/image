@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/ycbcr"
 )
 
 // toYCbCr420 converts m to 4:2:0 with the JFIF matrix of image/color,
@@ -111,10 +112,52 @@ func checkRoundTrip(t *testing.T, img image.Image, p encodeParams) *Encoded {
 		t.Fatalf("read %d levels that differ from the %d written", len(readLevels), len(wroteLevels))
 	}
 	b := img.Bounds()
-	if got := f.image(b.Dx(), b.Dy()); !reflect.DeepEqual(got, e.Reconstruction) {
-		t.Fatal("decoded frame differs from the encoder's reconstruction")
+	if f.bitDepth == 8 {
+		if e.samples != nil {
+			t.Fatal("8-bit frame with samples")
+		}
+		if got := f.image(b.Dx(), b.Dy()); !reflect.DeepEqual(got, e.Reconstruction) {
+			t.Fatal("decoded frame differs from the encoder's reconstruction")
+		}
+		return e
+	}
+	if e.Reconstruction != nil || e.samples == nil {
+		t.Fatalf("%d-bit frame with Reconstruction %T and samples %v", f.bitDepth, e.Reconstruction, e.samples != nil)
+	}
+	if d := diffPlanes(f.planes(b.Dx(), b.Dy()), e.samples); d != "" {
+		t.Fatalf("decoded frame differs from the encoder's reconstruction: %s", d)
 	}
 	return e
+}
+
+// diffPlanes describes the first difference between the samples of got
+// and want, or returns "".
+func diffPlanes(got, want *ycbcr.Planes) string {
+	if got.Width != want.Width || got.Height != want.Height || got.BitDepth != want.BitDepth || got.Monochrome != want.Monochrome {
+		return fmt.Sprintf("%d × %d samples of %d bits, monochrome %v; want %d × %d of %d bits, monochrome %v",
+			got.Width, got.Height, got.BitDepth, got.Monochrome, want.Width, want.Height, want.BitDepth, want.Monochrome)
+	}
+	type pl struct {
+		name       string
+		g, w       []uint16
+		gs, ws     int
+		width, hgt int
+	}
+	planes := []pl{{"Y", got.Y, want.Y, got.YStride, want.YStride, got.Width, got.Height}}
+	if !got.Monochrome {
+		cw, ch := (got.Width+1)/2, (got.Height+1)/2
+		planes = append(planes, pl{"Cb", got.Cb, want.Cb, got.CStride, want.CStride, cw, ch}, pl{"Cr", got.Cr, want.Cr, got.CStride, want.CStride, cw, ch})
+	}
+	for _, p := range planes {
+		for y := range p.hgt {
+			for x := range p.width {
+				if g, w := p.g[y*p.gs+x], p.w[y*p.ws+x]; g != w {
+					return fmt.Sprintf("%s sample (%d, %d) is %d, want %d", p.name, x, y, g, w)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // testBaseQIdx is the base_q_idx of the tests that need one, in the
@@ -299,7 +342,7 @@ func randomScreenContent(r *rand.Rand, t *tileCoder) {
 		b.paletteSizeUV = 2 + r.IntN(paletteColors-1)
 		b.paletteColors[1] = randomPalette(r, t, 1, b.paletteSizeUV, false)
 		for i := range b.paletteSizeUV {
-			b.paletteColors[2][i] = uint16(r.IntN(256))
+			b.paletteColors[2][i] = uint16(r.IntN(1 << t.f.bitDepth))
 		}
 		b.paletteDeltaV = r.IntN(4) > 0
 		cw, ch := max(bw>>t.f.subX, 4), max(bh>>t.f.subY, 4)
@@ -307,7 +350,7 @@ func randomScreenContent(r *rand.Rand, t *tileCoder) {
 	}
 }
 
-// randomPalette returns n 8-bit colours in ascending order for the
+// randomPalette returns n colours in ascending order for the
 // palette of plane, 0 for luma and 1 for chroma, some from its palette
 // cache and the others close together or anywhere; distinct ones if
 // distinct is set.
@@ -315,9 +358,10 @@ func randomPalette(r *rand.Rand, t *tileCoder, plane, n int, distinct bool) [pal
 	var cache [2 * paletteColors]uint16
 	cacheN := t.paletteCache(plane, &cache)
 	var colors []uint16
-	base, spread := r.IntN(256), n+r.IntN(256-n)
+	maxV := 1 << t.f.bitDepth
+	base, spread := r.IntN(maxV), n+r.IntN(maxV-n)
 	for len(colors) < n {
-		c := uint16((base + r.IntN(spread)) % 256)
+		c := uint16((base + r.IntN(spread)) % maxV)
 		if cacheN > 0 && r.IntN(2) == 0 {
 			c = cache[r.IntN(cacheN)]
 		}
@@ -454,6 +498,19 @@ func TestEncodeRandomChoices(t *testing.T) {
 		{name: "tx-select-segmentation", w: 256, h: 192, params: encodeParams{baseQIdx: q, txModeSelect: true, header: segmentHeader(segmentsLossless, true, 1, true, 0, false)}},
 		{name: "tx-select-intrabc-segmentation", w: 320, h: 320, params: encodeParams{baseQIdx: q, txModeSelect: true, intrabc: true, header: segmentHeader(segmentsAll, true, 1, false, 0, false)}},
 		{name: "tx-select-tiles", w: 640, h: 330, params: encodeParams{baseQIdx: q, txModeSelect: true, intrabc: true, tileColsLog2: 1, tileRowsLog2: 1}},
+		// 10 bits, whose quantizers, palettes, prediction and
+		// reconstruction depend on BitDepth: at each range of base_q_idx,
+		// lossless, with every tool, and with segments and deltas.
+		{name: "10-bit", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: q}},
+		{name: "10-bit-q1", w: 100, h: 60, params: encodeParams{bitDepth: 10, baseQIdx: 1}},
+		{name: "10-bit-q40", w: 100, h: 60, params: encodeParams{bitDepth: 10, baseQIdx: 40}},
+		{name: "10-bit-q255", w: 100, h: 60, params: encodeParams{bitDepth: 10, baseQIdx: 255}},
+		{name: "10-bit-lossless", w: 100, h: 60, params: encodeParams{bitDepth: 10}},
+		{name: "10-bit-tools", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: q, txModeSelect: true, filterIntra: true, edgeFilter: true, screenContent: true}},
+		{name: "10-bit-lossless-tools", w: 100, h: 60, params: encodeParams{bitDepth: 10, filterIntra: true, edgeFilter: true, screenContent: true}},
+		{name: "10-bit-intrabc", w: 320, h: 320, params: encodeParams{bitDepth: 10, baseQIdx: q, txModeSelect: true, intrabc: true}},
+		{name: "10-bit-segmentation", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: q, header: segmentHeader(segmentsLossless, true, 1, true, 0, true)}},
+		{name: "10-bit-qmatrix", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: 0x93, header: fuzzSegmentation(0x85, false)}},
 	} {
 		for _, mono := range []bool{false, true} {
 			name := tc.name + "/420"

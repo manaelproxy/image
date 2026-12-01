@@ -36,6 +36,7 @@ import (
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/ycbcr"
 )
 
 // av1UnfilteredOpts are the libaom settings, passed through avifenc,
@@ -88,12 +89,13 @@ func TestAV1DecodeIntraToolsAvifenc(t *testing.T) {
 				if c.Kind == imagetest.Alpha {
 					continue
 				}
-				for _, yuv := range []string{"420", "400"} {
+				for _, fm := range av1DecodeFormats {
+					yuv, depth := fm.yuv, fm.depth
 					for _, speed := range []string{"2", "4", "6"} {
 						for _, q := range []string{"20", "80"} {
-							name := fmt.Sprintf("%s/%s/s%s/q%s", c.Name, yuv, speed, q)
+							name := fmt.Sprintf("%s/%s/s%s/q%s", c.Name, fm.name, speed, q)
 							t.Run(name, func(t *testing.T) {
-								data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-s", speed, "-q", q}, opts...)...)
+								data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-d", depth, "-s", speed, "-q", q}, opts...)...)
 								got, u, err := decodeAV1Primary(t, data)
 								if err != nil {
 									t.Fatalf("DecodeFrame: %v", err)
@@ -102,7 +104,7 @@ func TestAV1DecodeIntraToolsAvifenc(t *testing.T) {
 								uses.FilterIntra += u.FilterIntra
 								uses.CFL += u.CFL
 								uses.EdgeFilter += u.EdgeFilter
-								if d := comparePlanes(got, avifdecDecodeY4M(t, data)); d != "" {
+								if d := compareSamples(got, avifdecPlanes(t, data)); d != "" {
 									t.Errorf("av1.DecodeFrame against avifdec: %s", d)
 								}
 							})
@@ -182,12 +184,13 @@ func TestAV1DecodeScreenContentAvifenc(t *testing.T) {
 		if c.Kind == imagetest.Alpha {
 			continue
 		}
-		for _, yuv := range []string{"420", "400"} {
+		for _, fm := range av1DecodeFormats {
+			yuv, depth := fm.yuv, fm.depth
 			for _, speed := range []string{"7", "8"} {
 				for _, q := range []string{"20", "80"} {
-					name := fmt.Sprintf("%s/%s/s%s/q%s", c.Name, yuv, speed, q)
+					name := fmt.Sprintf("%s/%s/s%s/q%s", c.Name, fm.name, speed, q)
 					t.Run(name, func(t *testing.T) {
-						data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-s", speed, "-q", q}, opts...)...)
+						data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-d", depth, "-s", speed, "-q", q}, opts...)...)
 						got, u, err := decodeAV1Primary(t, data)
 						if err != nil {
 							t.Fatalf("DecodeFrame: %v", err)
@@ -195,7 +198,7 @@ func TestAV1DecodeScreenContentAvifenc(t *testing.T) {
 						decoded++
 						uses.Palette += u.Palette
 						uses.IntraBC += u.IntraBC
-						if d := comparePlanes(got, avifdecDecodeY4M(t, data)); d != "" {
+						if d := compareSamples(got, avifdecPlanes(t, data)); d != "" {
 							t.Errorf("av1.DecodeFrame against avifdec: %s", d)
 						}
 					})
@@ -256,9 +259,17 @@ func TestAV1DecodeVariedScreenContentAvifdec(t *testing.T) {
 	}
 }
 
+// av1DecodeFormats are the formats that the tests of av1.DecodeFrame
+// have avifenc write each image in, by the arguments of its -y and -d
+// options: 4:2:0 and monochrome, at 8 and 10 bits, the formats of the
+// Main profile.
+var av1DecodeFormats = []struct{ name, yuv, depth string }{
+	{"420", "420", "8"}, {"400", "400", "8"}, {"420p10", "420", "10"}, {"400p10", "400", "10"},
+}
+
 // decodeAV1Primary decodes the primary image of the AVIF file data with
 // av1.DecodeFrame.
-func decodeAV1Primary(tb testing.TB, data []byte) (image.Image, av1.IntraToolUse, error) {
+func decodeAV1Primary(tb testing.TB, data []byte) (*ycbcr.Planes, av1.IntraToolUse, error) {
 	tb.Helper()
 	m, _, u, err := decodeAV1Frame(tb, av1PrimaryItem(tb, data))
 	return m, u, err
@@ -315,12 +326,13 @@ func TestAV1DecodeSegmentationAvifenc(t *testing.T) {
 				if c.Kind == imagetest.Alpha {
 					continue
 				}
-				for _, yuv := range []string{"420", "400"} {
+				for _, fm := range av1DecodeFormats {
+					yuv, depth := fm.yuv, fm.depth
 					for _, speed := range tc.speeds {
 						for _, q := range []string{"20", "60", "80"} {
-							name := fmt.Sprintf("%s/%s/s%s/q%s", c.Name, yuv, speed, q)
+							name := fmt.Sprintf("%s/%s/s%s/q%s", c.Name, fm.name, speed, q)
 							t.Run(name, func(t *testing.T) {
-								args := append([]string{"-y", yuv, "-s", speed, "-q", q}, opts...)
+								args := append([]string{"-y", yuv, "-d", depth, "-s", speed, "-q", q}, opts...)
 								var data, frame []byte
 								if tc.sequence {
 									data = avifencEncodeSequence(t, c.Image, 2, args...)
@@ -340,7 +352,7 @@ func TestAV1DecodeSegmentationAvifenc(t *testing.T) {
 								uses.Segment += u.Segment
 								uses.DeltaQ += u.DeltaQ
 								uses.DeltaLF += u.DeltaLF
-								if d := comparePlanes(got, avifdecDecodeY4M(t, data)); d != "" {
+								if d := compareSamples(got, avifdecPlanes(t, data)); d != "" {
 									t.Errorf("av1.DecodeFrame against avifdec: %s", d)
 								}
 							})
@@ -435,7 +447,7 @@ func av1FirstSample(tb testing.TB, data []byte) []byte {
 
 // decodeAV1Frame decodes the one frame of the temporal unit data with
 // av1.DecodeFrame, and returns its header too.
-func decodeAV1Frame(tb testing.TB, data []byte) (image.Image, *av1.FrameHeader, av1.IntraToolUse, error) {
+func decodeAV1Frame(tb testing.TB, data []byte) (*ycbcr.Planes, *av1.FrameHeader, av1.IntraToolUse, error) {
 	tb.Helper()
 	tu, err := av1.ParseTemporalUnit(data, nil)
 	if err != nil {
@@ -528,11 +540,12 @@ func TestAV1DecodeQMatrixAvifenc(t *testing.T) {
 				if c.Kind == imagetest.Alpha {
 					continue
 				}
-				for _, yuv := range []string{"420", "400"} {
+				for _, fm := range av1DecodeFormats {
+					yuv, depth := fm.yuv, fm.depth
 					for _, speed := range []string{"2", "6", "8"} {
 						for _, q := range []string{"10", "40", "70", "90"} {
-							t.Run(fmt.Sprintf("%s/%s/s%s/q%s", c.Name, yuv, speed, q), func(t *testing.T) {
-								data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-s", speed, "-q", q}, opts...)...)
+							t.Run(fmt.Sprintf("%s/%s/s%s/q%s", c.Name, fm.name, speed, q), func(t *testing.T) {
+								data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-d", depth, "-s", speed, "-q", q}, opts...)...)
 								got, h, u, err := decodeAV1Frame(t, av1PrimaryItem(t, data))
 								if err != nil {
 									t.Fatalf("DecodeFrame: %v", err)
@@ -542,7 +555,7 @@ func TestAV1DecodeQMatrixAvifenc(t *testing.T) {
 								if qp := h.Quantization; qp.UsingQMatrix {
 									levels[[2]uint8{qp.QMY, qp.QMU}] = true
 								}
-								if d := comparePlanes(got, avifdecDecodeY4M(t, data)); d != "" {
+								if d := compareSamples(got, avifdecPlanes(t, data)); d != "" {
 									t.Errorf("av1.DecodeFrame against avifdec: %s", d)
 								}
 							})
@@ -595,7 +608,7 @@ func TestAV1DecodeVariedQMatrixAvifdec(t *testing.T) {
 						if err != nil {
 							t.Fatalf("DecodeFrame: %v", err)
 						}
-						if d := comparePlanes(got, e.Reconstruction); d != "" {
+						if d := compareSamples(got, imageSamples(e.Reconstruction)); d != "" {
 							t.Errorf("av1.DecodeFrame against the encoder's reconstruction: %s", d)
 						}
 						qmatrix += u.QMatrix
@@ -646,11 +659,12 @@ func TestAV1DecodeTxSizeAvifenc(t *testing.T) {
 				if c.Kind == imagetest.Alpha {
 					continue
 				}
-				for _, yuv := range []string{"420", "400"} {
+				for _, fm := range av1DecodeFormats {
+					yuv, depth := fm.yuv, fm.depth
 					for _, speed := range tc.speeds {
 						for _, q := range []string{"20", "80"} {
-							t.Run(fmt.Sprintf("%s/%s/s%s/q%s", c.Name, yuv, speed, q), func(t *testing.T) {
-								data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-s", speed, "-q", q}, opts...)...)
+							t.Run(fmt.Sprintf("%s/%s/s%s/q%s", c.Name, fm.name, speed, q), func(t *testing.T) {
+								data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-d", depth, "-s", speed, "-q", q}, opts...)...)
 								got, h, u, err := decodeAV1Frame(t, av1PrimaryItem(t, data))
 								if err != nil {
 									t.Fatalf("DecodeFrame: %v", err)
@@ -662,7 +676,7 @@ func TestAV1DecodeTxSizeAvifenc(t *testing.T) {
 								uses.TxDepth += u.TxDepth
 								uses.TxfmSplit += u.TxfmSplit
 								uses.IntraBC += u.IntraBC
-								if d := comparePlanes(got, avifdecDecodeY4M(t, data)); d != "" {
+								if d := compareSamples(got, avifdecPlanes(t, data)); d != "" {
 									t.Errorf("av1.DecodeFrame against avifdec: %s", d)
 								}
 							})
@@ -716,7 +730,7 @@ func TestAV1DecodeVariedTxSizeAvifdec(t *testing.T) {
 							if err != nil {
 								t.Fatalf("DecodeFrame: %v", err)
 							}
-							if d := comparePlanes(got, e.Reconstruction); d != "" {
+							if d := compareSamples(got, imageSamples(e.Reconstruction)); d != "" {
 								t.Errorf("av1.DecodeFrame against the encoder's reconstruction: %s", d)
 							}
 							uses.TxDepth += u.TxDepth
@@ -731,4 +745,130 @@ func TestAV1DecodeVariedTxSizeAvifdec(t *testing.T) {
 	if uses.TxDepth == 0 || uses.TxfmSplit == 0 {
 		t.Errorf("%d blocks with tx_depth other than 0, %d that split with txfm_split; want both", uses.TxDepth, uses.TxfmSplit)
 	}
+}
+
+// TestAV1DecodeVariedHighBitDepthAvifdec encodes corpus images with
+// av1.EncodeVariedHighBitDepth, as 10-bit frames whose partitions,
+// modes, intra prediction tools, palettes, intra block copy motion
+// vectors, segments, deltas, quantizer matrices and transform sizes are
+// random, and decodes the output with avifdec. The decoded planes must
+// equal the encoder's reconstruction exactly, as must those that
+// av1.DecodeFrame decodes; this reaches, at 10 bits, the palette
+// colours, the quantizer indices, lossless among them, and the matrix
+// levels that libaom's choices may not. Each tool must be used.
+func TestAV1DecodeVariedHighBitDepthAvifdec(t *testing.T) {
+	var uses av1.IntraToolUse
+	for _, c := range imagetest.Corpus() {
+		if c.Kind != imagetest.Photo && c.Kind != imagetest.Illustration && c.Kind != imagetest.OddSize {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			name := c.Name + "/420p10"
+			var img image.Image = toYCbCr420(c.Image)
+			if mono {
+				name, img = c.Name+"/400p10", toGrayImage(c.Image)
+			}
+			for _, q := range []uint8{0, 60, 200} {
+				for seed := range uint64(3) {
+					seed := seed*0x55 + uint64(q)
+					t.Run(fmt.Sprintf("%s/q%d/seed%d", name, q, seed), func(t *testing.T) {
+						e, want, err := av1.EncodeVariedHighBitDepth(img, q, seed)
+						if err != nil {
+							t.Fatalf("EncodeVariedHighBitDepth: %v", err)
+						}
+						data := av1AVIF(t, e)
+						if d := compareSamples(avifdecPlanes(t, data), want); d != "" {
+							t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+						}
+						got, u, err := decodeAV1Primary(t, data)
+						if err != nil {
+							t.Fatalf("DecodeFrame: %v", err)
+						}
+						if d := compareSamples(got, want); d != "" {
+							t.Errorf("av1.DecodeFrame against the encoder's reconstruction: %s", d)
+						}
+						uses.FilterIntra += u.FilterIntra
+						uses.CFL += u.CFL
+						uses.EdgeFilter += u.EdgeFilter
+						uses.Palette += u.Palette
+						uses.IntraBC += u.IntraBC
+						uses.Segment += u.Segment
+						uses.DeltaQ += u.DeltaQ
+						uses.QMatrix += u.QMatrix
+						uses.TxDepth += u.TxDepth
+						uses.TxfmSplit += u.TxfmSplit
+					})
+				}
+			}
+		}
+	}
+	t.Logf("%+v", uses)
+	for _, u := range []struct {
+		name string
+		n    int
+	}{
+		{"filter intra", uses.FilterIntra}, {"chroma from luma", uses.CFL}, {"the intra edge filter", uses.EdgeFilter},
+		{"a palette", uses.Palette}, {"intra block copy", uses.IntraBC}, {"a segment other than 0", uses.Segment},
+		{"a delta q", uses.DeltaQ}, {"a quantizer matrix", uses.QMatrix}, {"tx_depth", uses.TxDepth}, {"txfm_split", uses.TxfmSplit},
+	} {
+		if u.n == 0 {
+			t.Errorf("no block used %s", u.name)
+		}
+	}
+}
+
+// compareSamples compares the samples of two frames of the same format
+// plane by plane, and describes the first difference, or returns "".
+func compareSamples(got, want *ycbcr.Planes) string {
+	if got.Width != want.Width || got.Height != want.Height || got.BitDepth != want.BitDepth || got.Monochrome != want.Monochrome {
+		return fmt.Sprintf("%d × %d samples of %d bits, monochrome %v; want %d × %d of %d bits, monochrome %v",
+			got.Width, got.Height, got.BitDepth, got.Monochrome, want.Width, want.Height, want.BitDepth, want.Monochrome)
+	}
+	type plane struct {
+		name             string
+		g, w             []uint16
+		gStride, wStride int
+		width, height    int
+	}
+	planes := []plane{{"Y", got.Y, want.Y, got.YStride, want.YStride, got.Width, got.Height}}
+	if !got.Monochrome {
+		cw, ch := (got.Width+1)/2, (got.Height+1)/2
+		planes = append(planes,
+			plane{"Cb", got.Cb, want.Cb, got.CStride, want.CStride, cw, ch},
+			plane{"Cr", got.Cr, want.Cr, got.CStride, want.CStride, cw, ch})
+	}
+	for _, p := range planes {
+		for y := range p.height {
+			for x := range p.width {
+				if g, w := p.g[y*p.gStride+x], p.w[y*p.wStride+x]; g != w {
+					return fmt.Sprintf("%s sample (%d, %d) is %d, want %d", p.name, x, y, g, w)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// imageSamples returns the samples of m, an *image.YCbCr with 4:2:0
+// subsampling or an *image.Gray with bounds at the origin, as the
+// output of av1.Encode holds its reconstruction, as 8-bit planes.
+func imageSamples(m image.Image) *ycbcr.Planes {
+	b := m.Bounds()
+	p := &ycbcr.Planes{Width: b.Dx(), Height: b.Dy(), BitDepth: 8, SubsamplingX: true, SubsamplingY: true}
+	widen := func(s []uint8) []uint16 {
+		d := make([]uint16, len(s))
+		for i, v := range s {
+			d[i] = uint16(v)
+		}
+		return d
+	}
+	switch m := m.(type) {
+	case *image.Gray:
+		p.Monochrome, p.Y, p.YStride = true, widen(m.Pix), m.Stride
+	case *image.YCbCr:
+		p.Y, p.Cb, p.Cr, p.YStride, p.CStride = widen(m.Y), widen(m.Cb), widen(m.Cr), m.YStride, m.CStride
+	default:
+		panic(fmt.Sprintf("imageSamples of %T", m))
+	}
+	return p
 }

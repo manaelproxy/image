@@ -38,8 +38,10 @@ jobs:
           scripts/install-reference-codecs.sh
           echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
 
+      # The AV1 decoder's tests take longer than go test's default limit of
+      # ten minutes.
       - name: Test
-        run: go test -tags interop -v ./internal/interop/
+        run: go test -tags interop -timeout 30m -v ./internal/interop/
 
       # One iteration of each benchmark, to keep them working; the figures
       # from a shared runner are not meant for comparison.
