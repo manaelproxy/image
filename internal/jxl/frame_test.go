@@ -24,6 +24,7 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -627,19 +628,6 @@ func TestFrameUnsupported(t *testing.T) {
 	}
 
 	g := gray()
-	permuted := encodeHeaders(g)
-	h, err := ParseHeaders(permuted, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var w bitWriter
-	f := defaultFrameHeader(&g.Metadata, g.Size)
-	w.frameHeader(&f, &h.Metadata, g.Size)
-	w.bool(true)
-	if _, err := ParseFrame(append(permuted, w.b...), h.Len, h, 5); err != UnsupportedError("permuted table of contents") {
-		t.Errorf("permutation: %v", err)
-	}
-
 	// A frame larger than the level allows the image to be: wider, or of
 	// more pixels, and as an LF frame of an image at the limits.
 	for _, c := range []struct {
@@ -660,6 +648,74 @@ func TestFrameUnsupported(t *testing.T) {
 
 // TestFrameLevel10 checks that a frame larger than level 5 allows is read
 // at level 10.
+// TestFramePermutedTOC reads a table of contents with a permutation:
+// section i is the one stored at the position the permutation gives.
+func TestFramePermutedTOC(t *testing.T) {
+	g := gray()
+	f := defaultFrameHeader(&g.Metadata, g.Size)
+	f.Encoding = Modular
+	f.GroupSizeShift = 0
+	f.CustomSizeOrOrigin = true
+	f.Width, f.Height = 300, 200
+	in := encodeHeaders(g)
+	h, err := ParseHeaders(in, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(emptySections(&f))
+	if n != 1+1+1+6 {
+		t.Fatalf("%d sections", n)
+	}
+	perm := []uint32{3, 0, 8, 1, 7, 2, 6, 4, 5}
+	write := func(perm []uint32, sections bool) []byte {
+		var w bitWriter
+		w.frameHeader(&f, &h.Metadata, g.Size)
+		w.bool(true)
+		w.permutation(perm)
+		w.pad()
+		for i := range n {
+			w.u32(tocDist, uint32(i+1))
+		}
+		w.pad()
+		if sections {
+			for i := range n {
+				for range i + 1 {
+					w.u(8, uint64(i))
+				}
+			}
+		}
+		return append(slices.Clone(in), w.b...)
+	}
+	cs := write(perm, true)
+	fr, err := ParseFrame(cs, h.Len, h, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, s := range fr.Sections {
+		if s.End-s.Start != int(perm[i])+1 || cs[s.Start] != byte(perm[i]) {
+			t.Errorf("section %d is %v, want the one stored at %d", i, s, perm[i])
+		}
+	}
+	if fr.End != len(cs) {
+		t.Errorf("End %d of %d", fr.End, len(cs))
+	}
+
+	// A permutation without the bits of the sizes after it ends early,
+	// and one whose Lehmer code exceeds the elements left is malformed.
+	if _, err := ParseFrame(write(perm, false)[:len(in)+20], h.Len, h, 5); err != io.ErrUnexpectedEOF {
+		t.Errorf("cut short: %v", err)
+	}
+	var w bitWriter
+	w.frameHeader(&f, &h.Metadata, g.Size)
+	w.bool(true)
+	w.flatStream(permutationContexts, 2, 9)
+	w.u(64, 0)
+	w.u(64, 0)
+	if _, err := ParseFrame(append(slices.Clone(in), w.b...), h.Len, h, 5); !isFormatError(err) {
+		t.Errorf("Lehmer code past the elements: %v", err)
+	}
+}
+
 func TestFrameLevel10(t *testing.T) {
 	g := gray()
 	f := defaultFrameHeader(&g.Metadata, g.Size)

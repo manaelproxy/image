@@ -405,6 +405,9 @@ func encodeHeaders(h *Headers, tail ...byte) []byte {
 	w.size(h.Size)
 	w.metadata(h.Metadata)
 	w.transform(h.Transform, h.Metadata.XYBEncoded)
+	if h.Metadata.Color.WantICC {
+		w.icc(h.ICC)
+	}
 	w.pad()
 	return append(w.codestream(), tail...)
 }

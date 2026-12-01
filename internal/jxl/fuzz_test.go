@@ -22,6 +22,7 @@ package jxl
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -114,11 +115,14 @@ func FuzzParseFrame(f *testing.F) {
 			if n := tocEntries(d, fr.Header.Passes.NumPasses); uint64(len(fr.Sections)) != n {
 				t.Fatalf("%d sections, want %d", len(fr.Sections), n)
 			}
-			at := fr.Sections[0].Start
+			// The sections follow one another in some order, which a
+			// permutation sets.
+			sorted := slices.SortedFunc(slices.Values(fr.Sections), func(a, b Section) int { return a.Start - b.Start })
+			at := sorted[0].Start
 			if at <= offset {
 				t.Fatalf("sections start at %d, the frame at %d", at, offset)
 			}
-			for _, s := range fr.Sections {
+			for _, s := range sorted {
 				if s.Start != at || s.End < s.Start {
 					t.Fatalf("section %v after %d", s, at)
 				}
@@ -146,6 +150,102 @@ func FuzzParseFrame(f *testing.F) {
 				return
 			}
 			offset = fr.End
+		}
+	})
+}
+
+// entropySeeds are streams that the test encoder writes: with ANS and
+// with prefix codes, several clusters, and LZ77.
+func entropySeeds() [][]byte {
+	var seeds [][]byte
+	ans := &testCode{
+		logAlphaSize: 6,
+		contextMap:   []uint8{0, 1, 0, 1},
+		configs:      []hybridUint{{4, 2, 0}, {0, 0, 0}},
+		counts:       [][]int32{{1000, 2000, 0, 1096}, {4000, 50, 46}},
+	}
+	lz := flatCode(4)
+	lz.lz77 = lz77Params{enabled: true, minSymbol: 224, minLength: 3, length: hybridUint{splitExponent: 4}}
+	lz.contextMap = make([]uint8, 5)
+	for _, c := range []*testCode{ans, flatCode(1), flatCode(4), lz} {
+		var w bitWriter
+		w.entropyCode(c)
+		var syms []testSymbol
+		for i := range 40 {
+			syms = append(syms, testSymbol{cluster: c.contextMap[i%len(c.contextMap)], value: uint32(i % 3)})
+		}
+		if c == ans {
+			for i := range syms {
+				syms[i].value = []uint32{0, 1, 3}[i%3]
+				if syms[i].cluster == 1 {
+					syms[i].value = uint32(i % 3)
+				}
+			}
+		}
+		if c.lz77.enabled {
+			syms = append(syms, testSymbol{token: true, value: 224 + 5}, testSymbol{value: 3})
+		}
+		w.symbols(c, syms)
+		seeds = append(seeds, w.b)
+	}
+	return seeds
+}
+
+// FuzzEntropyDecode checks that readEntropyCode and the symbol decoder
+// return an error rather than panicking or allocating without bound, on
+// streams of up to 64 contexts with or without special distances,
+// decoding up to 2^12 symbols of each.
+func FuzzEntropyDecode(f *testing.F) {
+	for _, s := range entropySeeds() {
+		f.Add(s, uint8(3), uint16(0))
+		f.Add(s, uint8(0), uint16(256))
+	}
+	f.Fuzz(func(t *testing.T, data []byte, contexts uint8, multiplier uint16) {
+		n := int(contexts)%64 + 1
+		r := newBitReader(data)
+		code := readEntropyCode(r, n, false)
+		if (code == nil) != (r.err != nil) {
+			t.Fatalf("code %v with error %v", code != nil, r.err)
+		}
+		if code == nil {
+			return
+		}
+		if len(code.configs) == 0 || len(code.configs) > maxClusters {
+			t.Fatalf("%d clusters", len(code.configs))
+		}
+		for _, c := range code.contextMap {
+			if int(c) >= len(code.configs) {
+				t.Fatalf("context map to cluster %d of %d", c, len(code.configs))
+			}
+		}
+		d := newSymbolDecoder(r, code, uint32(multiplier))
+		for i := 0; i < 1<<12 && r.err == nil; i++ {
+			d.readUint(r, i%n)
+		}
+		d.checkFinalState(r)
+		if len(d.window) > lz77WindowSize {
+			t.Fatalf("window of %d symbols", len(d.window))
+		}
+	})
+}
+
+// FuzzUnpredictICC checks that unpredictICC returns an error rather than
+// panicking, and that a profile it returns has the size its stream gives.
+func FuzzUnpredictICC(f *testing.F) {
+	f.Add(encodeICC(nil))
+	f.Add(encodeICC(make([]byte, 50)))
+	f.Add(encodeICC(make([]byte, 300)))
+	f.Fuzz(func(t *testing.T, enc []byte) {
+		out, err := unpredictICC(enc)
+		if err != nil {
+			if out != nil {
+				t.Fatal("profile returned with an error")
+			}
+			return
+		}
+		s := iccStream{b: enc, end: len(enc)}
+		if size, _ := s.varint(); uint64(len(out)) != size {
+			t.Fatalf("profile of %d bytes, %d given", len(out), size)
 		}
 	})
 }

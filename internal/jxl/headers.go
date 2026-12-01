@@ -49,6 +49,9 @@ type Headers struct {
 	Metadata ImageMetadata
 	// Transform holds the custom upsampling weights and XYB parameters.
 	Transform CustomTransformData
+	// ICC is the embedded ICC profile, which follows the other headers
+	// when Metadata.Color.WantICC is set, and is nil otherwise.
+	ICC []byte
 	// Len is the number of bytes of the codestream, signature included,
 	// that the headers take: the frames start at this offset.
 	Len int
@@ -92,8 +95,8 @@ func limitsOf(level int) (levelLimits, error) {
 // It returns a FormatError for a malformed header or one that exceeds the
 // limits of the level, io.ErrUnexpectedEOF when codestream ends before
 // the headers do, and an UnsupportedError for a valid codestream that
-// this package cannot parse yet: one with an embedded ICC profile, which
-// is entropy coded, or an extra channel of a type it does not know.
+// this package cannot parse yet: one with an extra channel of a type it
+// does not know.
 func ParseHeaders(codestream []byte, level int) (*Headers, error) {
 	limits, err := limitsOf(level)
 	if err != nil {
@@ -131,7 +134,9 @@ func ParseHeaders(codestream []byte, level int) (*Headers, error) {
 		return nil, r.err
 	}
 	if h.Metadata.Color.WantICC {
-		return nil, UnsupportedError("embedded ICC profile")
+		if h.ICC = readICC(r); r.err != nil {
+			return nil, r.err
+		}
 	}
 	r.zeroPadToByte()
 	if r.err != nil {

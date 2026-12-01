@@ -22,7 +22,9 @@ package jxl
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -54,10 +56,18 @@ var fixtures = []struct {
 	extra     []ExtraChannelType
 	color     ColorEncoding
 	intensity float32
-	// encoding, upsampling and sections describe the single frame.
+	// icc is the SHA-256 of the embedded ICC profile, if any: that of the
+	// profile given to cjxl, which djxl writes back.
+	icc string
+	// frames is the number of frames, if more than 1. encoding,
+	// upsampling and sections describe the last frame, and reordered
+	// whether its table of contents is permuted into another order than
+	// that of the sections in the codestream.
+	frames     int
 	encoding   FrameEncoding
 	upsampling uint32
 	sections   int
+	reordered  bool
 	// unsupported is the error that ParseFrame returns, if any.
 	unsupported string
 }{
@@ -105,7 +115,28 @@ var fixtures = []struct {
 	{
 		name: "progressive.jxl", kind: jxlcontainer.Naked, level: 5,
 		size: Dimensions{17, 13}, xyb: true, bits: 8, color: srgb, intensity: 255,
-		unsupported: "permuted table of contents",
+		// An LF frame, then the frame of LfGlobal, the LF group, HfGlobal
+		// and the group in each of 3 passes, in a permutation that keeps
+		// their order.
+		frames: 2, encoding: VarDCT, upsampling: 1, sections: 6,
+	},
+	{
+		// The groups of groups.jxl, stored centre-first from the right
+		// edge: the group of the last column before that of the other 128.
+		name: "permuted.jxl", kind: jxlcontainer.Naked, level: 5,
+		size: Dimensions{129, 67}, bits: 8, color: srgb, intensity: 255,
+		encoding: Modular, upsampling: 1, sections: 5, reordered: true,
+	},
+	{
+		// The ICC profile that djxl writes for pq.jxl, given to cjxl with
+		// a PPM file of the pixels of lossy.jxl. cjxl takes the intensity
+		// target from the profile.
+		name: "icc.jxl", kind: jxlcontainer.Naked, level: 5,
+		size: Dimensions{17, 13}, bits: 8,
+		color:     ColorEncoding{WantICC: true, WhitePoint: D65, Primaries: SRGBPrimaries, TransferFunction: SRGB, RenderingIntent: Relative},
+		intensity: 10000,
+		icc:       "745265d126b3bbfdb6a0e481936d5e51752d4bfed11387b83536bcba9ce1884a",
+		encoding:  Modular, upsampling: 1, sections: 1,
 	},
 }
 
@@ -221,17 +252,32 @@ func TestFixtures(t *testing.T) {
 			if m.Color != fx.color || m.ToneMapping.IntensityTarget != fx.intensity {
 				t.Errorf("colour encoding %+v, intensity target %v; want %+v, %v", m.Color, m.ToneMapping.IntensityTarget, fx.color, fx.intensity)
 			}
+			if got := fmt.Sprintf("%x", sha256.Sum256(h.ICC)); fx.icc != "" && got != fx.icc || fx.icc == "" && h.ICC != nil {
+				t.Errorf("ICC profile of SHA-256 %s, want %q", got, fx.icc)
+			}
 			if fx.unsupported != "" {
 				return
 			}
 
-			if len(p.frames) != 1 {
-				t.Fatalf("%d frames, want 1", len(p.frames))
+			if want := max(fx.frames, 1); len(p.frames) != want {
+				t.Fatalf("%d frames, want %d", len(p.frames), want)
 			}
-			f := p.frames[0]
+			f := p.frames[len(p.frames)-1]
 			if f.Header.Type != RegularFrame || f.Header.Encoding != fx.encoding || f.Header.Upsampling != fx.upsampling || len(f.Sections) != fx.sections {
 				t.Errorf("frame of type %v, encoding %v, upsampling %d, %d sections; want a regular frame, %v, %d, %d",
 					f.Header.Type, f.Header.Encoding, f.Header.Upsampling, len(f.Sections), fx.encoding, fx.upsampling, fx.sections)
+			}
+			// The sections lie one after another in some order, which is
+			// that of the table of contents unless it is permuted.
+			sorted := slices.SortedFunc(slices.Values(f.Sections), func(a, b Section) int { return a.Start - b.Start })
+			if slices.Equal(sorted, f.Sections) == fx.reordered {
+				t.Errorf("sections %v, reordered %v", f.Sections, fx.reordered)
+			}
+			for i, s := range sorted[1:] {
+				if s.Start != sorted[i].End {
+					t.Errorf("sections %v do not follow one another", f.Sections)
+					break
+				}
 			}
 			if d := f.Dimensions; d.UpsampledWidth != fx.size.Width || d.UpsampledHeight != fx.size.Height {
 				t.Errorf("frame of %d×%d, want the image size", d.UpsampledWidth, d.UpsampledHeight)

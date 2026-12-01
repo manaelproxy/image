@@ -21,9 +21,12 @@
 // Package jxl reads the codestream of JPEG XL. It reads the headers at the
 // start of a codestream: the image dimensions, the image metadata, with
 // the colour encoding, the extra channels, tone mapping and the preview
-// and animation headers, and the custom transform data. It then reads the
-// header and the table of contents of each frame, and returns the byte
-// range of each section of the frame, for the decoders of its groups.
+// and animation headers, the custom transform data and an embedded ICC
+// profile. It then reads the header and the table of contents of each
+// frame, and returns the byte range of each section of the frame, for the
+// decoders of its groups. It decodes the entropy-coded streams that the
+// ICC profile and a permuted table of contents are, with the entropy
+// decoder that the decoders of the sections will share.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -38,8 +41,8 @@
 // A codestream starts with the signature 0xff 0x0a and then, as fields of
 // a bit stream read least significant bit first (Sneyers et al. 2025,
 // Section 3.1), the SizeHeader, the ImageMetadata, the
-// CustomTransformData, an ICC profile if the colour encoding wants one,
-// and zero bits up to a byte boundary, where the first frame starts.
+// CustomTransformData, an entropy-coded ICC profile if the colour
+// encoding wants one, and zero bits up to a byte boundary, where the first frame starts.
 // Fields are fixed-width integers, Bool, U32, U64, F16 and Enum, grouped
 // into bundles, most of which begin with an all_default bit that stands
 // for every field taking its default. ImageMetadata ends with extensions,
@@ -70,16 +73,20 @@
 //     read, in 64 bits, before anything is allocated from them. The other
 //     limits of level 5 concern the coded data of frames and are not
 //     checked here.
-//   - An embedded ICC profile is entropy coded, and is unsupported until
-//     the entropy decoder is written. So is a NonOptional extra channel,
-//     whose meaning only its name gives.
+//   - An embedded ICC profile is at most 2^28 bytes, as is the stream that
+//     codes it, which must decode to a profile of the size it gives, use
+//     every byte of its commands and data, and not decode more than 256
+//     bytes for each byte it takes; its first bytes must give sizes that
+//     libjxl's decoder accepts. A NonOptional extra channel, whose meaning
+//     only its name gives, is unsupported.
 //
 // Nothing is allocated from a size read from the stream that has not
 // been checked: the extra channels are bounded by the level, a name by
 // its coding to 1071 bytes, which are checked to be present before they
-// are allocated, and the upsampling weights are of fixed numbers. The
-// bit reader never reads past the data, and an extension is skipped only
-// when its bits are present.
+// are allocated, and the upsampling weights are of fixed numbers. An ICC
+// profile grows with what is decoded of it. The bit reader never reads
+// past the data, and an extension is skipped only when its bits are
+// present.
 //
 // # Frames
 //
@@ -95,8 +102,10 @@
 // each LF group, HfGlobal and each group in each pass, or one section for
 // a frame of one group and one pass. The table of contents that follows
 // gives the size of each section in bytes (Section 9.1.2), and the
-// sections follow it. The coding of each field, its default and the
-// checks on it are those of libjxl's FrameHeader, LoopFilter and ReadToc.
+// sections follow it, in the order of the table or in that of an
+// entropy-coded permutation before the sizes (Section 9.1.3). The coding
+// of each field, its default and the checks on it are those of libjxl's
+// FrameHeader, LoopFilter and ReadToc.
 //
 // ParseFrame takes untrusted input, and returns errors as ParseHeaders
 // does:
@@ -114,11 +123,46 @@
 //   - A frame larger than the level allows the image to be is
 //     unsupported, so that it bounds what is allocated for the frame as
 //     the image is. So is a displayed frame of an animation that is not
-//     the last, since the package decodes still images, and a permuted
-//     table of contents, which is entropy coded.
+//     the last, since the package decodes still images.
+//   - A permutation is a Lehmer code, of which each number must be less
+//     than the number of sections not yet placed.
 //   - The number of sections follows from the checked dimensions, and the
-//     sizes are allocated only once the 12 bits that each takes at least
-//     are known to be present. The sections are checked to lie within
-//     the codestream as their sizes are added, so that the sum cannot
-//     overflow.
+//     permutation and the sizes are allocated only once the 12 bits that
+//     each size takes at least are known to be present. The sections are
+//     checked to lie within the codestream as their sizes are added, so
+//     that the sum cannot overflow.
+//
+// # Entropy coding
+//
+// An entropy-coded stream (Section 8) starts with its entropy code: LZ77
+// parameters, a context map from the contexts of the stream to clusters,
+// and for each cluster a configuration of hybrid integer coding and a
+// prefix code, signalled as in Brotli (RFC 7932, Sections 3.4 and 3.5),
+// or an ANS distribution of 12-bit precision, decoded with an alias
+// table. The symbols follow, each a token and raw bits, with LZ77 copies
+// from a window of the last 2^20 symbols. Where the article gives no
+// detail, the coding follows libjxl's DecodeHistograms, ReadHistogram,
+// InitAliasTable, HuffmanDecodingData and ANSSymbolReader.
+//
+// The entropy decoder takes untrusted input, and records a FormatError
+// for a malformed stream:
+//
+//   - A context map that leaves a cluster without a context or maps to a
+//     cluster above 255, LZ77 in the stream of a context map of two
+//     contexts or fewer, which ends the recursion of context maps, an
+//     invalid hybrid integer configuration, a prefix code or a code length
+//     code that does not fill its code space exactly, a repetition of code
+//     lengths past the alphabet, a symbol of a simple prefix code outside
+//     its alphabet or given twice, an ANS distribution whose counts do not
+//     sum to 2^12 or with more tokens than its alphabet, an integer of
+//     more than 32 bits, an LZ77 length that overflows 32 bits and a final
+//     ANS state other than the initial one are malformed.
+//   - A copy reaches back at most as far as the symbols decoded and the
+//     window, as in libjxl; a copy from before the first symbol copies
+//     zeros.
+//   - The clusters are at most 256 and each alphabet is of at most 2^15
+//     tokens for prefix codes and 2^8 for ANS, so the tables are bounded
+//     by constants of the format, as in libjxl. The window grows with the
+//     symbols decoded, up to 2^20 of them, and copies are made a symbol at
+//     a time, as the user of the stream asks for symbols.
 package jxl
