@@ -261,7 +261,7 @@ func TestQMatrixUse(t *testing.T) {
 				t.Fatalf("using_qmatrix %v, qm_y %d, qm_u %d, qm_v %d", q.UsingQMatrix, q.QMY, q.QMU, q.QMV)
 			}
 			var u intraToolUse
-			if _, err := decodeTilesWith(tu.Sequence, fr.Header, fr.Tiles, func(t *tileCoder) { t.uses = &u }); err != nil {
+			if _, err := decodeTilesWith(tu.Sequence, fr.Header, fr.Tiles, decodeParams{uses: &u}); err != nil {
 				t.Fatal(err)
 			}
 			t.Logf("%d transform blocks dequantized with a matrix", u.qmatrix)

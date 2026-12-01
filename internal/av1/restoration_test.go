@@ -626,7 +626,7 @@ func TestReadLRUnits(t *testing.T) {
 			}
 			var u intraToolUse
 			fr := tu.Frames[0]
-			f, err := decodeTilesWith(tu.Sequence, fr.Header, fr.Tiles, func(t *tileCoder) { t.uses = &u })
+			f, err := decodeTilesWith(tu.Sequence, fr.Header, fr.Tiles, decodeParams{uses: &u})
 			if err != nil {
 				t.Fatal(err)
 			}

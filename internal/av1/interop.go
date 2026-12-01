@@ -155,7 +155,7 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Pl
 		return nil, IntraToolUse{}, UnsupportedError("frame other than 8-bit or 10-bit 4:2:0 or monochrome")
 	}
 	var u intraToolUse
-	f, err := decodeFrame(seq, hdr, tiles, func(t *tileCoder) { t.uses = &u })
+	f, err := decodeFrame(seq, hdr, tiles, decodeParams{uses: &u})
 	if err != nil {
 		return nil, IntraToolUse{}, err
 	}

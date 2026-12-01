@@ -20,7 +20,13 @@
 
 package av1
 
-import "manael.org/x/image/internal/ycbcr"
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"manael.org/x/image/internal/ycbcr"
+)
 
 // frameState is the state of a frame that the tile syntax reads and
 // updates: CurrFrame, and the arrays of Section 5.11.5 that the contexts
@@ -387,11 +393,22 @@ func newTileCoder(f *frameState, tileRow, tileCol int) *tileCoder {
 // newTileCoderCDFs is newTileCoder with the CDFs cdf, which the coder
 // adapts unless it only estimates.
 func newTileCoderCDFs(f *frameState, tileRow, tileCol int, cdf *cdfs) *tileCoder {
+	t := new(tileCoder)
+	t.init(f, tileRow, tileCol, cdf)
+	return t
+}
+
+// init sets t to the coder that newTileCoderCDFs returns, reusing the
+// contexts and the scratch space that t holds from a tile of the same
+// frame, if any.
+func (t *tileCoder) init(f *frameState, tileRow, tileCol int, cdf *cdfs) {
+	aboveLevel, aboveDc, leftLevel, leftDc := t.aboveLevel, t.aboveDc, t.leftLevel, t.leftDc
+	abovePalette, leftPalette, interBuf := t.abovePalette, t.leftPalette, t.interBuf
 	ti := &f.hdr.TileInfo
 	// tile_group_obu() sets CurrentQIndex to base_q_idx before each
 	// tile, and decode_tile() clears DeltaLF.
 	q := int(f.hdr.Quantization.BaseQIdx)
-	t := &tileCoder{
+	*t = tileCoder{
 		f: f, cdf: cdf,
 		miRowStart: ti.MiRowStarts[tileRow], miRowEnd: ti.MiRowStarts[tileRow+1],
 		miColStart: ti.MiColStarts[tileCol], miColEnd: ti.MiColStarts[tileCol+1],
@@ -403,30 +420,50 @@ func newTileCoderCDFs(f *frameState, tileRow, tileCol int, cdf *cdfs) *tileCoder
 	// up to 31 units of 4 samples past it.
 	const pad = 32
 	for p := range f.numPlanes {
-		t.aboveLevel[p] = make([]uint8, f.miCols+pad)
-		t.aboveDc[p] = make([]uint8, f.miCols+pad)
-		t.leftLevel[p] = make([]uint8, f.miRows+pad)
-		t.leftDc[p] = make([]uint8, f.miRows+pad)
+		t.aboveLevel[p] = zeroed(aboveLevel[p], f.miCols+pad)
+		t.aboveDc[p] = zeroed(aboveDc[p], f.miCols+pad)
+		t.leftLevel[p] = zeroed(leftLevel[p], f.miRows+pad)
+		t.leftDc[p] = zeroed(leftDc[p], f.miRows+pad)
 	}
 	if f.hdr.AllowIntraBC {
-		t.interBuf = make([]int32, (128+7)*128)
+		// The block inter prediction process writes the part of it that
+		// it reads, so that it needs no clearing.
+		t.interBuf = interBuf
+		if len(t.interBuf) != (128+7)*128 {
+			t.interBuf = make([]int32, (128+7)*128)
+		}
 	}
 	if f.hdr.AllowScreenContentTools {
 		for p := range t.abovePalette {
-			t.abovePalette[p] = make([]paletteContext, f.miCols)
-			t.leftPalette[p] = make([]paletteContext, f.miRows)
+			t.abovePalette[p] = zeroed(abovePalette[p], f.miCols)
+			t.leftPalette[p] = zeroed(leftPalette[p], f.miRows)
 		}
 	}
-	return t
+}
+
+// zeroed returns s cleared and resliced to n elements, or a new slice
+// of n if s has not the room.
+func zeroed[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	s = s[:n]
+	clear(s)
+	return s
 }
 
 // newDefaultCDFs returns a copy of the default CDFs that init_symbol()
 // starts a tile with, those of the coefficients chosen for baseQIdx.
 func newDefaultCDFs(baseQIdx uint8) *cdfs {
 	c := new(cdfs)
+	c.reset(baseQIdx)
+	return c
+}
+
+// reset sets c to the CDFs that newDefaultCDFs returns.
+func (c *cdfs) reset(baseQIdx uint8) {
 	*c = defaultCDFs
 	c.coeff = defaultCoeffCDFs[coeffCDFIndex(baseQIdx)]
-	return c
 }
 
 // coeffCDFIndex is the idx of init_coeff_cdfs(), Section 6.8.2, which
@@ -1169,20 +1206,21 @@ func (t *tileCoder) predictTransformBlock(p, startX, startY, x, y int, txSz txSi
 }
 
 // decodeTiles decodes the tiles of the frame hdr, which must all be
-// present, with the tile syntax of this package, and returns the frame.
-// It is the decoding direction of the tile syntax, and reads only what
-// the encoder writes; anything else returns an UnsupportedError. The
-// caller bounds the frame size, from which the frame is allocated. If
-// trace is not nil, it records every symbol read.
+// present, in the order of the tile groups, with the tile syntax of this
+// package, and returns the frame. It is the decoding direction of the
+// tile syntax, and reads only what the encoder writes; anything else
+// returns an UnsupportedError. The caller bounds the frame size, from
+// which the frame is allocated. If trace is not nil, it records every
+// symbol read.
 func decodeTiles(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trace *[]int) (*frameState, error) {
-	return decodeTilesLevels(seq, hdr, tiles, trace, nil)
+	return decodeTilesWith(seq, hdr, tiles, decodeParams{trace: trace})
 }
 
 // decodeTilesLevels is decodeTiles, which also records in levels, if
 // it is not nil, the levels of every transform block whose coefficients
 // are read.
 func decodeTilesLevels(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trace *[]int, levels *[]int32) (*frameState, error) {
-	return decodeTilesWith(seq, hdr, tiles, func(t *tileCoder) { t.trace, t.levels = trace, levels })
+	return decodeTilesWith(seq, hdr, tiles, decodeParams{trace: trace, levels: levels})
 }
 
 // intraToolUse counts the blocks that use filter intra, those whose
@@ -1208,37 +1246,165 @@ type intraToolUse struct {
 	wiener, sgrproj int
 }
 
-// decodeTilesWith is decodeTiles, with setup, if it is not nil, called
-// on the coder of each tile before it reads the tile.
-func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup func(*tileCoder)) (*frameState, error) {
-	f := newFrameState(seq, hdr)
-	if len(tiles) != hdr.TileInfo.NumTiles() {
+// add adds the counts of o to u.
+func (u *intraToolUse) add(o *intraToolUse) {
+	u.filterIntra += o.filterIntra
+	u.cfl += o.cfl
+	u.edgeFilter += o.edgeFilter
+	u.palette += o.palette
+	u.intrabc += o.intrabc
+	u.segment += o.segment
+	u.deltaQ += o.deltaQ
+	u.deltaLF += o.deltaLF
+	u.qmatrix += o.qmatrix
+	u.txDepth += o.txDepth
+	u.txfmSplit += o.txfmSplit
+	u.cdef += o.cdef
+	u.wiener += o.wiener
+	u.sgrproj += o.sgrproj
+}
+
+// decodeParams are the parameters of decodeTilesWith that the tests
+// and the interop build set.
+type decodeParams struct {
+	// workers, if not 0, is how many goroutines decode the tiles at
+	// most, rather than GOMAXPROCS.
+	workers int
+	// trace and levels are those of tileCoder, for every tile. With
+	// either set, the tiles are decoded in order in the calling
+	// goroutine, so that they record in the order of the stream.
+	trace  *[]int
+	levels *[]int32
+	// uses, if not nil, counts what the tiles use of the intra
+	// prediction tools.
+	uses *intraToolUse
+}
+
+// decodeTilesWith is decodeTiles with the parameters p.
+//
+// The tiles of a frame do not depend on each other: tile_group_obu()
+// and decode_tile() start the symbol decoder, the CDFs and the contexts
+// of each afresh (Sections 5.11.1 and 5.11.2), is_inside() of Section
+// 5.11.51 keeps every neighbour that the contexts and the prediction
+// read inside the tile, and is_mv_valid() of Section 6.10.25 the
+// reference block of intra block copy. Each tile writes only the
+// samples of CurrFrame and the mode info of the superblocks it covers,
+// and reads nothing outside it. The tiles are therefore
+// decoded in up to p.workers goroutines, which take them in order, each
+// with a tileCoder of its own that it reuses from tile to tile, so that
+// what decoding a tile allocates is held once by each goroutine rather
+// than once by each tile. What is decoded is the same whatever the
+// number of goroutines, and so is the error: that of the first tile, in
+// the order of the stream, that is malformed.
+func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, p decodeParams) (*frameState, error) {
+	ti := &hdr.TileInfo
+	if len(tiles) != ti.NumTiles() {
 		return nil, FormatError("missing tiles")
 	}
-	for _, tile := range tiles {
-		t := newTileCoder(f, tile.Row, tile.Col)
-		t.dec = &symbolDecoder{}
-		if setup != nil {
-			setup(t)
+	// Each tile is decoded into its own part of the frame only if no two
+	// are the same; ParseTemporalUnit returns them in order.
+	for i, tile := range tiles {
+		if tile.Row != i/ti.TileCols || tile.Col != i%ti.TileCols {
+			return nil, FormatError("tiles out of order")
 		}
-		t.dec.init(tile.Data, hdr.DisableCDFUpdate)
-		t.tile()
-		if t.err != nil {
-			return nil, t.err
+	}
+	f := newFrameState(seq, hdr)
+	workers := p.workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if p.trace != nil || p.levels != nil {
+		workers = 1
+	}
+	workers = min(workers, len(tiles))
+	decoders := make([]tileDecoder, workers)
+	defer func() {
+		if p.uses != nil {
+			for i := range decoders {
+				p.uses.add(&decoders[i].uses)
+			}
 		}
-		if err := t.dec.exit(); err != nil {
-			return nil, err
+	}()
+	if workers == 1 {
+		d := &decoders[0]
+		for _, tile := range tiles {
+			if err := d.decode(f, tile, p); err != nil {
+				return nil, err
+			}
 		}
+		return f, nil
+	}
+
+	var (
+		next atomic.Int64
+		// failed is the index of the first tile, in order, found to be
+		// malformed, or len(tiles), and err its error. A goroutine
+		// decodes no tile past failed, which could not change the error.
+		mu     sync.Mutex
+		failed = len(tiles)
+		err    error
+		wg     sync.WaitGroup
+	)
+	for k := range decoders {
+		d := &decoders[k]
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				mu.Lock()
+				stop := i >= failed
+				mu.Unlock()
+				if stop {
+					return
+				}
+				if e := d.decode(f, tiles[i], p); e != nil {
+					mu.Lock()
+					if i < failed {
+						failed, err = i, e
+					}
+					mu.Unlock()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if err != nil {
+		return nil, err
 	}
 	return f, nil
 }
 
+// tileDecoder holds what one goroutine of decodeTilesWith decodes tiles
+// with, from one tile to the next.
+type tileDecoder struct {
+	t    tileCoder
+	dec  symbolDecoder
+	cdf  cdfs
+	uses intraToolUse
+}
+
+// decode decodes tile into the frame f, with the parameters p.
+func (d *tileDecoder) decode(f *frameState, tile Tile, p decodeParams) error {
+	d.cdf.reset(f.hdr.Quantization.BaseQIdx)
+	t := &d.t
+	t.init(f, tile.Row, tile.Col, &d.cdf)
+	t.dec, t.trace, t.levels = &d.dec, p.trace, p.levels
+	if p.uses != nil {
+		t.uses = &d.uses
+	}
+	d.dec.init(tile.Data, f.hdr.DisableCDFUpdate)
+	t.tile()
+	if t.err != nil {
+		return t.err
+	}
+	return d.dec.exit()
+}
+
 // decodeFrame decodes the frame hdr: it decodes its tiles with
-// decodeTilesWith, setup as it takes, and then applies to the frame the
+// decodeTilesWith, with the parameters p, and then applies to the frame the
 // filters of wrapUp, as the decoding process does once the last tile of
 // a frame is decoded (Section 7.4).
-func decodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup func(*tileCoder)) (*frameState, error) {
-	f, err := decodeTilesWith(seq, hdr, tiles, setup)
+func decodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, p decodeParams) (*frameState, error) {
+	f, err := decodeTilesWith(seq, hdr, tiles, p)
 	if err != nil {
 		return nil, err
 	}

@@ -467,27 +467,42 @@ func (t *tileCoder) predictInter(plane, x, y, w, h int) {
 	lastY := (f.miRows*4+subY)>>subY - 1
 	interH := ((h-1)*stepY+1<<scaleSubpelBits-1)>>scaleSubpelBits + 8
 	inter := t.interBuf[:interH*w]
-	for r := range interH {
+	// Only taps 3 and 4 of a bilinear filter are not 0, and tap 4 is 0
+	// at a whole sample. The filters read only the samples under the
+	// taps that are not 0, which gives the same sums, so that the
+	// prediction reads nothing outside the reference block, and the
+	// sample past it at a fractional position, which is_mv_valid() keeps
+	// in the tile: another tile, decoded at the same time, may be writing
+	// the samples around it. firstRow and lastRow are the first and last
+	// rows of inter that the vertical filter reads.
+	posY := func(r int) int { return startY&1023 + stepY*r }
+	firstRow := posY(0)>>10 + 3
+	lastRow := posY(h-1)>>10 + 3
+	if bilinearFilter[posY(h-1)>>6&15][4] != 0 {
+		lastRow++
+	}
+	for r := firstRow; r <= lastRow; r++ {
 		row := ref.pix[min(max(startY>>10+r-3, 0), lastY)*ref.stride:]
 		for c := range w {
 			p := startX + stepX*c
 			filter := &bilinearFilter[p>>6&15]
-			var s int32
-			for k, tap := range filter {
-				s += tap * int32(row[min(max(p>>10+k-3, 0), lastX)])
+			s := filter[3] * int32(row[min(max(p>>10, 0), lastX)])
+			if filter[4] != 0 {
+				s += filter[4] * int32(row[min(max(p>>10+1, 0), lastX)])
 			}
 			inter[r*w+c] = round2(s, round0)
 		}
 	}
 	maxV := int32(1)<<f.bitDepth - 1
 	for r := range h {
-		p := startY&1023 + stepY*r
+		p := posY(r)
 		filter := &bilinearFilter[p>>6&15]
 		dst := ref.pix[(y+r)*ref.stride+x:][:w]
+		above := inter[(p>>10+3)*w:][:w]
 		for c := range dst {
-			var s int32
-			for k, tap := range filter {
-				s += tap * inter[(p>>10+k)*w+c]
+			s := filter[3] * above[c]
+			if filter[4] != 0 {
+				s += filter[4] * inter[(p>>10+4)*w+c]
 			}
 			dst[c] = uint16(min(max(round2(s, round1), 0), maxV))
 		}

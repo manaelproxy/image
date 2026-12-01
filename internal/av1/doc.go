@@ -130,6 +130,23 @@
 // 8-bit frames; the tests code 10-bit frames with choices of their own,
 // to check the decoder against the reference decoder.
 //
+// The tiles of a frame are decoded in up to GOMAXPROCS goroutines, each
+// taking the next tile in order, since they do not depend on each other:
+// tile_group_obu() and decode_tile() start the symbol decoder, the CDFs
+// and the contexts of each afresh (Sections 5.11.1 and 5.11.2), and
+// is_inside() (Section 5.11.51) and is_mv_valid() (Section
+// 6.10.25) keep what its contexts, its prediction and its intra block
+// copy read inside it. The prediction of intra block copy reads only the
+// samples under the taps of its bilinear filter that are not 0, so that
+// it reads none of another tile. Each goroutine reuses its coder from
+// one tile to the next, and decodes no tile after one found malformed,
+// whose error, that of the first in the order of the stream, is returned
+// whatever the number of goroutines. The decode frame wrapup process
+// filters the frame once every tile is decoded, in the calling
+// goroutine. The tiles are decoded in parallel rather than the
+// superblocks of a tile, because a superblock reads the CDFs that those
+// before it adapt.
+//
 // The tables of Sections 9.2, 9.3 and 9.5.3 and the default CDFs, those
 // of the coefficients for each range of base_q_idx that
 // init_coeff_cdfs() selects them by, are copied from the specification,
