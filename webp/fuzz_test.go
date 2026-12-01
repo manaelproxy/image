@@ -365,3 +365,10 @@ func FuzzEncodeAll(f *testing.F) {
 		}
 	})
 }
+
+// fuzzMaxPixels is the largest image FuzzDecode decodes. A header of a
+// few dozen bytes can declare 16383x16383 pixels, which take a gigabyte
+// and seconds to decode, so the fuzz target decodes only images within a
+// pixel budget, as a server would. The headers of a larger image are
+// still checked by DecodeConfig.
+const fuzzMaxPixels = 1 << 18
