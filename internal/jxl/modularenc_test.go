@@ -154,9 +154,9 @@ func TestEncodeModularCorpus(t *testing.T) {
 				// The 16-bit images check on the smaller images what the
 				// larger ones would take as long again to. Under the race
 				// detector, the encoder takes ten times as long, and only
-				// the smaller 8-bit images are encoded.
+				// the 8-bit images of at most 128 × 128 are encoded.
 				large := b.Dx()*b.Dy() > 256*256
-				if bits == 16 && (large || raceEnabled) || raceEnabled && large {
+				if bits == 16 && (large || raceEnabled) || raceEnabled && b.Dx()*b.Dy() > 128*128 {
 					continue
 				}
 				t.Run(fmt.Sprint(bits), func(t *testing.T) {
@@ -198,13 +198,14 @@ func rampChannels(rng *rand.Rand, bits uint32, sizes ...image.Point) []Channel {
 
 // TestFixedTrees checks that each fixed tree is one that the decoder
 // accepts, and that the stream written with it decodes to the channels,
-// for up to two channels more than have leaves of their own and every
-// bit depth that the encoder writes.
+// for up to two channels more than have leaves of their own, any of them
+// marked as index channels, and every bit depth that the encoder writes.
 func TestFixedTrees(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for n := 1; n <= fixedTreeChannels+2; n++ {
 		for bits := uint32(1); bits <= maxEncodedBits; bits++ {
 			sizes := make([]image.Point, n)
+			index := make([]bool, n)
 			for i := range sizes {
 				sizes[i] = image.Pt(1+rng.IntN(40), 1+rng.IntN(20))
 				// Most channels are of one size, so that they are each
@@ -212,23 +213,16 @@ func TestFixedTrees(t *testing.T) {
 				if i > 0 && rng.IntN(3) != 0 {
 					sizes[i] = sizes[i-1]
 				}
+				index[i] = rng.IntN(4) == 0
 			}
 			chans := rampChannels(rng, bits, sizes...)
-			for k, tree := range fixedTrees(n, bits) {
+			p := &transformed{bits: bits, chans: chans, index: index}
+			for k, tree := range fixedTrees(channelRoles(chans, index), bits) {
 				t.Run(fmt.Sprintf("%d-channels/%d-bits/tree-%d", n, bits, k), func(t *testing.T) {
 					if !validTree(newBitReader(nil), tree) {
 						t.Fatal("tree refused")
 					}
-					var w bitWriter
-					w.bool(false)
-					w.bool(true)
-					w.u32(numTransformsDist, 0)
-					// LZ77 distances count rows of the widest channel.
-					widest := 0
-					for _, c := range chans {
-						widest = max(widest, c.Width)
-					}
-					writeTreeStream(&w, tree, chans, 0, uint32(widest))
+					w := p.write(tree)
 					got := make([]Channel, n)
 					for i, c := range chans {
 						got[i] = Channel{Width: c.Width, Height: c.Height}
@@ -245,22 +239,58 @@ func TestFixedTrees(t *testing.T) {
 	}
 }
 
-// TestFixedTreeLeaves checks the number of fixed trees, and that each
-// leaf has a multiplier of 1 and no offset, which the residuals that the
-// encoder computes assume.
-func TestFixedTreeLeaves(t *testing.T) {
-	for n := 1; n <= 6; n++ {
-		trees := fixedTrees(n, 16)
-		if want := map[bool]int{true: 3, false: 6}[n == 1]; len(trees) != want {
-			t.Errorf("%d trees for %d channels, want %d", len(trees), n, want)
+// channelLeaf returns the node that channel c reaches in tree by the
+// decisions on the index of the channel alone.
+func channelLeaf(tree []maNode, c int32) *maNode {
+	n := &tree[0]
+	for n.property == channelProp {
+		if c > n.split {
+			n = &tree[n.left]
+		} else {
+			n = &tree[n.right]
 		}
-		for _, tree := range trees {
-			for _, nd := range tree {
-				if nd.property < 0 && (nd.multiplier != 1 || nd.offset != 0) {
-					t.Fatalf("leaf %+v", nd)
+	}
+	return n
+}
+
+// TestFixedTreeLeaves checks the number of fixed trees, that each leaf
+// has a multiplier of 1 and no offset, which the residuals that the
+// encoder computes assume, and that an index channel reaches a leaf by
+// the index of the channel alone, which tests no property of the
+// samples.
+func TestFixedTreeLeaves(t *testing.T) {
+	cases := []struct {
+		name  string
+		roles []channelRole
+		trees int
+	}{
+		{"one", []channelRole{roleFirst}, 3},
+		{"index", []channelRole{roleIndex}, 3},
+		{"rgb", []channelRole{roleFirst, roleFollow, roleFollow}, 6},
+		{"subsampled", []channelRole{roleFirst, roleFirst}, 3},
+		{"palette", []channelRole{roleFirst, roleIndex}, 3},
+		{"palette-alpha", []channelRole{roleFirst, roleIndex, roleFollow}, 6},
+		{"channel-palettes", []channelRole{roleFirst, roleFirst, roleIndex, roleFollow, roleIndex, roleIndex, roleFollow, roleFollow}, 6},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			trees := fixedTrees(c.roles, 16)
+			if len(trees) != c.trees {
+				t.Errorf("%d trees, want %d", len(trees), c.trees)
+			}
+			for _, tree := range trees {
+				for _, nd := range tree {
+					if nd.property < 0 && (nd.multiplier != 1 || nd.offset != 0) {
+						t.Fatalf("leaf %+v", nd)
+					}
+				}
+				for i, r := range c.roles {
+					if leaf := channelLeaf(tree, int32(i)); r == roleIndex && leaf.property >= 0 {
+						t.Fatalf("index channel %d reaches a decision on property %d", i, leaf.property)
+					}
 				}
 			}
-		}
+		})
 	}
 }
 

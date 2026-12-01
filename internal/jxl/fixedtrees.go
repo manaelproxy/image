@@ -24,12 +24,11 @@ import "slices"
 
 // The MA trees that the Modular encoder chooses between are fixed: their
 // properties, split values and predictors are given here, and depend only
-// on the number of channels and the bit depth of the image, never on its
-// samples, so that no tree is built from the image, as PATENTS.md
-// requires. The encoder writes a stream with each and keeps the smallest,
-// counted exactly. Each tree gives every channel, up to the fourth, its
-// own leaves, and the channels after it those of the fourth, since the
-// statistics of channels differ.
+// on the bit depth of the image and on the channels of the stream, their
+// sizes and which are the indices of palettes, never on the samples, so
+// that no tree is built from the image, as PATENTS.md requires. The
+// encoder writes a stream with each and keeps the smallest, counted
+// exactly.
 //
 // The contexts of the leaves are those of the local gradients, quantised
 // into a few ranges, which LOCO-I and JPEG-LS (ISO/IEC 14495-1, 1999)
@@ -42,6 +41,37 @@ import "slices"
 // fixedTreeChannels is the number of channels that have leaves of their
 // own in each fixed tree.
 const fixedTreeChannels = 4
+
+// channelRole is what a channel of a stream is to the fixed trees.
+type channelRole uint8
+
+const (
+	// roleFirst is a channel with no channel of its size before it, whose
+	// properties it could test.
+	roleFirst channelRole = iota
+	// roleFollow is a channel after one of its size.
+	roleFollow
+	// roleIndex is the index channel of a palette, whose leaf tests no
+	// property of the samples, so that the context in which an index is
+	// coded is never chosen by the indices around it, as PATENTS.md
+	// requires.
+	roleIndex
+)
+
+// channelRoles returns the role of each of chans, of which those that
+// index marks are index channels of palettes.
+func channelRoles(chans []Channel, index []bool) []channelRole {
+	roles := make([]channelRole, len(chans))
+	for i := range chans {
+		switch {
+		case index[i]:
+			roles[i] = roleIndex
+		case slices.ContainsFunc(chans[:i], func(o Channel) bool { return sameSize(&o, &chans[i]) }):
+			roles[i] = roleFollow
+		}
+	}
+	return roles
+}
 
 // treeSpec is a node of an MA tree before it is laid out: a decision on
 // property, which continues to left when the property is greater than
@@ -81,16 +111,24 @@ func bucketRange(property int16, cuts []int32, first int, leaf func(k int) *tree
 	}
 }
 
-// perChannel returns a tree that gives each of the first numChannels
-// channels, up to fixedTreeChannels, the tree that sub makes for it, and
-// the channels after them that of the last, deciding on the index of
-// the channel, property 0.
-func perChannel(numChannels int, sub func(c int) *treeSpec) *treeSpec {
-	cuts := make([]int32, min(numChannels, fixedTreeChannels)-1)
-	for i := range cuts {
-		cuts[i] = int32(i)
+// perChannel returns a tree that decides on the index of the channel,
+// property 0, and gives each channel the tree that sub makes for its
+// role. The first fixedTreeChannels channels have trees of their own,
+// and a channel after them that of the channel before it if they have
+// the same role, since the statistics of channels differ.
+func perChannel(roles []channelRole, sub func(r channelRole) *treeSpec) *treeSpec {
+	var subs []*treeSpec
+	var cuts []int32
+	for c, r := range roles {
+		if c >= fixedTreeChannels && r == roles[c-1] {
+			continue
+		}
+		if c > 0 {
+			cuts = append(cuts, int32(c-1))
+		}
+		subs = append(subs, sub(r))
 	}
-	return bucketTree(channelProp, cuts, sub)
+	return bucketTree(channelProp, cuts, func(k int) *treeSpec { return subs[k] })
 }
 
 // layoutTree returns the nodes of the tree root in the order that
@@ -156,45 +194,57 @@ const (
 )
 
 // fixedTrees returns the trees that the encoder chooses between for a
-// stream of numChannels channels whose samples have at most bits bits:
+// stream of channels of the given roles whose samples have at most bits
+// bits:
 //
 //   - the gradient predictor, with a context for each channel, whose tree
 //     costs least to code, for the smallest images;
 //   - the self-correcting predictor, with contexts by its largest error
 //     around the sample;
-//   - and, for more than one channel, the first channel predicted as in
-//     the tree before or by the gradient predictor with contexts by the
-//     local gradients, and the channels after it by the gradient
-//     predictor with contexts by the error of the channel before at the
-//     same position, in ranges of two widths, so that what is common to
-//     the channels, such as an edge, is coded once.
-func fixedTrees(numChannels int, bits uint32) [][]maNode {
+//   - and, if a channel follows one of its size, the first channels
+//     predicted as in the tree before or by the gradient predictor with
+//     contexts by the local gradients, and the channels that follow by
+//     the gradient predictor with contexts by the error of the channel
+//     before at the same position, in ranges of two widths, so that what
+//     is common to the channels, such as an edge, is coded once; if none
+//     does, the first channels by the gradient predictor with contexts by
+//     the local gradients.
+//
+// An index channel has a single leaf in each, of the predictor of the
+// first channels.
+func fixedTrees(roles []channelRole, bits uint32) [][]maNode {
 	grad := scaledCuts(gradientCuts, bits)
 	wpErr := scaledCuts(wpErrorCuts, bits)
-	gradient := func(int) *treeSpec { return leafSpec(predictorGradient) }
-	weighted := func(int) *treeSpec {
+	gradient := func(channelRole) *treeSpec { return leafSpec(predictorGradient) }
+	weighted := func(r channelRole) *treeSpec {
+		if r == roleIndex {
+			return leafSpec(predictorWeighted)
+		}
 		return bucketTree(wpErrorProp, wpErr, func(int) *treeSpec { return leafSpec(predictorWeighted) })
 	}
-	local := func(int) *treeSpec {
+	local := func(r channelRole) *treeSpec {
+		if r == roleIndex {
+			return leafSpec(predictorGradient)
+		}
 		return bucketTree(wMinusNWProp, grad, func(int) *treeSpec {
-			return bucketTree(nwMinusNProp, grad, gradient)
+			return bucketTree(nwMinusNProp, grad, func(int) *treeSpec { return leafSpec(predictorGradient) })
 		})
 	}
 	trees := []*treeSpec{
-		perChannel(numChannels, gradient),
-		perChannel(numChannels, weighted),
+		perChannel(roles, gradient),
+		perChannel(roles, weighted),
 	}
-	if numChannels == 1 {
-		trees = append(trees, local(0))
+	if !slices.Contains(roles, roleFollow) {
+		trees = append(trees, perChannel(roles, local))
 	} else {
-		for _, first := range []func(int) *treeSpec{weighted, local} {
+		for _, first := range []func(channelRole) *treeSpec{weighted, local} {
 			for _, cuts := range refErrorCuts {
 				refErr := scaledCuts(cuts, bits)
-				trees = append(trees, perChannel(numChannels, func(c int) *treeSpec {
-					if c == 0 {
-						return first(c)
+				trees = append(trees, perChannel(roles, func(r channelRole) *treeSpec {
+					if r == roleFollow {
+						return bucketTree(refErrorProp, refErr, func(int) *treeSpec { return leafSpec(predictorGradient) })
 					}
-					return bucketTree(refErrorProp, refErr, gradient)
+					return first(r)
 				}))
 			}
 		}

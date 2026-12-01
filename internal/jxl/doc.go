@@ -31,7 +31,8 @@
 // the channels of a Modular frame, from all of its sections, and undoes
 // its transforms, and decodes a still image of a single Modular frame to
 // its samples. It encodes the channels of an image of one group as a
-// lossless Modular frame.
+// lossless Modular frame, with the RCT and palettes that make it
+// smallest.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -366,24 +367,37 @@
 // transform, filter or other feature, and a single group of 128 × 128 to
 // 1024 × 1024, whose section, LfGlobal, holds the default LF
 // dequantisation factors and the Modular stream that codes every channel
-// (Sneyers et al. 2025, Sections 5 and 9.1.1): a group header without
-// transforms and with the default parameters of the self-correcting
+// (Sneyers et al. 2025, Sections 5 and 9.1.1): a group header with the
+// transforms applied and the default parameters of the self-correcting
 // predictor, an MA tree of the stream's own and the residual of each
 // sample, its value less the prediction of the leaf that its properties
 // reach, coded with the entropy encoder. The decoder and the encoder walk
 // a channel with the same code, predictChannel, so that they compute the
 // same properties and predictions.
 //
+// The transforms are chosen in transformenc.go by the exact size of the
+// stream they give (Section 5.1): for an image in colour, one of a fixed
+// set of RCTs or none, compared with the first of the fixed trees; for an
+// image of few colours, a palette of its colours instead; and then, for
+// each channel whose values leave a quarter of its range unused, a
+// palette of those values. A palette lists only the colours or values
+// present, in increasing order, with no delta entries, predictor or
+// implicit colours. The encoder applies no Squeeze, for the reason
+// PATENTS.md gives.
+//
 // The tree is one of a few fixed in fixedtrees.go, whose decisions and
-// predictors depend on the number of channels and the bit depth and not
-// on the samples: the gradient predictor, the self-correcting predictor
-// with contexts by its largest error around the sample, and, for several
-// channels, the channels after the first predicted by the gradient
-// predictor with contexts by the error of the channel before at the same
-// position. The encoder writes the stream with each tree and keeps the
-// smallest, counted exactly. It builds no tree from the samples, for the
-// reason PATENTS.md gives, and compresses less than libjxl's encoder,
-// which does; it applies no transform yet.
+// predictors depend on the bit depth and on the channels of the stream,
+// their sizes and which are the index channels of palettes, and not on
+// the samples: the gradient predictor, the self-correcting predictor with
+// contexts by its largest error around the sample, and, for channels that
+// follow one of their size, the gradient predictor with contexts by the
+// error of the channel before at the same position. An index channel has
+// a single leaf in each tree, which tests no property, so that the
+// context of an index is never chosen by the indices around it, for the
+// reason PATENTS.md gives. The encoder writes the stream with each tree
+// and keeps the smallest, counted exactly. It builds no tree from the
+// samples, for the reason PATENTS.md gives, and compresses less than
+// libjxl's encoder, which does.
 //
 // The encoder writes integer samples of up to 16 bits, and declares that
 // 16-bit buffers are enough for the Modular data when every channel has
@@ -393,7 +407,9 @@
 // level 5, which then needs a container with a 'jxll' box. It returns an
 // UnsupportedError for an image larger than one group, and for XYB,
 // floating-point samples, previews, animations and extensions. The
-// encoder allocates the residuals of every sample, 8 bytes each, and the
-// stream of each tree, and its work is a fixed amount for each sample and
-// tree besides that of the entropy encoder.
+// encoder allocates the residuals of every sample, 8 bytes each, the
+// channels that each transform tried gives, and the stream of each tree,
+// and its work is a fixed amount for each sample, transform tried and
+// tree besides that of the entropy encoder: at most 15 RCTs, a palette of
+// at most 4,096 colours, and a palette of the values of each channel.
 package jxl

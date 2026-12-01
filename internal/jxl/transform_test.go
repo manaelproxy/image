@@ -28,30 +28,6 @@ import (
 	"testing"
 )
 
-// modularTransform writes t as readTransform reads it.
-func (w *bitWriter) modularTransform(t transform) {
-	w.u32([4]dist{val(transformRCT), val(transformPalette), val(transformSqueeze), val(transformInvalid)}, t.id)
-	switch t.id {
-	case transformRCT:
-		w.u32(beginCDist, t.beginC)
-		w.u32([4]dist{val(6), bitsOffset(2, 0), bitsOffset(4, 2), bitsOffset(6, 10)}, t.rctType)
-	case transformPalette:
-		w.u32(beginCDist, t.beginC)
-		w.u32([4]dist{val(1), val(3), val(4), bitsOffset(13, 1)}, t.numC)
-		w.u32([4]dist{bitsOffset(8, 0), bitsOffset(10, 256), bitsOffset(12, 1280), bitsOffset(16, 5376)}, t.nbColors)
-		w.u32([4]dist{val(0), bitsOffset(8, 1), bitsOffset(10, 257), bitsOffset(16, 1281)}, t.nbDeltas)
-		w.u(4, uint64(t.predictor))
-	case transformSqueeze:
-		w.u32([4]dist{val(0), bitsOffset(4, 1), bitsOffset(6, 9), bitsOffset(8, 41)}, uint32(len(t.squeezes)))
-		for _, s := range t.squeezes {
-			w.bool(s.horizontal)
-			w.bool(s.inPlace)
-			w.u32(beginCDist, s.beginC)
-			w.u32([4]dist{val(1), val(2), val(3), bitsOffset(4, 4)}, s.numC)
-		}
-	}
-}
-
 // codedStream writes a Modular stream with the transforms ts whose
 // channels, after the transforms, are coded: a tree of one leaf that
 // predicts 0, so that the residuals are the samples.
@@ -117,39 +93,6 @@ func checkChannels(t *testing.T, got, want []Channel) {
 	}
 }
 
-// forwardRCT applies RCT rctType to the three channels from b, as
-// Section 5.1.1 defines it: the permutation rctType / 7 of R, G and B,
-// RGB, GBR, BRG, RBG, GRB or BGR, gives A, B and C, which are then
-// transformed by rctType % 7.
-func forwardRCT(chans []Channel, b, rctType int) []Channel {
-	perms := [6][3]int{{0, 1, 2}, {1, 2, 0}, {2, 0, 1}, {0, 2, 1}, {1, 0, 2}, {2, 1, 0}}
-	p := perms[rctType/7]
-	out := slices.Clone(chans)
-	for k := range 3 {
-		out[b+k].Pix = make([]int32, len(chans[b].Pix))
-	}
-	for i := range chans[b].Pix {
-		a, bb, c := chans[b+p[0]].Pix[i], chans[b+p[1]].Pix[i], chans[b+p[2]].Pix[i]
-		switch rctType % 7 {
-		case 1:
-			c -= a
-		case 2:
-			bb -= a
-		case 3:
-			bb, c = bb-a, c-a
-		case 4:
-			bb -= (a + c) >> 1
-		case 5:
-			bb, c = bb-(a+c)>>1, c-a
-		case 6:
-			t := c + (a-c)>>1
-			a, bb, c = t+(bb-t)>>1, a-c, bb-t
-		}
-		out[b].Pix[i], out[b+1].Pix[i], out[b+2].Pix[i] = a, bb, c
-	}
-	return out
-}
-
 func TestDecodeModularRCT(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for rctType := range numRCTTypes {
@@ -165,18 +108,6 @@ func TestDecodeModularRCT(t *testing.T) {
 			})
 		}
 	}
-}
-
-// forwardPalette returns the channels after a palette of the channels
-// from b: the meta-channel pal of len(pal) / n columns and n rows first,
-// and the indices idx in place of the n channels.
-func forwardPalette(chans []Channel, b, n int, pal, idx []int32) []Channel {
-	out := []Channel{{Width: len(pal) / n, Height: n, HShift: -1, VShift: -1, Pix: pal}}
-	out = append(out, chans[:b]...)
-	ic := chans[b]
-	ic.Pix = idx
-	out = append(out, ic)
-	return append(out, chans[b+n:]...)
 }
 
 func TestDecodeModularPalette(t *testing.T) {
