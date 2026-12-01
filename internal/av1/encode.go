@@ -358,6 +358,9 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	data := AppendOBU(nil, OBUHeader{Type: OBUSequenceHeader}, seqPayload)
 	data = AppendOBU(data, frameOBU, payload)
 	e := &Encoded{Sequence: seq, Data: data}
+	// The reconstruction is what the decoder outputs, after the filters
+	// that a test's header may turn on; Encode turns none on.
+	f.wrapUp()
 	if f.bitDepth == 8 {
 		e.Reconstruction = f.image(src.width, src.height)
 	} else {

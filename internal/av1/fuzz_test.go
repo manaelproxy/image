@@ -373,7 +373,10 @@ func FuzzEncode(f *testing.F) {
 // block copy are large enough to have INTRABC_DELAY_SB64 superblocks
 // before some blocks, which skipSeedChooser keeps few and skipped, and
 // varTxSeedChooser few and with no levels, so that a tile fits in the
-// 255 bytes its length byte allows.
+// 255 bytes its length byte allows. The frame is then filtered as
+// decodeFrame filters it, with the loop filter that fuzzLoopFilter
+// chooses from lf, which leaves the tile syntax as it is, so that each
+// seed takes a different one.
 func FuzzDecodeTiles(f *testing.F) {
 	type seed struct {
 		flags, seg uint8
@@ -425,9 +428,9 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, byte(len(tile.Data)))
 			tiles = append(tiles, tile.Data...)
 		}
-		f.Add(uint8(s.w), uint8(s.h), flags, seg, uint8(testBaseQIdx), high, tiles)
+		f.Add(uint8(s.w), uint8(s.h), flags, seg, uint8(testBaseQIdx), high, uint8(i*0x35+0x11), tiles)
 	}
-	f.Fuzz(func(t *testing.T, w, h, flags, seg, q uint8, highBitdepth bool, data []byte) {
+	f.Fuzz(func(t *testing.T, w, h, flags, seg, q uint8, highBitdepth bool, lf uint8, data []byte) {
 		if w == 0 || h == 0 {
 			return
 		}
@@ -451,6 +454,7 @@ func FuzzDecodeTiles(f *testing.F) {
 		case flags&0x20 != 0:
 			hdr.TxMode = TxModeSelect
 		}
+		fuzzLoopFilter(hdr, src.numPlanes, lf)
 		// Each tile is a length byte and that many bytes of data.
 		var tiles []Tile
 		for i := range hdr.TileInfo.NumTiles() {
@@ -462,7 +466,7 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, Tile{Row: i / hdr.TileInfo.TileCols, Col: i % hdr.TileInfo.TileCols, Data: data[:n]})
 			data = data[n:]
 		}
-		fs, err := decodeTiles(seq, hdr, tiles, nil)
+		fs, err := decodeFrame(seq, hdr, tiles, nil)
 		if err != nil {
 			checkError(t, err)
 			return
@@ -487,6 +491,23 @@ func FuzzDecodeTiles(f *testing.F) {
 			}
 		}
 	})
+}
+
+// fuzzLoopFilter sets in the frame header h, of a frame with numPlanes
+// planes, the loop filter that lf chooses, where loop_filter_params()
+// codes one: none if lf is 0, and otherwise the levels lf & 63 and 63 -
+// (lf & 63) for luma and lf >> 2 and (lf * 5) & 63 for chroma, and the
+// loop_filter_sharpness lf >> 5.
+func fuzzLoopFilter(h *FrameHeader, numPlanes int, lf uint8) {
+	if lf == 0 || h.CodedLossless || h.AllowIntraBC {
+		return
+	}
+	l := &h.LoopFilter
+	l.Level[0], l.Level[1] = lf&63, 63-lf&63
+	if numPlanes > 1 {
+		l.Level[2], l.Level[3] = lf>>2, lf*5&63
+	}
+	l.Sharpness = lf >> 5
 }
 
 // fuzzSegmentation returns a function that sets in a frame header,

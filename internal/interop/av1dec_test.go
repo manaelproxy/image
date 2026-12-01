@@ -39,12 +39,15 @@ import (
 	"manael.org/x/image/internal/ycbcr"
 )
 
-// av1UnfilteredOpts are the libaom settings, passed through avifenc,
-// that leave out of a frame what the tile syntax of internal/av1 does
-// not decode or apply yet: the loop filter, CDEF and loop restoration.
-var av1UnfilteredOpts = []string{
-	"-a", "loopfilter-control=0", "-a", "enable-cdef=0", "-a", "enable-restoration=0",
-}
+// av1FilteredOpts are the libaom settings, passed through avifenc, that
+// leave out of a frame what internal/av1 does not decode or apply yet:
+// CDEF and loop restoration. The loop filter stays on.
+var av1FilteredOpts = []string{"-a", "enable-cdef=0", "-a", "enable-restoration=0"}
+
+// av1UnfilteredOpts are av1FilteredOpts with the loop filter off too,
+// for the tests of the tile syntax, which leave the loop filter to
+// TestAV1DecodeLoopFilterAvifenc.
+var av1UnfilteredOpts = append([]string{"-a", "loopfilter-control=0"}, av1FilteredOpts...)
 
 // av1DecodableOpts are av1UnfilteredOpts with delta q and the
 // segmentation of adaptive quantization off too, for the tests of the
@@ -282,6 +285,128 @@ func b2i(b bool) int {
 	return 0
 }
 
+// TestAV1DecodeLoopFilterAvifenc decodes with av1.DecodeFrame, which
+// applies the loop filter, the corpus as avifenc (libaom) encodes it
+// with its tools left as they are, CDEF and loop restoration aside, in
+// each of av1DecodeFormats, at three speeds and three qualities, and
+// compares the planes with those that avifdec (dav1d) decodes, which
+// must match exactly, since the loop filter process defines every
+// filtered sample. libaom chooses loop_filter_sharpness itself for a
+// still image, whatever its sharpness option asks, and the frames must
+// take one of each shift that Section 7.14.4 derives from it, levels
+// for vertical and horizontal edges that differ, and levels for chroma.
+func TestAV1DecodeLoopFilterAvifenc(t *testing.T) {
+	var decoded, filtered, split, chroma int
+	var shifts [3]int
+	for _, c := range imagetest.Corpus() {
+		if c.Kind == imagetest.Alpha {
+			continue
+		}
+		for _, fm := range av1DecodeFormats {
+			yuv, depth := fm.yuv, fm.depth
+			for _, speed := range []string{"2", "6", "9"} {
+				for _, q := range []string{"20", "50", "80"} {
+					t.Run(fmt.Sprintf("%s/%s/s%s/q%s", c.Name, fm.name, speed, q), func(t *testing.T) {
+						data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-d", depth, "-s", speed, "-q", q}, av1FilteredOpts...)...)
+						got, h, _, err := decodeAV1Frame(t, av1PrimaryItem(t, data))
+						if err != nil {
+							t.Fatalf("DecodeFrame: %v", err)
+						}
+						decoded++
+						if lf := h.LoopFilter; lf.Level[0] != 0 || lf.Level[1] != 0 {
+							filtered++
+							switch {
+							case lf.Sharpness > 4:
+								shifts[2]++
+							case lf.Sharpness > 0:
+								shifts[1]++
+							default:
+								shifts[0]++
+							}
+							if lf.Level[0] != lf.Level[1] {
+								split++
+							}
+							if lf.Level[2] != 0 || lf.Level[3] != 0 {
+								chroma++
+							}
+						}
+						if d := compareSamples(got, avifdecPlanes(t, data)); d != "" {
+							t.Errorf("av1.DecodeFrame against avifdec: %s", d)
+						}
+					})
+				}
+			}
+		}
+	}
+	t.Logf("%d frames decoded, %d with the loop filter: %v of loop_filter_sharpness 0, 1 to 4 and over 4, %d with levels for vertical and horizontal edges that differ, %d with levels for chroma",
+		decoded, filtered, shifts, split, chroma)
+	if slices.Contains(shifts[:], 0) || split == 0 || chroma == 0 {
+		t.Errorf("%v frames of loop_filter_sharpness 0, 1 to 4 and over 4, %d with levels for vertical and horizontal edges that differ, %d with levels for chroma; want all of them",
+			shifts, split, chroma)
+	}
+}
+
+// TestAV1DecodeVariedLoopFilterAvifdec encodes corpus images with
+// av1.EncodeVariedLoopFilter, at 8 and 10 bits, whose loop filter
+// levels, sharpness and deltas, segments, deltas of the quantizer index
+// and the loop filter, transform sizes and intra prediction tools are
+// random, and decodes the output with avifdec. The decoded planes must
+// equal the encoder's reconstruction after the loop filter exactly, as
+// must those that av1.DecodeFrame decodes; this reaches every
+// loop_filter_sharpness, levels up to MAX_LOOP_FILTER, the levels of the
+// segments and the deltas, the reference delta of INTRA_FRAME, and the
+// edges of every transform size and of lossless blocks that libaom's
+// choices may not.
+func TestAV1DecodeVariedLoopFilterAvifdec(t *testing.T) {
+	var uses av1.IntraToolUse
+	for _, c := range imagetest.Corpus() {
+		if c.Kind != imagetest.Photo && c.Kind != imagetest.Illustration && c.Kind != imagetest.OddSize {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			for _, depth := range []int{8, 10} {
+				name := fmt.Sprintf("%s/420/%d", c.Name, depth)
+				var img image.Image = toYCbCr420(c.Image)
+				if mono {
+					name, img = fmt.Sprintf("%s/400/%d", c.Name, depth), toGrayImage(c.Image)
+				}
+				for _, q := range []uint8{60, 200} {
+					for seed := range uint64(4) {
+						seed := seed*0x55 + uint64(q) + uint64(depth)
+						t.Run(fmt.Sprintf("%s/q%d/seed%d", name, q, seed), func(t *testing.T) {
+							e, want, err := av1.EncodeVariedLoopFilter(img, q, depth, seed)
+							if err != nil {
+								t.Fatalf("EncodeVariedLoopFilter: %v", err)
+							}
+							if want == nil {
+								want = imageSamples(e.Reconstruction)
+							}
+							data := av1AVIF(t, e)
+							if d := compareSamples(avifdecPlanes(t, data), want); d != "" {
+								t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+							}
+							got, u, err := decodeAV1Primary(t, data)
+							if err != nil {
+								t.Fatalf("DecodeFrame: %v", err)
+							}
+							if d := compareSamples(got, want); d != "" {
+								t.Errorf("av1.DecodeFrame against the encoder's reconstruction: %s", d)
+							}
+							uses.Segment += u.Segment
+							uses.DeltaLF += u.DeltaLF
+							uses.TxDepth += u.TxDepth
+						})
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d blocks of a segment other than 0, %d with a delta lf, %d with tx_depth other than 0", uses.Segment, uses.DeltaLF, uses.TxDepth)
+	if uses.Segment == 0 || uses.DeltaLF == 0 || uses.TxDepth == 0 {
+		t.Errorf("%d blocks of a segment other than 0, %d with a delta lf, %d with tx_depth other than 0; want all three", uses.Segment, uses.DeltaLF, uses.TxDepth)
+	}
+}
+
 // av1SegmentationCases are the libaom settings, passed through avifenc,
 // that code segmentation, delta q or delta lf. libaom writes delta q for
 // a still image, which avifenc encodes with libaom's all intra usage, in
@@ -313,13 +438,12 @@ var av1SegmentationCases = []struct {
 // corpus as avifenc (libaom) encodes it with each case of
 // av1SegmentationCases, as 4:2:0 and as monochrome, at its speeds and
 // three qualities, and compares the planes with those that avifdec
-// (dav1d) decodes, which must match exactly. The loop filter that delta
-// lf and the segments adjust is off, and is not applied yet; the deltas
-// are read all the same.
+// (dav1d) decodes, which must match exactly. The loop filter is on, so
+// that the levels that delta lf and the segments adjust are applied.
 func TestAV1DecodeSegmentationAvifenc(t *testing.T) {
 	for _, tc := range av1SegmentationCases {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := append(append([]string{}, av1UnfilteredOpts...), tc.opts...)
+			opts := append(append([]string{}, av1FilteredOpts...), tc.opts...)
 			var decoded, coded int
 			var uses av1.IntraToolUse
 			for _, c := range imagetest.Corpus() {

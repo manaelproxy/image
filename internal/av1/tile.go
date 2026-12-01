@@ -61,6 +61,10 @@ type frameState struct {
 	// TX_MODE_SELECT, whose contexts of tx_depth and txfm_split read it;
 	// without it every block is coded with one transform size.
 	interTxSizes []txSize
+	// lfTxSizes is LoopfilterTxSizes for luma and for chroma, whose two
+	// planes take the same sizes, at each 4 × 4 unit of the samples of
+	// the plane, kept only in a frame that the loop filter applies to.
+	lfTxSizes [2][]txSize
 }
 
 // newFrameState returns the state of the frame hdr before its first
@@ -107,6 +111,11 @@ func newFrameState(seq *SequenceHeader, hdr *FrameHeader) *frameState {
 	}
 	if hdr.TxMode == TxModeSelect {
 		f.interTxSizes = make([]txSize, n)
+	}
+	if filtersLoop(hdr) {
+		for p := range min(f.numPlanes, 2) {
+			f.lfTxSizes[p] = make([]txSize, len(f.cur[p].pix)>>4)
+		}
 	}
 	return f
 }
@@ -1080,6 +1089,9 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 			}
 		}
 	}
+	if p < 2 && f.lfTxSizes[p] != nil {
+		f.setLoopfilterTxSize(p, startX, startY, txSz)
+	}
 	for i := range stepY {
 		for j := range stepX {
 			bd[sbRow+i+1][sbCol+j+1] = true
@@ -1182,8 +1194,8 @@ type intraToolUse struct {
 	txDepth, txfmSplit int
 }
 
-// decodeTilesWith is decodeTiles, with setup called on the coder of each
-// tile before it reads the tile.
+// decodeTilesWith is decodeTiles, with setup, if it is not nil, called
+// on the coder of each tile before it reads the tile.
 func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup func(*tileCoder)) (*frameState, error) {
 	f := newFrameState(seq, hdr)
 	if err := f.checkTileSyntax(); err != nil {
@@ -1195,7 +1207,9 @@ func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup 
 	for _, tile := range tiles {
 		t := newTileCoder(f, tile.Row, tile.Col)
 		t.dec = &symbolDecoder{}
-		setup(t)
+		if setup != nil {
+			setup(t)
+		}
 		t.dec.init(tile.Data, hdr.DisableCDFUpdate)
 		t.tile()
 		if t.err != nil {
@@ -1208,11 +1222,24 @@ func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup 
 	return f, nil
 }
 
+// decodeFrame decodes the frame hdr: it decodes its tiles with
+// decodeTilesWith, setup as it takes, and then applies to the frame the
+// filters of wrapUp, as the decoding process does once the last tile of
+// a frame is decoded (Section 7.4).
+func decodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup func(*tileCoder)) (*frameState, error) {
+	f, err := decodeTilesWith(seq, hdr, tiles, setup)
+	if err != nil {
+		return nil, err
+	}
+	f.wrapUp()
+	return f, nil
+}
+
 // planes returns the samples of the frame f, of width × height luma
 // samples, at the bit depth of the frame, as the output process of
-// Section 7.18 outputs them, before the loop filter, CDEF and loop
-// restoration, which the package does not apply yet. They share
-// CurrFrame's storage, whose rows are longer than width.
+// Section 7.18 outputs them once wrapUp has filtered them; CDEF and loop
+// restoration are not applied yet. They share CurrFrame's storage, whose
+// rows are longer than width.
 func (f *frameState) planes(width, height int) *ycbcr.Planes {
 	p := &ycbcr.Planes{
 		Width: width, Height: height, BitDepth: f.bitDepth,
