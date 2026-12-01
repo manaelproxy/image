@@ -383,7 +383,11 @@ func FuzzEncode(f *testing.F) {
 // superres is not 0, with SuperresDenom 9 + superres % 8, so that the
 // tiles cover FrameWidth and the upscaling process widens the frame to
 // w; the seeds without intra block copy whose index is 1 modulo 4 are
-// coded with it.
+// coded with it. A frame with enable_restoration, where lr is not 0, is
+// coded with the lr_params() that fuzzRestoration chooses from lr, so
+// that read_lr() reads restoration units in the tiles and the loop
+// restoration process filters the frame with them; two in three of the
+// seeds with CDEF are coded with it, with units chosen at random.
 func FuzzDecodeTiles(f *testing.F) {
 	type seed struct {
 		flags, seg uint8
@@ -431,6 +435,13 @@ func FuzzDecodeTiles(f *testing.F) {
 			numPlanes := 3 - 2*int(flags&1)
 			p.cdef, p.header = true, headers(p.header, func(h *FrameHeader) { fuzzCDEF(h, numPlanes, cdef) })
 		}
+		var lr uint8
+		if cdef != 0 && i%3 != 1 {
+			lr = uint8(i*0x5d + 0x13)
+			numPlanes := 3 - 2*int(flags&1)
+			p.header = headers(p.header, func(h *FrameHeader) { fuzzRestoration(h, numPlanes, lr) })
+			p.restoration = randomUnits(uint64(i))
+		}
 		var superres uint8
 		if flags&0x08 == 0 && i%4 == 1 {
 			superres = uint8(i)
@@ -449,9 +460,9 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, byte(len(tile.Data)))
 			tiles = append(tiles, tile.Data...)
 		}
-		f.Add(uint8(s.w), uint8(s.h), flags, seg, uint8(testBaseQIdx), high, uint8(i*0x35+0x11), cdef, superres, tiles)
+		f.Add(uint8(s.w), uint8(s.h), flags, seg, uint8(testBaseQIdx), high, uint8(i*0x35+0x11), cdef, superres, lr, tiles)
 	}
-	f.Fuzz(func(t *testing.T, w, h, flags, seg, q uint8, highBitdepth bool, lf, cdef, superres uint8, data []byte) {
+	f.Fuzz(func(t *testing.T, w, h, flags, seg, q uint8, highBitdepth bool, lf, cdef, superres, lr uint8, data []byte) {
 		if w == 0 || h == 0 {
 			return
 		}
@@ -465,6 +476,7 @@ func FuzzDecodeTiles(f *testing.F) {
 		}
 		seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = flags&0x40 != 0, flags&0x80 != 0
 		seq.EnableCDEF = cdef != 0
+		seq.EnableRestoration = lr != 0
 		denom := superresNum
 		if superres != 0 && flags&0x08 == 0 {
 			seq.EnableSuperres, denom = true, fuzzSuperresDenom(superres)
@@ -482,6 +494,7 @@ func FuzzDecodeTiles(f *testing.F) {
 		}
 		fuzzLoopFilter(hdr, src.numPlanes, lf)
 		fuzzCDEF(hdr, src.numPlanes, cdef)
+		fuzzRestoration(hdr, src.numPlanes, lr)
 		// Each tile is a length byte and that many bytes of data.
 		var tiles []Tile
 		for i := range hdr.TileInfo.NumTiles() {
@@ -563,6 +576,24 @@ func fuzzCDEF(h *FrameHeader, numPlanes int, cdef uint8) {
 			c.UVPriStrength[i], c.UVSecStrength[i] = (cdef+3*i)&15, sec[(cdef>>5+i)&3]
 		}
 	}
+}
+
+// fuzzRestoration sets in the frame header h, of a frame with numPlanes
+// planes in a sequence with enable_restoration where lr is not 0, the
+// lr_params() that lr chooses, where the syntax codes them: the
+// FrameRestorationType lr & 3 for luma, and (lr >> 2) & 3 and (lr >> 4)
+// & 3 for chroma, and a LoopRestorationSize of RESTORATION_TILESIZE_MAX
+// >> (2 - (lr >> 6) % 3) for luma and of that >> (lr >> 7) for chroma,
+// where the frame has chroma planes that use loop restoration.
+func fuzzRestoration(h *FrameHeader, numPlanes int, lr uint8) {
+	if lr == 0 || h.AllLossless || h.AllowIntraBC {
+		return
+	}
+	l := &h.LoopRestoration
+	for p := range numPlanes {
+		l.Type[p] = RestorationType(lr >> (2 * p) & 3)
+	}
+	l.setSizes(restorationTileSizeMax>>(2-int(lr>>6)%3), int(lr>>7))
 }
 
 // fuzzSegmentation returns a function that sets in a frame header,

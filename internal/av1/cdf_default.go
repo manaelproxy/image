@@ -455,6 +455,12 @@ var defaultCDFs = cdfs{
 		{28015, 32768, 0}, {21546, 32768, 0}, {14400, 32768, 0},
 		{28165, 32768, 0}, {22401, 32768, 0}, {16088, 32768, 0},
 	},
+	// Default_Use_Wiener_Cdf
+	useWiener: [3]uint16{11570, 32768, 0},
+	// Default_Use_Sgrproj_Cdf
+	useSgrproj: [3]uint16{16855, 32768, 0},
+	// Default_Restoration_Type_Cdf
+	restorationType: [RestoreSwitchable + 1]uint16{9413, 22581, 32768, 0},
 }
 
 // defaultMvBitCDF is Default_Mv_Bit_Cdf.

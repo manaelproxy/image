@@ -141,10 +141,11 @@ func (c *CDEFParams) cdefFilters() bool {
 // of CdefFrame, which then takes the place of CurrFrame. CdefFrame
 // starts as a copy of CurrFrame, as the block process copies each block
 // before it filters it, so that a block it does not filter keeps its
-// samples.
-func (f *frameState) cdef() {
+// samples. It reports whether it filtered the frame: where it returns
+// false, CdefFrame would equal CurrFrame, which it leaves as it is.
+func (f *frameState) cdef() bool {
 	if f.cdefIdx == nil || !f.hdr.CDEF.cdefFilters() {
-		return
+		return false
 	}
 	var out [3]plane
 	for p := range f.numPlanes {
@@ -158,6 +159,7 @@ func (f *frameState) cdef() {
 		}
 	}
 	f.cur = out
+	return true
 }
 
 // cdefBlock is the CDEF block process of Section 7.15.1, after the copy,
