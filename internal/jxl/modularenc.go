@@ -31,11 +31,12 @@ import (
 // frame that DecodeModular reads (Sneyers et al. 2025, Section 5): the
 // headers, the header of the frame and its table of contents, and the
 // Modular stream of LfGlobal, which codes every channel of a frame of one
-// group. The stream has no transforms and an MA tree of its own, taken
-// from the trees of fixedTrees, which are the same for every image: the
-// encoder writes the stream with each and keeps the smallest. It does not
-// build a tree from the samples, which libjxl's encoder does
-// (lib/jxl/modular/encoding/enc_ma.cc), for the reason PATENTS.md gives.
+// group. The stream has the transforms that chooseStream chooses and an
+// MA tree of its own, taken from the trees of fixedTrees, which do not
+// depend on the samples: the encoder writes the stream with each and
+// keeps the smallest. It does not build a tree from the samples, which
+// libjxl's encoder does (lib/jxl/modular/encoding/enc_ma.cc), for the
+// reason PATENTS.md gives.
 
 // maxEncodedBits is the largest bit depth that the encoder writes:
 // integers of up to 16 bits, those of the images that the image packages
@@ -125,7 +126,8 @@ func EncodeModular(h *Headers, chans []Channel) ([]byte, int, error) {
 	var sec bitWriter
 	sec.bool(true)
 	sec.bool(false)
-	sec.append(encodeModularStream(shapes, 0, encodedBits(&parsed.Metadata)))
+	stream, _ := chooseStream(shapes, numColorChannels(&parsed.Metadata), 0, encodedBits(&parsed.Metadata))
+	sec.append(stream)
 	sec.pad()
 	if uint64(len(sec.b)) > maxSectionSize {
 		return nil, 0, fmt.Errorf("jxl: section of %d bytes", len(sec.b))
@@ -283,10 +285,7 @@ func sameHeaders(parsed, h *Headers) bool {
 // channels.
 func frameChannels(h *Headers, chans []Channel) ([]Channel, error) {
 	m := &h.Metadata
-	numColor := 3
-	if m.Color.ColorSpace == Gray {
-		numColor = 1
-	}
+	numColor := numColorChannels(m)
 	if len(chans) != numColor+len(m.ExtraChannels) {
 		return nil, fmt.Errorf("jxl: %d channels for an image of %d", len(chans), numColor+len(m.ExtraChannels))
 	}
@@ -344,6 +343,15 @@ func losslessFrameHeader(m *ImageMetadata, size Dimensions, groupShift uint32) F
 	return f
 }
 
+// numColorChannels returns the number of colour channels of an image of
+// metadata m: one for greyscale, and three otherwise.
+func numColorChannels(m *ImageMetadata) int {
+	if m.Color.ColorSpace == Gray {
+		return 1
+	}
+	return 3
+}
+
 // encodedBits returns the largest bit depth of the channels of an image
 // of metadata m.
 func encodedBits(m *ImageMetadata) uint32 {
@@ -352,31 +360,6 @@ func encodedBits(m *ImageMetadata) uint32 {
 		bits = max(bits, e.BitDepth.BitsPerSample)
 	}
 	return bits
-}
-
-// encodeModularStream returns the Modular stream, of index stream among
-// those of its frame, that codes chans, whose samples have at most bits
-// bits: a group header with no transforms and the default parameters of
-// the self-correcting predictor, a tree of its own and the residuals of
-// each channel in turn (Section 5; the stream that decodeModular reads).
-// The tree is that of fixedTrees whose stream is the smallest.
-func encodeModularStream(chans []Channel, stream int32, bits uint32) *bitWriter {
-	widest := 0
-	for _, c := range chans {
-		widest = max(widest, c.Width)
-	}
-	var best *bitWriter
-	for _, tree := range fixedTrees(len(chans), bits) {
-		w := new(bitWriter)
-		w.bool(false) // use_global_tree
-		w.bool(true)  // the default parameters of the self-correcting predictor
-		w.u32(numTransformsDist, 0)
-		writeTreeStream(w, tree, chans, stream, uint32(widest))
-		if best == nil || w.n < best.n {
-			best = w
-		}
-	}
-	return best
 }
 
 // writeTreeStream writes the tree, as readTree reads it, and the residuals
