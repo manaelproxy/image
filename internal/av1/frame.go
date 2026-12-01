@@ -615,6 +615,13 @@ func (s *SegmentationParams) parse(r *bitReader) {
 			}
 		}
 	}
+	s.derive()
+}
+
+// derive sets SegIDPreSkip and LastActiveSegID from FeatureEnabled, as
+// segmentation_params() does.
+func (s *SegmentationParams) derive() {
+	s.SegIDPreSkip, s.LastActiveSegID = false, 0
 	for i := range maxSegments {
 		for j := range segLvlMax {
 			if s.FeatureEnabled[i][j] {

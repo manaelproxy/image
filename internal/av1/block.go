@@ -222,6 +222,12 @@ type cdfs struct {
 	paletteSize6UV  [paletteColorContexts][7]uint16
 	paletteSize7UV  [paletteColorContexts][8]uint16
 	paletteSize8UV  [paletteColorContexts][9]uint16
+	// The CDFs of segment_id, delta_q_abs and delta_lf_abs, without and
+	// with delta_lf_multi.
+	segmentID    [segmentIDContexts][maxSegments + 1]uint16
+	deltaQ       [deltaQSmall + 2]uint16
+	deltaLF      [deltaLFSmall + 2]uint16
+	deltaLFMulti [frameLFCount][deltaLFSmall + 2]uint16
 	// coeff holds the CDFs of the coefficients, whose defaults depend
 	// on base_q_idx.
 	coeff coeffCDFs

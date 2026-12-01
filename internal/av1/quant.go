@@ -27,8 +27,8 @@ func qLookup(t *[3][256]uint16, bitDepth, b int) int32 {
 }
 
 // planeQuantizers returns get_dc_quant( plane ) and get_ac_quant( plane )
-// of Section 7.12.2 for each plane of a frame whose quantizer index is
-// qindex, without segmentation or delta q.
+// of Section 7.12.2 for each plane of a block whose quantizer index,
+// get_qindex( 0, segment_id ), is qindex.
 func planeQuantizers(q *QuantizationParams, qindex, bitDepth int) (dc, ac [3]int32) {
 	dcDelta := [3]int8{q.DeltaQYDc, q.DeltaQUDc, q.DeltaQVDc}
 	acDelta := [3]int8{0, q.DeltaQUAc, q.DeltaQVAc}

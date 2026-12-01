@@ -49,11 +49,12 @@ type frameState struct {
 	// IsInters and Mvs, kept only in a frame that allows intra block
 	// copy.
 	refs []miRef
-	// qindex is the quantizer index of every block, base_q_idx, and dcQ
-	// and acQ are get_dc_quant() and get_ac_quant() of Section 7.12.2
-	// for each plane.
-	qindex   int
-	dcQ, acQ [3]int32
+	// segmentIDs is SegmentIds, kept only in a frame with segmentation,
+	// and deltaLFs is DeltaLFs, kept only in a frame with
+	// delta_lf_present; without them every block is of segment 0 and
+	// has no delta lf.
+	segmentIDs []uint8
+	deltaLFs   [][frameLFCount]int8
 }
 
 // newFrameState returns the state of the frame hdr before its first
@@ -92,8 +93,12 @@ func newFrameState(seq *SequenceHeader, hdr *FrameHeader) *frameState {
 	if hdr.AllowIntraBC {
 		f.refs = make([]miRef, n)
 	}
-	f.qindex = int(hdr.Quantization.BaseQIdx)
-	f.dcQ, f.acQ = planeQuantizers(&hdr.Quantization, f.qindex, f.bitDepth)
+	if hdr.Segmentation.Enabled {
+		f.segmentIDs = make([]uint8, n)
+	}
+	if hdr.DeltaLFPresent {
+		f.deltaLFs = make([][frameLFCount]int8, n)
+	}
 	return f
 }
 
@@ -112,10 +117,6 @@ func (f *frameState) planeSubsampling(plane int) (subX, subY int) {
 func (f *frameState) checkTileSyntax() error {
 	s, h := f.seq, f.hdr
 	switch {
-	case h.Segmentation.Enabled:
-		return UnsupportedError("segmentation")
-	case h.DeltaQPresent:
-		return UnsupportedError("delta q")
 	case h.Quantization.UsingQMatrix:
 		return UnsupportedError("quantizer matrices")
 	case s.EnableCDEF && !h.CodedLossless && h.CDEF.Bits > 0:
@@ -141,7 +142,11 @@ type blockChooser interface {
 	partition(t *tileCoder, r, c int, bSize blockSize, hasRows, hasCols bool) (partition, bool)
 	// modes sets the skip flag and the modes of t.b, whose position,
 	// size, availability and transform size are set, to values that
-	// intra_frame_mode_info() can code for it. It may predict and
+	// intra_frame_mode_info() can code for it, and in a frame with
+	// segmentation or delta q its segment_id, with setSegment, and its
+	// deltas. A chooser that predicts the block here does so only in a
+	// frame without them, since the quantizers of the block are set only
+	// once they are coded. It may predict and
 	// reconstruct the block to choose them, setting t.blockDecoded back
 	// with clearDecoded, with t.trial set while it reconstructs. While t.est
 	// is set, it may set t.b.reconstructed, if the block is not skipped
@@ -190,8 +195,15 @@ type block struct {
 	availUChroma, availLChroma bool
 	skip                       bool
 	lossless                   bool
-	yMode, uvMode              predMode
-	angleDeltaY, angleDeltaUV  int
+	// segmentID is segment_id, and deltaQ and deltaLF are the deltas
+	// that read_delta_qindex() and read_delta_lf() code for the block,
+	// reducedDeltaQIndex and each reducedDeltaLfLevel, or 0 where they
+	// code none.
+	segmentID                 int
+	deltaQ                    int
+	deltaLF                   [frameLFCount]int
+	yMode, uvMode             predMode
+	angleDeltaY, angleDeltaUV int
 	// cflAlphaU and cflAlphaV are CflAlphaU and CflAlphaV, for a block
 	// whose uvMode is UV_CFL_PRED.
 	cflAlphaU, cflAlphaV int
@@ -252,6 +264,17 @@ type tileCoder struct {
 	// maxLumaW and maxLumaH are MaxLumaW and MaxLumaH, the extent of the
 	// last luma transform block, which chroma from luma reads.
 	maxLumaW, maxLumaH int
+	// currentQIndex is CurrentQIndex, and deltaLFs is DeltaLF.
+	// readDeltas is ReadDeltas, which is set at the start of each
+	// superblock of a frame with delta_q_present. qindex is
+	// get_qindex( 0, segment_id ) of Section 7.12.2 for the current
+	// block, and dcQ and acQ are get_dc_quant() and get_ac_quant() for
+	// each plane at it.
+	currentQIndex int
+	deltaLFs      [frameLFCount]int8
+	readDeltas    bool
+	qindex        int
+	dcQ, acQ      [3]int32
 	// err is the first error the decoding direction finds; the syntax
 	// stops at it.
 	err error
@@ -340,11 +363,16 @@ func newTileCoder(f *frameState, tileRow, tileCol int) *tileCoder {
 // adapts unless it only estimates.
 func newTileCoderCDFs(f *frameState, tileRow, tileCol int, cdf *cdfs) *tileCoder {
 	ti := &f.hdr.TileInfo
+	// tile_group_obu() sets CurrentQIndex to base_q_idx before each
+	// tile, and decode_tile() clears DeltaLF.
+	q := int(f.hdr.Quantization.BaseQIdx)
 	t := &tileCoder{
 		f: f, cdf: cdf,
 		miRowStart: ti.MiRowStarts[tileRow], miRowEnd: ti.MiRowStarts[tileRow+1],
 		miColStart: ti.MiColStarts[tileCol], miColEnd: ti.MiColStarts[tileCol+1],
+		currentQIndex: q, qindex: q,
 	}
+	t.dcQ, t.acQ = planeQuantizers(&f.hdr.Quantization, q, f.bitDepth)
 	// A block of 128 × 128 samples that starts inside the frame ends
 	// up to 31 units of 4 samples past it.
 	const pad = 32
@@ -416,10 +444,11 @@ func (t *tileCoder) isInside(r, c int) bool {
 // mi returns the index of mode info position r, c in the arrays of f.
 func (t *tileCoder) mi(r, c int) int { return r*t.f.miCols + c }
 
-// tile codes decode_tile(), Section 5.11.2. Of the contexts that
-// clear_above_context() and clear_left_context() reset, the segment
-// prediction contexts, and the deltas and loop restoration references
-// it sets, are those of syntax this package does not code yet.
+// tile codes decode_tile(), Section 5.11.2, whose DeltaLF the coder
+// starts with cleared. Of the contexts that clear_above_context() and
+// clear_left_context() reset, the segment prediction contexts, which
+// only an inter frame reads, and the loop restoration references it
+// sets, are those of syntax this package does not code yet.
 func (t *tileCoder) tile() {
 	sb4 := t.f.sbSize4
 	for r := t.miRowStart; r < t.miRowEnd; r += sb4 {
@@ -444,6 +473,7 @@ func (t *tileCoder) clearLeftContext() {
 
 // superblock codes the superblock at r, c, as decode_tile() codes each.
 func (t *tileCoder) superblock(r, c int) {
+	t.readDeltas = t.f.hdr.DeltaQPresent
 	t.clearBlockDecodedFlags(r, c)
 	t.partition(r, c, t.f.sbSize)
 }
@@ -613,7 +643,7 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 		return
 	}
 	f, b := t.f, &t.b
-	*b = block{miRow: r, miCol: c, miSize: subSize, lossless: f.hdr.LosslessArray[0]}
+	*b = block{miRow: r, miCol: c, miSize: subSize}
 	bw4, bh4 := int(numW4[subSize]), int(numH4[subSize])
 	switch {
 	case bh4 == 1 && f.subY == 1 && r&1 == 0, bw4 == 1 && f.subX == 1 && c&1 == 0:
@@ -631,14 +661,11 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 			b.availLChroma = t.isInside(r, c-2)
 		}
 	}
-	// read_block_tx_size() (Section 5.11.16) reads nothing for an intra
-	// block without TX_MODE_SELECT, so TxSize depends only on the block
-	// size. It is set before the mode info, so that the encoder predicts
-	// its candidates with the transform blocks the block is coded with.
-	b.txSize = maxTxSizeRect[subSize]
-	if b.lossless {
-		b.txSize = tx4x4
-	}
+	// Lossless and TxSize are set before the mode info, for segment 0,
+	// so that the encoder predicts the candidates of a block in a frame
+	// without segmentation with the transform blocks the block is coded
+	// with.
+	t.setSegment(0)
 	t.intraFrameModeInfo()
 	if t.err != nil {
 		return
@@ -681,6 +708,12 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 			i := t.mi(r+y, c+x)
 			f.skips[i] = b.skip
 			f.miSizes[i] = subSize
+			if f.segmentIDs != nil {
+				f.segmentIDs[i] = uint8(b.segmentID)
+			}
+			if f.deltaLFs != nil {
+				f.deltaLFs[i] = t.deltaLFs
+			}
 		}
 	}
 	if f.refs != nil {
@@ -691,19 +724,38 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 	}
 }
 
-// intraFrameModeInfo codes intra_frame_mode_info(), Section 5.11.7, for
-// a frame without segmentation, delta q or delta lf, so that skip,
+// intraFrameModeInfo codes intra_frame_mode_info(), Section 5.11.7: the
+// segment_id, before or after skip, the deltas of the quantizer index
+// and the loop filter, which set the quantizers of the block, and
 // use_intrabc and the motion vector of intra block copy, or the modes,
 // their angle deltas, the alphas of chroma from luma, the palettes and
-// filter intra are coded. read_cdef() reads nothing in a frame whose
-// cdef_bits is 0, which checkTileSyntax requires, or that allows intra
-// block copy.
+// filter intra. read_cdef() reads nothing in a frame whose cdef_bits is
+// 0, which checkTileSyntax requires, or that allows intra block copy.
 func (t *tileCoder) intraFrameModeInfo() {
 	b := &t.b
 	if t.enc != nil {
 		t.choose.modes(t)
 	}
-	b.skip = t.symbol(t.skipCDF(), b2i(b.skip)) == 1
+	preSkip := t.f.hdr.Segmentation.SegIDPreSkip
+	if preSkip {
+		t.intraSegmentID(false)
+	}
+	t.skipFlag()
+	if !preSkip {
+		t.intraSegmentID(b.skip)
+	}
+	if t.err != nil {
+		return
+	}
+	t.deltaQIndex()
+	t.deltaLF()
+	t.readDeltas = false
+	t.setQuantizers()
+	if t.uses != nil {
+		t.uses.segment += b2i(b.segmentID != 0)
+		t.uses.deltaQ += b2i(b.deltaQ != 0)
+		t.uses.deltaLF += b2i(b.deltaLF != [frameLFCount]int{})
+	}
 	if t.f.hdr.AllowIntraBC {
 		b.useIntrabc = t.symbol(t.cdf.intrabc[:], b2i(b.useIntrabc)) == 1
 	} else if b.useIntrabc {
@@ -1106,6 +1158,9 @@ func decodeTilesLevels(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trac
 // with a palette, and those that use intra block copy.
 type intraToolUse struct {
 	filterIntra, cfl, edgeFilter, palette, intrabc int
+	// segment counts the blocks of a segment other than 0, and deltaQ
+	// and deltaLF those that code a delta q or a delta lf that is not 0.
+	segment, deltaQ, deltaLF int
 }
 
 // decodeTilesWith is decodeTiles, with setup called on the coder of each

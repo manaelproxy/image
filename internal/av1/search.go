@@ -229,7 +229,8 @@ func (l *choiceList) add(typ txType, levels []int32) {
 }
 
 func newRDChooser(src *source, f *frameState) *rdChooser {
-	q := int64(f.acQ[0])
+	_, ac := planeQuantizers(&f.hdr.Quantization, int(f.hdr.Quantization.BaseQIdx), f.bitDepth)
+	q := int64(ac[0])
 	defaults := newDefaultCDFs(f.hdr.Quantization.BaseQIdx)
 	c := &rdChooser{src: src, lambda: max(lambdaScale*q*q>>6, 1), defaults: defaults, costs: newCoeffCosts(defaults)}
 	return c.fork()
@@ -727,7 +728,7 @@ func (c *rdChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txT
 	var firstRate, firstSSE uint64
 	for _, typ := range types {
 		forwardTransformScratch(&c.fwd, c.coeffs[:], res, txSz, typ, t.b.lossless)
-		if !quantize(c.quantBuf[:], c.coeffs[:], txSz, f.dcQ[p], f.acQ[p], f.bitDepth) {
+		if !quantize(c.quantBuf[:], c.coeffs[:], txSz, t.dcQ[p], t.acQ[p], f.bitDepth) {
 			continue
 		}
 		rec := c.recon[cand*64*64:][:w*h]

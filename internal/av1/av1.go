@@ -38,7 +38,11 @@ const (
 	totalRefsPerFrame = 8  // TOTAL_REFS_PER_FRAME
 	maxSegments       = 8  // MAX_SEGMENTS
 	segLvlMax         = 8  // SEG_LVL_MAX
+	segLvlAltQ        = 0  // SEG_LVL_ALT_Q
+	segLvlAltLFYV     = 1  // SEG_LVL_ALT_LF_Y_V
 	segLvlRefFrame    = 5  // SEG_LVL_REF_FRAME
+	segLvlSkip        = 6  // SEG_LVL_SKIP
+	intraFrame        = 0  // INTRA_FRAME
 	maxLoopFilter     = 63 // MAX_LOOP_FILTER
 	maxTileWidth      = 4096
 	maxTileArea       = 4096 * 2304
