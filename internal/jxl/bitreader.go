@@ -82,6 +82,26 @@ func (r *bitReader) u(n uint) uint32 {
 	return uint32(v)
 }
 
+// peek returns the next n bits, for n of at most 32, as u(n) would read
+// them, without reading them: the bits past the end of data are zeros,
+// and no error is recorded. A prefix code is decoded from the bits it
+// peeks, and then skips as many as its code takes.
+func (r *bitReader) peek(n uint) uint32 {
+	if r.err != nil {
+		return 0
+	}
+	var v uint64
+	pos, end := r.pos, uint64(len(r.data))*8
+	for got := uint(0); got < n && pos < end; {
+		off := uint(pos & 7)
+		take := min(8-off, n-got)
+		v |= uint64(r.data[pos>>3]>>off) & (1<<take - 1) << got
+		got += take
+		pos += uint64(take)
+	}
+	return uint32(v)
+}
+
 // bool reads Bool(), a synonym for u(1).
 func (r *bitReader) bool() bool { return r.u(1) == 1 }
 

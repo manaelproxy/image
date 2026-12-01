@@ -675,7 +675,8 @@ type Frame struct {
 	Preview bool
 	// Sections holds the byte range of each section in the codestream, in
 	// the order LfGlobal, the LF groups, HfGlobal, and the groups of each
-	// pass in turn, groups and LF groups in raster order. A frame of one
+	// pass in turn, groups and LF groups in raster order, whatever order a
+	// permuted table of contents stores them in. A frame of one
 	// group and one pass has a single section, in which these follow one
 	// another without byte alignment.
 	Sections []Section
@@ -732,9 +733,8 @@ const minTOCEntryBits = 12
 // contents, io.ErrUnexpectedEOF when codestream ends before the last
 // section of the frame does, and an UnsupportedError for a valid frame
 // that this package cannot handle: one of an animation that is displayed
-// but is not the last, since the package decodes still images; one larger
-// than the level allows the image to be; or one with a permuted table of
-// contents, which is entropy coded.
+// but is not the last, since the package decodes still images, or one
+// larger than the level allows the image to be.
 func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, error) {
 	limits, err := limitsOf(level)
 	if err != nil {
@@ -773,25 +773,33 @@ func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, e
 	}
 
 	// The table of contents follows the header: a bit for the permutation,
-	// zero padding, the size of each section and zero padding again
-	// (Sneyers et al. 2025, Section 9.1.2; ReadToc in libjxl's
-	// lib/jxl/toc.cc).
-	if r.bool() {
-		if r.err != nil {
+	// the permutation, zero padding, the size of each section and zero
+	// padding again (Sneyers et al. 2025, Sections 9.1.2 and 9.1.3;
+	// ReadToc and ReadGroupOffsets in libjxl's lib/jxl/toc.cc). The number
+	// of sections follows from dimensions within the level, and each size
+	// takes at least 12 bits, so the permutation and the sizes are
+	// allocated only once those bits are known to be present, as ReadToc
+	// checks them before each. libjxl's ReadToc also refuses more than
+	// 65536 sections, which the limits of level 5 can exceed; this does
+	// not.
+	n := tocEntries(d, f.Passes.NumPasses)
+	permuted := r.bool()
+	if r.err != nil {
+		return nil, r.err
+	}
+	var perm []uint32
+	if permuted {
+		if n > r.remaining()/minTOCEntryBits {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if perm = readPermutation(r, n); r.err != nil {
 			return nil, r.err
 		}
-		return nil, UnsupportedError("permuted table of contents")
 	}
 	r.zeroPadToByte()
 	if r.err != nil {
 		return nil, r.err
 	}
-	// The number of sections follows from dimensions within the level,
-	// and each takes at least 12 bits, so the sizes are allocated only
-	// once their bits are known to be present. libjxl's ReadToc also
-	// refuses more than 65536 sections, which the limits of level 5 can
-	// exceed; this does not.
-	n := tocEntries(d, f.Passes.NumPasses)
 	if n > r.remaining()/minTOCEntryBits {
 		return nil, io.ErrUnexpectedEOF
 	}
@@ -804,19 +812,27 @@ func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, e
 		return nil, r.err
 	}
 
-	// The sections follow the table of contents. Their sum is compared
-	// with what is left of the codestream as it grows, so that it cannot
-	// overflow.
+	// The sections follow the table of contents in the order of the
+	// sizes. Their sum is compared with what is left of the codestream as
+	// it grows, so that it cannot overflow. With a permutation, section i
+	// is the one at position perm[i].
 	start := offset + int(r.pos/8)
 	left := uint64(len(codestream) - start)
-	fr.Sections = make([]Section, n)
+	stored := make([]Section, n)
 	var sum uint64
 	for i, size := range sizes {
 		if uint64(size) > left-sum {
 			return nil, io.ErrUnexpectedEOF
 		}
-		fr.Sections[i] = Section{Start: start + int(sum), End: start + int(sum) + int(size)}
+		stored[i] = Section{Start: start + int(sum), End: start + int(sum) + int(size)}
 		sum += uint64(size)
+	}
+	fr.Sections = stored
+	if perm != nil {
+		fr.Sections = make([]Section, n)
+		for i, p := range perm {
+			fr.Sections[i] = stored[p]
+		}
 	}
 	fr.End = start + int(sum)
 	return fr, nil

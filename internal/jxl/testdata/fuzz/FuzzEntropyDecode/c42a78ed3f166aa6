@@ -1,0 +1,4 @@
+go test fuzz v1
+[]byte(",0\xfc0\xff\xff000000")
+byte('\u008c')
+uint16(275)

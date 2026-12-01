@@ -376,7 +376,6 @@ func TestInvalid(t *testing.T) {
 		{"extra channel type 17", func(h *Headers) { h.Metadata.ExtraChannels[1].Type = 17 }, &format},
 		{"NonOptional extra channel", func(h *Headers) { h.Metadata.ExtraChannels[1].Type = NonOptional }, &unsupported},
 		{"dim_shift 4", func(h *Headers) { h.Metadata.ExtraChannels[1].DimShift = 4 }, &format},
-		{"ICC profile", func(h *Headers) { h.Metadata.Color = ColorEncoding{WantICC: true, ColorSpace: UnknownColorSpace} }, &unsupported},
 		{"unknown colour space", func(h *Headers) { h.Metadata.Color.ColorSpace = UnknownColorSpace }, &format},
 		{"colour space 4", func(h *Headers) { h.Metadata.Color.ColorSpace = 4 }, &format},
 		{"white point 3", func(h *Headers) { h.Metadata.Color.WhitePoint = 3 }, &format},

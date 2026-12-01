@@ -24,10 +24,12 @@ package interop
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/draw"
 	"io"
 	"os"
@@ -140,12 +142,6 @@ func runJXLInfo(tb testing.TB, data []byte) jxlInfo {
 		}
 	}
 	return info
-}
-
-// hasICC reports whether jxlinfo found an ICC profile rather than an
-// enumerated colour encoding.
-func (info jxlInfo) hasICC() bool {
-	return slices.ContainsFunc(info.codestream, func(s string) bool { return strings.Contains(s, "-byte ICC profile, ") })
 }
 
 // count returns the number of codestream lines that start with prefix.
@@ -275,7 +271,15 @@ func describeJXL(p *parsedJXL, withFrames bool) []string {
 	add("Intrinsic dimensions: %dx%d", intrinsic.Width, intrinsic.Height)
 	add("Orientation: %d (%s)", m.Orientation, jxlinfoOrientations[m.Orientation-1])
 
-	if c := m.Color; !c.WantICC {
+	if c := m.Color; c.WantICC {
+		// jxlinfo prints the CMM type, the colour space and the
+		// rendering intent of a profile from fixed places in its header,
+		// as tools/jxlinfo.cc reads them.
+		icc := h.ICC
+		if len(icc) >= 132 {
+			add("%d-byte ICC profile, CMM type: \"%s\", Color space: \"%s\", Rendering intent: %d", len(icc), cString(icc[4:8]), cString(icc[16:20]), icc[67])
+		}
+	} else {
 		add("Color space: %s", jxlinfoName(jxlinfoColorSpaces, c.ColorSpace))
 		wp := "White point: " + jxlinfoName(jxlinfoWhitePoints, c.WhitePoint)
 		if c.WhitePoint == jxl.CustomWhitePoint {
@@ -341,6 +345,15 @@ func describeJXL(p *parsedJXL, withFrames bool) []string {
 
 // jxlinfoXY formats a chromaticity, which is in millionths, as jxlinfo
 // prints the coordinates that libjxl's API gives as numbers of units.
+// cString returns b up to its first zero byte, as printf prints it with
+// %.4s.
+func cString(b []byte) string {
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	return string(b)
+}
+
 func jxlinfoXY(c jxl.Chromaticity) string {
 	return fmt.Sprintf("(x=%f,y=%f)", float64(c.X)/1e6, float64(c.Y)/1e6)
 }
@@ -378,10 +391,8 @@ func checkJXLContainer(t *testing.T, p *parsedJXL, info jxlInfo) {
 // Reasons for which the Go packages return an UnsupportedError for a
 // valid file, as their documentation lists them.
 const (
-	unsupportedICC         = "embedded ICC profile"
-	unsupportedAnimation   = "animation of more than one frame"
-	unsupportedPermutedTOC = "permuted table of contents"
-	unsupportedJXLPOrder   = "'jxlp' boxes out of order"
+	unsupportedAnimation = "animation of more than one frame"
+	unsupportedJXLPOrder = "'jxlp' boxes out of order"
 )
 
 // isUnsupported reports whether err is an UnsupportedError of the jxl or
@@ -401,12 +412,11 @@ func isUnsupported(err error, reason string) bool {
 // checkJXLInfo parses data with the Go packages and checks what they read
 // against what jxlinfo reads: the container, the headers and the frames.
 //
-// A file whose colour encoding is an ICC profile, which is entropy coded,
-// must give an UnsupportedError, as must an animation of more than one
-// frame, and so may a file for any of the reasons in allowed. What was
-// parsed before the error is still checked, and the error is returned
-// with what was parsed and what jxlinfo printed; any other error fails
-// the test.
+// An animation of more than one frame must give an UnsupportedError, and
+// so may a file for any of the reasons in allowed. What was parsed before
+// the error is still checked, and the error is returned with what was
+// parsed and what jxlinfo printed; any other error fails the test. An
+// embedded ICC profile must be the one that djxl reads.
 func checkJXLInfo(t *testing.T, data []byte, allowed ...string) (*parsedJXL, jxlInfo, error) {
 	t.Helper()
 	info := runJXLInfo(t, data)
@@ -415,10 +425,7 @@ func checkJXLInfo(t *testing.T, data []byte, allowed ...string) (*parsedJXL, jxl
 		t.Fatalf("NewReader: %v", err)
 	}
 	var want string
-	switch {
-	case info.hasICC():
-		want = unsupportedICC
-	case info.count("Frame: ") > 1:
+	if info.count("Frame: ") > 1 {
 		want = unsupportedAnimation
 	}
 	switch {
@@ -430,6 +437,12 @@ func checkJXLInfo(t *testing.T, data []byte, allowed ...string) (*parsedJXL, jxl
 		t.Logf("unsupported, as allowed: %v", err)
 	default:
 		t.Fatalf("parsing a file that jxlinfo reads: %v", err)
+	}
+
+	if p.headers != nil && p.headers.Metadata.Color.WantICC {
+		if icc := djxlICC(t, data); !bytes.Equal(p.headers.ICC, icc) {
+			t.Errorf("ICC profile of %d bytes, djxl reads %d bytes", len(p.headers.ICC), len(icc))
+		}
 	}
 
 	// The boxes are known once the codestream has been read.
@@ -469,8 +482,8 @@ func jxlMetadata(tb testing.TB, dir string) []string {
 // with: lossless and lossy, VarDCT and Modular, as a naked codestream and
 // in a container, with metadata boxes, compressed and not, around a
 // codestream that cjxl then splits across 'jxlp' boxes, in a file of
-// version 1, at level 10, with a tone mapping, progressive, with an LF
-// frame, and upsampled.
+// version 1, at level 10, with a tone mapping, progressive, with its
+// groups in centre-first order, with an LF frame, and upsampled.
 var cjxlCases = []struct {
 	name     string
 	opts     []string
@@ -493,8 +506,11 @@ var cjxlCases = []struct {
 	{name: "version-1", opts: []string{"-d", "1", "--output_mode=2"}, boxed: true, unsupported: unsupportedJXLPOrder},
 	{name: "level-10", opts: []string{"-d", "1", "--codestream_level=10"}, boxed: true, level: 10},
 	{name: "intensity-target", opts: []string{"-d", "1", "--intensity_target=1000"}},
-	// cjxl permutes the table of contents of a progressive file.
-	{name: "progressive", opts: []string{"-d", "1", "-p"}, unsupported: unsupportedPermutedTOC},
+	// cjxl permutes the table of contents of a progressive file, as it
+	// does that of a file whose groups it orders centre-first.
+	{name: "progressive", opts: []string{"-d", "1", "-p"}},
+	{name: "centre-first", opts: []string{"-d", "1", "--group_order=1", "--center_x=0"}},
+	{name: "centre-first-modular", opts: []string{"-d", "0", "-g", "0", "--group_order=1", "--center_x=0"}},
 	{name: "progressive-dc", opts: []string{"-d", "1", "--progressive_dc=1"}},
 	{name: "upsampling", opts: []string{"-d", "1", "--resampling=2"}},
 }
@@ -609,6 +625,51 @@ func TestJXLCjxlColor(t *testing.T) {
 	}
 }
 
+// TestJXLCjxlICC encodes a corpus image with ICC profiles, which cjxl
+// keeps in the codestream of a lossless file: the profiles that djxl
+// writes for the colour encodings of jxlColorCases, given to cjxl with a
+// PPM file, as it takes a profile only for a format without one. The Go
+// packages must read the profile given, which checkJXLInfo checks against
+// djxl too.
+func TestJXLCjxlICC(t *testing.T) {
+	var src image.Image
+	for _, c := range imagetest.Corpus() {
+		if c.Name == "odd-129x67" {
+			src = c.Image
+		}
+	}
+	b := src.Bounds()
+	ppm := fmt.Appendf(nil, "P6\n%d %d\n255\n", b.Dx(), b.Dy())
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := color.NRGBAModel.Convert(src.At(x, y)).(color.NRGBA)
+			ppm = append(ppm, c.R, c.G, c.B)
+		}
+	}
+	for _, cc := range jxlColorCases {
+		t.Run(cc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := hdrpng.Encode(&buf, &hdrpng.Image{Pixels: src, Color: cc.color}, nil); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			writeFile(t, dir, "enum.jxl", cjxlEncode(t, dir, buf.Bytes(), "-d", "1"))
+			djxl.run(t, dir, "--quiet", "--icc_out=profile.icc", "enum.jxl", "out.png")
+			profile := readFile(t, filepath.Join(dir, "profile.icc"))
+
+			writeFile(t, dir, "in.ppm", ppm)
+			cjxl.run(t, dir, "--quiet", "-d", "0", "-x", "icc_pathname=profile.icc", "in.ppm", "out.jxl")
+			p, _, err := checkJXLInfo(t, readFile(t, filepath.Join(dir, "out.jxl")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !p.headers.Metadata.Color.WantICC || !bytes.Equal(p.headers.ICC, profile) {
+				t.Errorf("ICC profile of %d bytes, want the %d bytes given to cjxl", len(p.headers.ICC), len(profile))
+			}
+		})
+	}
+}
+
 // TestJXLWriteDjxl writes the codestreams that cjxl writes for the corpus
 // in the container format with jxlcontainer.Write, with a level, metadata
 // boxes, and the codestream whole and split into 'jxlp' boxes. jxlinfo
@@ -677,6 +738,16 @@ func TestJXLWriteDjxl(t *testing.T) {
 	}
 }
 
+// djxlICC returns the ICC profile that djxl reads from data, which it
+// writes as the profile of the original image.
+func djxlICC(tb testing.TB, data []byte) []byte {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeFile(tb, dir, "in.jxl", data)
+	djxl.run(tb, dir, "--quiet", "--orig_icc_out=orig.icc", "in.jxl", "out.npy")
+	return readFile(tb, filepath.Join(dir, "orig.icc"))
+}
+
 // djxlDecode decodes data with djxl to a 16-bit PNG.
 func djxlDecode(tb testing.TB, data []byte) image.Image {
 	tb.Helper()
@@ -720,6 +791,11 @@ type conformanceTest struct {
 	ExtraChannelType     []string `json:"extra_channel_type"`
 	BitsPerSample        []uint32 `json:"bits_per_sample"`
 	ExpBitsPerSample     []uint32 `json:"exp_bits_per_sample"`
+	// SHA256Sums holds that of the ICC profile of the decoded image,
+	// reference.icc, which is the embedded profile of an image that is
+	// not XYB encoded; that of an XYB image is the profile it is decoded
+	// to.
+	SHA256Sums map[string]string `json:"sha256sums"`
 }
 
 // conformanceChannelNames are the names that the reference values give
@@ -783,6 +859,11 @@ func checkConformanceHeaders(t *testing.T, h *jxl.Headers, ref *conformanceTest)
 	}
 	if !slices.Equal(bits, ref.BitsPerSample) || !slices.Equal(exp, ref.ExpBitsPerSample) {
 		t.Errorf("bits per sample %v, exponent bits %v; want %v, %v", bits, exp, ref.BitsPerSample, ref.ExpBitsPerSample)
+	}
+	if m.Color.WantICC && !m.XYBEncoded {
+		if got, want := fmt.Sprintf("%x", sha256.Sum256(h.ICC)), ref.SHA256Sums["reference.icc"]; got != want {
+			t.Errorf("ICC profile of SHA-256 %s, want %s", got, want)
+		}
 	}
 }
 
