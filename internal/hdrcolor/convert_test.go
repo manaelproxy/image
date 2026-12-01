@@ -24,40 +24,9 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"testing"
 )
-
-func near(a, b, tol float64) bool { return math.Abs(a-b) <= tol }
-
-func TestSRGBTransfer(t *testing.T) {
-	tests := []struct{ v, l float64 }{
-		{0, 0},
-		{0.04045, 0.04045 / 12.92},
-		{0.5, 0.21404114048223255},
-		{1, 1},
-		{-0.5, -0.21404114048223255},
-	}
-	for _, tt := range tests {
-		if got := SRGBToLinear(tt.v); !near(got, tt.l, 1e-15) {
-			t.Errorf("SRGBToLinear(%g) = %.17g, want %.17g", tt.v, got, tt.l)
-		}
-		// The pieces of LinearToSRGB meet 5e-8 away from those of
-		// SRGBToLinear, so the inverse is checked to 1e-7.
-		if got := LinearToSRGB(tt.l); !near(got, tt.v, 1e-7) {
-			t.Errorf("LinearToSRGB(%g) = %.17g, want %.17g", tt.l, got, tt.v)
-		}
-	}
-	// The two pieces nearly meet at the breakpoint.
-	if lo, hi := 0.04045/12.92, math.Pow((0.04045+0.055)/1.055, 2.4); !near(lo, hi, 1e-7) {
-		t.Errorf("the pieces differ by %g at the breakpoint", lo-hi)
-	}
-	for i := range 1001 {
-		v := float64(i)/500 - 0.5 // [-0.5, 1.5]
-		if got := LinearToSRGB(SRGBToLinear(v)); !near(got, v, 1e-12) {
-			t.Fatalf("round trip of %g = %.17g", v, got)
-		}
-	}
-}
 
 // TestSRGBTable checks the bound that srgbSegments documents.
 func TestSRGBTable(t *testing.T) {
@@ -74,156 +43,22 @@ func TestSRGBTable(t *testing.T) {
 	}
 }
 
-func TestPQ(t *testing.T) {
-	if got := PQToLuminance(0); got != 0 {
-		t.Errorf("PQToLuminance(0) = %g", got)
-	}
-	if got := PQToLuminance(1); !near(got, 10000, 1e-9) {
-		t.Errorf("PQToLuminance(1) = %g", got)
-	}
-	// ITU-R BT.2408 places HDR Reference White, 203 cd/m², at a PQ
-	// signal of 58%.
-	if got := LuminanceToPQ(203); !near(got, 0.58, 0.005) {
-		t.Errorf("LuminanceToPQ(203) = %g, want about 0.58", got)
-	}
-	for _, fd := range []float64{0.001, 0.1, 1, 100, 203, 1000, 4000, 10000} {
-		if got := PQToLuminance(LuminanceToPQ(fd)); !near(got, fd, fd*1e-9) {
-			t.Errorf("round trip of %g cd/m² = %.17g", fd, got)
-		}
-	}
-	if got := LuminanceToPQ(20000); got != 1 {
-		t.Errorf("LuminanceToPQ(20000) = %g, want 1", got)
-	}
-	// A luminance of 0 is a signal of c1^m2, about 7.3e-7, not 0.
-	if got, want := LuminanceToPQ(-1), math.Pow(pqC1, pqM2); got != want {
-		t.Errorf("LuminanceToPQ(-1) = %g, want %g", got, want)
-	}
-}
-
-func TestHLG(t *testing.T) {
-	if got := HLGOETF(1.0 / 12); !near(got, 0.5, 1e-15) {
-		t.Errorf("HLGOETF(1/12) = %g", got)
-	}
-	if got := HLGOETF(1); !near(got, 1, 1e-6) {
-		t.Errorf("HLGOETF(1) = %g", got)
-	}
-	// The logarithmic piece meets the square root at 1/12, in value.
-	if lo, hi := math.Sqrt(3.0/12), hlgA*math.Log(12.0/12-hlgB)+hlgC; !near(lo, hi, 1e-8) {
-		t.Errorf("the pieces differ by %g at 1/12", lo-hi)
-	}
-	for i := range 1001 {
-		e := float64(i) / 1000
-		if got := HLGInverseOETF(HLGOETF(e)); !near(got, e, 1e-12) {
-			t.Fatalf("round trip of %g = %.17g", e, got)
-		}
-	}
-	lum := BT2100.Luminance()
-	if g := hlgGamma(1000); g != 1.2 {
-		t.Errorf("hlgGamma(1000) = %g", g)
-	}
-	// ITU-R BT.2408 places HDR Reference White at an HLG signal of 75%,
-	// which a 1000 cd/m² display shows at 203 cd/m².
-	e := HLGInverseOETF(0.75)
-	fd := hlgOOTF([3]float64{e, e, e}, lum, 1000)
-	if !near(fd[0], 203, 1) {
-		t.Errorf("75%% HLG shows at %g cd/m², want about 203", fd[0])
-	}
-	for _, c := range [][3]float64{{0.1, 0.5, 0.9}, {1, 0, 0}, {0.26, 0.26, 0.26}, {0, 0, 0.001}} {
-		for _, peak := range []float64{400, 1000, 2000} {
-			got := hlgInverseOOTF(hlgOOTF(c, lum, peak), lum, peak)
-			for i := range 3 {
-				if !near(got[i], c[i], 1e-12) {
-					t.Fatalf("OOTF round trip of %v at %g cd/m² = %v", c, peak, got)
-				}
-			}
-		}
-	}
-}
-
-func TestPrimaries(t *testing.T) {
-	// The luminance coefficients derived from the chromaticities agree
-	// with those ITU-R BT.709-6 and BT.2100 state to four decimals.
+// TestYCbCrToRGB checks the JFIF conversion on the primaries of YCbCr.
+func TestYCbCrToRGB(t *testing.T) {
 	for _, tt := range []struct {
-		p    Primaries
-		want [3]float64
+		y, cb, cr uint8
+		r, g, b   float64
 	}{
-		{BT709, [3]float64{0.2126, 0.7152, 0.0722}},
-		{BT2100, [3]float64{0.2627, 0.6780, 0.0593}},
+		{0, 128, 128, 0, 0, 0},
+		{255, 128, 128, 1, 1, 1},
+		{76, 85, 255, 1, 0, 0},  // red: Y = 0.299·255, Cr = 255
+		{29, 255, 107, 0, 0, 1}, // blue: Y = 0.114·255, Cb = 255
+		{150, 44, 21, 0, 1, 0},  // green
 	} {
-		got := tt.p.Luminance()
-		for i := range 3 {
-			if !near(got[i], tt.want[i], 5e-5) {
-				t.Errorf("%v luminance = %v, want %v", tt.p, got, tt.want)
-			}
+		r, g, b := YCbCrToRGB(tt.y, tt.cb, tt.cr)
+		if !near(r, tt.r, 0.01) || !near(g, tt.g, 0.01) || !near(b, tt.b, 0.01) {
+			t.Errorf("YCbCrToRGB(%d, %d, %d) = %g %g %g, want %g %g %g", tt.y, tt.cb, tt.cr, r, g, b, tt.r, tt.g, tt.b)
 		}
-	}
-	// libultrahdr's tables (gainmapmath.cpp), to the six decimals it
-	// prints them with.
-	libultrahdr := []struct {
-		from, to Primaries
-		m        [9]float64
-	}{
-		{BT709, DisplayP3, [9]float64{0.822462, 0.177537, 0.000001, 0.033194, 0.966807, -0.000001, 0.017083, 0.072398, 0.91052}},
-		{BT709, BT2100, [9]float64{0.627404, 0.329282, 0.043314, 0.069097, 0.919541, 0.011362, 0.016392, 0.088013, 0.895595}},
-		{DisplayP3, BT709, [9]float64{1.22494, -0.22494, 0, -0.042057, 1.042057, 0, -0.019638, -0.078636, 1.098274}},
-		{DisplayP3, BT2100, [9]float64{0.753833, 0.198597, 0.04757, 0.045744, 0.941777, 0.012479, -0.00121, 0.017601, 0.983608}},
-		{BT2100, BT709, [9]float64{1.660491, -0.587641, -0.07285, -0.124551, 1.1329, -0.008349, -0.018151, -0.100579, 1.11873}},
-		{BT2100, DisplayP3, [9]float64{1.343578, -0.282179, -0.061399, -0.065298, 1.075788, -0.01049, 0.002822, -0.019598, 1.016777}},
-	}
-	for _, tt := range libultrahdr {
-		got := conversion(tt.from, tt.to)
-		for i := range 9 {
-			if !near(got[i/3][i%3], tt.m[i], 2e-6) {
-				t.Errorf("%v to %v = %v, libultrahdr %v", tt.from, tt.to, got, tt.m)
-				break
-			}
-		}
-	}
-	ps := []Primaries{BT709, DisplayP3, BT2100}
-	for _, from := range ps {
-		for _, to := range ps {
-			white := conversion(from, to).apply([3]float64{1, 1, 1})
-			for i := range 3 {
-				if !near(white[i], 1, 1e-12) {
-					t.Errorf("%v to %v maps white to %v", from, to, white)
-				}
-			}
-		}
-	}
-}
-
-func TestConvertPrimaries(t *testing.T) {
-	m := NewImage(image.Rect(2, 3, 5, 5), DisplayP3)
-	for i := range m.Pix {
-		m.Pix[i] = float32(i%7) / 3
-	}
-	orig := append([]float32(nil), m.Pix...)
-	if err := ConvertPrimaries(m, BT709); err != nil {
-		t.Fatal(err)
-	}
-	if m.Primaries != BT709 {
-		t.Fatalf("Primaries = %v", m.Primaries)
-	}
-	negative := false
-	for _, v := range m.Pix {
-		negative = negative || v < 0
-	}
-	if !negative {
-		t.Error("converting saturated P3 to BT.709 kept every sample in gamut")
-	}
-	if err := ConvertPrimaries(m, DisplayP3); err != nil {
-		t.Fatal(err)
-	}
-	for i := range orig {
-		if !near(float64(m.Pix[i]), float64(orig[i]), 1e-6) {
-			t.Fatalf("round trip changed sample %d from %g to %g", i, orig[i], m.Pix[i])
-		}
-	}
-	if err := ConvertPrimaries(m, 0); err == nil {
-		t.Error("ConvertPrimaries to unknown primaries succeeded")
-	}
-	if err := ConvertPrimaries(&Image{Rect: image.Rect(0, 0, 2, 2), Primaries: BT709}, BT2100); err == nil {
-		t.Error("ConvertPrimaries of an image without samples succeeded")
 	}
 }
 
@@ -281,25 +116,6 @@ func TestFromSRGB(t *testing.T) {
 	}
 	if _, err := FromSRGB(gray, 9); err == nil {
 		t.Error("FromSRGB with unknown primaries succeeded")
-	}
-}
-
-// TestYCbCrToRGB checks the JFIF conversion on the primaries of YCbCr.
-func TestYCbCrToRGB(t *testing.T) {
-	for _, tt := range []struct {
-		y, cb, cr uint8
-		r, g, b   float64
-	}{
-		{0, 128, 128, 0, 0, 0},
-		{255, 128, 128, 1, 1, 1},
-		{76, 85, 255, 1, 0, 0},  // red: Y = 0.299·255, Cr = 255
-		{29, 255, 107, 0, 0, 1}, // blue: Y = 0.114·255, Cb = 255
-		{150, 44, 21, 0, 1, 0},  // green
-	} {
-		r, g, b := YCbCrToRGB(tt.y, tt.cb, tt.cr)
-		if !near(r, tt.r, 0.01) || !near(g, tt.g, 0.01) || !near(b, tt.b, 0.01) {
-			t.Errorf("YCbCrToRGB(%d, %d, %d) = %g %g %g, want %g %g %g", tt.y, tt.cb, tt.cr, r, g, b, tt.r, tt.g, tt.b)
-		}
 	}
 }
 
@@ -420,5 +236,153 @@ func TestStraight(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestReferenceWhite checks that a sample of 1.0 is ReferenceWhite in
+// both HDR signals: the PQ signal of 203 cd/m², and an HLG signal near the
+// 75% at which BT.2408, Table 1, places Reference White on a 1000 cd/m²
+// display, and that both come back as 1.0.
+func TestReferenceWhite(t *testing.T) {
+	if ReferenceWhite != 203 {
+		t.Fatalf("ReferenceWhite = %g, want 203", ReferenceWhite)
+	}
+	m := NewImage(image.Rect(0, 0, 1, 1), BT2100)
+	copy(m.Pix, []float32{1, 1, 1})
+	pq, _, err := m.PQ(ReferenceWhite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := pq.RGBA64At(0, 0).G, uint16(LuminanceToPQ(203)*0xffff+0.5); got != want {
+		t.Errorf("PQ of SDR white = %d, want %d", got, want)
+	}
+	hlg, _, err := m.HLG(ReferenceWhite, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := float64(hlg.RGBA64At(0, 0).G) / 0xffff; !near(got, 0.75, 0.005) {
+		t.Errorf("HLG of SDR white = %g, want about 0.75", got)
+	}
+	for name, f := range map[string]func() (*Image, error){
+		"FromPQ":  func() (*Image, error) { return FromPQ(pq, BT2100, ReferenceWhite) },
+		"FromHLG": func() (*Image, error) { return FromHLG(hlg, BT2100, ReferenceWhite, 1000) },
+	} {
+		back, err := f()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range back.Pix {
+			if !near(float64(v), 1, 2e-4) {
+				t.Errorf("%s of SDR white = %v, want 1.0", name, back.Pix)
+				break
+			}
+		}
+	}
+}
+
+// TestAlpha checks that the conversions take the colour of a pixel
+// without its alpha, the stored one of a non-premultiplied image and the
+// one divided out of a premultiplied image, and that the encoded images
+// are opaque.
+func TestAlpha(t *testing.T) {
+	b := image.Rect(0, 0, 3, 1)
+	straight := image.NewNRGBA(b)
+	straight64 := image.NewNRGBA64(b)
+	premul := image.NewRGBA64(b)
+	generic := image.NewPaletted(b, color.Palette{color.NRGBA{200, 100, 50, 0xff}, color.NRGBA{200, 100, 50, 0x80}, color.NRGBA{200, 100, 50, 0}})
+	opaque := image.NewNRGBA(b)
+	for x, c := range []color.NRGBA{{200, 100, 50, 0xff}, {200, 100, 50, 0x80}, {200, 100, 50, 0}} {
+		straight.SetNRGBA(x, 0, c)
+		c64 := color.NRGBA64{uint16(c.R) * 257, uint16(c.G) * 257, uint16(c.B) * 257, uint16(c.A) * 257}
+		straight64.SetNRGBA64(x, 0, c64)
+		premul.Set(x, 0, c64)
+		generic.SetColorIndex(x, 0, uint8(x))
+		c.A = 0xff
+		opaque.SetNRGBA(x, 0, c)
+	}
+	want, err := FromSRGB(opaque, BT709)
+	if err != nil {
+		t.Fatal(err)
+	}
+	premultiplied := map[string]bool{"RGBA64": true, "Paletted": true}
+	for name, src := range map[string]image.Image{"NRGBA": straight, "NRGBA64": straight64, "RGBA64": premul, "Paletted": generic} {
+		got, err := FromSRGB(src, BT709)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for x := range 3 {
+			gr, gg, gb := got.RGB(x, 0)
+			wr, wg, wb := want.RGB(x, 0)
+			if premultiplied[name] && x == 2 {
+				// A transparent premultiplied pixel has no colour left.
+				wr, wg, wb = 0, 0, 0
+			}
+			// 16-bit premultiplication by 0x8080 loses up to a unit.
+			if !near(float64(gr), float64(wr), 1e-4) || !near(float64(gg), float64(wg), 1e-4) || !near(float64(gb), float64(wb), 1e-4) {
+				t.Errorf("%s pixel %d = %g %g %g, want %g %g %g", name, x, gr, gg, gb, wr, wg, wb)
+			}
+		}
+	}
+	pq, err := FromPQ(straight, BT2100, ReferenceWhite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqOpaque, err := FromPQ(opaque, BT2100, ReferenceWhite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(pq.Pix, pqOpaque.Pix) {
+		t.Errorf("FromPQ of a translucent image = %v, want %v", pq.Pix, pqOpaque.Pix)
+	}
+	hlg, err := FromHLG(straight64, BT2100, ReferenceWhite, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hlgOpaque, err := FromHLG(opaque, BT2100, ReferenceWhite, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(hlg.Pix, hlgOpaque.Pix) {
+		t.Errorf("FromHLG of a translucent image = %v, want %v", hlg.Pix, hlgOpaque.Pix)
+	}
+	for name, enc := range map[string]func() (*image.RGBA64, int, error){
+		"SRGB": want.SRGB,
+		"PQ":   func() (*image.RGBA64, int, error) { return want.PQ(ReferenceWhite) },
+		"HLG":  func() (*image.RGBA64, int, error) { return want.HLG(ReferenceWhite, 1000) },
+	} {
+		out, _, err := enc()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !out.Opaque() {
+			t.Errorf("%s returned a translucent image", name)
+		}
+	}
+}
+
+// TestConvertAllocs checks that the conversions allocate only their
+// result.
+func TestConvertAllocs(t *testing.T) {
+	m := NewImage(image.Rect(0, 0, 64, 64), BT709)
+	for i := range m.Pix {
+		m.Pix[i] = float32(i%5) / 2
+	}
+	src := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	if _, err := FromSRGB(src, BT709); err != nil { // builds the tables once
+		t.Fatal(err)
+	}
+	if n := testing.AllocsPerRun(10, func() {
+		if _, err := FromSRGB(src, BT709); err != nil {
+			t.Fatal(err)
+		}
+	}); n > 2 {
+		t.Errorf("FromSRGB made %g allocations, want its Image and samples", n)
+	}
+	if n := testing.AllocsPerRun(10, func() {
+		if _, _, err := m.SRGB(); err != nil {
+			t.Fatal(err)
+		}
+	}); n > 2 {
+		t.Errorf("SRGB made %g allocations, want its image and samples", n)
 	}
 }

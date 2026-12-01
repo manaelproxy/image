@@ -414,3 +414,31 @@ func BenchmarkApply(b *testing.B) {
 		})
 	}
 }
+
+// hugeImages returns images too large for the recovery values of 4 bytes
+// per sample that Apply allocates where an int has the size it has here.
+// An image.Rectangle is an image.Image without pixels, so none is
+// allocated. The second exists only where an int is 32 bits, where it is a
+// size that image/jpeg decodes: 1.2 GB as a colour image.
+func hugeImages() []image.Image {
+	m := []image.Image{image.Rect(0, 0, 1<<30, 1<<30)}
+	if math.MaxInt == math.MaxInt32 {
+		m = append(m, image.Rect(0, 0, 20000, 20000))
+	}
+	return m
+}
+
+// TestHugeImage checks that newRecovery returns an UnsupportedError of
+// this package, rather than panic or return the error of hdrcolor, for a
+// gain map too large for an int to count the bytes of its recovery
+// values.
+func TestHugeImage(t *testing.T) {
+	for _, m := range hugeImages() {
+		t.Run(m.Bounds().String(), func(t *testing.T) {
+			var ue UnsupportedError
+			if _, err := newRecovery(m); !errors.As(err, &ue) {
+				t.Errorf("newRecovery: got %v, want an UnsupportedError", err)
+			}
+		})
+	}
+}

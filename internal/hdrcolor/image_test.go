@@ -24,6 +24,8 @@ import (
 	"errors"
 	"image"
 	"math"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -94,5 +96,46 @@ func TestHugeImage(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestNonFinite checks that a NaN or infinite sample is an error for every
+// function that reads samples, and that the functions that change samples
+// in place leave the image as it was.
+func TestNonFinite(t *testing.T) {
+	for _, bad := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+		m := NewImage(image.Rect(-1, 2, 2, 4), DisplayP3)
+		for i := range m.Pix {
+			m.Pix[i] = float32(i) / 8
+		}
+		m.Pix[len(m.Pix)-2] = bad
+		orig := slices.Clone(m.Pix)
+		check := func(name string, err error) {
+			t.Helper()
+			if err == nil || !strings.Contains(err.Error(), "(1, 3) is not finite") {
+				t.Errorf("%s with %g: %v, want an error at (1, 3)", name, bad, err)
+			}
+			if !slices.EqualFunc(m.Pix, orig, func(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }) {
+				t.Fatalf("%s with %g changed the image", name, bad)
+			}
+		}
+		check("ConvertPrimaries", ConvertPrimaries(m, BT2100))
+		check("ConvertPrimaries to its own primaries", ConvertPrimaries(m, DisplayP3))
+		check("ToneMap", ToneMap(m, 4))
+		_, _, err := m.SRGB()
+		check("SRGB", err)
+		_, _, err = m.PQ(ReferenceWhite)
+		check("PQ", err)
+		_, _, err = m.HLG(ReferenceWhite, 1000)
+		check("HLG", err)
+	}
+
+	// A finite sample that the conversion takes beyond float32 is an
+	// error too, and leaves the image as it was.
+	m := NewImage(image.Rect(0, 0, 2, 1), BT2100)
+	copy(m.Pix, []float32{0.5, 0.5, 0.5, math.MaxFloat32, 0, 0})
+	orig := slices.Clone(m.Pix)
+	if err := ConvertPrimaries(m, BT709); err == nil || !slices.Equal(m.Pix, orig) || m.Primaries != BT2100 {
+		t.Errorf("ConvertPrimaries of the greatest float32 red: %v, image %v", err, m.Pix)
 	}
 }
