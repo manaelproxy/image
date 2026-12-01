@@ -26,6 +26,8 @@ import (
 	"image"
 	"math/rand/v2"
 	"slices"
+
+	"manael.org/x/image/internal/ycbcr"
 )
 
 // EncodeBaseQIdx is Encode at the quantizer index baseQIdx rather than
@@ -137,23 +139,27 @@ type IntraToolUse struct {
 	TxDepth, TxfmSplit                             int
 }
 
-// DecodeFrame decodes the tiles of the 8-bit frame hdr, 4:2:0 or
-// monochrome, with the tile syntax of this package, and returns the
-// frame as it stands before the loop filter, CDEF and loop restoration,
-// which this package does not apply yet: an *image.YCbCr or an
-// *image.Gray of the frame's size. It is built only with the interop
-// build tag.
-func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (image.Image, IntraToolUse, error) {
+// DecodeFrame decodes the tiles of the frame hdr, 8-bit or 10-bit, 4:2:0
+// or monochrome, with the tile syntax of this package, and returns the
+// samples of the frame at its bit depth, as it stands before the loop
+// filter, CDEF and loop restoration, which this package does not apply
+// yet. It returns an UnsupportedError for a frame that uses superres,
+// whose upscaling it does not apply either. It is built only with the
+// interop build tag.
+func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Planes, IntraToolUse, error) {
 	cc := &seq.ColorConfig
-	if cc.BitDepth != 8 || !cc.MonoChrome && (!cc.SubsamplingX || !cc.SubsamplingY) {
-		return nil, IntraToolUse{}, UnsupportedError("frame other than 8-bit 4:2:0 or monochrome")
+	if cc.BitDepth > 10 || !cc.MonoChrome && (!cc.SubsamplingX || !cc.SubsamplingY) {
+		return nil, IntraToolUse{}, UnsupportedError("frame other than 8-bit or 10-bit 4:2:0 or monochrome")
+	}
+	if hdr.UseSuperres {
+		return nil, IntraToolUse{}, UnsupportedError("superres")
 	}
 	var u intraToolUse
 	f, err := decodeTilesWith(seq, hdr, tiles, func(t *tileCoder) { t.uses = &u })
 	if err != nil {
 		return nil, IntraToolUse{}, err
 	}
-	return f.image(hdr.UpscaledWidth, hdr.FrameHeight), IntraToolUse{
+	return f.planes(hdr.UpscaledWidth, hdr.FrameHeight), IntraToolUse{
 		FilterIntra: u.filterIntra, CFL: u.cfl, EdgeFilter: u.edgeFilter, Palette: u.palette, IntraBC: u.intrabc,
 		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF, QMatrix: u.qmatrix,
 		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit,
@@ -176,9 +182,44 @@ func EncodeVariedTxSize(img image.Image, baseQIdx uint8, seed uint64, tools bool
 	})
 }
 
+// EncodeVariedHighBitDepth is EncodeVariedTxSize, with the intra
+// prediction tools, palettes and intra block copy, of a frame of
+// bitDepth bits, 8 or 10, whose samples are those of img multiplied by
+// 1 << (bitDepth - 8), with segmentation, one of whose segments is
+// lossless, with delta q, and with quantizer matrices of levels chosen
+// from seed. It returns the reconstruction as the samples of the frame,
+// and the output's Reconstruction is nil for a frame of more than 8
+// bits. It is built only with the interop build tag.
+func EncodeVariedHighBitDepth(img image.Image, baseQIdx uint8, seed uint64, bitDepth int) (*Encoded, *ycbcr.Planes, error) {
+	header := func(h *FrameHeader) {
+		s := &h.Segmentation
+		s.Enabled, s.UpdateMap, s.UpdateData = true, true, true
+		for i, q := range []int16{0, -255, 40, -60} {
+			s.FeatureEnabled[i][segLvlAltQ], s.FeatureData[i][segLvlAltQ] = true, q
+		}
+		if baseQIdx > 0 {
+			h.DeltaQPresent, h.DeltaQRes = true, uint8(seed%4)
+		}
+		q := &h.Quantization
+		q.UsingQMatrix, q.QMY, q.QMU = true, uint8(seed%16), uint8(seed/16%16)
+		q.QMV = q.QMU
+	}
+	e, err := encode(img, encodeParams{
+		bitDepth: bitDepth, baseQIdx: baseQIdx, header: header, txModeSelect: true, filterIntra: true, edgeFilter: true, intrabc: true,
+		choose: func(src *source) blockChooser {
+			return &variedChooser{r: rand.New(rand.NewPCG(seed, 0)), quant: &predChooser{src: src}, intraTools: true, screenContent: true, segmentation: true, txSizes: true}
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return e, e.samples, nil
+}
+
 // variedChooser makes the choices of EncodeVaried,
 // EncodeVariedIntraTools, EncodeVariedScreenContent,
-// EncodeVariedSegmentation and EncodeVariedTxSize.
+// EncodeVariedSegmentation, EncodeVariedTxSize and
+// EncodeVariedHighBitDepth.
 type variedChooser struct {
 	r     *rand.Rand
 	quant *predChooser
@@ -366,7 +407,7 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 	palette := func(n int, distinct bool) (p [paletteColors]uint16) {
 		var colors []uint16
 		for len(colors) < n {
-			if c := uint16(r.IntN(256)); !distinct || !slices.Contains(colors, c) {
+			if c := uint16(r.IntN(1 << t.f.bitDepth)); !distinct || !slices.Contains(colors, c) {
 				colors = append(colors, c)
 			}
 		}

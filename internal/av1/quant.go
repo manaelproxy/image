@@ -129,15 +129,16 @@ const maxLevel = 0xFFFFF
 // quantize sets quant to the quantized coefficients of coeffs, the
 // Min(32, h) rows of Min(32, w) coefficients that forwardTransform
 // computes for a transform block of size txSz, with the quantizers dc
-// and ac. Each is the level whose Dequant is nearest the coefficient,
-// rounded to the nearest level, within the range of Dequant. It returns
-// whether any level is not zero.
+// and ac, scaled by the quantizer matrix qm as dequantize scales them,
+// if qm is not nil. Each is the level whose Dequant is nearest the
+// coefficient, rounded to the nearest level, within the range of
+// Dequant. It returns whether any level is not zero.
 //
 // This is the encoder's choice: the specification defines only the
 // dequantization, and any level is valid. Rounding to the nearest
 // level gives the least squared error for the coefficient on its own,
 // whatever bits it costs.
-func quantize(quant, coeffs []int32, txSz txSize, dc, ac int32, bitDepth int) bool {
+func quantize(quant, coeffs []int32, txSz txSize, dc, ac int32, qm []uint8, bitDepth int) bool {
 	n := min(int(txWidth[txSz]), 32) * min(int(txHeight[txSz]), 32)
 	den := dqDenom(txSz)
 	nonzero := false
@@ -145,6 +146,15 @@ func quantize(quant, coeffs []int32, txSz txSize, dc, ac int32, bitDepth int) bo
 		q := int64(ac)
 		if i == 0 {
 			q = int64(dc)
+		}
+		if qm != nil {
+			// The quantizer that dequantize scales by the matrix.
+			q = (q*int64(qm[i]) + 16) >> 5
+		}
+		if q == 0 {
+			// Every level dequantizes to 0.
+			quant[i] = 0
+			continue
 		}
 		// The largest level whose Dequant, Abs( level * q ) / dqDenom,
 		// is below 1 << ( 7 + BitDepth ).

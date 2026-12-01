@@ -20,6 +20,8 @@
 
 package av1
 
+import "manael.org/x/image/internal/ycbcr"
+
 // frameState is the state of a frame that the tile syntax reads and
 // updates: CurrFrame, and the arrays of Section 5.11.5 that the contexts
 // of later blocks read, which hold a value for each 4 × 4 luma unit of
@@ -1204,4 +1206,21 @@ func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup 
 		}
 	}
 	return f, nil
+}
+
+// planes returns the samples of the frame f, of width × height luma
+// samples, at the bit depth of the frame, as the output process of
+// Section 7.18 outputs them, before the loop filter, CDEF and loop
+// restoration, which the package does not apply yet. They share
+// CurrFrame's storage, whose rows are longer than width.
+func (f *frameState) planes(width, height int) *ycbcr.Planes {
+	p := &ycbcr.Planes{
+		Width: width, Height: height, BitDepth: f.bitDepth,
+		Monochrome: f.numPlanes == 1, SubsamplingX: f.subX == 1, SubsamplingY: f.subY == 1,
+		Y: f.cur[0].pix, YStride: f.cur[0].stride,
+	}
+	if f.numPlanes > 1 {
+		p.Cb, p.Cr, p.CStride = f.cur[1].pix, f.cur[2].pix, f.cur[1].stride
+	}
+	return p
 }

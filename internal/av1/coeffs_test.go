@@ -140,34 +140,52 @@ func TestTxTypeSets(t *testing.T) {
 }
 
 // TestQuantize checks that each level quantize chooses has the Dequant
-// nearest its coefficient, for every transform size and quantizer, and
-// that Dequant stays within the range of Section 7.12.3.
+// nearest its coefficient, for every transform size and quantizer, at 8
+// and 10 bits, without a quantizer matrix and with two, and that
+// Dequant stays within the range of Section 7.12.3.
 func TestQuantize(t *testing.T) {
 	r := rand.New(rand.NewPCG(7, 8))
 	var coeffs, quant, dequant [1024]int32
-	for txSz := range txSizes {
-		n := min(int(txWidth[txSz]), 32) * min(int(txHeight[txSz]), 32)
-		for _, qindex := range []int{0, 1, 50, 128, 255} {
-			dc, ac := planeQuantizers(&QuantizationParams{}, qindex, 8)
-			// Coefficients that Dequant can come within a step of.
-			lim := int32(1)<<15 - 2*max(dc[0], ac[0])
-			for i := range n {
-				coeffs[i] = r.Int32N(2*lim+1) - lim
-			}
-			quantize(quant[:], coeffs[:], txSz, dc[0], ac[0], 8)
-			dequantize(dequant[:], quant[:], txSz, dc[0], ac[0], nil, 8)
-			for i := range n {
-				q := ac[0]
-				if i == 0 {
-					q = dc[0]
+	for _, bitDepth := range []int{8, 10} {
+		for _, level := range []int{-1, 0, 8} {
+			for txSz := range txSizes {
+				n := min(int(txWidth[txSz]), 32) * min(int(txHeight[txSz]), 32)
+				var qm []uint8
+				if level >= 0 {
+					off := int(qmOffset[txSz])
+					qm = quantizerMatrix[level][0][off : off+n]
 				}
-				lim := int32(1) << 15
-				if dequant[i] < -lim || dequant[i] >= lim {
-					t.Fatalf("size %d, qindex %d: Dequant %d out of range", txSz, qindex, dequant[i])
-				}
-				// The step between Dequant values is q / dqDenom.
-				if d := abs32i(dequant[i] - coeffs[i]); 2*d > int(q)/int(dqDenom(txSz))+2 {
-					t.Fatalf("size %d, qindex %d: coefficient %d quantizes to %d, Dequant %d", txSz, qindex, coeffs[i], quant[i], dequant[i])
+				for _, qindex := range []int{0, 1, 50, 128, 255} {
+					dc, ac := planeQuantizers(&QuantizationParams{}, qindex, bitDepth)
+					step := func(i int) int32 {
+						q := ac[0]
+						if i == 0 {
+							q = dc[0]
+						}
+						if qm != nil {
+							q = (q*int32(qm[i]) + 16) >> 5
+						}
+						return q
+					}
+					lim := int32(1) << (7 + bitDepth)
+					for i := range n {
+						// Coefficients that Dequant can come within a
+						// step of.
+						l := lim - 2*step(i)
+						coeffs[i] = r.Int32N(2*l+1) - l
+					}
+					quantize(quant[:], coeffs[:], txSz, dc[0], ac[0], qm, bitDepth)
+					dequantize(dequant[:], quant[:], txSz, dc[0], ac[0], qm, bitDepth)
+					for i := range n {
+						if dequant[i] < -lim || dequant[i] >= lim {
+							t.Fatalf("%d bits, level %d, size %d, qindex %d: Dequant %d out of range", bitDepth, level, txSz, qindex, dequant[i])
+						}
+						// The step between Dequant values is q / dqDenom.
+						if d := abs32i(dequant[i] - coeffs[i]); 2*d > int(step(i))/int(dqDenom(txSz))+2 {
+							t.Fatalf("%d bits, level %d, size %d, qindex %d: coefficient %d quantizes to %d, Dequant %d",
+								bitDepth, level, txSz, qindex, coeffs[i], quant[i], dequant[i])
+						}
+					}
 				}
 			}
 		}
