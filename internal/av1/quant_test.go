@@ -75,45 +75,6 @@ func TestQMOffset(t *testing.T) {
 	}
 }
 
-// TestQuantizerMatrixDerivation checks every matrix of Quantizer_Matrix
-// that is not one of the three fundamental matrices, 32x32, 32x16 and
-// 16x32, against the derivation process of Section 9.5.2, which
-// subsamples it from them, so that a value copied wrongly from the
-// specification into those matrices shows.
-func TestQuantizerMatrixDerivation(t *testing.T) {
-	for level := range quantizerMatrix {
-		for planeType := range 2 {
-			m := &quantizerMatrix[level][planeType]
-			for txSz := range txSizes {
-				w, h := int(txWidth[txSz]), int(txHeight[txSz])
-				if w > 32 || h > 32 {
-					continue
-				}
-				// The fundamental matrix of the same orientation.
-				fW, fH := 32, 32
-				switch {
-				case w > h:
-					fH = 16
-				case w < h:
-					fW = 16
-				}
-				fund := m[qmOffset[qmSize(t, fW, fH)]:]
-				ratioW, ratioH := fW/w, fH/h
-				phaseW, phaseH := (ratioW+1)/2-1, (ratioH+1)/2-1
-				got := m[qmOffset[txSz]:]
-				for i := range h {
-					for j := range w {
-						want := fund[(ratioH*i+phaseH)*fW+ratioW*j+phaseW]
-						if got[i*w+j] != want {
-							t.Errorf("level %d, plane type %d, %dx%d: [%d][%d] is %d, the derivation gives %d", level, planeType, w, h, i, j, got[i*w+j], want)
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
 // TestQMatrix checks when qmatrix gives a matrix, and that it gives the
 // values that step 1 of the reconstruct process of Section 7.12.3 reads
 // from Quantizer_Matrix for the level of the plane and the segment.

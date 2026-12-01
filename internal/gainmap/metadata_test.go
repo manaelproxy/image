@@ -152,3 +152,16 @@ func TestWeight(t *testing.T) {
 		}
 	}
 }
+
+// TestCheckBuffer checks that checkBuffer, with which Apply and Generate
+// check the sizes of their recovery values and accumulators, returns the
+// error of hdrcolor.CheckBuffer as an UnsupportedError of this package,
+// and nil for a buffer that fits.
+func TestCheckBuffer(t *testing.T) {
+	if err := checkBuffer(-1, 1, 1, math.MaxInt64); !errors.As(err, new(UnsupportedError)) {
+		t.Errorf("checkBuffer(-1, 1, 1) = %v, want an UnsupportedError", err)
+	}
+	if err := checkBuffer(1, 1, 1, math.MaxInt64); err != nil {
+		t.Errorf("checkBuffer(1, 1, 1) = %v, want nil", err)
+	}
+}
