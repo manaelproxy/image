@@ -211,6 +211,10 @@ type encodeParams struct {
 	// delta lf parameters of the frame header, for the tests' choosers,
 	// and only with choose: rdChooser codes neither.
 	header func(*FrameHeader)
+	// txModeSelect sets TX_MODE_SELECT in a frame that is not coded
+	// lossless, for the tests' choosers, and only with choose: rdChooser
+	// codes every block with the largest transform size it allows.
+	txModeSelect bool
 	// trace, if not nil, records every symbol written, and levels the
 	// levels of every transform block whose coefficients are coded.
 	trace  *[]int
@@ -280,6 +284,9 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 		if hdr.CodedLossless {
 			hdr.TxMode = Only4x4
 		}
+	}
+	if p.txModeSelect && !hdr.CodedLossless {
+		hdr.TxMode = TxModeSelect
 	}
 	f := newFrameState(seq, hdr)
 	var codeTile func(row, col int) []byte

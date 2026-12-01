@@ -148,6 +148,18 @@ var subsampledSize = [blockSizes][2][2]blockSize{
 // block size.
 var maxTxSizeRect = [blockSizes]txSize{tx4x4, tx4x8, tx8x4, tx8x8, tx8x16, tx16x8, tx16x16, tx16x32, tx32x16, tx32x32, tx32x64, tx64x32, tx64x64, tx64x64, tx64x64, tx64x64, tx4x16, tx16x4, tx8x32, tx32x8, tx16x64, tx64x16}
 
+// maxTxDepthOf is Max_Tx_Depth, the number of times the largest
+// transform size of each block size splits down to TX_4X4, of which
+// tx_depth codes at most MAX_TX_DEPTH.
+var maxTxDepthOf = [blockSizes]uint8{0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 2, 2, 3, 3, 4, 4}
+
+// splitTxSize is Split_Tx_Size, the transform size that each splits
+// into.
+var splitTxSize = [txSizes]txSize{
+	tx4x4, tx4x4, tx8x8, tx16x16, tx32x32, tx4x4, tx4x4, tx8x8, tx8x8, tx16x16, tx16x16, tx32x32, tx32x32,
+	tx4x8, tx8x4, tx8x16, tx16x8, tx16x32, tx32x16,
+}
+
 // txWidth is Tx_Width, the width of each transform size in samples.
 var txWidth = [txSizes]uint8{4, 8, 16, 32, 64, 4, 8, 8, 16, 16, 32, 32, 64, 4, 16, 8, 32, 16, 64}
 

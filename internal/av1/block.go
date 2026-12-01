@@ -96,6 +96,12 @@ const (
 	tx16x64
 	tx64x16
 	txSizes // TX_SIZES_ALL
+
+	txSizesSqr            = 5  // TX_SIZES
+	maxTxDepth            = 2  // MAX_TX_DEPTH
+	maxVarTxDepth         = 2  // MAX_VARTX_DEPTH
+	txSizeContexts        = 3  // TX_SIZE_CONTEXTS
+	txfmPartitionContexts = 21 // TXFM_PARTITION_CONTEXTS
 )
 
 // predMode is an intra prediction mode, the value of intra_frame_y_mode
@@ -228,6 +234,12 @@ type cdfs struct {
 	deltaQ       [deltaQSmall + 2]uint16
 	deltaLF      [deltaLFSmall + 2]uint16
 	deltaLFMulti [frameLFCount][deltaLFSmall + 2]uint16
+	// The CDFs of tx_depth, by Max_Tx_Depth, and of txfm_split.
+	tx8x8     [txSizeContexts][maxTxDepth + 1]uint16
+	tx16x16   [txSizeContexts][maxTxDepth + 2]uint16
+	tx32x32   [txSizeContexts][maxTxDepth + 2]uint16
+	tx64x64   [txSizeContexts][maxTxDepth + 2]uint16
+	txfmSplit [txfmPartitionContexts][3]uint16
 	// coeff holds the CDFs of the coefficients, whose defaults depend
 	// on base_q_idx.
 	coeff coeffCDFs
