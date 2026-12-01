@@ -160,9 +160,10 @@ const (
 	maxNits = 1e7
 )
 
-// checkNits reports whether a luminance parameter is in [minNits,
-// maxNits].
-func checkNits(name string, v float64) error {
+// CheckNits returns an error unless the luminance parameter called name
+// is in [minNits, maxNits], from 1 to 10^7 cd/m², the range that FromPQ,
+// FromHLG, PQ and HLG take.
+func CheckNits(name string, v float64) error {
 	if !(v >= minNits && v <= maxNits) {
 		return fmt.Errorf("hdrcolor: %s %g cd/m² is not in [%g, %g]", name, v, minNits, maxNits)
 	}
@@ -181,6 +182,15 @@ func straight(src image.Image, x, y int) color.NRGBA64 {
 		return color.NRGBA64{uint16(c.R) * 0x101, uint16(c.G) * 0x101, uint16(c.B) * 0x101, uint16(c.A) * 0x101}
 	case *image.NRGBA64:
 		return s.NRGBA64At(x, y)
+	case *image.RGBA64:
+		// image/png returns 16-bit truecolour without alpha as an
+		// opaque *image.RGBA64, whose colour needs no division.
+		if c := s.RGBA64At(x, y); c.A == 0xffff {
+			return color.NRGBA64(c)
+		}
+	case *image.Gray16:
+		v := s.Gray16At(x, y).Y
+		return color.NRGBA64{v, v, v, 0xffff}
 	}
 	return color.NRGBA64Model.Convert(src.At(x, y)).(color.NRGBA64)
 }
@@ -203,7 +213,7 @@ func FromPQ(src image.Image, p Primaries, white float64) (*Image, error) {
 	if !p.Valid() {
 		return nil, fmt.Errorf("hdrcolor: unknown primaries %d", p)
 	}
-	if err := checkNits("white", white); err != nil {
+	if err := CheckNits("white", white); err != nil {
 		return nil, err
 	}
 	b := src.Bounds()
@@ -237,10 +247,10 @@ func FromHLG(src image.Image, p Primaries, white, peak float64) (*Image, error) 
 	if !p.Valid() {
 		return nil, fmt.Errorf("hdrcolor: unknown primaries %d", p)
 	}
-	if err := checkNits("white", white); err != nil {
+	if err := CheckNits("white", white); err != nil {
 		return nil, err
 	}
-	if err := checkNits("peak", peak); err != nil {
+	if err := CheckNits("peak", peak); err != nil {
 		return nil, err
 	}
 	lum := p.Luminance()
@@ -336,7 +346,7 @@ func (m *Image) SRGB() (*image.RGBA64, int, error) {
 // returned. BT.2100 pairs PQ with its own primaries, so a caller
 // producing BT.2100 PQ calls ConvertPrimaries first.
 func (m *Image) PQ(white float64) (*image.RGBA64, int, error) {
-	if err := checkNits("white", white); err != nil {
+	if err := CheckNits("white", white); err != nil {
 		return nil, 0, err
 	}
 	return m.encode(func(s [3]float64) ([3]float64, int) {
@@ -358,10 +368,10 @@ func (m *Image) PQ(white float64) (*image.RGBA64, int, error) {
 // their number returned. ReferenceWhite on a 1000 cd/m² display is the
 // usual choice, as in libultrahdr; white and peak are from 1 to 10^7.
 func (m *Image) HLG(white, peak float64) (*image.RGBA64, int, error) {
-	if err := checkNits("white", white); err != nil {
+	if err := CheckNits("white", white); err != nil {
 		return nil, 0, err
 	}
-	if err := checkNits("peak", peak); err != nil {
+	if err := CheckNits("peak", peak); err != nil {
 		return nil, 0, err
 	}
 	if err := m.Check(); err != nil {

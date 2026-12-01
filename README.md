@@ -3,9 +3,9 @@
 [![Go Reference](https://pkg.go.dev/badge/manael.org/x/image.svg)](https://pkg.go.dev/manael.org/x/image)
 [![CI](https://github.com/manaelproxy/image/actions/workflows/ci.yml/badge.svg)](https://github.com/manaelproxy/image/actions/workflows/ci.yml)
 
-Pure Go image codecs for WebP, AVIF, animated PNG and Ultra HDR JPEG, written from the format specifications.
+Pure Go image codecs for WebP, AVIF, animated PNG, HDR PNG and Ultra HDR JPEG, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, and the `ultrahdr` package decodes and encodes Ultra HDR JPEG images. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes PNG images with HDR colour signalling, and the `ultrahdr` package decodes and encodes Ultra HDR JPEG images. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
@@ -14,6 +14,7 @@ Pure Go image codecs for WebP, AVIF, animated PNG and Ultra HDR JPEG, written fr
 | `manael.org/x/image/webp`     | WebP           | [RFC 9649](https://www.rfc-editor.org/rfc/rfc9649.html)                                                                                                                          |
 | `manael.org/x/image/avif`     | AVIF           | [AV1 Image File Format](https://aomediacodec.github.io/av1-avif/), [AV1 Bitstream](https://aomediacodec.github.io/av1-spec/), [ITU-T H.273](https://www.itu.int/rec/T-REC-H.273) |
 | `manael.org/x/image/apng`     | APNG           | [PNG Specification (Third Edition)](https://www.w3.org/TR/png-3/)                                                                                                                |
+| `manael.org/x/image/hdrpng`   | HDR PNG        | [PNG Specification (Third Edition)](https://www.w3.org/TR/png-3/), [ITU-T H.273](https://www.itu.int/rec/T-REC-H.273), [ITU-R BT.2100](https://www.itu.int/rec/R-REC-BT.2100)    |
 | `manael.org/x/image/ultrahdr` | Ultra HDR JPEG | [Ultra HDR Image Format v1.1](https://developer.android.com/media/platform/hdr-image-format), [ITU-T T.81](https://www.itu.int/rec/T-REC-T.81)                                   |
 
 All live in a single module, `manael.org/x/image`, and are versioned together. Code shared between them, or too specific to export, goes under `internal/`.
@@ -26,7 +27,7 @@ All live in a single module, `manael.org/x/image`, and are versioned together. C
 
 ## Initial scope
 
-The first releases cover **still images**, animated WebP, animated PNG, and the decoding and encoding of Ultra HDR JPEG.
+The first releases cover **still images**, animated WebP, animated PNG, the decoding of PNG images with HDR colour signalling, and the decoding and encoding of Ultra HDR JPEG.
 
 ### WebP
 
@@ -135,11 +136,24 @@ The encoder generates the gain map from an SDR and an HDR rendition by the formu
 
 Measured on 29 November 2026 with `BenchmarkUltraHDREncode` over the 11 opaque images of the benchmark corpus, single-channel gain maps of a quarter size, against `ultrahdr_app` from libultrahdr 2.0.2 at the same qualities, `-q 75 -Q 85`: the files are 14% smaller, the HDR rendition reconstructed at full weight is 0.073 stops from the one it was generated from in luminance on average, against 0.079, and generation and encoding take 0.96 times as long over the corpus and 1.3 times on the photograph, `ultrahdr_app`'s time including its process. The two are not compared at equal quality: `ultrahdr_app` writes the base image of RGBA input with full-resolution chroma, and `image/jpeg` always subsamples it 4:2:0, so on the colourful illustrations the base image is 7 to 8 dB lower in PSNR. The photograph of 750 × 562 pixels allocates 12 MiB per encode, mostly the linear renditions of 12 bytes per pixel that generation works on.
 
+### HDR PNG
+
+| Feature                                                                              | Decode                                                      | Encode  |
+| ------------------------------------------------------------------------------------ | ----------------------------------------------------------- | ------- |
+| Every colour type and bit depth, as `image/png` decodes them, with alpha             | Supported                                                   | Planned |
+| `cICP`, `mDCV` and `cLLI` (Section 11.3.2)                                           | Read and checked, kept as coded                             | Planned |
+| `iCCP`, `sRGB`, `gAMA` and `cHRM`                                                    | Read and checked, kept as coded; the profile is not applied | Planned |
+| Linear light from sRGB, PQ or HLG, BT.709, Display P3 or BT.2100 primaries           | Supported, full range                                       | —       |
+| Linear light from an ICC profile, `gAMA` and `cHRM`, narrow range, other code points | Unsupported                                                 | —       |
+| APNG frames                                                                          | Skipped; the default image is read                          | —       |
+
+The decoder reads and checks the chunks itself, from the specification, and decodes the image with `image/png`, from a datastream of the `IHDR`, `PLTE`, `tRNS`, `IDAT` and `IEND` chunks, so the samples are exactly those that `png.Decode` returns and the zlib decompression, filtering and interlacing are the standard library's. It takes the colour space from the colour chunk of highest precedence (Section 4.3, Table 1), and converts it to linear light with the colour handling of `internal/hdrcolor`. Its output is checked against FFmpeg's `png` encoder and decoder and against `avifdec`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
+
 ### Limitations
 
 - `Decode` and `DecodeConfig` reject animated WebP and AVIF image sequences with an unsupported-feature error rather than decode them as their first frame, so callers can tell them apart from a still image. Animated WebP is decoded by `webp.DecodeAll` instead.
 - A binary that includes the `avif` package must carry [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE) in its legal notices, as Section 1.2.1 of that licence requires.
-- Colour management is limited to what HDR renditions need, described under [HDR colour](#hdr-colour): ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space. The `ultrahdr` package returns the primary image's ICC profile and the primaries it names, which an HDR rendition shares, and on request converts an HDR rendition between BT.709, Display P3 and BT.2100 primaries, tone-maps it to SDR and encodes it as sRGB, PQ or HLG, but applies no profile.
+- Colour management is limited to what HDR renditions need, described under [HDR colour](#hdr-colour): ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space. The `hdrpng` package returns the colour chunks of a PNG image as they are coded, and converts sRGB, PQ and HLG samples in the BT.709, Display P3 and BT.2100 primaries to linear light, but applies no ICC profile. The `ultrahdr` package returns the primary image's ICC profile and the primaries it names, which an HDR rendition shares, and on request converts an HDR rendition between BT.709, Display P3 and BT.2100 primaries, tone-maps it to SDR and encodes it as sRGB, PQ or HLG, but applies no profile.
 - The WebP encoders' size, speed and memory against `cwebp`, and the trade-offs behind them, are described under [Compression](#compression). The AVIF encoder targets correct, conformant output first; compression efficiency and speed come after.
 
 ## API conventions
@@ -158,7 +172,7 @@ Importing `webp` or `avif` registers its format with `image.RegisterFormat`, so 
 
 `golang.org/x/image/webp` registers the same name and magic, and `image.Decode` uses the first registered format whose magic matches. A program that links both therefore gets whichever registration comes first, which by the Go specification's initialization order is that of `golang.org/x/image/webp`. Such a program calls `webp.Decode` directly where the checks matter.
 
-The `apng` package registers nothing: an APNG file starts with the PNG signature, which `image/png` registers as `"png"`, and `image.Decode` reads its default image, which is what a caller that asks for one image should get. Nor does the `ultrahdr` package, for the same reason: an Ultra HDR file starts with the JPEG signature, which `image/jpeg` registers as `"jpeg"`, and `image.Decode` reads its primary image, the SDR rendition.
+The `apng` package registers nothing: an APNG file starts with the PNG signature, which `image/png` registers as `"png"`, and `image.Decode` reads its default image, which is what a caller that asks for one image should get. Nor does the `ultrahdr` package, for the same reason: an Ultra HDR file starts with the JPEG signature, which `image/jpeg` registers as `"jpeg"`, and `image.Decode` reads its primary image, the SDR rendition. Nor does the `hdrpng` package: `image.Decode` reads the samples of an HDR PNG file with `png.Decode`, without its colour chunks.
 
 ### Image types
 
@@ -266,9 +280,26 @@ The SDR fallback that the specification asks for is explicit, and departs from t
 
 `EncodeAll` writes an `Image`, the one that `DecodeAll` returns or the one that `GenerateGainMap` returns, so that a file read is written again with its metadata and ICC profile, both images encoded anew. `GenerateGainMap` takes the SDR rendition as an `image.Image` and the HDR one as a `LinearImage`, which `FromPQ` and `FromHLG` make from a BT.2100 PQ or HLG image, the inverses of `PQ` and `HLG`; it returns an `Image` with the gain map and the metadata that the specification derives from the two renditions. `GainMapOptions` holds the choices the specification leaves to the encoder, and a nil `*GainMapOptions` means `DefaultGainMapOptions`, the specification's tips. `Options` follows the convention below with two qualities, `Quality` for the base image and `GainMapQuality` for the gain map, and a nil `*Options` means `DefaultQuality`, 75, and `DefaultGainMapQuality`, 85, the lower end of the 85 to 90 that the specification suggests for the gain map. An `Image` without a gain map is written as a JPEG file with its ICC profile. `EncodeAll` returns a `FormatError`, before writing anything, for what the format cannot hold, such as invalid metadata or a gain map of another aspect ratio than the base image, and an `UnsupportedError` for a gain map larger than the base image, which `DecodeAll` would not read, or for primaries other than BT.709 without an ICC profile.
 
+### HDR PNG
+
+The `hdrpng` package departs from `Decode` and `DecodeConfig` of `image/png` in what they return, since an HDR PNG image is its samples and the colour chunks that say how to read them, and `image.Image` has no room for the latter:
+
+```go
+func Decode(r io.Reader) (*Image, error)
+func DecodeConfig(r io.Reader) (Config, error)
+func (c *Color) Space() (Primaries, Transfer, error)
+func (m *Image) Linear(white, peak float64) (*LinearImage, error)
+```
+
+`Image.Pixels` is the image that `png.Decode` returns for the file, of the standard library type for its colour type and bit depth, with its alpha, and `Image.Color` holds the colour chunks as they are coded, `cICP`, `mDCV`, `cLLI`, `iCCP` with its profile decompressed, `sRGB`, `gAMA` and `cHRM`, in the units of each chunk, so that nothing is rounded. `Config` is the `image.Config` that `png.DecodeConfig` returns, with the same `Color`.
+
+A 16-bit image is not taken for an HDR one. `Color.Space` returns the primaries and transfer function from the colour chunk of highest precedence, cICP, then iCCP, then sRGB, then cHRM and gAMA (PNG Third Edition, Section 4.3, Table 1), and `Transfer.HDR` reports whether that is PQ or HLG. A file without colour chunks is sRGB with the BT.709 primaries, as browsers display it and as Section 13.14 suggests. An ICC profile, cHRM and gAMA, narrow range, and code points other than those of BT.709, Display P3 and BT.2100 with sRGB, PQ or HLG return an `UnsupportedError` rather than being taken for sRGB. `Image.Linear` converts the samples to a `LinearImage`, whose methods are those of `ultrahdr.LinearImage`, under [HDR colour](#hdr-colour): PQ takes the luminance of SDR white, usually `ReferenceWhite`, and HLG also the peak of the display its OOTF renders for, usually `DefaultHLGPeak`, 1000 cd/m². The mDCV and cLLI metadata are returned, not applied; a caller that tone-maps can take its headroom from them.
+
+`Decode` departs from `png.Decode` in what it rejects, too. Section 13.2 suggests that a decoder ignore an ancillary chunk with an unexpected value, but a wrong colour chunk would have the samples read in the wrong colour space, so `Decode` returns a `FormatError` for a colour chunk with a wrong length or value, one after `PLTE` or `IDAT` or given twice, an `mDCV` chunk without `cICP`, IDAT chunks that are not consecutive, and a CRC error in any chunk, and an `UnsupportedError` for an unknown critical chunk, all of which `png.Decode` may accept. A caller that wants the samples whatever the colour chunks hold calls `png.Decode`.
+
 ### HDR colour
 
-The colour handling that HDR renditions share, whatever format holds them, is in `internal/hdrcolor`, which `ultrahdr.LinearImage` exposes and which a native HDR codec is meant to use as well. It is written from ITU-R BT.2100, BT.709 and Report ITU-R BT.2408, CSS Color Module Level 4, ITU-T T.871 and, for its tone curve, Reinhard et al. (2002), as CONTRIBUTING.md lists under "HDR colour". A `LinearImage` has these semantics:
+The colour handling that HDR renditions share, whatever format holds them, is in `internal/hdrcolor`, which `ultrahdr.LinearImage` and `hdrpng.LinearImage` expose and which every native HDR codec is meant to use. It is written from ITU-R BT.2100, BT.709 and Report ITU-R BT.2408, CSS Color Module Level 4, ITU-T T.871 and, for its tone curve, Reinhard et al. (2002), as CONTRIBUTING.md lists under "HDR colour". A `LinearImage` has these semantics:
 
 - Samples are linear light, relative to SDR white, which is 1.0, and to one of three sets of primaries, BT.709, Display P3 and BT.2100, all with the D65 white point. Other primaries are rejected with an error. PQ and HLG carry absolute luminance, so `PQ`, `HLG`, `FromPQ` and `FromHLG` take the luminance of SDR white, usually `ReferenceWhite`, 203 cd/m², the HDR Reference White of BT.2100 and BT.2408; `HLG` and `FromHLG` also take the nominal peak of the display that the HLG OOTF renders for, usually 1000 cd/m².
 - Nothing happens implicitly. `ConvertPrimaries` converts the gamut by a matrix in linear light and keeps colours outside the new gamut as samples below 0 or above white; `ToneMap` compresses luminance into the range of SDR without clipping; `SRGB`, `PQ` and `HLG` clip to what their signal carries and return how many samples they clipped. The SDR rendition of an HDR image is `ToneMap`, then `ConvertPrimaries` to the SDR primaries, then `SRGB`.
@@ -295,6 +326,8 @@ In both packages `Canvases` draws each frame in time proportional to its region,
 
 `ultrahdr.DecodeAll` reads its input to the end and keeps it in memory. It reads the container in time linear in the size of the file, and the images that an MPF segment lists may not overlap, so that searching them for the gain map reads each byte at most once more. `image/jpeg` allocates the primary image from its frame header, as `jpeg.Decode` does, with what it needs to decode it: 1.5 bytes per pixel for a baseline image subsampled 4:2:0, as `image/jpeg` writes it, and up to 24 for a progressive image of four components, whose coefficients it keeps until the last scan, so a file of a few hundred bytes that declares 65535 × 65535 pixels takes up to 96 GiB. The gain map image is decoded only when the primary image is YCbCr or greyscale, and once its frame header shows that it is no larger than the primary image and has its aspect ratio, so `DecodeAll` allocates at most 30 bytes per pixel of the primary image in all, besides the file. `Image.HDR` adds 24 bytes per pixel of the primary image and up to 12 per pixel of the gain map, so up to 36. These counts are of the primary image with its sides rounded up to whole minimum coded units (MCUs), of up to 32 × 32 pixels. Besides the images, `DecodeAll` joins the ICC profile, which up to 255 segments hold in parts, into one no larger than the file, and parses each XMP packet, of at most 64 KiB, with up to a few MiB that do not add up, since it parses one packet at a time. A caller decoding untrusted input therefore limits the bytes it reads, counting that limit twice, for the file and the ICC profile, and checks the size of the primary image from `jpeg.DecodeConfig` against its budget at those rates before calling `DecodeAll`; the gain map's size is bounded by it and need not be read. `jpeg.DecodeConfig` reads only the headers of the primary image, past the metadata segments, without allocating for the image, and the caller keeps the bytes it reads and gives them to `DecodeAll`, as the package example shows. `image/jpeg` sizes the buffers it decodes an image into with `int` arithmetic, and panics on one that an `int` cannot count, so `DecodeAll` checks the frame header of each image first and returns an `UnsupportedError` for the primary image, or a `GainMapError` for the gain map, when one of its buffers would be larger than an `int` counts in bytes. Nothing is rejected where an `int` is 64 bits; where it is 32 bits the limit is 2 GiB − 1 per buffer, so a progressive image, at 4 bytes per sample for its coefficients, and one that `image/jpeg` converts to RGB or CMYK, at 4 bytes per pixel, have fewer than 2<sup>29</sup> pixels, and other images fewer than 2<sup>31</sup> bytes at 1 to 3 bytes per pixel. `ultrahdr.Image.HDR`, `ultrahdr.GenerateGainMap`, `ultrahdr.FromPQ` and `ultrahdr.FromHLG` likewise return an `UnsupportedError`, before reading a pixel, for an image whose linear version, of 12 bytes per pixel, whose gain map's recovery values, of up to 12 bytes per pixel, or whose gain map accumulators in `GenerateGainMap`, of 8 bytes per sample, an `int` cannot count in bytes. Nothing is rejected where an `int` is 64 bits; where it is 32 bits the image has fewer than 2<sup>31</sup>/12 pixels, about 1.79 × 10<sup>8</sup>, and a multi-channel gain map at a `Scale` of 1 half as many, so a primary image that `DecodeAll` decodes, such as a greyscale one of 20000 × 20000 pixels at 400 MB, can still be too large for `Image.HDR`. `ultrahdr.GenerateGainMap` allocates 12 bytes per pixel of the base image, twice when it converts the primaries of the HDR rendition, and `ultrahdr.EncodeAll` keeps the whole file in memory before writing it, so where an `int` is 32 bits it returns an `UnsupportedError` for a file of 2 GiB or more, which a byte slice cannot hold.
 
+`hdrpng.Decode` reads its input to the end of the `IEND` chunk and checks every chunk before `image/png` decodes the image, keeping in memory only the chunks that `image/png` reads, `IHDR`, `PLTE`, `tRNS`, `IDAT` and `IEND`. It returns an `UnsupportedError` for an image of more than 2<sup>28</sup> pixels, 2<sup>28</sup> − 1 where an `int` is 32 bits, as `apng.DecodeAll` does for its default image, and for an ICC profile that decompresses to more than 16 MiB. `image/png` allocates up to 8 bytes per pixel, and as much again for an interlaced image, and `Image.Linear` 12 more. `hdrpng.DecodeConfig` reads up to the header of the first `IDAT` chunk, where every colour chunk has been read, keeps only `IHDR`, `PLTE`, `tRNS` and the colour chunks, and checks them as `Decode` does, so a caller checks the size it returns against its budget and gives the bytes it read to `Decode`, as the package example shows.
+
 ### Concurrency and cancellation
 
 The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, may run in any number of goroutines at once, each with its own reader or writer. `ultrahdr.Image.HDR`, `ultrahdr.GenerateGainMap` and `ultrahdr.EncodeAll` only read the `Image` and `LinearImage` they are given, so several goroutines may call them on the same ones as long as none of them changes them.
@@ -307,6 +340,6 @@ As in `image/jpeg` and `image/png`, they take no context. A reader that returns 
 
 ## License
 
-[MIT](LICENSE). The MIT License grants no patent rights; see [PATENTS.md](PATENTS.md) for the patent terms that apply to WebP, AV1, APNG, HDR gain maps and Ultra HDR, and [THIRD_PARTY.md](THIRD_PARTY.md) for the provenance of third-party code and assets.
+[MIT](LICENSE). The MIT License grants no patent rights; see [PATENTS.md](PATENTS.md) for the patent terms that apply to WebP, AV1, APNG, HDR PNG, HDR gain maps and Ultra HDR, and [THIRD_PARTY.md](THIRD_PARTY.md) for the provenance of third-party code and assets.
 
 This product includes Gain Map technology under license by Adobe. The `ultrahdr` package and the HDR gain map code under `internal/gainmap` that it uses carry the notice that Adobe's Gain Map Specification Patent License requires.

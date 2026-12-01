@@ -23,10 +23,11 @@
 // relative to, the SDR white point and its luminance, the sRGB, PQ and HLG
 // transfer functions, conversion between primaries, and tone mapping to
 // SDR. It is internal, for the codecs of the module: internal/gainmap
-// applies and generates gain maps on its images, and the ultrahdr package
-// exposes them as its LinearImage. It knows no file format; a codec
-// converts its own colour description, such as an ICC profile or the
-// code points of ITU-T H.273, into Primaries and a transfer function.
+// applies and generates gain maps on its images, and the ultrahdr and
+// hdrpng packages expose them as their LinearImage. It knows no file
+// format; a codec converts its own colour description, such as an ICC
+// profile or the code points of ITU-T H.273, into Primaries and a
+// transfer function.
 //
 // The package is written from free specifications, cited by section or
 // table: ITU-R BT.2100 for PQ, HLG and the BT.2100 primaries, ITU-R
