@@ -59,7 +59,7 @@ func TestScans(t *testing.T) {
 		w, h := int(txWidth[adj]), int(txHeight[adj])
 		types := []txType{dctDCT}
 		if txSizeSqrUp[txSz] <= tx32x32 {
-			types = append(lumaTxTypes[getTxSet(txSz, false)], lumaTxTypes[getTxSet(txSz, true)]...)
+			types = append(lumaTxTypes[getTxSet(txSz, false, false)], lumaTxTypes[getTxSet(txSz, true, false)]...)
 		}
 		for _, typ := range types {
 			scan := getScan(txSz, typ)

@@ -135,7 +135,7 @@ func TestCoeffBits(t *testing.T) {
 	for txSz := range txSizes {
 		types := lumaTxTypes[txSetDCTOnly]
 		if txSizeSqrUp[txSz] <= tx32x32 {
-			types = lumaTxTypes[getTxSet(txSz, false)]
+			types = lumaTxTypes[getTxSet(txSz, false, false)]
 		}
 		for _, typ := range types {
 			if !seen[[3]int{0, int(txSz), int(typ)}] {

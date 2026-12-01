@@ -45,6 +45,10 @@ type frameState struct {
 	uvModes []predMode
 	skips   []bool   // Skips
 	txTypes []txType // TxTypes
+	// refs is what the motion vector prediction reads of RefFrames,
+	// IsInters and Mvs, kept only in a frame that allows intra block
+	// copy.
+	refs []miRef
 	// qindex is the quantizer index of every block, base_q_idx, and dcQ
 	// and acQ are get_dc_quant() and get_ac_quant() of Section 7.12.2
 	// for each plane.
@@ -85,6 +89,9 @@ func newFrameState(seq *SequenceHeader, hdr *FrameHeader) *frameState {
 	}
 	f.skips = make([]bool, n)
 	f.txTypes = make([]txType, n)
+	if hdr.AllowIntraBC {
+		f.refs = make([]miRef, n)
+	}
 	f.qindex = int(hdr.Quantization.BaseQIdx)
 	f.dcQ, f.acQ = planeQuantizers(&hdr.Quantization, f.qindex, f.bitDepth)
 	return f
@@ -105,10 +112,6 @@ func (f *frameState) planeSubsampling(plane int) (subX, subY int) {
 func (f *frameState) checkTileSyntax() error {
 	s, h := f.seq, f.hdr
 	switch {
-	case h.AllowScreenContentTools:
-		return UnsupportedError("screen content tools")
-	case h.AllowIntraBC:
-		return UnsupportedError("intra block copy")
 	case h.Segmentation.Enabled:
 		return UnsupportedError("segmentation")
 	case h.DeltaQPresent:
@@ -196,7 +199,18 @@ type block struct {
 	// filter_intra_mode.
 	useFilterIntra  bool
 	filterIntraMode filterIntraMode
-	txSize          txSize
+	// useIntrabc is use_intrabc, which in an intra frame is is_inter, and
+	// mv is Mv[ 0 ], the motion vector of a block that uses it.
+	useIntrabc bool
+	mv         motionVector
+	// paletteSizeY and paletteSizeUV are PaletteSizeY and PaletteSizeUV,
+	// and paletteColors holds palette_colors_y, palette_colors_u and
+	// palette_colors_v. paletteDeltaV asks the writing direction to code
+	// the V colours as deltas, if their range allows it.
+	paletteSizeY, paletteSizeUV int
+	paletteColors               [3][paletteColors]uint16
+	paletteDeltaV               bool
+	txSize                      txSize
 	// reconstructed is set while the encoder estimates a block that is
 	// not skipped and whose reconstruction CurrFrame already holds, since
 	// the chooser made it to choose the block's modes and levels: its
@@ -251,6 +265,21 @@ type tileCoder struct {
 	// uses, if not nil, counts the blocks that use the intra prediction
 	// tools it counts, for tests.
 	uses *intraToolUse
+	// colorMap holds ColorMapY and ColorMapUV of the current block, in
+	// rows of paletteMapStride: those that palette_tokens() reads, or
+	// those that the chooser sets for it to write.
+	colorMap [2][paletteMapStride * 64]uint8
+	// abovePalette and leftPalette are PaletteSizes and PaletteColors of
+	// the blocks above and to the left, for the luma and the chroma
+	// palette: those of the last block coded over each column, and over
+	// each row, of mode info units. They are kept only in a frame that
+	// allows the screen content tools.
+	abovePalette, leftPalette [2][]paletteContext
+	// interBuf holds the intermediate array of the block inter
+	// prediction process of intra block copy, for a block of up to
+	// 128 × 128 samples; it is allocated only in a frame that allows
+	// intra block copy.
+	interBuf []int32
 
 	// aboveLevel, aboveDc, leftLevel and leftDc are AboveLevelContext,
 	// AboveDcContext, LeftLevelContext and LeftDcContext, by plane, in
@@ -324,6 +353,15 @@ func newTileCoderCDFs(f *frameState, tileRow, tileCol int, cdf *cdfs) *tileCoder
 		t.aboveDc[p] = make([]uint8, f.miCols+pad)
 		t.leftLevel[p] = make([]uint8, f.miRows+pad)
 		t.leftDc[p] = make([]uint8, f.miRows+pad)
+	}
+	if f.hdr.AllowIntraBC {
+		t.interBuf = make([]int32, (128+7)*128)
+	}
+	if f.hdr.AllowScreenContentTools {
+		for p := range t.abovePalette {
+			t.abovePalette[p] = make([]paletteContext, f.miCols)
+			t.leftPalette[p] = make([]paletteContext, f.miRows)
+		}
 	}
 	return t
 }
@@ -605,9 +643,12 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 	if t.err != nil {
 		return
 	}
+	t.paletteTokens()
 	if t.uses != nil {
 		t.uses.filterIntra += b2i(b.useFilterIntra)
 		t.uses.cfl += b2i(b.hasChroma && b.uvMode == uvCflPred)
+		t.uses.palette += b2i(b.paletteSizeY > 0 || b.paletteSizeUV > 0)
+		t.uses.intrabc += b2i(b.useIntrabc)
 	}
 	if b.skip {
 		t.resetBlockContext()
@@ -625,6 +666,12 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 			}
 		}
 	}
+	// compute_prediction() predicts a block that uses intra block copy
+	// whole before its residual; an intra block is predicted by its
+	// transform blocks.
+	if b.useIntrabc && !t.reconstructed && !b.reconstructed {
+		t.predictIntrabc()
+	}
 	t.residual(0, 1+2*b2i(b.hasChroma))
 	if t.err != nil {
 		return
@@ -636,19 +683,36 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 			f.miSizes[i] = subSize
 		}
 	}
+	if f.refs != nil {
+		t.setRefs(rows, cols)
+	}
+	if t.abovePalette[0] != nil {
+		t.setPaletteContext(rows, cols)
+	}
 }
 
 // intraFrameModeInfo codes intra_frame_mode_info(), Section 5.11.7, for
-// a frame without segmentation, delta q, delta lf, intra block copy or
-// palette, so that skip, the modes, their angle deltas, the alphas of
-// chroma from luma and filter intra are coded. read_cdef() reads nothing
-// in a frame whose cdef_bits is 0, which checkTileSyntax requires.
+// a frame without segmentation, delta q or delta lf, so that skip,
+// use_intrabc and the motion vector of intra block copy, or the modes,
+// their angle deltas, the alphas of chroma from luma, the palettes and
+// filter intra are coded. read_cdef() reads nothing in a frame whose
+// cdef_bits is 0, which checkTileSyntax requires, or that allows intra
+// block copy.
 func (t *tileCoder) intraFrameModeInfo() {
 	b := &t.b
 	if t.enc != nil {
 		t.choose.modes(t)
 	}
 	b.skip = t.symbol(t.skipCDF(), b2i(b.skip)) == 1
+	if t.f.hdr.AllowIntraBC {
+		b.useIntrabc = t.symbol(t.cdf.intrabc[:], b2i(b.useIntrabc)) == 1
+	} else if b.useIntrabc {
+		panic("av1: encoder chose intra block copy in a frame that does not allow it")
+	}
+	if b.useIntrabc {
+		t.intrabcModeInfo()
+		return
+	}
 	b.yMode = predMode(t.symbol(t.yModeCDF(), int(b.yMode)))
 	b.angleDeltaY = t.angleInfo(b.yMode, b.angleDeltaY)
 	if b.hasChroma {
@@ -657,6 +721,11 @@ func (t *tileCoder) intraFrameModeInfo() {
 			t.cflAlphas()
 		}
 		b.angleDeltaUV = t.angleInfo(b.uvMode, b.angleDeltaUV)
+	}
+	if t.paletteAllowed() {
+		t.paletteModeInfo()
+	} else if b.paletteSizeY > 0 || b.paletteSizeUV > 0 {
+		panic("av1: encoder chose a palette for a block that cannot code one")
 	}
 	t.filterIntraModeInfo()
 }
@@ -708,12 +777,11 @@ func (t *tileCoder) cflAlpha(sign, ctx, alpha int) int {
 }
 
 // filterIntraModeInfo codes filter_intra_mode_info(), Section 5.11.24,
-// for a block without palette, and sets use_filter_intra and
-// filter_intra_mode: when writing, to b.useFilterIntra and
-// b.filterIntraMode, if the syntax codes them.
+// and sets use_filter_intra and filter_intra_mode: when writing, to
+// b.useFilterIntra and b.filterIntraMode, if the syntax codes them.
 func (t *tileCoder) filterIntraModeInfo() {
 	b := &t.b
-	if !t.f.seq.EnableFilterIntra || b.yMode != dcPred || max(blockWidth(b.miSize), blockHeight(b.miSize)) > 32 {
+	if !t.f.seq.EnableFilterIntra || b.yMode != dcPred || b.paletteSizeY > 0 || max(blockWidth(b.miSize), blockHeight(b.miSize)) > 32 {
 		b.useFilterIntra = false
 		return
 	}
@@ -892,9 +960,14 @@ func (t *tileCoder) txSize(plane int) txSize {
 	return uvTx
 }
 
-// transformBlock codes transform_block(), Section 5.11.35, for an intra
-// block without palette: it predicts the transform block and, unless the
-// block is skipped, codes its coefficients and reconstructs it.
+// transformBlock codes transform_block(), Section 5.11.35, for a block
+// of an intra frame: it predicts the transform block of an intra block,
+// with its palette or by intra prediction, and, unless the block is
+// skipped, codes its coefficients and reconstructs it. In a block that
+// uses intra block copy, which is predicted whole, residual() codes the
+// luma transform blocks with transform_tree(), which visits the same
+// transform blocks in the same order, since a block without
+// TX_MODE_SELECT has one transform size.
 func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 	f, b := t.f, &t.b
 	startX, startY := baseX+4*x, baseY+4*y
@@ -908,44 +981,12 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 		return
 	}
 	bd := &t.blockDecoded[p]
-	q := intraParams{
-		x: startX, y: startY,
-		haveLeft:       x > 0 || p == 0 && b.availL || p > 0 && b.availLChroma,
-		haveAbove:      y > 0 || p == 0 && b.availU || p > 0 && b.availUChroma,
-		haveAboveRight: bd[sbRow][sbCol+stepX+1],
-		haveBelowLeft:  bd[sbRow+stepY+1][sbCol],
-		mode:           b.yMode, angleDelta: b.angleDeltaY,
-		log2W: int(txWidthLog2[txSz]), log2H: int(txHeightLog2[txSz]),
-		maxX: maxX - 1, maxY: maxY - 1, bitDepth: f.bitDepth,
-		filterIntra: p == 0 && b.useFilterIntra, filterMode: b.filterIntraMode,
-		edgeFilter: f.seq.EnableIntraEdgeFilter,
-	}
-	isCfl := p > 0 && b.uvMode == uvCflPred
-	switch {
-	case isCfl:
-		q.mode = dcPred
-	case p > 0:
-		q.mode, q.angleDelta = b.uvMode, b.angleDeltaUV
-	}
-	if q.edgeFilter && isDirectional(q.mode) && !q.filterIntra {
-		q.filterType = t.filterType(p)
-		if t.uses != nil {
-			t.uses.edgeFilter++
-		}
-	}
 	reconstructed := t.reconstructed || b.reconstructed
-	if !reconstructed {
-		predictIntra(&f.cur[p], &q)
-		if isCfl {
-			alpha := b.cflAlphaU
-			if p == 2 {
-				alpha = b.cflAlphaV
-			}
-			predictCFL(&f.cur[p], &f.cur[0], startX, startY, txSz, subX, subY, t.maxLumaW, t.maxLumaH, alpha, f.bitDepth)
+	if !b.useIntrabc {
+		t.predictTransformBlock(p, startX, startY, x, y, txSz, reconstructed)
+		if p == 0 {
+			t.maxLumaW, t.maxLumaH = startX+stepX*4, startY+stepY*4
 		}
-	}
-	if p == 0 {
-		t.maxLumaW, t.maxLumaH = startX+stepX*4, startY+stepY*4
 	}
 	if !b.skip {
 		x4, y4 := startX>>2, startY>>2
@@ -982,6 +1023,66 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 	}
 }
 
+// predictTransformBlock predicts the transform block of plane at startX,
+// startY of size txSz, at x, y in units of 4 samples from the top left
+// of the current block, an intra block, as transform_block() does: with
+// its palette, or by the intra prediction process of Section 7.11.2,
+// followed by chroma from luma for UV_CFL_PRED. If reconstructed is set,
+// CurrFrame already holds the transform block, which is only counted in
+// t.uses.
+func (t *tileCoder) predictTransformBlock(p, startX, startY, x, y int, txSz txSize, reconstructed bool) {
+	f, b := t.f, &t.b
+	if p == 0 && b.paletteSizeY > 0 || p > 0 && b.paletteSizeUV > 0 {
+		if !reconstructed {
+			t.predictPalette(p, startX, startY, x, y, txSz)
+		}
+		return
+	}
+	subX, subY := f.planeSubsampling(p)
+	row, col := startY<<subY>>2, startX<<subX>>2
+	sbMask := f.sbSize4 - 1
+	sbRow, sbCol := (row&sbMask)>>subY, (col&sbMask)>>subX
+	stepX, stepY := int(txWidth[txSz])>>2, int(txHeight[txSz])>>2
+	maxX, maxY := f.miCols*4>>subX, f.miRows*4>>subY
+	bd := &t.blockDecoded[p]
+	q := intraParams{
+		x: startX, y: startY,
+		haveLeft:       x > 0 || p == 0 && b.availL || p > 0 && b.availLChroma,
+		haveAbove:      y > 0 || p == 0 && b.availU || p > 0 && b.availUChroma,
+		haveAboveRight: bd[sbRow][sbCol+stepX+1],
+		haveBelowLeft:  bd[sbRow+stepY+1][sbCol],
+		mode:           b.yMode, angleDelta: b.angleDeltaY,
+		log2W: int(txWidthLog2[txSz]), log2H: int(txHeightLog2[txSz]),
+		maxX: maxX - 1, maxY: maxY - 1, bitDepth: f.bitDepth,
+		filterIntra: p == 0 && b.useFilterIntra, filterMode: b.filterIntraMode,
+		edgeFilter: f.seq.EnableIntraEdgeFilter,
+	}
+	isCfl := p > 0 && b.uvMode == uvCflPred
+	switch {
+	case isCfl:
+		q.mode = dcPred
+	case p > 0:
+		q.mode, q.angleDelta = b.uvMode, b.angleDeltaUV
+	}
+	if q.edgeFilter && isDirectional(q.mode) && !q.filterIntra {
+		q.filterType = t.filterType(p)
+		if t.uses != nil {
+			t.uses.edgeFilter++
+		}
+	}
+	if reconstructed {
+		return
+	}
+	predictIntra(&f.cur[p], &q)
+	if isCfl {
+		alpha := b.cflAlphaU
+		if p == 2 {
+			alpha = b.cflAlphaV
+		}
+		predictCFL(&f.cur[p], &f.cur[0], startX, startY, txSz, subX, subY, t.maxLumaW, t.maxLumaH, alpha, f.bitDepth)
+	}
+}
+
 // decodeTiles decodes the tiles of the frame hdr, which must all be
 // present, with the tile syntax of this package, and returns the frame.
 // It is the decoding direction of the tile syntax, and reads only what
@@ -1000,10 +1101,11 @@ func decodeTilesLevels(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trac
 }
 
 // intraToolUse counts the blocks that use filter intra, those whose
-// chroma uses chroma from luma, and the transform blocks predicted with
-// a directional mode while the intra edge filter is enabled.
+// chroma uses chroma from luma, the transform blocks predicted with a
+// directional mode while the intra edge filter is enabled, the blocks
+// with a palette, and those that use intra block copy.
 type intraToolUse struct {
-	filterIntra, cfl, edgeFilter int
+	filterIntra, cfl, edgeFilter, palette, intrabc int
 }
 
 // decodeTilesWith is decodeTiles, with setup called on the coder of each
