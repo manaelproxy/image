@@ -249,3 +249,91 @@ func FuzzUnpredictICC(f *testing.F) {
 		}
 	})
 }
+
+// modularSeeds are Modular streams that the tests write, with the sizes
+// of their channels: trees that split on the channel, the position and
+// the properties of earlier channels, with each predictor.
+func modularSeeds(tb testing.TB) (seeds [][]byte, sizes [][2]uint8) {
+	add := func(nodes []testNode, res []residual, w, h uint8) {
+		var b bitWriter
+		b.modularStream(tb, nil, nodes, res, 0)
+		seeds = append(seeds, b.b)
+		sizes = append(sizes, [2]uint8{w, h})
+	}
+	for p := range uint32(numPredictors) {
+		add([]testNode{split(3, 2), leaf(p), {property: -1, predictor: predictorWeighted, offset: -3, mulLog: 2}},
+			residuals(1, slices.Repeat([]int32{1, -7, 30, 2, 9}, 12)...), 4, 5)
+	}
+	add([]testNode{split(0, 0), split(17, 3), leaf(predictorGradient), leaf(predictorSelect), leaf(predictorAvgAll)},
+		append(residuals(2, 1, 5, 9, 2, 7, 3), residuals(0, 1, 5, 9, 2, 7, 3)...), 3, 2)
+	return seeds, sizes
+}
+
+// FuzzDecodeModularStream checks that decodeModular returns an error
+// rather than panicking on a Modular stream of up to 3 channels of up to
+// 32 × 32 samples, and that the channels it decodes have their samples.
+func FuzzDecodeModularStream(f *testing.F) {
+	seeds, sizes := modularSeeds(f)
+	for i, s := range seeds {
+		f.Add(s, sizes[i][0], sizes[i][1], uint8(1))
+		f.Add(s, sizes[i][0], sizes[i][1], uint8(2))
+	}
+	f.Fuzz(func(t *testing.T, data []byte, w, h, n uint8) {
+		chans := make([]Channel, int(n)%3+1)
+		for i := range chans {
+			chans[i].Width, chans[i].Height = int(w)%33, int(h)%33
+			if i == 1 {
+				chans[i].Width = (chans[i].Width + 1) / 2
+			}
+		}
+		r := newBitReader(data)
+		decodeModular(r, chans, 0, nil, nil)
+		if r.err != nil {
+			return
+		}
+		for i, c := range chans {
+			if len(c.Pix) != c.Width*c.Height && c.Pix != nil {
+				t.Fatalf("channel %d of %d×%d has %d samples", i, c.Width, c.Height, len(c.Pix))
+			}
+		}
+	})
+}
+
+// FuzzDecodeModular checks that DecodeModular returns an error rather
+// than panicking on the frames of a codestream, and that the channels it
+// returns have the samples of their sizes. It starts from the
+// codestreams of the fixtures, which cjxl wrote.
+func FuzzDecodeModular(f *testing.F) {
+	codestreams, _ := fixtureCodestreams(f)
+	for _, cs := range codestreams {
+		f.Add(cs)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		h, err := ParseHeaders(data, 5)
+		if err != nil {
+			return
+		}
+		offset := h.Len
+		for range 4 {
+			fr, err := ParseFrame(data, offset, h, 5)
+			if err != nil {
+				return
+			}
+			chans, err := DecodeModular(data, h, fr)
+			if err == nil {
+				if len(chans) == 0 {
+					t.Fatal("no channels")
+				}
+				for i, c := range chans {
+					if len(c.Pix) != c.Width*c.Height {
+						t.Fatalf("channel %d of %d×%d has %d samples", i, c.Width, c.Height, len(c.Pix))
+					}
+				}
+			}
+			if fr.Header.IsLast {
+				return
+			}
+			offset = fr.End
+		}
+	})
+}

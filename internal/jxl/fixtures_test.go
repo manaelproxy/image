@@ -138,7 +138,33 @@ var fixtures = []struct {
 		icc:       "745265d126b3bbfdb6a0e481936d5e51752d4bfed11387b83536bcba9ce1884a",
 		encoding:  Modular, upsampling: 1, sections: 1,
 	},
+	// The lossless Modular frames without transforms that modularFixtures
+	// decode.
+	{
+		name: "modular.jxl", kind: jxlcontainer.Naked, level: 5,
+		size: Dimensions{17, 13}, bits: 8, color: srgb, intensity: 255,
+		encoding: Modular, upsampling: 1, sections: 1,
+	},
+	{
+		name: "modular-weighted-alpha.jxl", kind: jxlcontainer.Naked, level: 5,
+		size: Dimensions{128, 96}, bits: 8, extra: []ExtraChannelType{Alpha}, color: srgb, intensity: 255,
+		encoding: Modular, upsampling: 1, sections: 1,
+	},
+	{
+		name: "modular-gray.jxl", kind: jxlcontainer.Naked, level: 5,
+		size: Dimensions{64, 256}, bits: 8, color: graySRGB, intensity: 255,
+		encoding: Modular, upsampling: 1, sections: 1,
+	},
+	{
+		name: "modular-no-tree.jxl", kind: jxlcontainer.Naked, level: 5,
+		size: Dimensions{1, 37}, bits: 8, color: srgb, intensity: 255,
+		encoding: Modular, upsampling: 1, sections: 1,
+	},
 }
+
+// graySRGB is the colour encoding that cjxl gives a greyscale PNG file
+// without colour chunks.
+var graySRGB = ColorEncoding{ColorSpace: Gray, WhitePoint: D65, Primaries: SRGBPrimaries, TransferFunction: SRGB, RenderingIntent: Relative}
 
 // errTrailing is returned by parseFile for a codestream that goes on
 // after its last frame.
