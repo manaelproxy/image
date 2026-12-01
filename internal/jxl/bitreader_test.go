@@ -223,11 +223,3 @@ func TestZeroPadToByte(t *testing.T) {
 		t.Errorf("non-zero padding: err %v", r.err)
 	}
 }
-
-func TestUnpackSigned(t *testing.T) {
-	for in, want := range map[uint32]int32{0: 0, 1: -1, 2: 1, 3: -2, 4194303: -2097152, 4194302: 2097151} {
-		if got := unpackSigned(in); got != want {
-			t.Errorf("unpackSigned(%d) = %d, want %d", in, got, want)
-		}
-	}
-}

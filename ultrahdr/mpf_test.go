@@ -23,6 +23,8 @@ package ultrahdr
 import (
 	"encoding/binary"
 	"errors"
+	"math"
+	"reflect"
 	"testing"
 )
 
@@ -151,6 +153,34 @@ func TestMPFCandidates(t *testing.T) {
 	} {
 		if _, err := mpfCandidates(es, 20, 100, 400); !errors.As(err, &fe) {
 			t.Errorf("%s: %v, want a FormatError", name, err)
+		}
+	}
+}
+
+// TestMPFCandidatesIntLimits checks where mpfCandidates locates the gain
+// map image in a file of the largest size that an int of 32 bits holds,
+// with offsets and lengths whose sums, in an int of 32 bits, would wrap
+// around to within the file. The sizes fit in an int of 32 bits, so the
+// 386 job in CI checks them where they are at its limit.
+func TestMPFCandidatesIntLimits(t *testing.T) {
+	const n = math.MaxInt32
+	const mpfPos, primarySize = 1 << 30, 1<<30 + 100
+	ok := []mpEntry{{size: 100}, {size: 1 << 20, offset: 200}, {size: 1, offset: n - mpfPos - 1}}
+	got, err := mpfCandidates(ok, mpfPos, primarySize, n)
+	if want := []span{{1<<30 + 200, 1 << 20}, {n - 1, 1}}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("mpfCandidates = %v, %v, want %v", got, err, want)
+	}
+	var fe FormatError
+	for name, es := range map[string][]mpEntry{
+		"past-end":       {{size: 100}, {size: 2, offset: n - mpfPos - 1}},
+		"offset-past":    {{size: 100}, {size: 1, offset: n - mpfPos + 10}},
+		"offset-max":     {{size: 100}, {size: 1, offset: 0xffffffff}},
+		"size-max":       {{size: 100}, {size: 0xffffffff, offset: 200}},
+		"wraps":          {{size: 100}, {size: 0x80000000, offset: 0x80000000}},
+		"overlap-at-end": {{size: 100}, {size: 10, offset: n - mpfPos - 10}, {size: 5, offset: n - mpfPos - 5}},
+	} {
+		if s, err := mpfCandidates(es, mpfPos, primarySize, n); !errors.As(err, &fe) {
+			t.Errorf("mpfCandidates %s: %v, %v, want a FormatError", name, s, err)
 		}
 	}
 }

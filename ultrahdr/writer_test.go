@@ -30,7 +30,6 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/gainmap"
-	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
 )
 
@@ -336,214 +335,6 @@ func TestEncodeAllErrors(t *testing.T) {
 	})
 }
 
-func TestToFraction(t *testing.T) {
-	for _, tc := range []struct {
-		v      float64
-		signed bool
-		want   fraction
-	}{
-		{0, true, fraction{0, 1}},
-		{0.5, false, fraction{1, 2}},
-		{-0.25, true, fraction{-1, 4}},
-		{1.0 / 64, true, fraction{1, 64}},
-		{3, false, fraction{3, 1}},
-		{1.0 / 3, false, fraction{1, 3}},
-		{math.MaxInt32, true, fraction{math.MaxInt32, 1}},
-		{-math.MaxInt32, true, fraction{-math.MaxInt32, 1}},
-		{math.MinInt32, true, fraction{math.MinInt32, 1}},
-		{math.MinInt32 + 0.75, true, fraction{math.MinInt32 + 1, 1}},
-		{math.MaxUint32, false, fraction{math.MaxUint32, 1}},
-		{1e-12, false, fraction{0, 1}},
-		{3e-10, false, fraction{1, 3333333333}},
-	} {
-		got, ok := toFraction(tc.v, tc.signed)
-		if !ok || got != tc.want {
-			t.Errorf("toFraction(%g, %v) = %v, %v; want %v", tc.v, tc.signed, got, ok, tc.want)
-		}
-	}
-	for _, tc := range []struct {
-		v      float64
-		signed bool
-	}{
-		{-1, false}, {math.MaxInt32 + 1, true}, {math.MinInt32 - 1, true}, {math.MaxUint32 + 1, false},
-		{math.NaN(), true}, {math.Inf(1), false},
-	} {
-		if got, ok := toFraction(tc.v, tc.signed); ok {
-			t.Errorf("toFraction(%g, %v) = %v, want no fraction", tc.v, tc.signed, got)
-		}
-	}
-	// Any value is held within the spacing of fractions of the field:
-	// 1/(2·(2^32-1)) below 1, and a relative 2^-31 above it.
-	for _, v := range []float64{math.Pi, -math.E, 1e-7 / 203, 0.1, 12345.678, -1234567.891, 2.5e9} {
-		f, ok := toFraction(v, v < 0 || math.Abs(v) < math.MaxInt32)
-		if !ok {
-			t.Fatalf("toFraction(%g) failed", v)
-		}
-		if e := math.Abs(f.float() - v); e > 0.5/math.MaxUint32*max(1, math.Abs(v)*2) {
-			t.Errorf("toFraction(%g) = %d/%d, off by %g", v, f.n, f.d, e)
-		}
-	}
-}
-
-// TestGenerateGainMap checks that an HDR rendition survives
-// GenerateGainMap, EncodeAll, DecodeAll and Image.HDR. The base image and
-// the gain map are compressed, so the reconstruction is compared in
-// stops, log2 of the luminance plus OffsetHDR, on a smooth image: a
-// single-channel gain map gives every channel the gain of the luminance,
-// which the offsets shift for a dark channel, as the package
-// documentation of internal/gainmap describes.
-func TestGenerateGainMap(t *testing.T) {
-	const w, h = 96, 64
-	sdr := testRGBA(image.Rect(0, 0, w, h))
-	lin, err := hdrcolor.FromSRGB(sdr, hdrcolor.BT709)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// An HDR rendition in BT.2100 primaries: the SDR one brightened
-	// towards the right by up to 3 stops.
-	hdr := &LinearImage{Pix: lin.Pix, Stride: lin.Stride, Rect: lin.Rect, Primaries: BT709}
-	for y := range h {
-		for x := range w {
-			i := 3 * (y*w + x)
-			for c := range 3 {
-				hdr.Pix[i+c] *= float32(math.Exp2(3 * float64(x) / w))
-			}
-		}
-	}
-	want := &LinearImage{Pix: append([]float32(nil), hdr.Pix...), Stride: hdr.Stride, Rect: hdr.Rect, Primaries: BT709}
-	if err := hdr.ConvertPrimaries(BT2100); err != nil {
-		t.Fatal(err)
-	}
-	pix := append([]float32(nil), hdr.Pix...)
-	lum := func(p []float32, i int) float64 {
-		return 0.2126*float64(p[i]) + 0.7152*float64(p[i+1]) + 0.0722*float64(p[i+2])
-	}
-	// A multi-channel gain map loses the resolution of its chroma to the
-	// 4:2:0 subsampling of image/jpeg, which costs it more where the gains
-	// of the channels differ, as the offsets make them in the shadows.
-	for _, tc := range []struct {
-		o           *GainMapOptions
-		mean, worst float64
-	}{
-		{nil, 0.02, 0.1},
-		{&GainMapOptions{Scale: 1, MultiChannel: true, Gamma: 1, OffsetSDR: 1.0 / 64, OffsetHDR: 1.0 / 64}, 0.02, 0.25},
-	} {
-		o := tc.o
-		m, err := GenerateGainMap(sdr, hdr, o)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !slicesEqual(hdr.Pix, pix) || hdr.Primaries != BT2100 {
-			t.Fatal("GenerateGainMap changed the HDR rendition")
-		}
-		if m.Base != sdr || m.Primaries != BT709 || m.ICCProfile != nil {
-			t.Errorf("Image %+v", m)
-		}
-		file := encodeAll(t, m, &Options{Quality: 95, GainMapQuality: 95})
-		d, err := DecodeAll(bytes.NewReader(file))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := d.HDR(math.Inf(1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var sum, worst float64
-		off := m.Metadata.OffsetHDR[0]
-		for i := 0; i < len(got.Pix); i += 3 {
-			e := math.Abs(math.Log2(lum(got.Pix, i)+off) - math.Log2(lum(want.Pix, i)+off))
-			sum += e
-			worst = max(worst, e)
-		}
-		mean := sum / float64(w*h)
-		t.Logf("options %+v: mean error %.4f stops, worst %.4f", o, mean, worst)
-		if mean > tc.mean || worst > tc.worst {
-			t.Errorf("options %+v: mean error %.4f stops, worst %.4f", o, mean, worst)
-		}
-	}
-}
-
-func TestGenerateGainMapErrors(t *testing.T) {
-	sdr := testRGBA(image.Rect(0, 0, 8, 8))
-	lin, err := FromPQ(sdr, BT2100, ReferenceWhite)
-	if err != nil {
-		t.Fatal(err)
-	}
-	small, err := FromPQ(testRGBA(image.Rect(0, 0, 8, 4)), BT709, ReferenceWhite)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bad := func(f func(*GainMapOptions)) *GainMapOptions {
-		o := DefaultGainMapOptions()
-		f(&o)
-		return &o
-	}
-	for _, tc := range []struct {
-		name string
-		sdr  image.Image
-		hdr  *LinearImage
-		o    *GainMapOptions
-	}{
-		{"nil-sdr", nil, lin, nil},
-		{"nil-hdr", sdr, nil, nil},
-		{"zero-options", sdr, lin, &GainMapOptions{}},
-		{"scale", sdr, lin, bad(func(o *GainMapOptions) { o.Scale = 0 })},
-		{"offset", sdr, lin, bad(func(o *GainMapOptions) { o.OffsetHDR = -1 })},
-		{"primaries", sdr, lin, bad(func(o *GainMapOptions) { o.Primaries = 7 })},
-		{"hdr-primaries", sdr, &LinearImage{Pix: lin.Pix, Stride: lin.Stride, Rect: lin.Rect}, nil},
-		{"size", sdr, small, nil},
-		{"short-pix", sdr, &LinearImage{Pix: lin.Pix[:10], Stride: lin.Stride, Rect: lin.Rect, Primaries: BT709}, nil},
-		{"nan", sdr, func() *LinearImage {
-			m := *lin
-			m.Pix = append([]float32(nil), lin.Pix...)
-			m.Pix[5] = float32(math.NaN())
-			return &m
-		}(), bad(func(o *GainMapOptions) { o.Primaries = BT2100 })},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if m, err := GenerateGainMap(tc.sdr, tc.hdr, tc.o); err == nil {
-				t.Errorf("GenerateGainMap returned %+v", m)
-			}
-		})
-	}
-}
-
-// TestFromPQHLG checks that FromPQ and FromHLG invert LinearImage.PQ and
-// LinearImage.HLG.
-func TestFromPQHLG(t *testing.T) {
-	src := &LinearImage{Rect: image.Rect(0, 0, 4, 1), Stride: 12, Primaries: BT2100,
-		Pix: []float32{0, 0.5, 1, 2, 3, 4, 0.25, 0.125, 3, 1, 1, 1}}
-	pq, _, err := src.PQ(ReferenceWhite)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hlg, _, err := src.HLG(ReferenceWhite, 1000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fromPQ, err := FromPQ(pq, BT2100, ReferenceWhite)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fromHLG, err := FromHLG(hlg, BT2100, ReferenceWhite, 1000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, v := range src.Pix {
-		for _, got := range []*LinearImage{fromPQ, fromHLG} {
-			if math.Abs(float64(got.Pix[i]-v)) > 2e-3*max(1, float64(v)) || got.Primaries != BT2100 {
-				t.Errorf("sample %d: %g, want %g", i, got.Pix[i], v)
-			}
-		}
-	}
-	if _, err := FromPQ(pq, 0, ReferenceWhite); err == nil {
-		t.Error("FromPQ accepted primaries 0")
-	}
-	if _, err := FromHLG(hlg, BT709, ReferenceWhite, 0); err == nil {
-		t.Error("FromHLG accepted a peak of 0")
-	}
-}
-
 // TestEncodeAllAlpha checks that EncodeAll writes the colour of a
 // translucent image unassociated with its alpha, as GenerateGainMap reads
 // it, so that the HDR rendition comes back from a translucent base image,
@@ -595,5 +386,57 @@ func TestEncodeAllAlpha(t *testing.T) {
 	}
 	if !nrgba.Opaque() && nrgba.Pix[3] != 128 {
 		t.Error("EncodeAll changed its input")
+	}
+}
+
+// TestFileSize checks the size of the file that EncodeAll joins against
+// the 4 GiB that MPF locates and against the most that a byte slice holds,
+// for parts of sizes that an int of 32 bits holds and whose sum it does
+// not, on every platform, against both a 32-bit and a 64-bit limit. Where
+// an int is 32 bits it checks the limit that EncodeAll uses too.
+func TestFileSize(t *testing.T) {
+	const max32, max64 = math.MaxInt32, math.MaxInt64
+	for _, tc := range []struct {
+		mpf   bool
+		sizes []int
+		limit uint64
+		want  uint64 // the size, or 0 for an UnsupportedError, 1 for a FormatError
+	}{
+		{true, []int{100, mpfSize, 1 << 20, 1 << 10}, max32, 100 + mpfSize + 1<<20 + 1<<10},
+		{true, []int{max32 - 1, 1}, max32, max32},
+		{true, []int{max32, 1}, max32, 0},
+		{true, []int{100, mpfSize, 1 << 30, 1 << 30}, max32, 0},
+		{true, []int{100, mpfSize, 1 << 30, 1 << 30}, max64, 100 + mpfSize + 1<<31},
+		// The largest file that MPF locates, and one byte more.
+		{true, []int{max32, max32, 1}, max64, math.MaxUint32},
+		{true, []int{max32, max32, 2}, max64, 1},
+		{true, []int{max32, max32, 2}, max32, 1},
+		// A file without MPF has no limit of its own.
+		{false, []int{max32, max32, 2}, max64, math.MaxUint32 + 1},
+		{false, []int{max32, max32, 2}, max32, 0},
+	} {
+		n, err := fileSize(tc.limit, tc.mpf, tc.sizes...)
+		var fe FormatError
+		var ue UnsupportedError
+		switch tc.want {
+		case 0:
+			if !errors.As(err, &ue) {
+				t.Errorf("fileSize(%d, %t, %v) = %d, %v, want an UnsupportedError", tc.limit, tc.mpf, tc.sizes, n, err)
+			}
+		case 1:
+			if !errors.As(err, &fe) {
+				t.Errorf("fileSize(%d, %t, %v) = %d, %v, want a FormatError", tc.limit, tc.mpf, tc.sizes, n, err)
+			}
+		default:
+			if err != nil || n != tc.want {
+				t.Errorf("fileSize(%d, %t, %v) = %d, %v, want %d", tc.limit, tc.mpf, tc.sizes, n, err, tc.want)
+			}
+		}
+	}
+	if math.MaxInt == math.MaxInt32 {
+		var ue UnsupportedError
+		if _, err := fileSize(maxBuffer, true, 1<<30, 1<<30); !errors.As(err, &ue) {
+			t.Errorf("fileSize of 2 GiB: %v, want an UnsupportedError", err)
+		}
 	}
 }

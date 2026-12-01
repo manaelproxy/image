@@ -822,3 +822,26 @@ func TestFrameOffset(t *testing.T) {
 		t.Error("level 7 accepted")
 	}
 }
+
+func TestPassShifts(t *testing.T) {
+	for _, tt := range []struct {
+		p    Passes
+		want [][2]int
+	}{
+		{Passes{NumPasses: 1}, [][2]int{{0, 2}}},
+		{Passes{NumPasses: 2, Downsample: []uint32{2}, LastPass: []uint32{0}}, [][2]int{{1, 2}, {0, 0}}},
+		// A pass that completes no downsampling factor codes none of the
+		// shifts of the groups, and the last codes those left.
+		{Passes{NumPasses: 3, Downsample: []uint32{8}, LastPass: []uint32{0}}, [][2]int{{3, 2}, {3, 2}, {0, 2}}},
+		{
+			Passes{NumPasses: 4, Downsample: []uint32{4, 2}, LastPass: []uint32{0, 2}},
+			[][2]int{{2, 2}, {2, 1}, {1, 1}, {0, 0}},
+		},
+	} {
+		for p, want := range tt.want {
+			if lo, hi := tt.p.shifts(p); lo != want[0] || hi != want[1] {
+				t.Errorf("%+v: pass %d codes shifts %d to %d, want %d to %d", tt.p, p, lo, hi, want[0], want[1])
+			}
+		}
+	}
+}

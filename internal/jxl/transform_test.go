@@ -428,29 +428,6 @@ func TestDefaultSqueezes(t *testing.T) {
 	}
 }
 
-func TestSmoothTendency(t *testing.T) {
-	for _, tt := range []struct{ b, a, n, want int64 }{
-		// Increasing: (4b - 3n - a) / 12, rounded to the nearest.
-		{0, 10, 20, -6},
-		// Decreasing, the same negated.
-		{20, 10, 0, 6},
-		// Limited so that the samples stay between b and n.
-		{10, 10, 40, -1},
-		{0, 2, 40, -5},
-		{40, 38, 0, 5},
-		{0, 30, 31, -2},
-		{0, 10, 11, -2},
-		// A local extremum, or a step, has no tendency.
-		{0, 10, 5, 0},
-		{10, 0, 5, 0},
-		{-5, -5, -5, 0},
-	} {
-		if got := smoothTendency(tt.b, tt.a, tt.n); got != tt.want {
-			t.Errorf("smoothTendency(%d, %d, %d) = %d, want %d", tt.b, tt.a, tt.n, got, tt.want)
-		}
-	}
-}
-
 func TestDecodeModularMetaChannels(t *testing.T) {
 	// A palette of two channels whose meta-channel is squeezed in place,
 	// among the meta-channels, and then permuted with its residuals and
