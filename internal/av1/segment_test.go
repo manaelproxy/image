@@ -145,7 +145,7 @@ func TestSegmentationUse(t *testing.T) {
 			}
 			fr := tu.Frames[0]
 			var u intraToolUse
-			f, err := decodeTilesWith(tu.Sequence, fr.Header, fr.Tiles, func(t *tileCoder) { t.uses = &u })
+			f, err := decodeTilesWith(tu.Sequence, fr.Header, fr.Tiles, decodeParams{uses: &u})
 			if err != nil {
 				t.Fatal(err)
 			}

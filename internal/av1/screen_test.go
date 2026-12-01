@@ -49,7 +49,7 @@ func TestScreenContentUse(t *testing.T) {
 			}
 			fr := tu.Frames[0]
 			var u intraToolUse
-			if _, err := decodeTilesWith(tu.Sequence, fr.Header, fr.Tiles, func(t *tileCoder) { t.uses = &u }); err != nil {
+			if _, err := decodeTilesWith(tu.Sequence, fr.Header, fr.Tiles, decodeParams{uses: &u}); err != nil {
 				t.Fatal(err)
 			}
 			t.Logf("%d blocks with a palette, %d with intra block copy", u.palette, u.intrabc)

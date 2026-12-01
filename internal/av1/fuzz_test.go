@@ -387,7 +387,9 @@ func FuzzEncode(f *testing.F) {
 // coded with the lr_params() that fuzzRestoration chooses from lr, so
 // that read_lr() reads restoration units in the tiles and the loop
 // restoration process filters the frame with them; two in three of the
-// seeds with CDEF are coded with it, with units chosen at random.
+// seeds with CDEF are coded with it, with units chosen at random. The
+// tiles are decoded in one goroutine and in three, which must return the
+// same frame or the same error.
 func FuzzDecodeTiles(f *testing.F) {
 	type seed struct {
 		flags, seg uint8
@@ -506,7 +508,16 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, Tile{Row: i / hdr.TileInfo.TileCols, Col: i % hdr.TileInfo.TileCols, Data: data[:n]})
 			data = data[n:]
 		}
-		fs, err := decodeFrame(seq, hdr, tiles, nil)
+		fs, err := decodeFrame(seq, hdr, tiles, decodeParams{workers: 1})
+		// The tiles decoded in several goroutines give the same frame, or
+		// the same error.
+		par, parErr := decodeFrame(seq, hdr, tiles, decodeParams{workers: 3})
+		if !reflect.DeepEqual(parErr, err) {
+			t.Fatalf("three goroutines return %v, one %v", parErr, err)
+		}
+		if err == nil && !reflect.DeepEqual(par, fs) {
+			t.Fatal("three goroutines decode a frame that differs from that of one")
+		}
 		if err != nil {
 			checkError(t, err)
 			return

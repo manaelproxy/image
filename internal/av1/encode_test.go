@@ -58,7 +58,9 @@ func toGray(m image.Image) *image.Gray {
 
 // decodeEncoded parses e.Data and decodes its frame with the reading
 // direction of the tile syntax, checking that the headers are the ones
-// that were written, and filters it as decodeFrame does.
+// that were written, and filters it as decodeFrame does. A frame of
+// several tiles is also decoded in three goroutines, which must give the
+// same frame.
 func decodeEncoded(t *testing.T, e *Encoded, trace *[]int) *frameState {
 	t.Helper()
 	f, _ := decodeEncodedLevels(t, e, trace)
@@ -90,6 +92,16 @@ func decodeEncodedLevels(t *testing.T, e *Encoded, trace *[]int) (*frameState, [
 		t.Fatalf("decodeTiles: %v", err)
 	}
 	f.wrapUp()
+	// The tiles decoded in several goroutines give the same frame.
+	if len(fr.Tiles) > 1 {
+		g, err := decodeFrame(tu.Sequence, fr.Header, fr.Tiles, decodeParams{workers: 3})
+		if err != nil {
+			t.Fatalf("decodeFrame in three goroutines: %v", err)
+		}
+		if !reflect.DeepEqual(g, f) {
+			t.Fatal("three goroutines decode a frame that differs from that of one")
+		}
+	}
 	return f, levels
 }
 

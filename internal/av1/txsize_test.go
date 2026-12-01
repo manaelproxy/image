@@ -96,7 +96,7 @@ func TestTxSizeSelect(t *testing.T) {
 				t.Fatalf("TxMode %d, want TX_MODE_SELECT", fr.Header.TxMode)
 			}
 			var u intraToolUse
-			f, err := decodeTilesWith(tu.Sequence, fr.Header, fr.Tiles, func(t *tileCoder) { t.uses = &u })
+			f, err := decodeTilesWith(tu.Sequence, fr.Header, fr.Tiles, decodeParams{uses: &u})
 			if err != nil {
 				t.Fatal(err)
 			}
