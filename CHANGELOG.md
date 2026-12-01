@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.4](https://github.com/manaelproxy/image/compare/v0.1.3...v0.1.4) (2026-12-01)
+
+
+### Features
+
+* extract shared HDR colour management with explicit SDR tone mapping ([#211](https://github.com/manaelproxy/image/issues/211)) ([8ad261b](https://github.com/manaelproxy/image/commit/8ad261b0e6e777f7754a6fd45fabd844965de907)), closes [#162](https://github.com/manaelproxy/image/issues/162)
+* **hdrpng:** decode PNG images with HDR colour signalling ([#216](https://github.com/manaelproxy/image/issues/216)) ([9a8ba28](https://github.com/manaelproxy/image/commit/9a8ba289316d3b02fabf0f1bafa40b0d0caeab64)), closes [#213](https://github.com/manaelproxy/image/issues/213)
+* **hdrpng:** encode PNG images with HDR colour signalling ([#217](https://github.com/manaelproxy/image/issues/217)) ([8fd1d1f](https://github.com/manaelproxy/image/commit/8fd1d1f7367615489c5378e28943003ee5a5b671)), closes [#214](https://github.com/manaelproxy/image/issues/214)
+* **ycbcr:** convert decoded AV1 samples to RGB images for the AVIF decoder ([#215](https://github.com/manaelproxy/image/issues/215)) ([3db9df5](https://github.com/manaelproxy/image/commit/3db9df5a19060dbe32dc908b577da0d4520a109c)), closes [#209](https://github.com/manaelproxy/image/issues/209)
+* **ycbcr:** convert RGB images to 8-bit AV1 samples for the AVIF encoder ([#210](https://github.com/manaelproxy/image/issues/210)) ([824ae09](https://github.com/manaelproxy/image/commit/824ae092dc7744bf769f26df6c23c3f435af58c4)), closes [#208](https://github.com/manaelproxy/image/issues/208)
+
 ## [0.1.3](https://github.com/manaelproxy/image/compare/v0.1.2...v0.1.3) (2026-11-30)
 
 
