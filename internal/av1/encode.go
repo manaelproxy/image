@@ -202,6 +202,11 @@ type encodeParams struct {
 	// intra nor keeps UVModes, which the edge filter reads, through its
 	// search.
 	filterIntra, edgeFilter bool
+	// screenContent sets allow_screen_content_tools in the frame header,
+	// and intrabc allow_intrabc with it, for the tests' choosers, and
+	// only with choose: rdChooser codes neither palettes nor intra block
+	// copy.
+	screenContent, intrabc bool
 	// trace, if not nil, records every symbol written, and levels the
 	// levels of every transform block whose coefficients are coded.
 	trace  *[]int
@@ -262,6 +267,7 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	}
 	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = p.filterIntra, p.edgeFilter
 	hdr := encoderFrameHeader(seq, p.baseQIdx, p.tileColsLog2, p.tileRowsLog2)
+	hdr.AllowScreenContentTools, hdr.AllowIntraBC = p.screenContent || p.intrabc, p.intrabc
 	f := newFrameState(seq, hdr)
 	var codeTile func(row, col int) []byte
 	if p.choose != nil {

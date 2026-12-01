@@ -37,6 +37,11 @@ type coeffCosts struct {
 	// intra_tx_type.
 	intraTxTypeSet1 [2][intraModes][7]uint32
 	intraTxTypeSet2 [3][intraModes][5]uint32
+	// interTxTypeSet1 to interTxTypeSet3 are by the value of
+	// inter_tx_type, for a block that uses intra block copy.
+	interTxTypeSet1 [2][16]uint32
+	interTxTypeSet2 [12]uint32
+	interTxTypeSet3 [4][2]uint32
 	// eobPt is the cost of eobPt − 1, the value of eob_pt_16 to
 	// eob_pt_1024, by eobMultisize, ptype and the context, which
 	// eob_pt_512 and eob_pt_1024 do not have and so take for both.
@@ -85,6 +90,13 @@ func newCoeffCosts(d *cdfs) *coeffCosts {
 			fill(k.intraTxTypeSet2[sqr][m][:], d.intraTxTypeSet2[sqr][m][:])
 		}
 	}
+	for sqr := range 4 {
+		if sqr < 2 {
+			fill(k.interTxTypeSet1[sqr][:], d.interTxTypeSet1[sqr][:])
+		}
+		fill(k.interTxTypeSet3[sqr][:], d.interTxTypeSet3[sqr][:])
+	}
+	fill(k.interTxTypeSet2[:], d.interTxTypeSet2[:])
 	for ptype := range 2 {
 		for ctx := range 2 {
 			// The values of eob_pt_16 to eob_pt_1024 are one fewer
@@ -155,16 +167,23 @@ func (k *coeffCosts) coeffBits(t *tileCoder, ctxLevels *[(32 + ctxPad) * ctxStri
 
 	// transform_type(), Section 5.11.47, as transformType codes it.
 	if plane == 0 {
-		if set := getTxSet(txSz, t.f.hdr.ReducedTxSet); set > txSetDCTOnly && t.f.qindex > 0 {
-			inv := txTypeIntraInv[set]
+		if inv, _ := t.txTypeCoding(&defaultCDFs, txSz); inv != nil {
 			v := 0
 			for inv[v] != typ {
 				v++
 			}
-			if set == txSetIntra1 {
-				bits += uint64(k.intraTxTypeSet1[txSizeSqr[txSz]][t.b.intraDir()][v])
-			} else {
-				bits += uint64(k.intraTxTypeSet2[txSizeSqr[txSz]][t.b.intraDir()][v])
+			sqr := txSizeSqr[txSz]
+			switch set := getTxSet(txSz, t.f.hdr.ReducedTxSet, t.b.useIntrabc); {
+			case !t.b.useIntrabc && set == txSetIntra1:
+				bits += uint64(k.intraTxTypeSet1[sqr][t.b.intraDir()][v])
+			case !t.b.useIntrabc:
+				bits += uint64(k.intraTxTypeSet2[sqr][t.b.intraDir()][v])
+			case set == txSetInter1:
+				bits += uint64(k.interTxTypeSet1[sqr][v])
+			case set == txSetInter2:
+				bits += uint64(k.interTxTypeSet2[v])
+			default:
+				bits += uint64(k.interTxTypeSet3[sqr][v])
 			}
 		}
 	}

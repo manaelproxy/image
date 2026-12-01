@@ -205,6 +205,97 @@ func (c *randomChooser) modes(t *tileCoder) {
 			b.cflAlphaU, b.cflAlphaV = c.r.IntN(2*cflAlphabetSize+1)-cflAlphabetSize, c.r.IntN(2*cflAlphabetSize+1)-cflAlphabetSize
 		}
 	}
+	randomScreenContent(c.r, t)
+}
+
+// randomScreenContent gives the current block, whose other modes are
+// chosen, intra block copy with a motion vector chosen at random among
+// those that is_mv_valid() allows, or palettes of random colours, some
+// from the palette cache, with random colour index maps, where the frame
+// and the block allow them.
+func randomScreenContent(r *rand.Rand, t *tileCoder) {
+	b := &t.b
+	if t.f.hdr.AllowIntraBC && r.IntN(2) == 0 {
+		pred := t.predMV()
+		for range 64 {
+			b.mv = pred
+			if r.IntN(4) > 0 {
+				// A source block anywhere in the tile up to the current
+				// block's bottom row.
+				y := t.miRowStart*4 + r.IntN((b.miRow-t.miRowStart)*4+1)
+				x := t.miColStart*4 + r.IntN((t.miColEnd-t.miColStart)*4)
+				b.mv = motionVector{int32(y-b.miRow*4) * 8, int32(x-b.miCol*4) * 8}
+			}
+			d0, d1 := b.mv[0]-pred[0], b.mv[1]-pred[1]
+			if t.isMVValid() && max(d0, -d0) <= 1<<14 && max(d1, -d1) <= 1<<14 {
+				b.useIntrabc = true
+				return
+			}
+		}
+	}
+	if !t.paletteAllowed() {
+		return
+	}
+	bw, bh := blockWidth(b.miSize), blockHeight(b.miSize)
+	if r.IntN(2) == 0 {
+		b.yMode = dcPred
+		b.paletteSizeY = 2 + r.IntN(paletteColors-1)
+		b.paletteColors[0] = randomPalette(r, t, 0, b.paletteSizeY, true)
+		randomColorMap(r, &t.colorMap[0], b.paletteSizeY, bw, bh)
+	}
+	if b.hasChroma && r.IntN(2) == 0 {
+		b.uvMode = dcPred
+		b.paletteSizeUV = 2 + r.IntN(paletteColors-1)
+		b.paletteColors[1] = randomPalette(r, t, 1, b.paletteSizeUV, false)
+		for i := range b.paletteSizeUV {
+			b.paletteColors[2][i] = uint16(r.IntN(256))
+		}
+		b.paletteDeltaV = r.IntN(4) > 0
+		cw, ch := max(bw>>t.f.subX, 4), max(bh>>t.f.subY, 4)
+		randomColorMap(r, &t.colorMap[1], b.paletteSizeUV, cw, ch)
+	}
+}
+
+// randomPalette returns n 8-bit colours in ascending order for the
+// palette of plane, 0 for luma and 1 for chroma, some from its palette
+// cache and the others close together or anywhere; distinct ones if
+// distinct is set.
+func randomPalette(r *rand.Rand, t *tileCoder, plane, n int, distinct bool) [paletteColors]uint16 {
+	var cache [2 * paletteColors]uint16
+	cacheN := t.paletteCache(plane, &cache)
+	var colors []uint16
+	base, spread := r.IntN(256), n+r.IntN(256-n)
+	for len(colors) < n {
+		c := uint16((base + r.IntN(spread)) % 256)
+		if cacheN > 0 && r.IntN(2) == 0 {
+			c = cache[r.IntN(cacheN)]
+		}
+		if !distinct || !slices.Contains(colors, c) {
+			colors = append(colors, c)
+		}
+	}
+	slices.Sort(colors)
+	var p [paletteColors]uint16
+	copy(p[:], colors)
+	return p
+}
+
+// randomColorMap fills the w × h colour index map m with indices of a
+// palette of n colours, each the one to its left or above at random, or
+// any.
+func randomColorMap(r *rand.Rand, m *[paletteMapStride * 64]uint8, n, w, h int) {
+	for i := range h {
+		for j := range w {
+			v := uint8(r.IntN(n))
+			switch k := r.IntN(4); {
+			case k == 0 && j > 0:
+				v = m[i*paletteMapStride+j-1]
+			case k == 1 && i > 0:
+				v = m[(i-1)*paletteMapStride+j]
+			}
+			m[i*paletteMapStride+j] = v
+		}
+	}
 }
 
 // quantize gives the transform block a random type and random levels,
@@ -275,6 +366,15 @@ func TestEncodeRandomChoices(t *testing.T) {
 		{name: "intra-tools", w: 256, h: 192, params: encodeParams{baseQIdx: q, filterIntra: true, edgeFilter: true}},
 		{name: "intra-tools-tiles", w: 256, h: 192, params: encodeParams{baseQIdx: q, filterIntra: true, edgeFilter: true, tileColsLog2: 2, tileRowsLog2: 1}},
 		{name: "lossless-intra-tools", w: 100, h: 60, params: encodeParams{filterIntra: true, edgeFilter: true}},
+		// Palettes, with and without the other intra tools, and intra
+		// block copy, which needs INTRABC_DELAY_SB64 superblocks before
+		// the block it predicts.
+		{name: "palette", w: 70, h: 130, params: encodeParams{baseQIdx: q, screenContent: true}},
+		{name: "palette-intra-tools", w: 100, h: 60, params: encodeParams{baseQIdx: q, screenContent: true, filterIntra: true, edgeFilter: true}},
+		{name: "lossless-palette", w: 100, h: 60, params: encodeParams{screenContent: true}},
+		{name: "intrabc", w: 320, h: 320, params: encodeParams{baseQIdx: q, intrabc: true}},
+		{name: "intrabc-tiles", w: 640, h: 330, params: encodeParams{baseQIdx: q, intrabc: true, tileColsLog2: 1, tileRowsLog2: 1}},
+		{name: "lossless-intrabc", w: 330, h: 270, params: encodeParams{intrabc: true}},
 	} {
 		for _, mono := range []bool{false, true} {
 			name := tc.name + "/420"
@@ -443,8 +543,6 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 		name   string
 		mutate func(*SequenceHeader, *FrameHeader)
 	}{
-		{"screen content tools", func(_ *SequenceHeader, h *FrameHeader) { h.AllowScreenContentTools = true }},
-		{"intra block copy", func(_ *SequenceHeader, h *FrameHeader) { h.AllowIntraBC = true }},
 		{"segmentation", func(_ *SequenceHeader, h *FrameHeader) { h.Segmentation.Enabled = true }},
 		{"delta q", func(_ *SequenceHeader, h *FrameHeader) { h.DeltaQPresent = true }},
 		{"loop restoration", func(_ *SequenceHeader, h *FrameHeader) { h.LoopRestoration.UsesLr = true }},

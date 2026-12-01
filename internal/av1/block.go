@@ -126,6 +126,18 @@ const (
 	cflJointSigns    = 8  // CFL_JOINT_SIGNS
 	cflAlphabetSize  = 16 // CFL_ALPHABET_SIZE
 	cflAlphaContexts = 6  // CFL_ALPHA_CONTEXTS
+
+	paletteColors            = 8 // PALETTE_COLORS
+	paletteSizes             = 7 // PALETTE_SIZES
+	paletteNumNeighbors      = 3 // PALETTE_NUM_NEIGHBORS
+	paletteColorContexts     = 5 // PALETTE_COLOR_CONTEXTS
+	paletteBlockSizeContexts = 7 // PALETTE_BLOCK_SIZE_CONTEXTS
+	paletteYModeContexts     = 3 // PALETTE_Y_MODE_CONTEXTS
+	paletteUVModeContexts    = 2 // PALETTE_UV_MODE_CONTEXTS
+
+	mvJoints     = 4  // MV_JOINTS
+	mvClasses    = 11 // MV_CLASSES
+	mvOffsetBits = 10 // MV_OFFSET_BITS
 )
 
 // filterIntraMode is filter_intra_mode, Section 6.10.24.
@@ -177,6 +189,39 @@ type cdfs struct {
 	filterIntraMode     [intraFilterModes + 1]uint16
 	cflSign             [cflJointSigns + 1]uint16
 	cflAlpha            [cflAlphaContexts][cflAlphabetSize + 1]uint16
+	// The CDFs of intra block copy: use_intrabc, those of inter_tx_type
+	// by transform set, and those of the motion vector syntax for
+	// MV_INTRABC_CONTEXT, by comp where it has them. An intra frame sets
+	// force_integer_mv and not allow_high_precision_mv, so that
+	// read_mv_component() reads no fractional bits, whose CDFs are left
+	// out.
+	intrabc         [3]uint16
+	interTxTypeSet1 [2][17]uint16
+	interTxTypeSet2 [13]uint16
+	interTxTypeSet3 [4][3]uint16
+	mvJoint         [mvJoints + 1]uint16
+	mvSign          [2][3]uint16
+	mvClass         [2][mvClasses + 1]uint16
+	mvClass0Bit     [2][3]uint16
+	mvBit           [2][mvOffsetBits][3]uint16
+	paletteYMode    [paletteBlockSizeContexts][paletteYModeContexts][3]uint16
+	paletteUVMode   [paletteUVModeContexts][3]uint16
+	paletteYSize    [paletteBlockSizeContexts][paletteSizes + 1]uint16
+	paletteUVSize   [paletteBlockSizeContexts][paletteSizes + 1]uint16
+	paletteSize2Y   [paletteColorContexts][3]uint16
+	paletteSize3Y   [paletteColorContexts][4]uint16
+	paletteSize4Y   [paletteColorContexts][5]uint16
+	paletteSize5Y   [paletteColorContexts][6]uint16
+	paletteSize6Y   [paletteColorContexts][7]uint16
+	paletteSize7Y   [paletteColorContexts][8]uint16
+	paletteSize8Y   [paletteColorContexts][9]uint16
+	paletteSize2UV  [paletteColorContexts][3]uint16
+	paletteSize3UV  [paletteColorContexts][4]uint16
+	paletteSize4UV  [paletteColorContexts][5]uint16
+	paletteSize5UV  [paletteColorContexts][6]uint16
+	paletteSize6UV  [paletteColorContexts][7]uint16
+	paletteSize7UV  [paletteColorContexts][8]uint16
+	paletteSize8UV  [paletteColorContexts][9]uint16
 	// coeff holds the CDFs of the coefficients, whose defaults depend
 	// on base_q_idx.
 	coeff coeffCDFs

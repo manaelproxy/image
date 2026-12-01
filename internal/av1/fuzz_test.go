@@ -353,15 +353,33 @@ func FuzzEncode(f *testing.F) {
 // FuzzDecodeTiles checks that the reading direction of the tile syntax
 // returns only the documented errors for arbitrary tile data, and never
 // panics or loops, with or without filter intra and the intra edge
-// filter. The seeds with them are coded with random choices, so that
-// they use filter intra and chroma from luma.
+// filter, and with or without the screen content tools and intra block
+// copy. The seeds with them are coded with random choices, so that they
+// use filter intra, chroma from luma, palettes and intra block copy.
+// Those with intra block copy are large enough to have
+// INTRABC_DELAY_SB64 superblocks before some blocks, which skipSeedChooser
+// keeps few and skipped, so that a tile fits in the 255 bytes its length
+// byte allows.
 func FuzzDecodeTiles(f *testing.F) {
-	for _, flags := range []uint8{0, 1, 6, 0x40, 0x80, 0xc0, 0xc1} {
-		p := encodeParams{baseQIdx: testBaseQIdx, tileColsLog2: int(flags >> 1 & 3), filterIntra: flags&0x40 != 0, edgeFilter: flags&0x80 != 0}
-		if p.filterIntra || p.edgeFilter {
+	for _, s := range []struct {
+		flags uint8
+		w, h  int
+	}{{0, 40, 24}, {1, 40, 24}, {6, 40, 24}, {0x08, 40, 24}, {0x40, 40, 24}, {0x80, 40, 24}, {0xc0, 40, 24}, {0xc1, 40, 24},
+		{0x08, 255, 136}, {0x09, 255, 72}, {0xc8, 255, 136}} {
+		flags := s.flags
+		p := encodeParams{
+			baseQIdx: testBaseQIdx, tileColsLog2: int(flags >> 1 & 3), filterIntra: flags&0x40 != 0, edgeFilter: flags&0x80 != 0,
+			intrabc: flags&0x08 != 0,
+		}
+		switch {
+		case s.w > 40:
+			p.choose = func(*source) blockChooser {
+				return &skipSeedChooser{randomChooser{r: rand.New(rand.NewPCG(uint64(flags), 6))}}
+			}
+		case p.filterIntra || p.edgeFilter || p.intrabc:
 			p.choose = func(*source) blockChooser { return &randomChooser{r: rand.New(rand.NewPCG(uint64(flags), 6))} }
 		}
-		e, err := encode(fuzzImage(40, 24, flags&1 != 0, []byte{3, 50, 200}), p)
+		e, err := encode(fuzzImage(s.w, s.h, flags&1 != 0, []byte{3, 50, 200}), p)
 		if err != nil {
 			f.Fatal(err)
 		}
@@ -374,7 +392,7 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, byte(len(tile.Data)))
 			tiles = append(tiles, tile.Data...)
 		}
-		f.Add(uint8(40), uint8(24), flags, uint8(testBaseQIdx), tiles)
+		f.Add(uint8(s.w), uint8(s.h), flags, uint8(testBaseQIdx), tiles)
 	}
 	f.Fuzz(func(t *testing.T, w, h, flags, q uint8, data []byte) {
 		if w == 0 || h == 0 {
@@ -387,6 +405,7 @@ func FuzzDecodeTiles(f *testing.F) {
 		seq := encoderSequence(src)
 		seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = flags&0x40 != 0, flags&0x80 != 0
 		hdr := encoderFrameHeader(seq, q, int(flags>>1&3), int(flags>>4&3))
+		hdr.AllowScreenContentTools, hdr.AllowIntraBC = flags&0x08 != 0, flags&0x08 != 0
 		// Each tile is a length byte and that many bytes of data.
 		var tiles []Tile
 		for i := range hdr.TileInfo.NumTiles() {
@@ -403,6 +422,28 @@ func FuzzDecodeTiles(f *testing.F) {
 			checkError(t, err)
 		}
 	})
+}
+
+// skipSeedChooser is randomChooser with every block skipped, without
+// palettes, and split no further than 32 × 32 samples where it can be
+// coded whole, so that a frame with many blocks that use intra block
+// copy takes few bytes.
+type skipSeedChooser struct{ randomChooser }
+
+func (c *skipSeedChooser) partition(t *tileCoder, r, col int, bSize blockSize, hasRows, hasCols bool) (partition, bool) {
+	switch {
+	case bSize > block32x32 && validPartition(partitionSplit, bSize, hasRows, hasCols):
+		return partitionSplit, false
+	case validPartition(partitionNone, bSize, hasRows, hasCols):
+		return partitionNone, false
+	}
+	return c.randomChooser.partition(t, r, col, bSize, hasRows, hasCols)
+}
+
+func (c *skipSeedChooser) modes(t *tileCoder) {
+	c.randomChooser.modes(t)
+	t.b.skip = true
+	t.b.paletteSizeY, t.b.paletteSizeUV = 0, 0
 }
 
 // FuzzInverseTransform checks that inverseTransform takes any

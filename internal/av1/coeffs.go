@@ -46,13 +46,22 @@ var adjustedTxSize = [txSizes]txSize{tx4x4, tx8x8, tx16x16, tx32x32, tx32x32, tx
 // chroma transform block of an intra block by UVMode.
 var modeToTxfm = [intraModes + 1]txType{dctDCT, adstDCT, dctADST, dctDCT, adstADST, adstDCT, dctADST, dctADST, adstDCT, adstADST, adstDCT, dctADST, adstADST, dctDCT}
 
-// A txSet is a transform set of an intra block, Section 6.10.19.
+// A txSet is a transform set, Section 6.10.19. The sets of an intra
+// block and those of an inter block, which only a block that uses intra
+// block copy is in an intra frame, share the values 1 and 2, as the
+// specification numbers them.
 type txSet uint8
 
 const (
 	txSetDCTOnly txSet = iota // TX_SET_DCTONLY
 	txSetIntra1               // TX_SET_INTRA_1
 	txSetIntra2               // TX_SET_INTRA_2
+)
+
+const (
+	txSetInter1 txSet = 1 + iota // TX_SET_INTER_1
+	txSetInter2                  // TX_SET_INTER_2
+	txSetInter3                  // TX_SET_INTER_3
 )
 
 // txTypeInSetIntra is Tx_Type_In_Set_Intra of Section 5.11.40, whether
@@ -71,16 +80,57 @@ var txTypeIntraInv = [3][]txType{
 	txSetIntra2: {idtx, dctDCT, adstADST, adstDCT, dctADST},
 }
 
-// getTxSet is get_tx_set() of Section 5.11.48 for an intra block.
-func getTxSet(txSz txSize, reducedTxSet bool) txSet {
+// txTypeInSetInter is Tx_Type_In_Set_Inter of Section 5.11.40, whether
+// each transform type is in each inter transform set.
+var txTypeInSetInter = [4][txTypes]bool{
+	{true},
+	{true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true},
+	{true, true, true, true, true, true, true, true, true, true, true, true},
+	{true, false, false, false, false, false, false, false, false, true},
+}
+
+// txTypeInterInv holds Tx_Type_Inter_Inv_Set1 to Tx_Type_Inter_Inv_Set3
+// of Section 5.11.47: the transform type of each value of
+// inter_tx_type, by transform set.
+var txTypeInterInv = [4][]txType{
+	txSetInter1: {
+		idtx, vDCT, hDCT, vADST, hADST, vFlipADST, hFlipADST, dctDCT, adstDCT, dctADST,
+		flipADSTDCT, dctFlipADST, adstADST, flipADSTFlipADST, adstFlipADST, flipADSTADST,
+	},
+	txSetInter2: {
+		idtx, vDCT, hDCT, dctDCT, adstDCT, dctADST, flipADSTDCT, dctFlipADST, adstADST,
+		flipADSTFlipADST, adstFlipADST, flipADSTADST,
+	},
+	txSetInter3: {idtx, dctDCT},
+}
+
+// getTxSet is get_tx_set() of Section 5.11.48, for an inter block if
+// isInter is set.
+func getTxSet(txSz txSize, reducedTxSet, isInter bool) txSet {
 	sqr, sqrUp := txSizeSqr[txSz], txSizeSqrUp[txSz]
 	switch {
-	case sqrUp >= tx32x32:
+	case sqrUp > tx32x32:
+		return txSetDCTOnly
+	case isInter && (reducedTxSet || sqrUp == tx32x32):
+		return txSetInter3
+	case isInter && sqr == tx16x16:
+		return txSetInter2
+	case isInter:
+		return txSetInter1
+	case sqrUp == tx32x32:
 		return txSetDCTOnly
 	case reducedTxSet, sqr == tx16x16:
 		return txSetIntra2
 	}
 	return txSetIntra1
+}
+
+// isTxTypeInSet is is_tx_type_in_set() of Section 5.11.40.
+func isTxTypeInSet(set txSet, typ txType, isInter bool) bool {
+	if isInter {
+		return txTypeInSetInter[set][typ]
+	}
+	return txTypeInSetIntra[set][typ]
 }
 
 // A txClass is the transform class of a transform type, TX_CLASS_2D,
@@ -342,6 +392,20 @@ var lumaTxTypes = [3][]txType{
 	txSetIntra2:  {dctDCT, adstDCT, dctADST, adstADST, idtx},
 }
 
+// lumaInterTxTypes is lumaTxTypes for the inter transform sets.
+var lumaInterTxTypes = [4][]txType{
+	txSetDCTOnly: {dctDCT},
+	txSetInter1: {
+		dctDCT, adstDCT, dctADST, adstADST, flipADSTDCT, dctFlipADST, flipADSTFlipADST, adstFlipADST,
+		flipADSTADST, idtx, vDCT, hDCT, vADST, hADST, vFlipADST, hFlipADST,
+	},
+	txSetInter2: {
+		dctDCT, adstDCT, dctADST, adstADST, flipADSTDCT, dctFlipADST, flipADSTFlipADST, adstFlipADST,
+		flipADSTADST, idtx, vDCT, hDCT,
+	},
+	txSetInter3: {dctDCT, idtx},
+}
+
 // txTypes returns the transform types that the current block can code
 // the transform block of plane at x4, y4 in units of 4 samples with: the
 // types that transform_type() can code for luma, and for chroma the one
@@ -354,21 +418,34 @@ func (t *tileCoder) txTypes(plane int, txSz txSize, x4, y4 int) []txType {
 	if t.b.lossless || txSizeSqrUp[txSz] > tx32x32 || t.f.qindex == 0 {
 		return lumaTxTypes[txSetDCTOnly]
 	}
-	return lumaTxTypes[getTxSet(txSz, t.f.hdr.ReducedTxSet)]
+	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, t.b.useIntrabc)
+	if t.b.useIntrabc {
+		return lumaInterTxTypes[set]
+	}
+	return lumaTxTypes[set]
 }
 
-// computeTxType is compute_tx_type() of Section 5.11.40 for an intra
-// block, which reads the type of a luma transform block from TxTypes
-// at blockX, blockY.
+// computeTxType is compute_tx_type() of Section 5.11.40, which reads the
+// type of a luma transform block from TxTypes at blockX, blockY, and of
+// a chroma one of a block that uses intra block copy, the only inter
+// block of an intra frame, from TxTypes at the luma sample it covers.
 func (t *tileCoder) computeTxType(plane int, txSz txSize, blockX, blockY int) txType {
-	if t.b.lossless || txSizeSqrUp[txSz] > tx32x32 {
+	b := &t.b
+	if b.lossless || txSizeSqrUp[txSz] > tx32x32 {
 		return dctDCT
 	}
 	if plane == 0 {
 		return t.f.txTypes[t.mi(blockY, blockX)]
 	}
-	typ := modeToTxfm[t.b.uvMode]
-	if !txTypeInSetIntra[getTxSet(txSz, t.f.hdr.ReducedTxSet)][typ] {
+	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, b.useIntrabc)
+	var typ txType
+	if b.useIntrabc {
+		x4, y4 := max(b.miCol, blockX<<t.f.subX), max(b.miRow, blockY<<t.f.subY)
+		typ = t.f.txTypes[t.mi(y4, x4)]
+	} else {
+		typ = modeToTxfm[b.uvMode]
+	}
+	if !isTxTypeInSet(set, typ, b.useIntrabc) {
 		return dctDCT
 	}
 	return typ
@@ -385,26 +462,43 @@ func (t *tileCoder) setTxTypes(x4, y4 int, txSz txSize, typ txType) {
 	}
 }
 
-// transformType codes transform_type(), Section 5.11.47, for an intra
-// block of a frame without segmentation: it reads intra_tx_type, or
+// txTypeCoding returns how transform_type(), Section 5.11.47, codes the
+// type of a luma transform block of size txSz in the current block in a
+// frame without segmentation: the table of the types by the value of
+// intra_tx_type or inter_tx_type, and its CDF, from the CDF selection
+// process of Section 8.3.2 with the CDFs c. It returns a nil table if
+// the type is DCT_DCT without being coded.
+func (t *tileCoder) txTypeCoding(c *cdfs, txSz txSize) ([]txType, []uint16) {
+	b := &t.b
+	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, b.useIntrabc)
+	if set == txSetDCTOnly || t.f.qindex == 0 {
+		return nil, nil
+	}
+	sqr := txSizeSqr[txSz]
+	switch {
+	case !b.useIntrabc && set == txSetIntra1:
+		return txTypeIntraInv[set], c.intraTxTypeSet1[sqr][b.intraDir()][:]
+	case !b.useIntrabc:
+		return txTypeIntraInv[set], c.intraTxTypeSet2[sqr][b.intraDir()][:]
+	case set == txSetInter1:
+		return txTypeInterInv[set], c.interTxTypeSet1[sqr][:]
+	case set == txSetInter2:
+		return txTypeInterInv[set], c.interTxTypeSet2[:]
+	}
+	return txTypeInterInv[set], c.interTxTypeSet3[sqr][:]
+}
+
+// transformType codes transform_type(), Section 5.11.47, for a frame
+// without segmentation: it reads intra_tx_type or inter_tx_type, or
 // writes t.wantType.
 func (t *tileCoder) transformType(x4, y4 int, txSz txSize) {
-	set := getTxSet(txSz, t.f.hdr.ReducedTxSet)
 	typ := dctDCT
-	if set > txSetDCTOnly && t.f.qindex > 0 {
-		inv := txTypeIntraInv[set]
+	if inv, cdf := t.txTypeCoding(t.cdf, txSz); inv != nil {
 		v := 0
 		if t.enc != nil {
 			for v < len(inv) && inv[v] != t.wantType {
 				v++
 			}
-		}
-		// The CDF selection process of Section 8.3.2.
-		var cdf []uint16
-		if set == txSetIntra1 {
-			cdf = t.cdf.intraTxTypeSet1[txSizeSqr[txSz]][t.b.intraDir()][:]
-		} else {
-			cdf = t.cdf.intraTxTypeSet2[txSizeSqr[txSz]][t.b.intraDir()][:]
 		}
 		typ = inv[t.symbol(cdf, v)]
 	}
