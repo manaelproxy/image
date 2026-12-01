@@ -24,9 +24,11 @@ package interop
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
+	"path/filepath"
 	"testing"
 
 	"manael.org/x/image/internal/av1"
@@ -34,16 +36,21 @@ import (
 	"manael.org/x/image/internal/imagetest"
 )
 
-// av1DecodableOpts are the libaom settings, passed through avifenc, that
-// leave out of a frame what the tile syntax of internal/av1 does not
-// decode or apply yet: the loop filter, CDEF, loop restoration, delta q,
-// quantizer matrices and the segmentation of adaptive quantization.
-// libaom still chooses transform size selection for some images and
-// speeds, which the decoder rejects; the tests skip those frames.
-var av1DecodableOpts = []string{
-	"-a", "loopfilter-control=0", "-a", "enable-cdef=0", "-a", "enable-restoration=0",
-	"-a", "deltaq-mode=0", "-a", "enable-qm=0", "-a", "aq-mode=0",
+// av1UnfilteredOpts are the libaom settings, passed through avifenc,
+// that leave out of a frame what the tile syntax of internal/av1 does
+// not decode or apply yet: the loop filter, CDEF, loop restoration and
+// quantizer matrices.
+var av1UnfilteredOpts = []string{
+	"-a", "loopfilter-control=0", "-a", "enable-cdef=0", "-a", "enable-restoration=0", "-a", "enable-qm=0",
 }
+
+// av1DecodableOpts are av1UnfilteredOpts with delta q and the
+// segmentation of adaptive quantization off too, for the tests of the
+// intra prediction tools, which leave those to
+// TestAV1DecodeSegmentationAvifenc. libaom still chooses transform size
+// selection for some images and speeds, which the decoder rejects; the
+// tests skip those frames.
+var av1DecodableOpts = append([]string{"-a", "deltaq-mode=0", "-a", "aq-mode=0"}, av1UnfilteredOpts...)
 
 // av1IntraToolCases turn filter intra, the intra edge filter and chroma
 // from luma on in libaom, each with the other two off, and all three
@@ -263,19 +270,8 @@ func TestAV1DecodeVariedScreenContentAvifdec(t *testing.T) {
 // av1.DecodeFrame.
 func decodeAV1Primary(tb testing.TB, data []byte) (image.Image, av1.IntraToolUse, error) {
 	tb.Helper()
-	f, err := heif.Read(bytes.NewReader(data), true)
-	if err != nil {
-		tb.Fatalf("heif.Read: %v", err)
-	}
-	tu, err := av1.ParseTemporalUnit(f.Primary.Data, nil)
-	if err != nil {
-		tb.Fatalf("ParseTemporalUnit: %v", err)
-	}
-	if len(tu.Frames) != 1 {
-		tb.Fatalf("%d frames, want 1", len(tu.Frames))
-	}
-	fr := tu.Frames[0]
-	return av1.DecodeFrame(tu.Sequence, fr.Header, fr.Tiles)
+	m, _, u, err := decodeAV1Frame(tb, av1PrimaryItem(tb, data))
+	return m, u, err
 }
 
 func b2i(b bool) int {
@@ -283,4 +279,237 @@ func b2i(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// av1SegmentationCases are the libaom settings, passed through avifenc,
+// that code segmentation, delta q or delta lf. libaom writes delta q for
+// a still image, which avifenc encodes with libaom's all intra usage, in
+// its perceptual modes, and delta lf with it on request. It writes the
+// segmentation of variance adaptive quantization only with its good
+// quality usage, which avifenc takes for an image sequence, so that the
+// case with it encodes two frames and decodes the key frame, and only at
+// speed 6 and below, where libaom chooses transform size selection for
+// many of the frames, which the tests skip. The other modes of adaptive
+// quantization write no segmentation in a key frame, and the objective
+// delta q mode no delta q in a still image. Each case must decode frames
+// that code what it turns on, and the decoded blocks must take segments
+// other than 0 or deltas that are not 0, and none that it does not turn
+// on.
+var av1SegmentationCases = []struct {
+	name                     string
+	opts                     []string
+	speeds                   []string
+	sequence                 bool
+	segment, deltaQ, deltaLF bool
+}{
+	{name: "deltaq-perceptual", opts: []string{"-a", "deltaq-mode=2"}, speeds: []string{"2", "6", "8"}, deltaQ: true},
+	{name: "deltaq-perceptual-ai", opts: []string{"-a", "deltaq-mode=3"}, speeds: []string{"2", "6", "8"}, deltaQ: true},
+	{name: "deltaq-lf", opts: []string{"-a", "deltaq-mode=3", "-a", "delta-lf-mode=1"}, speeds: []string{"2", "6", "8"}, deltaQ: true, deltaLF: true},
+	{name: "aq-variance", opts: []string{"-a", "aq-mode=1"}, speeds: []string{"2", "4", "6"}, sequence: true, segment: true},
+}
+
+// TestAV1DecodeSegmentationAvifenc decodes with av1.DecodeFrame the
+// corpus as avifenc (libaom) encodes it with each case of
+// av1SegmentationCases, as 4:2:0 and as monochrome, at its speeds and
+// three qualities, and compares the planes with those that avifdec
+// (dav1d) decodes, which must match exactly. The loop filter that delta
+// lf and the segments adjust is off, and is not applied yet; the deltas
+// are read all the same.
+func TestAV1DecodeSegmentationAvifenc(t *testing.T) {
+	for _, tc := range av1SegmentationCases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := append(append([]string{}, av1UnfilteredOpts...), tc.opts...)
+			var decoded, coded int
+			var uses av1.IntraToolUse
+			for _, c := range imagetest.Corpus() {
+				if c.Kind == imagetest.Alpha {
+					continue
+				}
+				for _, yuv := range []string{"420", "400"} {
+					for _, speed := range tc.speeds {
+						for _, q := range []string{"20", "60", "80"} {
+							name := fmt.Sprintf("%s/%s/s%s/q%s", c.Name, yuv, speed, q)
+							t.Run(name, func(t *testing.T) {
+								args := append([]string{"-y", yuv, "-s", speed, "-q", q}, opts...)
+								var data, frame []byte
+								if tc.sequence {
+									data = avifencEncodeSequence(t, c.Image, 2, args...)
+									frame = av1FirstSample(t, data)
+								} else {
+									data = avifencEncode(t, c.Image, args...)
+									frame = av1PrimaryItem(t, data)
+								}
+								got, h, u, err := decodeAV1Frame(t, frame)
+								var ue av1.UnsupportedError
+								if errors.As(err, &ue) {
+									t.Skipf("libaom chose syntax that the decoder does not read yet: %v", err)
+								}
+								if err != nil {
+									t.Fatalf("DecodeFrame: %v", err)
+								}
+								decoded++
+								if tc.segment && h.Segmentation.Enabled || tc.deltaQ && h.DeltaQPresent || tc.deltaLF && h.DeltaLFPresent {
+									coded++
+								}
+								uses.Segment += u.Segment
+								uses.DeltaQ += u.DeltaQ
+								uses.DeltaLF += u.DeltaLF
+								if d := comparePlanes(got, avifdecDecodeY4M(t, data)); d != "" {
+									t.Errorf("av1.DecodeFrame against avifdec: %s", d)
+								}
+							})
+						}
+					}
+				}
+			}
+			t.Logf("%d frames decoded, %d of them with what the case turns on; %d blocks of a segment other than 0, %d with a delta q, %d with a delta lf",
+				decoded, coded, uses.Segment, uses.DeltaQ, uses.DeltaLF)
+			if coded == 0 {
+				t.Fatalf("%d frames decoded, none with what the case turns on", decoded)
+			}
+			for _, u := range []struct {
+				name string
+				n    int
+				on   bool
+			}{{"a segment other than 0", uses.Segment, tc.segment}, {"a delta q", uses.DeltaQ, tc.deltaQ}, {"a delta lf", uses.DeltaLF, tc.deltaLF}} {
+				if (u.n > 0) != u.on {
+					t.Errorf("%d blocks with %s, want some: %v", u.n, u.name, u.on)
+				}
+			}
+		})
+	}
+}
+
+// avifencEncodeSequence encodes n copies of m as an image sequence with
+// avifenc and opts.
+func avifencEncodeSequence(tb testing.TB, m image.Image, n int, opts ...string) []byte {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeInputPNG(tb, dir, "in.png", m)
+	args := append([]string{}, opts...)
+	for range n {
+		args = append(args, "in.png")
+	}
+	avifenc.run(tb, dir, append(args, "out.avif")...)
+	return readFile(tb, filepath.Join(dir, "out.avif"))
+}
+
+// av1PrimaryItem returns the AV1 data of the primary image of the AVIF
+// file data.
+func av1PrimaryItem(tb testing.TB, data []byte) []byte {
+	tb.Helper()
+	f, err := heif.Read(bytes.NewReader(data), true)
+	if err != nil {
+		tb.Fatalf("heif.Read: %v", err)
+	}
+	return f.Primary.Data
+}
+
+// av1FirstSample returns the first sample of the one track of the AVIF
+// image sequence data, as avifenc writes it: the sample size of 'stsz'
+// and the chunk offset of 'stco', which internal/heif does not read.
+func av1FirstSample(tb testing.TB, data []byte) []byte {
+	tb.Helper()
+	var size, off uint32
+	var walk func(b []byte)
+	walk = func(b []byte) {
+		for len(b) >= 8 {
+			n := binary.BigEndian.Uint32(b)
+			if n < 8 || uint64(n) > uint64(len(b)) {
+				tb.Fatalf("box of %d bytes in %d", n, len(b))
+			}
+			body := b[8:n]
+			switch string(b[4:8]) {
+			case "moov", "trak", "mdia", "minf", "stbl":
+				walk(body)
+			case "stsz":
+				// version and flags, sample_size, sample_count, entry_size.
+				if len(body) < 16 {
+					tb.Fatal("short 'stsz'")
+				}
+				if size = binary.BigEndian.Uint32(body[4:]); size == 0 {
+					size = binary.BigEndian.Uint32(body[12:])
+				}
+			case "stco":
+				// version and flags, entry_count, chunk_offset.
+				if len(body) < 12 {
+					tb.Fatal("short 'stco'")
+				}
+				off = binary.BigEndian.Uint32(body[8:])
+			}
+			b = b[n:]
+		}
+	}
+	walk(data)
+	if size == 0 || uint64(off)+uint64(size) > uint64(len(data)) {
+		tb.Fatalf("first sample of %d bytes at %d in %d", size, off, len(data))
+	}
+	return data[off : off+size]
+}
+
+// decodeAV1Frame decodes the one frame of the temporal unit data with
+// av1.DecodeFrame, and returns its header too.
+func decodeAV1Frame(tb testing.TB, data []byte) (image.Image, *av1.FrameHeader, av1.IntraToolUse, error) {
+	tb.Helper()
+	tu, err := av1.ParseTemporalUnit(data, nil)
+	if err != nil {
+		tb.Fatalf("ParseTemporalUnit: %v", err)
+	}
+	if len(tu.Frames) != 1 {
+		tb.Fatalf("%d frames, want 1", len(tu.Frames))
+	}
+	fr := tu.Frames[0]
+	m, u, err := av1.DecodeFrame(tu.Sequence, fr.Header, fr.Tiles)
+	return m, fr.Header, u, err
+}
+
+// TestAV1DecodeVariedSegmentationAvifdec encodes corpus images with
+// av1.EncodeVariedSegmentation, whose segment_id of every block and
+// deltas of the quantizer index and the loop filter of every superblock
+// are random, and decodes the output with avifdec. The decoded planes
+// must equal the encoder's reconstruction exactly; this reaches the
+// segments, lossless among them, the segment_id before skip, and the
+// deltas up to the largest that the syntax codes, at every delta_q_res
+// and delta_lf_res, that libaom's choices may not. The frames must use
+// segments and both deltas, as av1.DecodeFrame counts them.
+func TestAV1DecodeVariedSegmentationAvifdec(t *testing.T) {
+	var uses av1.IntraToolUse
+	for _, c := range imagetest.Corpus() {
+		if c.Kind != imagetest.Photo && c.Kind != imagetest.OddSize {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			name := c.Name + "/420"
+			var img image.Image = toYCbCr420(c.Image)
+			if mono {
+				name, img = c.Name+"/400", toGrayImage(c.Image)
+			}
+			for _, q := range []uint8{0, 60, 200} {
+				for seed := range uint64(4) {
+					preSkip, multi := seed&1 != 0, seed&2 != 0
+					t.Run(fmt.Sprintf("%s/q%d/seed%d", name, q, seed), func(t *testing.T) {
+						e, err := av1.EncodeVariedSegmentation(img, q, seed, preSkip, multi)
+						if err != nil {
+							t.Fatalf("EncodeVariedSegmentation: %v", err)
+						}
+						data := av1AVIF(t, e)
+						if d := comparePlanes(avifdecDecodeY4M(t, data), e.Reconstruction); d != "" {
+							t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+						}
+						_, u, err := decodeAV1Primary(t, data)
+						if err != nil {
+							t.Fatalf("DecodeFrame: %v", err)
+						}
+						uses.Segment += u.Segment
+						uses.DeltaQ += u.DeltaQ
+						uses.DeltaLF += u.DeltaLF
+					})
+				}
+			}
+		}
+	}
+	t.Logf("%d blocks of a segment other than 0, %d with a delta q, %d with a delta lf", uses.Segment, uses.DeltaQ, uses.DeltaLF)
+	if uses.Segment == 0 || uses.DeltaQ == 0 || uses.DeltaLF == 0 {
+		t.Errorf("%d blocks of a segment other than 0, %d with a delta q, %d with a delta lf; want all three", uses.Segment, uses.DeltaQ, uses.DeltaLF)
+	}
 }

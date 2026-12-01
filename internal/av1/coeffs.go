@@ -415,7 +415,7 @@ func (t *tileCoder) txTypes(plane int, txSz txSize, x4, y4 int) []txType {
 		t.chromaTxType[0] = t.computeTxType(plane, txSz, x4, y4)
 		return t.chromaTxType[:]
 	}
-	if t.b.lossless || txSizeSqrUp[txSz] > tx32x32 || t.f.qindex == 0 {
+	if t.b.lossless || txSizeSqrUp[txSz] > tx32x32 || t.f.hdr.qindex(t.b.segmentID) == 0 {
 		return lumaTxTypes[txSetDCTOnly]
 	}
 	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, t.b.useIntrabc)
@@ -463,15 +463,16 @@ func (t *tileCoder) setTxTypes(x4, y4 int, txSz txSize, typ txType) {
 }
 
 // txTypeCoding returns how transform_type(), Section 5.11.47, codes the
-// type of a luma transform block of size txSz in the current block in a
-// frame without segmentation: the table of the types by the value of
+// type of a luma transform block of size txSz in the current block: the
+// table of the types by the value of
 // intra_tx_type or inter_tx_type, and its CDF, from the CDF selection
 // process of Section 8.3.2 with the CDFs c. It returns a nil table if
 // the type is DCT_DCT without being coded.
 func (t *tileCoder) txTypeCoding(c *cdfs, txSz txSize) ([]txType, []uint16) {
 	b := &t.b
 	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, b.useIntrabc)
-	if set == txSetDCTOnly || t.f.qindex == 0 {
+	// get_qindex( 1, segment_id ) is base_q_idx without segmentation.
+	if set == txSetDCTOnly || t.f.hdr.qindex(t.b.segmentID) == 0 {
 		return nil, nil
 	}
 	sqr := txSizeSqr[txSz]
@@ -488,8 +489,7 @@ func (t *tileCoder) txTypeCoding(c *cdfs, txSz txSize) ([]txType, []uint16) {
 	return txTypeInterInv[set], c.interTxTypeSet3[sqr][:]
 }
 
-// transformType codes transform_type(), Section 5.11.47, for a frame
-// without segmentation: it reads intra_tx_type or inter_tx_type, or
+// transformType codes transform_type(), Section 5.11.47: it reads intra_tx_type or inter_tx_type, or
 // writes t.wantType.
 func (t *tileCoder) transformType(x4, y4 int, txSz txSize) {
 	typ := dctDCT
@@ -959,7 +959,7 @@ func (t *tileCoder) resetBlockContext() {
 // with the flips applied.
 func (t *tileCoder) inverseResidual(residual, quant []int32, plane int, txSz txSize, typ txType) {
 	f := t.f
-	dequantize(t.dequant[:], quant, txSz, f.dcQ[plane], f.acQ[plane], f.bitDepth)
+	dequantize(t.dequant[:], quant, txSz, t.dcQ[plane], t.acQ[plane], f.bitDepth)
 	inverseTransformScratch(&t.inverseScratch, residual, t.dequant[:], txSz, typ, f.bitDepth, t.b.lossless)
 }
 

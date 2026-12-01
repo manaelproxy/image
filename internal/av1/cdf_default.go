@@ -404,6 +404,23 @@ var defaultCDFs = cdfs{
 		{17965, 20084, 22232, 23974, 26274, 28402, 30390, 32768, 0},
 		{31190, 31329, 31516, 31679, 31825, 32026, 32322, 32768, 0},
 	},
+	// Default_Segment_Id_Cdf
+	segmentID: [segmentIDContexts][maxSegments + 1]uint16{
+		{5622, 7893, 16093, 18233, 27809, 28373, 32533, 32768, 0},
+		{14274, 18230, 22557, 24935, 29980, 30851, 32344, 32768, 0},
+		{27527, 28487, 28723, 28890, 32397, 32647, 32679, 32768, 0},
+	},
+	// Default_Delta_Q_Cdf
+	deltaQ: [deltaQSmall + 2]uint16{28160, 32120, 32677, 32768, 0},
+	// Default_Delta_Lf_Cdf
+	deltaLF: [deltaLFSmall + 2]uint16{28160, 32120, 32677, 32768, 0},
+	// Default_Delta_Lf_Cdf, which DeltaLFMultiCdf copies for each i
+	deltaLFMulti: [frameLFCount][deltaLFSmall + 2]uint16{
+		{28160, 32120, 32677, 32768, 0},
+		{28160, 32120, 32677, 32768, 0},
+		{28160, 32120, 32677, 32768, 0},
+		{28160, 32120, 32677, 32768, 0},
+	},
 }
 
 // defaultMvBitCDF is Default_Mv_Bit_Cdf.

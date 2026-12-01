@@ -92,20 +92,23 @@
 // decoder (#10) can extend the reading direction rather than repeat the
 // syntax. The encoder's search runs it in a third way, which takes the
 // values as writing does but adds the cost of each symbol to a count
-// of bits rather than writing it. It codes partitions, skip, the luma and chroma modes and their
-// angle deltas, the alphas of chroma from luma and filter intra,
+// of bits rather than writing it. It codes partitions, segment_id,
+// skip, the deltas of the quantizer index and the loop filter levels,
+// the luma and chroma modes and their angle deltas, the alphas of
+// chroma from luma, filter intra, palettes and intra block copy,
 // predicts each transform block with the intra prediction process of
 // Section 7.11.2, with the intra edge filter when the sequence header
 // enables it, and the predict chroma from luma process of Section
 // 7.11.5, and codes its coefficients, coeffs() and transform_type() of
 // Sections 5.11.39 and 5.11.47 with the scans of Section 9.2, before the
 // reconstruct process of Section 7.12.3 dequantizes them with dc_q() and
-// ac_q() of Section 7.12.2 and adds their inverse transform to the
+// ac_q() of Section 7.12.2, at the quantizer index that the segment and
+// the delta q of the block give, and adds their inverse transform to the
 // prediction. Encode chooses neither chroma from luma nor filter intra,
-// and enables no edge filter. The tile syntax does not code palette,
-// intra block copy, segmentation, delta q or lf, quantizer matrices,
-// CDEF indices or loop restoration, and the reading direction returns an
-// UnsupportedError for a frame that uses them.
+// and enables no edge filter, palette, intra block copy, segmentation or
+// delta q. The tile syntax does not code quantizer matrices, CDEF
+// indices, transform size selection or loop restoration, and the reading
+// direction returns an UnsupportedError for a frame that uses them.
 //
 // The tables of Sections 9.2 and 9.3 and the default CDFs, those of
 // the coefficients for each range of base_q_idx that init_coeff_cdfs()

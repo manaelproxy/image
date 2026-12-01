@@ -207,6 +207,10 @@ type encodeParams struct {
 	// only with choose: rdChooser codes neither palettes nor intra block
 	// copy.
 	screenContent, intrabc bool
+	// header, if not nil, changes the segmentation and the delta q and
+	// delta lf parameters of the frame header, for the tests' choosers,
+	// and only with choose: rdChooser codes neither.
+	header func(*FrameHeader)
 	// trace, if not nil, records every symbol written, and levels the
 	// levels of every transform block whose coefficients are coded.
 	trace  *[]int
@@ -268,6 +272,15 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = p.filterIntra, p.edgeFilter
 	hdr := encoderFrameHeader(seq, p.baseQIdx, p.tileColsLog2, p.tileRowsLog2)
 	hdr.AllowScreenContentTools, hdr.AllowIntraBC = p.screenContent || p.intrabc, p.intrabc
+	if p.header != nil {
+		p.header(hdr)
+		hdr.Segmentation.derive()
+		hdr.deriveLossless()
+		hdr.TxMode = TxModeLargest
+		if hdr.CodedLossless {
+			hdr.TxMode = Only4x4
+		}
+	}
 	f := newFrameState(seq, hdr)
 	var codeTile func(row, col int) []byte
 	if p.choose != nil {
@@ -555,7 +568,7 @@ func (c *predChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []t
 	best, bestSSE := types[0], uint64(math.MaxUint64)
 	for _, typ := range types {
 		forwardTransform(c.coeffs[:], res, txSz, typ, t.b.lossless)
-		nonzero := quantize(c.levels[:], c.coeffs[:], txSz, f.dcQ[p], f.acQ[p], f.bitDepth)
+		nonzero := quantize(c.levels[:], c.coeffs[:], txSz, t.dcQ[p], t.acQ[p], f.bitDepth)
 		rec := c.recon[:w*h]
 		if nonzero {
 			t.inverseResidual(rec, c.levels[:], p, txSz, typ)

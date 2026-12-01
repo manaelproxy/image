@@ -71,13 +71,48 @@ func EncodeVariedScreenContent(img image.Image, baseQIdx uint8, seed uint64) (*E
 	}})
 }
 
+// EncodeVariedSegmentation is EncodeVaried with segmentation, whose
+// segments change the quantizer index, one of them to 0, so that it is
+// lossless, and the loop filter levels, and with delta q and delta lf,
+// for every plane with delta_lf_multi if multi is set, where baseQIdx is
+// not 0. The segment_id of every block and the deltas of every
+// superblock are chosen at random. If preSkip is set, segments that skip
+// and that set the reference frame code segment_id before skip. The
+// loop filter levels stay 0, so that a decoder applies no loop filter,
+// whatever the segments and the deltas add to them. It is built only
+// with the interop build tag.
+func EncodeVariedSegmentation(img image.Image, baseQIdx uint8, seed uint64, preSkip, multi bool) (*Encoded, error) {
+	header := func(h *FrameHeader) {
+		s := &h.Segmentation
+		s.Enabled, s.UpdateMap, s.UpdateData = true, true, true
+		for i, q := range []int16{0, -30, 40, -255, 90, -100} {
+			s.FeatureEnabled[i][segLvlAltQ], s.FeatureData[i][segLvlAltQ] = true, q
+		}
+		s.FeatureEnabled[1][segLvlAltLFYV], s.FeatureData[1][segLvlAltLFYV] = true, 10
+		if preSkip {
+			s.FeatureEnabled[6][segLvlSkip] = true
+			s.FeatureEnabled[7][segLvlRefFrame] = true
+		}
+		if baseQIdx > 0 {
+			h.DeltaQPresent, h.DeltaQRes = true, uint8(seed%4)
+			h.DeltaLFPresent, h.DeltaLFRes, h.DeltaLFMulti = true, uint8(seed/4%4), multi
+		}
+	}
+	return encode(img, encodeParams{baseQIdx: baseQIdx, header: header, choose: func(src *source) blockChooser {
+		return &variedChooser{r: rand.New(rand.NewPCG(seed, 0)), quant: &predChooser{src: src}, segmentation: true}
+	}})
+}
+
 // IntraToolUse counts what a frame that DecodeFrame decodes uses of the
 // intra prediction tools: the blocks that use filter intra, those whose
 // chroma uses chroma from luma, the transform blocks predicted with a
 // directional mode while the intra edge filter is enabled, the blocks
-// with a palette, and those that use intra block copy.
+// with a palette, and those that use intra block copy. It also counts
+// the blocks of a segment other than 0, and those that code a delta q
+// or a delta lf that is not 0.
 type IntraToolUse struct {
 	FilterIntra, CFL, EdgeFilter, Palette, IntraBC int
+	Segment, DeltaQ, DeltaLF                       int
 }
 
 // DecodeFrame decodes the tiles of the 8-bit frame hdr, 4:2:0 or
@@ -98,17 +133,20 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (image.Ima
 	}
 	return f.image(hdr.UpscaledWidth, hdr.FrameHeight), IntraToolUse{
 		FilterIntra: u.filterIntra, CFL: u.cfl, EdgeFilter: u.edgeFilter, Palette: u.palette, IntraBC: u.intrabc,
+		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF,
 	}, nil
 }
 
 // variedChooser makes the choices of EncodeVaried,
-// EncodeVariedIntraTools and EncodeVariedScreenContent.
+// EncodeVariedIntraTools, EncodeVariedScreenContent and
+// EncodeVariedSegmentation.
 type variedChooser struct {
 	r     *rand.Rand
 	quant *predChooser
-	// intraTools chooses filter intra and chroma from luma too, and
-	// screenContent palettes and intra block copy.
-	intraTools, screenContent bool
+	// intraTools chooses filter intra and chroma from luma too,
+	// screenContent palettes and intra block copy, and segmentation the
+	// segment_id and the deltas.
+	intraTools, screenContent, segmentation bool
 }
 
 func (c *variedChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) (partition, bool) {
@@ -124,6 +162,9 @@ func (c *variedChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRo
 func (c *variedChooser) modes(t *tileCoder) {
 	b := &t.b
 	b.skip = c.r.IntN(5) == 0
+	if c.segmentation {
+		c.segmentModes(t)
+	}
 	b.yMode = predMode(c.r.IntN(intraModes))
 	b.uvMode = predMode(c.r.IntN(intraModes))
 	b.angleDeltaY = c.r.IntN(2*maxAngleDelta+1) - maxAngleDelta
@@ -151,6 +192,43 @@ func (c *variedChooser) modes(t *tileCoder) {
 func (c *variedChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txType, quant []int32) txType {
 	typ := types[c.r.IntN(len(types))]
 	return c.quant.quantize(t, p, x, y, txSz, []txType{typ}, quant)
+}
+
+// segmentModes gives the current block, whose skip flag is chosen, a
+// segment_id and deltas of the quantizer index and the loop filter
+// chosen at random among those the syntax can code, the deltas mostly
+// small and sometimes as large as it codes.
+func (c *variedChooser) segmentModes(t *tileCoder) {
+	b := &t.b
+	h := t.f.hdr
+	s := &h.Segmentation
+	id := c.r.IntN(s.LastActiveSegID + 1)
+	if !s.SegIDPreSkip && b.skip {
+		id, _ = t.segmentPred()
+	}
+	t.setSegment(id)
+	if s.SegIDPreSkip && h.segFeatureActive(id, segLvlSkip) {
+		b.skip = true
+	}
+	if !t.deltasCoded() {
+		return
+	}
+	delta := func() int {
+		if c.r.IntN(4) == 0 {
+			return c.r.IntN(2*maxDelta+1) - maxDelta
+		}
+		return c.r.IntN(2*deltaQSmall+3) - deltaQSmall - 1
+	}
+	b.deltaQ = delta()
+	if h.DeltaLFPresent {
+		n := 1
+		if h.DeltaLFMulti {
+			n = frameLFCount - 2*b2i(t.f.numPlanes == 1)
+		}
+		for i := range n {
+			b.deltaLF[i] = delta()
+		}
+	}
 }
 
 // screenContentModes gives the current block intra block copy, with a

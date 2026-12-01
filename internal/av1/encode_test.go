@@ -188,6 +188,9 @@ func (c *randomChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRo
 func (c *randomChooser) modes(t *tileCoder) {
 	b := &t.b
 	b.skip = c.r.IntN(3) == 0
+	// The segment first, since Lossless, which chroma from luma
+	// depends on, is that of the segment.
+	randomSegment(c.r, t)
 	b.yMode = predMode(c.r.IntN(intraModes))
 	b.uvMode = predMode(c.r.IntN(intraModes))
 	b.angleDeltaY = c.r.IntN(2*maxAngleDelta+1) - maxAngleDelta
@@ -375,6 +378,24 @@ func TestEncodeRandomChoices(t *testing.T) {
 		{name: "intrabc", w: 320, h: 320, params: encodeParams{baseQIdx: q, intrabc: true}},
 		{name: "intrabc-tiles", w: 640, h: 330, params: encodeParams{baseQIdx: q, intrabc: true, tileColsLog2: 1, tileRowsLog2: 1}},
 		{name: "lossless-intrabc", w: 330, h: 270, params: encodeParams{intrabc: true}},
+		// Segmentation, with a lossless segment, with few segments, and
+		// with segment_id before skip; delta q and delta lf at each
+		// delta_q_res and delta_lf_res, with and without delta_lf_multi;
+		// and all of them with tiles and with the other tools. A frame
+		// that allows intra block copy codes no delta lf.
+		{name: "segmentation", w: 256, h: 192, params: encodeParams{baseQIdx: q, header: segmentHeader(segmentsAll, false, 0, false, 0, false)}},
+		{name: "segmentation-lossless", w: 100, h: 60, params: encodeParams{baseQIdx: q, header: segmentHeader(segmentsLossless, false, 0, false, 0, false)}},
+		{name: "segmentation-few", w: 100, h: 60, params: encodeParams{baseQIdx: q, header: segmentHeader(segmentsFew, false, 0, false, 0, false)}},
+		{name: "segmentation-preskip", w: 100, h: 60, params: encodeParams{baseQIdx: q, header: segmentHeader(segmentsPreSkip, false, 0, false, 0, false)}},
+		{name: "lossless-segments", w: 100, h: 60, params: encodeParams{header: segmentHeader(segmentsLossless, false, 0, false, 0, false)}},
+		{name: "delta-q", w: 256, h: 192, params: encodeParams{baseQIdx: q, header: segmentHeader(nil, true, 0, false, 0, false)}},
+		{name: "delta-q-res3", w: 256, h: 192, params: encodeParams{baseQIdx: 20, header: segmentHeader(nil, true, 3, false, 0, false)}},
+		{name: "delta-lf", w: 256, h: 192, params: encodeParams{baseQIdx: q, header: segmentHeader(nil, true, 1, true, 3, false)}},
+		{name: "delta-lf-multi", w: 256, h: 192, params: encodeParams{baseQIdx: q, header: segmentHeader(nil, true, 2, true, 1, true)}},
+		{name: "segmentation-delta-tiles", w: 256, h: 192, params: encodeParams{baseQIdx: q, tileColsLog2: 2, tileRowsLog2: 1, header: segmentHeader(segmentsAll, true, 1, true, 0, true)}},
+		{name: "segmentation-delta-lossless", w: 256, h: 192, params: encodeParams{baseQIdx: q, header: segmentHeader(segmentsLossless, true, 0, true, 0, false)}},
+		{name: "segmentation-delta-tools", w: 256, h: 192, params: encodeParams{baseQIdx: q, filterIntra: true, edgeFilter: true, screenContent: true, header: segmentHeader(segmentsPreSkip, true, 1, true, 1, true)}},
+		{name: "segmentation-delta-intrabc", w: 320, h: 320, params: encodeParams{baseQIdx: q, intrabc: true, header: segmentHeader(segmentsAll, true, 1, false, 0, false)}},
 	} {
 		for _, mono := range []bool{false, true} {
 			name := tc.name + "/420"
@@ -543,8 +564,6 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 		name   string
 		mutate func(*SequenceHeader, *FrameHeader)
 	}{
-		{"segmentation", func(_ *SequenceHeader, h *FrameHeader) { h.Segmentation.Enabled = true }},
-		{"delta q", func(_ *SequenceHeader, h *FrameHeader) { h.DeltaQPresent = true }},
 		{"loop restoration", func(_ *SequenceHeader, h *FrameHeader) { h.LoopRestoration.UsesLr = true }},
 		{"tx mode select", func(_ *SequenceHeader, h *FrameHeader) { h.TxMode = TxModeSelect }},
 		{"quantizer matrices", func(_ *SequenceHeader, h *FrameHeader) { h.Quantization.UsingQMatrix = true }},
