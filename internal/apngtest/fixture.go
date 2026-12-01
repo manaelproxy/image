@@ -18,12 +18,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package apngtest writes the APNG datastreams that the tests of package
-// apng decode, and that the interoperability tests give a reference
-// decoder too. It builds every chunk from the PNG Specification, Third
-// Edition, itself, with compress/zlib for the image data, and shares no
-// code with the decoder or the encoder, so that a fixture does not
-// inherit their reading of the text. It is imported only from tests.
 package apngtest
 
 import (

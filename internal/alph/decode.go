@@ -28,11 +28,6 @@ import (
 	"manael.org/x/image/internal/vp8l"
 )
 
-// FormatError reports that the input is not a valid 'ALPH' chunk.
-type FormatError string
-
-func (e FormatError) Error() string { return "alph: invalid format: " + string(e) }
-
 // maxDimension is the largest width or height of a WebP image: the VP8X
 // canvas and the VP8 frame both hold it in 14 bits, RFC 9649, Section 2.7,
 // and RFC 6386, Section 9.1.

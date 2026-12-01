@@ -50,12 +50,6 @@ type Image struct {
 	Primaries Primaries
 }
 
-// UnsupportedError reports an image that the package does not convert
-// because a buffer for it would take more bytes than an int counts.
-type UnsupportedError string
-
-func (e UnsupportedError) Error() string { return "hdrcolor: unsupported feature: " + string(e) }
-
 // MaxBuffer is the largest buffer, in bytes, that the package allocates,
 // and the limit that its callers pass to CheckBuffer: the largest that an
 // int counts, 2 GiB - 1 where an int is 32 bits. Buffers are sized with

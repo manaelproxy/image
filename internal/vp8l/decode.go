@@ -27,17 +27,6 @@ import (
 	"io"
 )
 
-// FormatError reports that the input is not a valid VP8L bitstream.
-type FormatError string
-
-func (e FormatError) Error() string { return "vp8l: invalid format: " + string(e) }
-
-// UnsupportedError reports that the input exceeds a limit of the decoder
-// that RFC 9649 does not set.
-type UnsupportedError string
-
-func (e UnsupportedError) Error() string { return "vp8l: unsupported: " + string(e) }
-
 // errUnexpectedEOF is returned for a bitstream that ends before the image
 // does.
 var errUnexpectedEOF = io.ErrUnexpectedEOF

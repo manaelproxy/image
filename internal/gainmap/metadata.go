@@ -27,20 +27,6 @@ import (
 	"manael.org/x/image/internal/hdrcolor"
 )
 
-// FormatError reports metadata, or a gain map, that the format does not
-// allow. The Ultra HDR decoder returns it for a file whose metadata or gain
-// map is invalid; Ultra HDR v1.1, "Handle invalid metadata", says that
-// such a gain map is ignored and the base image displayed.
-type FormatError string
-
-func (e FormatError) Error() string { return "gainmap: invalid format: " + string(e) }
-
-// UnsupportedError reports a valid gain map that the package does not
-// apply, such as one larger than the base image.
-type UnsupportedError string
-
-func (e UnsupportedError) Error() string { return "gainmap: unsupported feature: " + string(e) }
-
 // checkBuffer is hdrcolor.CheckBuffer, for the buffers of the gain map, with
 // its error as an UnsupportedError of this package.
 func checkBuffer(w, h, size int, limit uint64) error {
