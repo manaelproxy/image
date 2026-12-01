@@ -26,7 +26,7 @@
 // the inverse transforms with forward transforms that match them. On
 // them it builds the tile syntax of an intra frame, the intra
 // prediction process, the dequantization and reconstruction, the loop
-// filter and CDEF, and a still-image encoder.
+// filter, CDEF and the upscaling of superres, and a still-image encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
@@ -111,9 +111,9 @@
 // segment select, and adds their inverse transform to the prediction.
 // Encode chooses neither chroma from luma nor filter intra, and enables
 // no edge filter, palette, intra block copy, segmentation, delta q,
-// quantizer matrices, TX_MODE_SELECT, loop filter or CDEF. The tile
-// syntax codes the cdef_idx of read_cdef() (Section 5.11.56), but not
-// loop restoration, and the reading direction returns an
+// quantizer matrices, TX_MODE_SELECT, loop filter, CDEF or superres.
+// The tile syntax codes the cdef_idx of read_cdef() (Section 5.11.56),
+// but not loop restoration, and the reading direction returns an
 // UnsupportedError for a frame that uses it.
 //
 // The tile syntax decodes frames of 8 and 10 bits, those of the Main
@@ -139,10 +139,10 @@
 // CDEF, the upscaling of superres and loop restoration. decodeFrame
 // runs the tiles and then wrapUp, the step that applies those of them
 // that the package implements, which are the loop filter process of
-// Section 7.14 and the CDEF process of Section 7.15 so far; the tile
-// syntax records LoopfilterTxSizes for the first as transform_block()
-// does, in a frame whose loop filter levels are not all 0, and cdef_idx
-// for the second. The loop filter takes the level of each edge from the
+// Section 7.14, the CDEF process of Section 7.15 and the upscaling
+// process of Section 7.16 so far; the tile syntax records
+// LoopfilterTxSizes for the first as transform_block() does, in a frame
+// whose loop filter levels are not all 0, and cdef_idx for the second. The loop filter takes the level of each edge from the
 // segment and the delta lf of its block, filters only the edges of
 // transform blocks, since every block of an intra frame is intra, and
 // filters every vertical edge of a plane before any horizontal one, as
@@ -150,7 +150,14 @@
 // that is not wholly skipped, and the chroma at the same place, with
 // the strengths that the cdef_idx of its 64 × 64 block selects, reading
 // the samples that the loop filter leaves and writing a new frame, so
-// that no block reads a sample that another has filtered.
+// that no block reads a sample that another has filtered. A frame that
+// uses superres is coded FrameWidth samples wide, and the upscaling
+// widens each row of the frame that CDEF leaves to UpscaledWidth with
+// the 8-tap filters of Upscale_Filter, at the positions that
+// SuperresDenom gives, into a new frame that the decoder returns. The
+// process upscales the frame before CDEF too, for loop restoration,
+// which the package does not apply yet, so that only the frame after
+// CDEF is upscaled.
 //
 // # Encoding
 //
@@ -256,5 +263,9 @@
 // walks the 8 × 8 blocks that the frame size determines, keeps cdef_idx
 // in an array of the 64 × 64 blocks of the frame, and takes as available
 // only the samples of the MiRows × MiCols mode info units of the frame,
-// which CurrFrame holds.
+// which CurrFrame holds. The upscaling allocates a frame of
+// UpscaledWidth, which the caller bounds with the frame size, and reads
+// only the columns of CurrFrame up to MiCols, to which it clamps every
+// tap; ParseFrameHeader rejects a frame whose superres would not widen
+// every plane, as Section 7.16 requires.
 package av1

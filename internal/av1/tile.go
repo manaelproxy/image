@@ -1250,7 +1250,7 @@ func decodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup func
 // samples, at the bit depth of the frame, as the output process of
 // Section 7.18 outputs them once wrapUp has filtered them; loop
 // restoration is not applied yet. They share CurrFrame's storage, whose
-// rows are longer than width.
+// rows may be longer than width.
 func (f *frameState) planes(width, height int) *ycbcr.Planes {
 	p := &ycbcr.Planes{
 		Width: width, Height: height, BitDepth: f.bitDepth,

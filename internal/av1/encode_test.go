@@ -528,6 +528,17 @@ func TestEncodeRandomChoices(t *testing.T) {
 		{name: "cdef-lossless", w: 100, h: 60, params: encodeParams{cdef: true, header: cdefHeader(3, 7)}},
 		{name: "cdef-intrabc", w: 320, h: 320, params: encodeParams{baseQIdx: q, cdef: true, intrabc: true, header: cdefHeader(3, 8)}},
 		{name: "10-bit-cdef", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: q, cdef: true, txModeSelect: true, header: headers(cdefHeader(3, 9), fuzzLoopHeader(0x5c))}},
+		// Superres at the smallest and the largest denominators, after
+		// the loop filter and CDEF, with tiles, in a frame coded
+		// lossless, which superres keeps from being all lossless, and at
+		// 10 bits.
+		{name: "superres-9", w: 100, h: 60, params: encodeParams{baseQIdx: q, superresDenom: 9}},
+		{name: "superres-16", w: 256, h: 192, params: encodeParams{baseQIdx: q, superresDenom: 16}},
+		{name: "superres-3x5", w: 3, h: 5, params: encodeParams{baseQIdx: q, superresDenom: 16}},
+		{name: "superres-filters", w: 256, h: 192, params: encodeParams{baseQIdx: q, superresDenom: 13, cdef: true, header: headers(cdefHeader(3, 10), fuzzLoopHeader(0x93))}},
+		{name: "superres-tiles", w: 640, h: 330, params: encodeParams{baseQIdx: q, superresDenom: 11, tileColsLog2: 1, tileRowsLog2: 1}},
+		{name: "superres-lossless", w: 100, h: 60, params: encodeParams{superresDenom: 12}},
+		{name: "10-bit-superres", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: q, superresDenom: 14, cdef: true, header: headers(cdefHeader(3, 11), fuzzLoopHeader(0x5c))}},
 	} {
 		for _, mono := range []bool{false, true} {
 			name := tc.name + "/420"
@@ -703,7 +714,7 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := encoderSequence(src)
-			h := encoderFrameHeader(s, testBaseQIdx, 0, 0)
+			h := encoderFrameHeader(s, testBaseQIdx, 0, 0, superresNum)
 			tc.mutate(s, h)
 			_, err := decodeTiles(s, h, []Tile{{Data: []byte{0}}}, nil)
 			var ue UnsupportedError

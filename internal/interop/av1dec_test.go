@@ -525,6 +525,81 @@ func TestAV1DecodeVariedCDEFAvifdec(t *testing.T) {
 	}
 }
 
+// TestAV1DecodeVariedSuperresAvifdec encodes corpus images with
+// av1.EncodeVariedSuperres, at 8 and 10 bits, in 4:2:0 and monochrome,
+// whose frames are coded with superres, at a SuperresDenom and with tile
+// columns chosen at random, after the loop filter and CDEF of
+// EncodeVariedCDEF, and decodes the output with avifdec. The decoded
+// planes must equal the encoder's reconstruction after the upscaling
+// process exactly, as must those that av1.DecodeFrame decodes, since the
+// process defines every upscaled sample; every SuperresDenom from 9 to
+// 16 must be coded, and some frames in two tile columns. libaom, as avifenc links it, codes no frame with
+// superres for a still image: its superres-mode is a setting of
+// aom_codec_enc_cfg, which avifenc's -a option does not reach. An image
+// narrower than 32 samples is left out: superres narrows it to a
+// FrameWidth below 16 at some SuperresDenom, which dav1d, unlike the
+// specification, raises to Min( 16, UpscaledWidth ) (see
+// parseFrameSize in internal/av1), so that it decodes the frame at
+// another width.
+func TestAV1DecodeVariedSuperresAvifdec(t *testing.T) {
+	denoms, tiled := map[int]int{}, 0
+	for _, c := range imagetest.Corpus() {
+		if c.Kind != imagetest.Photo && c.Kind != imagetest.Illustration && c.Kind != imagetest.OddSize || c.Image.Bounds().Dx() < 32 {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			for _, depth := range []int{8, 10} {
+				name := fmt.Sprintf("%s/420/%d", c.Name, depth)
+				var img image.Image = toYCbCr420(c.Image)
+				if mono {
+					name, img = fmt.Sprintf("%s/400/%d", c.Name, depth), toGrayImage(c.Image)
+				}
+				for _, q := range []uint8{60, 200} {
+					for seed := range uint64(8) {
+						seed := seed*0x35 + uint64(q) + uint64(depth)
+						t.Run(fmt.Sprintf("%s/q%d/seed%d", name, q, seed), func(t *testing.T) {
+							e, want, err := av1.EncodeVariedSuperres(img, q, depth, seed)
+							if err != nil {
+								t.Fatalf("EncodeVariedSuperres: %v", err)
+							}
+							if want == nil {
+								want = imageSamples(e.Reconstruction)
+							}
+							data := av1AVIF(t, e)
+							if d := compareSamples(avifdecPlanes(t, data), want); d != "" {
+								t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+							}
+							got, h, _, err := decodeAV1Frame(t, av1PrimaryItem(t, data))
+							if err != nil {
+								t.Fatalf("DecodeFrame: %v", err)
+							}
+							if !h.UseSuperres || h.FrameWidth >= h.UpscaledWidth {
+								t.Fatalf("use_superres %v, FrameWidth %d, UpscaledWidth %d; want a frame upscaled by superres", h.UseSuperres, h.FrameWidth, h.UpscaledWidth)
+							}
+							denoms[h.SuperresDenom]++
+							if h.TileInfo.TileCols > 1 {
+								tiled++
+							}
+							if d := compareSamples(got, want); d != "" {
+								t.Errorf("av1.DecodeFrame against the encoder's reconstruction: %s", d)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+	t.Logf("frames by SuperresDenom: %v; %d in two tile columns", denoms, tiled)
+	for d := 9; d <= 16; d++ {
+		if denoms[d] == 0 {
+			t.Errorf("no frame with SuperresDenom %d", d)
+		}
+	}
+	if tiled == 0 {
+		t.Error("no frame in two tile columns")
+	}
+}
+
 // av1SegmentationCases are the libaom settings, passed through avifenc,
 // that code segmentation, delta q or delta lf. libaom writes delta q for
 // a still image, which avifenc encodes with libaom's all intra usage, in

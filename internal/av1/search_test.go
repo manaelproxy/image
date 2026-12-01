@@ -194,7 +194,7 @@ func TestRDChooserCost(t *testing.T) {
 					sse += planeSSE(img, e.Reconstruction.(*image.YCbCr), p)
 				}
 				src, _ := newSource(img)
-				f := newFrameState(encoderSequence(src), encoderFrameHeader(encoderSequence(src), q, 0, 0))
+				f := newFrameState(encoderSequence(src), encoderFrameHeader(encoderSequence(src), q, 0, 0, superresNum))
 				lambda := float64(newRDChooser(src, f).lambda) / 65536 * costScale
 				return float64(sse) + lambda*float64(8*len(e.Data))
 			}

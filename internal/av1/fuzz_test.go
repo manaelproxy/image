@@ -378,7 +378,12 @@ func FuzzEncode(f *testing.F) {
 // chooses from lf, which leaves the tile syntax as it is, so that each
 // seed takes a different one, and with CDEF, which fuzzCDEF chooses from
 // cdef; read_cdef() reads cdef_idx in the tiles, so that the seeds that
-// take it are coded with it.
+// take it are coded with it. A frame that does not allow intra block
+// copy, which a frame with superres cannot, is coded with superres if
+// superres is not 0, with SuperresDenom 9 + superres % 8, so that the
+// tiles cover FrameWidth and the upscaling process widens the frame to
+// w; the seeds without intra block copy whose index is 1 modulo 4 are
+// coded with it.
 func FuzzDecodeTiles(f *testing.F) {
 	type seed struct {
 		flags, seg uint8
@@ -426,6 +431,11 @@ func FuzzDecodeTiles(f *testing.F) {
 			numPlanes := 3 - 2*int(flags&1)
 			p.cdef, p.header = true, headers(p.header, func(h *FrameHeader) { fuzzCDEF(h, numPlanes, cdef) })
 		}
+		var superres uint8
+		if flags&0x08 == 0 && i%4 == 1 {
+			superres = uint8(i)
+			p.superresDenom = fuzzSuperresDenom(superres)
+		}
 		e, err := encode(fuzzImage(s.w, s.h, flags&1 != 0, []byte{3, 50, 200}), p)
 		if err != nil {
 			f.Fatal(err)
@@ -439,9 +449,9 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, byte(len(tile.Data)))
 			tiles = append(tiles, tile.Data...)
 		}
-		f.Add(uint8(s.w), uint8(s.h), flags, seg, uint8(testBaseQIdx), high, uint8(i*0x35+0x11), cdef, tiles)
+		f.Add(uint8(s.w), uint8(s.h), flags, seg, uint8(testBaseQIdx), high, uint8(i*0x35+0x11), cdef, superres, tiles)
 	}
-	f.Fuzz(func(t *testing.T, w, h, flags, seg, q uint8, highBitdepth bool, lf, cdef uint8, data []byte) {
+	f.Fuzz(func(t *testing.T, w, h, flags, seg, q uint8, highBitdepth bool, lf, cdef, superres uint8, data []byte) {
 		if w == 0 || h == 0 {
 			return
 		}
@@ -455,7 +465,11 @@ func FuzzDecodeTiles(f *testing.F) {
 		}
 		seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = flags&0x40 != 0, flags&0x80 != 0
 		seq.EnableCDEF = cdef != 0
-		hdr := encoderFrameHeader(seq, q, int(flags>>1&3), int(flags>>4&1))
+		denom := superresNum
+		if superres != 0 && flags&0x08 == 0 {
+			seq.EnableSuperres, denom = true, fuzzSuperresDenom(superres)
+		}
+		hdr := encoderFrameHeader(seq, q, int(flags>>1&3), int(flags>>4&1), denom)
 		hdr.AllowScreenContentTools, hdr.AllowIntraBC = flags&0x08 != 0, flags&0x08 != 0
 		fuzzSegmentation(seg, hdr.AllowIntraBC)(hdr)
 		hdr.Segmentation.derive()
@@ -504,6 +518,12 @@ func FuzzDecodeTiles(f *testing.F) {
 			}
 		}
 	})
+}
+
+// fuzzSuperresDenom returns the SuperresDenom that superres, which is not
+// 0, chooses for FuzzDecodeTiles: 9 + superres % 8.
+func fuzzSuperresDenom(superres uint8) int {
+	return superresDenomMin + int(superres%8)
 }
 
 // fuzzLoopFilter sets in the frame header h, of a frame with numPlanes

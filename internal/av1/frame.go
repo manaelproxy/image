@@ -419,7 +419,15 @@ func (f *FrameHeader) parse(r *bitReader, seq *SequenceHeader, h OBUHeader) erro
 }
 
 // parseFrameSize reads frame_size(), superres_params() and render_size(),
-// Sections 5.9.5, 5.9.8 and 5.9.6.
+// Sections 5.9.5, 5.9.8 and 5.9.6, and checks the requirement of
+// bitstream conformance of the upscaling process of Section 7.16 that
+// superres widens every plane.
+//
+// FrameWidth is the value that superres_params() gives, even below 16.
+// dav1d and libaom keep it at least Min( 16, UpscaledWidth ), as every
+// level of Annex A but seq_level_idx 31 requires FrameWidth to be at
+// least 16, and so decode a frame that superres narrows below 16, which
+// only a sequence at that level can code, at another width.
 func (f *FrameHeader) parseFrameSize(r *bitReader, seq *SequenceHeader) error {
 	if f.FrameSizeOverride {
 		f.UpscaledWidth = int(r.f(seq.FrameWidthBits)) + 1
@@ -439,6 +447,9 @@ func (f *FrameHeader) parseFrameSize(r *bitReader, seq *SequenceHeader) error {
 		f.SuperresDenom = int(r.f(superresDenomBits)) + superresDenomMin
 	}
 	f.FrameWidth = (f.UpscaledWidth*superresNum + f.SuperresDenom/2) / f.SuperresDenom
+	if !superresWidths(&seq.ColorConfig, f) {
+		return FormatError("superres that does not widen every plane")
+	}
 	f.MiCols = 2 * ((f.FrameWidth + 7) >> 3)
 	f.MiRows = 2 * ((f.FrameHeight + 7) >> 3)
 	if r.flag() { // render_and_frame_size_different
