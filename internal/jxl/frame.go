@@ -736,12 +736,19 @@ const minTOCEntryBits = 12
 // but is not the last, since the package decodes still images, or one
 // larger than the level allows the image to be.
 func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, error) {
+	fr, _, err := parseFrame(codestream, offset, h, level)
+	return fr, err
+}
+
+// parseFrame is ParseFrame, and also returns the position, in bits after
+// offset, at which the table of contents starts.
+func parseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, uint64, error) {
 	limits, err := limitsOf(level)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if offset < h.Len || offset > len(codestream) {
-		return nil, errors.New("jxl: frame offset outside the codestream")
+		return nil, 0, errors.New("jxl: frame offset outside the codestream")
 	}
 	preview := h.Metadata.Preview != nil && offset == h.Len
 	image := h.Size
@@ -753,11 +760,11 @@ func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, e
 	fr := &Frame{Preview: preview}
 	fr.Header = readFrameHeader(r, &h.Metadata, image, preview)
 	if r.err != nil {
-		return nil, r.err
+		return nil, 0, r.err
 	}
 	f := &fr.Header
 	if !preview && f.Type.displayed() && f.Duration > 0 && !f.IsLast {
-		return nil, UnsupportedError("animation of more than one frame")
+		return nil, 0, UnsupportedError("animation of more than one frame")
 	}
 
 	// The frame is checked against the limits of the image, so that what
@@ -769,7 +776,7 @@ func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, e
 	d := &fr.Dimensions
 	uw, uh := uint64(d.UpsampledWidth), uint64(d.UpsampledHeight)
 	if uw > limits.maxDimension || uh > limits.maxDimension || uw*uh > limits.maxPixels {
-		return nil, UnsupportedError(fmt.Sprintf("frame of %d×%d at level %d", uw, uh, level))
+		return nil, 0, UnsupportedError(fmt.Sprintf("frame of %d×%d at level %d", uw, uh, level))
 	}
 
 	// The table of contents follows the header: a bit for the permutation,
@@ -783,25 +790,26 @@ func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, e
 	// 65536 sections, which the limits of level 5 can exceed; this does
 	// not.
 	n := tocEntries(d, f.Passes.NumPasses)
+	tocPos := r.pos
 	permuted := r.bool()
 	if r.err != nil {
-		return nil, r.err
+		return nil, 0, r.err
 	}
 	var perm []uint32
 	if permuted {
 		if n > r.remaining()/minTOCEntryBits {
-			return nil, io.ErrUnexpectedEOF
+			return nil, 0, io.ErrUnexpectedEOF
 		}
 		if perm = readPermutation(r, n); r.err != nil {
-			return nil, r.err
+			return nil, 0, r.err
 		}
 	}
 	r.zeroPadToByte()
 	if r.err != nil {
-		return nil, r.err
+		return nil, 0, r.err
 	}
 	if n > r.remaining()/minTOCEntryBits {
-		return nil, io.ErrUnexpectedEOF
+		return nil, 0, io.ErrUnexpectedEOF
 	}
 	sizes := make([]uint32, n)
 	for i := range sizes {
@@ -809,7 +817,7 @@ func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, e
 	}
 	r.zeroPadToByte()
 	if r.err != nil {
-		return nil, r.err
+		return nil, 0, r.err
 	}
 
 	// The sections follow the table of contents in the order of the
@@ -822,7 +830,7 @@ func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, e
 	var sum uint64
 	for i, size := range sizes {
 		if uint64(size) > left-sum {
-			return nil, io.ErrUnexpectedEOF
+			return nil, 0, io.ErrUnexpectedEOF
 		}
 		stored[i] = Section{Start: start + int(sum), End: start + int(sum) + int(size)}
 		sum += uint64(size)
@@ -835,5 +843,5 @@ func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, e
 		}
 	}
 	fr.End = start + int(sum)
-	return fr, nil
+	return fr, tocPos, nil
 }

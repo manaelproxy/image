@@ -32,54 +32,6 @@ import (
 // maps, prefix codes of 256 tokens of 8 bits each, and ANS
 // distributions in their general form at full precision.
 
-// u8 writes v as U8() codes it.
-func (w *bitWriter) u8(v uint32) {
-	if v == 0 {
-		w.bool(false)
-		return
-	}
-	n := uint(bits.Len32(v) - 1)
-	w.bool(true)
-	w.u(3, uint64(n))
-	w.u(n, uint64(v-1<<n))
-}
-
-// u16 writes v as the 16-bit counterpart of U8().
-func (w *bitWriter) u16(v uint32) {
-	if v == 0 {
-		w.bool(false)
-		return
-	}
-	n := uint(bits.Len32(v) - 1)
-	w.bool(true)
-	w.u(4, uint64(n))
-	w.u(n, uint64(v-1<<n))
-}
-
-// encode splits v into a token and its raw bits, the inverse of value.
-func (c hybridUint) encode(v uint32) (token uint32, n uint, raw uint32) {
-	split := uint32(1) << c.splitExponent
-	if v < split {
-		return v, 0, 0
-	}
-	e := uint32(bits.Len32(v) - 1)
-	m := v - 1<<e
-	token = split + (e-c.splitExponent)<<(c.msbInToken+c.lsbInToken) +
-		(m>>(e-c.msbInToken))<<c.lsbInToken + m&(1<<c.lsbInToken-1)
-	n = uint(e - c.msbInToken - c.lsbInToken)
-	return token, n, v >> c.lsbInToken & (1<<n - 1)
-}
-
-// hybridUint writes the configuration c for an alphabet of
-// 2^logAlphaSize tokens.
-func (w *bitWriter) hybridUint(c hybridUint, logAlphaSize uint32) {
-	w.u(uint(bits.Len32(logAlphaSize)), uint64(c.splitExponent))
-	if c.splitExponent != logAlphaSize {
-		w.u(uint(bits.Len32(c.splitExponent)), uint64(c.msbInToken))
-		w.u(uint(bits.Len32(c.splitExponent-c.msbInToken)), uint64(c.lsbInToken))
-	}
-}
-
 // testCode is an entropy code for the tests to write.
 type testCode struct {
 	lz77 lz77Params

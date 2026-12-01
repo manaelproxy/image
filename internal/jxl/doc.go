@@ -26,7 +26,8 @@
 // frame, and returns the byte range of each section of the frame, for the
 // decoders of its groups. It decodes the entropy-coded streams that the
 // ICC profile and a permuted table of contents are, with the entropy
-// decoder that the decoders of the sections will share.
+// decoder that the decoders of the sections will share, and writes them
+// with the entropy encoder that the image encoders will share.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -165,4 +166,32 @@
 //     by constants of the format, as in libjxl. The window grows with the
 //     symbols decoded, up to 2^20 of them, and copies are made a symbol at
 //     a time, as the user of the stream asks for symbols.
+//
+// # Entropy encoding
+//
+// The encoder writes the streams that the decoder reads, from every
+// symbol of a stream and its context at once, and makes the choices that
+// the format leaves to it, by the exact size of what it writes where it
+// can and otherwise by the entropy of the tokens: LZ77 copies, found by a
+// single greedy pass, if they make the stream smaller; the clusters,
+// ranges of the contexts fixed by their indices, as many as make the
+// stream smallest; how the context map is written; a hybrid integer
+// configuration for each cluster; and prefix codes, of at most 15 bits,
+// or ANS distributions, coded from the last token to the first. How
+// these choices keep clear of patents is recorded in PATENTS.md and in
+// the comments on findCopies, groupContexts and writeANSTokens. It writes
+// with them an embedded ICC profile, its tag table and type signatures as
+// the commands of the ICC scheme and the rest inserted, and the
+// permutation of a table of contents. ReplaceICC and PermuteSections
+// write these into a codestream that cjxl wrote, so that libjxl checks
+// the encoder before an image encoder exists.
+//
+// The writers check their arguments and return an error, writing
+// nothing, for a stream of no contexts or a symbol outside them, an ICC
+// profile of no bytes or of more than 2^28, a permutation that is not one
+// of its indices and a section larger than a table of contents codes.
+// The streams they write are always ones the decoder reads: an ICC
+// profile is read back, and written with a code of 8 bits a byte if the
+// decoder would refuse it for decoding more than 256 bytes for each byte
+// read.
 package jxl
