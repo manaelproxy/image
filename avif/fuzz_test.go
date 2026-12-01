@@ -1,0 +1,155 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package avif
+
+import (
+	"bytes"
+	"image"
+	"image/color"
+	"testing"
+)
+
+// fuzzImage returns an image of the kind that kind selects, w pixels wide
+// and with bounds starting at (x0, y0), whose pixels come from pix, or nil
+// if pix is too short for one row. RGBA is made valid premultiplied
+// colour, and YCbCr and Paletted take their samples and palette from pix
+// as they are.
+func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
+	rect := func(h int) image.Rectangle { return image.Rect(x0, y0, x0+w, y0+h) }
+	switch kind % 6 {
+	case 0:
+		h := min(len(pix)/(4*w), 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewNRGBA(rect(h))
+		copy(m.Pix, pix)
+		return m
+	case 1:
+		h := min(len(pix)/(4*w), 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewRGBA(rect(h))
+		copy(m.Pix, pix)
+		for i := 0; i < len(m.Pix); i += 4 {
+			a := m.Pix[i+3]
+			m.Pix[i], m.Pix[i+1], m.Pix[i+2] = min(m.Pix[i], a), min(m.Pix[i+1], a), min(m.Pix[i+2], a)
+		}
+		return m
+	case 2:
+		h := min(len(pix)/w, 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewGray(rect(h))
+		copy(m.Pix, pix)
+		return m
+	case 3:
+		// 4:2:0 takes 1.5 bytes per pixel on even sizes, and the chroma
+		// planes round up.
+		h := min(len(pix)*2/(3*w), 64)
+		if h == 0 {
+			return nil
+		}
+		// image.NewYCbCr halves coordinates by truncating division, which
+		// makes the chroma planes too small for an odd negative origin.
+		x0, y0 = max(x0, 0), max(y0, 0)
+		m := image.NewYCbCr(rect(h), image.YCbCrSubsampleRatio420)
+		n := copy(m.Y, pix)
+		n += copy(m.Cb, pix[n:])
+		copy(m.Cr, pix[n:])
+		return m
+	case 4:
+		h := min(len(pix)/(8*w), 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewNRGBA64(rect(h))
+		copy(m.Pix, pix)
+		return m
+	default:
+		if len(pix) < 4 {
+			return nil
+		}
+		// The first byte sets the palette size, up to 16 colours.
+		var p color.Palette
+		for i := 1; i+4 <= len(pix) && len(p) <= int(pix[0]%16); i += 4 {
+			p = append(p, color.NRGBA{pix[i], pix[i+1], pix[i+2], pix[i+3]})
+		}
+		if len(p) == 0 {
+			return nil
+		}
+		indices := pix[1+4*len(p):]
+		h := min(len(indices)/w, 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewPaletted(rect(h), p)
+		for i := range m.Pix {
+			m.Pix[i] = indices[i] % uint8(len(p))
+		}
+		return m
+	}
+}
+
+// FuzzEncode encodes images of each type, content, origin and quality
+// with Encode, and checks the properties that Encode documents: it
+// succeeds for every image of a valid size, and writes a file that
+// internal/heif reads, whose items match the frames that encode returns,
+// whose alpha is exact and whose colour image is monochrome exactly
+// for a greyscale image. It cannot check the AV1 frames against a
+// decoder outside internal/interop, so it checks them against the
+// reconstruction that av1.Encode returns, which internal/av1 checks
+// against its own decoding.
+func FuzzEncode(f *testing.F) {
+	gradient := func(w, h int, a uint8) []byte {
+		m := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			for x := range w {
+				m.SetNRGBA(x, y, color.NRGBA{uint8(x * 255 / w), uint8(y * 255 / h), 0x80, a})
+			}
+		}
+		return m.Pix
+	}
+	f.Add(uint8(0), uint8(16), int8(0), int8(0), uint8(75), gradient(17, 9, 0x80))
+	f.Add(uint8(1), uint8(8), int8(-3), int8(5), uint8(100), gradient(9, 9, 0x40))
+	f.Add(uint8(2), uint8(0), int8(1), int8(1), uint8(1), []byte{0x00})
+	f.Add(uint8(3), uint8(4), int8(0), int8(-1), uint8(50), bytes.Repeat([]byte{0x10, 0x80, 0xf0}, 32))
+	f.Add(uint8(4), uint8(5), int8(2), int8(0), uint8(20), gradient(10, 6, 0xff))
+	f.Add(uint8(5), uint8(7), int8(2), int8(0), uint8(90), bytes.Repeat([]byte{0x03, 0xff, 0x00, 0x7f, 0x80}, 40))
+	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, quality uint8, pix []byte) {
+		src := fuzzImage(kind, int(width)%64+1, int(x0), int(y0), pix)
+		if src == nil {
+			return
+		}
+		o := &Options{Quality: int(quality)}
+		var buf bytes.Buffer
+		if err := Encode(&buf, src, o); err != nil {
+			t.Fatalf("Encode of %T %v: %v", src, src.Bounds(), err)
+		}
+		e, err := encode(src, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkFile(t, buf.Bytes(), src, e)
+	})
+}

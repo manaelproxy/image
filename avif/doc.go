@@ -18,15 +18,64 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package avif will implement an AVIF image decoder and encoder.
+// Package avif implements an AVIF image encoder.
 //
-// AVIF stores AV1 intra frames in a HEIF (ISO/IEC 23008-12) container and is
-// specified by the AV1 Image File Format; the coded image is specified by
-// the AV1 Bitstream & Decoding Process Specification. The package is planned
-// to cover still images only. The API follows image/jpeg and image/png:
-// Decode, DecodeConfig and Encode, with the "avif" format registered through
-// image.RegisterFormat. See the repository README for the full scope,
-// limitations and API conventions.
+// AVIF stores AV1 intra frames in a HEIF (ISO/IEC 23008-12) container and
+// is specified by the AV1 Image File Format; the coded image is specified
+// by the AV1 Bitstream & Decoding Process Specification. The package
+// covers still images. The encoder is written from the specifications,
+// for the container, the AV1 bitstream and the colour conversion alike,
+// and the package imports nothing outside the standard library.
 //
-// Nothing is implemented yet, so the package exports no identifiers.
+// The package exports Encode only, which follows image/jpeg and
+// image/png. Decode and DecodeConfig, and the registration of the "avif"
+// format with image.RegisterFormat, are added once the AV1 decoder
+// conforms to the Main profile, as the AOMedia Patent License requires
+// of a decoder it covers; until then, importing the package registers
+// nothing. See the repository README for the scope, limitations and API
+// conventions, and PATENTS.md for the patent terms.
+//
+// A binary that includes the package carries the AOMedia Patent License
+// 1.0, in the repository's AOM_PATENT_LICENSE file, in its documentation
+// or legal notices, as Section 1.2.1 of that licence requires.
+//
+// # Encoding
+//
+// Encode writes an image as an AV1 intra frame of the Main profile: 8-bit
+// Y′CbCr with 4:2:0 chroma subsampling, by the BT.601 matrix in the full
+// range, or a monochrome frame for a greyscale image. The colour values
+// are taken to be sRGB, as the file says in its colour description. An
+// image that is not opaque gets an alpha auxiliary image, coded
+// losslessly, so that its alpha is kept exactly. Options.Quality sets
+// the quantizer of the colour image, from 1 to 100 as in image/jpeg; at
+// 100 the frame is lossless, so that only the conversion to Y′CbCr
+// rounds the colour.
+//
+// The frame is coded at the maximum parameters level of AV1, which
+// constrains nothing, so the file declares no AVIF profile brand, such
+// as the 'MA1B' of the Baseline profile, which requires level 5.1 or
+// lower. The file holds no ICC profile, Exif or XMP metadata, and none
+// of the transformative properties, such as rotation or cropping. Nor
+// does the package write image sequences ('avis'), samples of more than
+// 8 bits, or HDR images with the PQ or HLG transfer functions.
+//
+// # Resources
+//
+// Encode takes time and memory in proportion to the number of pixels of
+// the image. On one goroutine it allocates about 13 bytes per pixel in
+// all for an opaque image and 18 for one with alpha, and the AV1
+// encoder's search runs in up to GOMAXPROCS goroutines besides the
+// caller's, each of which allocates about 2 MiB of scratch space more.
+// The output does not depend on how many goroutines the search runs in,
+// so no option sets it. Encode rejects a nil image, or one of a size
+// outside 1x1 to 65536x65536, with a FormatError before anything is
+// allocated or written. Where an int is 32 bits it also rejects, with an
+// UnsupportedError, an image whose frame, rounded up to whole superblocks
+// of 128x128 samples, holds 2³⁰ samples or more, since its memory could
+// not be counted.
+//
+// The package keeps no mutable state, so Encode may be called from any
+// number of goroutines at once, each with its own writer. Like
+// image/jpeg, it takes no context and runs to its end once called, so a
+// server that encodes many images bounds how many encodes run at once.
 package avif

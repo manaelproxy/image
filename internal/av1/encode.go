@@ -297,10 +297,28 @@ func newSource(img image.Image) (*source, error) {
 	default:
 		return nil, UnsupportedError("image type other than *image.YCbCr and *image.Gray")
 	}
-	if s.width < 1 || s.height < 1 || s.width > maxEncodeSize || s.height > maxEncodeSize {
-		return nil, UnsupportedError("image size")
+	if err := CheckSize(s.width, s.height); err != nil {
+		return nil, err
 	}
 	return &s, nil
+}
+
+// CheckSize returns an UnsupportedError for a width or height that
+// Encode does not encode: below 1, above 65536, or so large that the
+// frame Encode reconstructs into, of 2 bytes per sample over whole
+// superblocks of 128 × 128 samples, is more bytes than an int counts.
+// Nothing from 1 to 65536 is rejected where an int is 64 bits; where it
+// is 32 bits, the image has fewer than 2³⁰ samples once its sides are
+// rounded up to multiples of 128.
+func CheckSize(width, height int) error {
+	if width < 1 || height < 1 || width > maxEncodeSize || height > maxEncodeSize {
+		return UnsupportedError("image size")
+	}
+	const sb = 128
+	if ((uint64(width)+sb-1)/sb)*((uint64(height)+sb-1)/sb)*sb*sb*2 > math.MaxInt {
+		return UnsupportedError("image size larger than an int counts")
+	}
+	return nil
 }
 
 // crop narrows the source to its first width columns, and its chroma
