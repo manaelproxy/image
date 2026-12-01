@@ -66,15 +66,17 @@ var remapLrType = [4]RestorationType{RestoreNone, RestoreSwitchable, RestoreWien
 // them that later stages use.
 //
 // Inter and switch frames, which need the state of the reference frames
-// to parse, and film grain parameters are not read: ParseFrameHeader
-// returns an UnsupportedError for them. Neither is the state that
-// uncompressed_header() updates outside the frame, such as RefValid,
-// which the decoding process keeps.
+// to parse, are not read: ParseFrameHeader returns an UnsupportedError
+// for them. Neither is the state that uncompressed_header() updates
+// outside the frame, such as RefValid, which the decoding process keeps,
+// nor the film grain parameters that load_grain_params() loads from a
+// reference frame.
 type FrameHeader struct {
 	// ShowExistingFrame is show_existing_frame. With it, only
 	// FrameToShowMapIdx and the two fields after it are read: the frame
-	// to show is a reference frame, whose header the decoding process
-	// holds.
+	// to show is a reference frame, whose header and film grain
+	// parameters, which load_grain_params() loads with grain_seed, the
+	// decoding process holds.
 	ShowExistingFrame bool
 	FrameToShowMapIdx uint8
 	// FramePresentationTime is temporal_point_info() (Section 5.9.31),
@@ -150,6 +152,10 @@ type FrameHeader struct {
 	LoopRestoration LoopRestorationParams
 	TxMode          TxMode
 	ReducedTxSet    bool
+	// FilmGrain is film_grain_params(), Section 5.9.30, the zero value
+	// unless the sequence header sets film_grain_params_present and the
+	// frame is shown or showable.
+	FilmGrain FilmGrainParams
 }
 
 // TileInfo is tile_info(), Section 5.9.15.
@@ -245,10 +251,9 @@ type LoopRestorationParams struct {
 // OBU header h, which gives the layer of buffer_removal_time, including
 // its trailing bits, for the sequence header seq.
 //
-// An inter or switch frame, or a frame that applies film grain, is
-// unsupported. A payload that ends early, has no valid trailing bits, or
-// breaks a requirement of Section 6.8 that the header alone can be
-// checked against is malformed.
+// An inter or switch frame is unsupported. A payload that ends early,
+// has no valid trailing bits, or breaks a requirement of Section 6.8
+// that the header alone can be checked against is malformed.
 func ParseFrameHeader(seq *SequenceHeader, h OBUHeader, payload []byte) (*FrameHeader, error) {
 	r := &bitReader{data: payload}
 	f, err := parseUncompressedHeader(r, seq, h)
@@ -412,8 +417,8 @@ func (f *FrameHeader) parse(r *bitReader, seq *SequenceHeader, h OBUHeader) erro
 	// read nothing in an intra frame, and global_motion_params() leaves
 	// every reference at IDENTITY.
 	f.ReducedTxSet = r.flag()
-	if seq.FilmGrainParamsPresent && (f.ShowFrame || f.ShowableFrame) && r.flag() { // apply_grain
-		return UnsupportedError("film grain synthesis")
+	if seq.FilmGrainParamsPresent && (f.ShowFrame || f.ShowableFrame) {
+		return f.FilmGrain.parse(r, &seq.ColorConfig, f.FrameType)
 	}
 	return nil
 }
@@ -931,7 +936,7 @@ func (f *FrameHeader) write(w *bitWriter, seq *SequenceHeader, h OBUHeader) {
 	}
 	w.flag(f.ReducedTxSet)
 	if seq.FilmGrainParamsPresent && (f.ShowFrame || f.ShowableFrame) {
-		w.flag(false) // apply_grain
+		f.FilmGrain.write(w, &seq.ColorConfig, f.FrameType)
 	}
 }
 

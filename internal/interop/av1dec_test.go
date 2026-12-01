@@ -686,6 +686,160 @@ func TestAV1DecodeRestorationAvifenc(t *testing.T) {
 	}
 }
 
+// av1FilmGrainCases are the libaom settings, passed through avifenc,
+// that make it write film grain parameters: each of the 16 test vectors
+// of film-grain-test, and the parameters that libaom estimates from the
+// noise that it removes with denoise-noise-level. libaom 3.14.1 writes
+// the latter wrongly for a monochrome frame: it codes
+// ar_coeffs_cb_plus_128 and ar_coeffs_cr_plus_128, which
+// film_grain_params() reads only with chroma (Section 5.9.30), so that
+// the rest of the frame is read from the wrong bits. dav1d decodes such
+// a frame to noise, and av1.DecodeFrame rejects it, so the tests leave
+// that case out.
+func av1FilmGrainCases() []struct {
+	name string
+	opts []string
+} {
+	var cases []struct {
+		name string
+		opts []string
+	}
+	for i := 1; i <= 16; i++ {
+		cases = append(cases, struct {
+			name string
+			opts []string
+		}{fmt.Sprintf("test-vector-%d", i), []string{"-a", fmt.Sprintf("film-grain-test=%d", i)}})
+	}
+	return append(cases, struct {
+		name string
+		opts []string
+	}{"denoised", []string{"-a", "denoise-noise-level=20"}})
+}
+
+// TestAV1DecodeFilmGrainAvifenc decodes with av1.DecodeFrame, which adds
+// film grain to the frames that apply it, the corpus as avifenc (libaom)
+// encodes it with each case of av1FilmGrainCases, in each of
+// av1DecodeFormats, and compares the planes with those that avifdec
+// (dav1d) decodes, which must match exactly, since the film grain
+// synthesis process of the specification defines every sample and
+// dav1d implements it exactly. The frames must apply grain, with and
+// without overlap, with chroma scaled from luma and by points of its
+// own, and with ar_coeff_lag 2 and 3, the only two that libaom writes.
+// TestAV1DecodeVariedFilmGrainAvifdec reaches the rest.
+func TestAV1DecodeFilmGrainAvifenc(t *testing.T) {
+	var decoded, grain, overlap, fromLuma, chromaPoints int
+	var lags [4]int
+	for _, c := range imagetest.Corpus() {
+		if c.Kind == imagetest.Alpha {
+			continue
+		}
+		for _, fm := range av1DecodeFormats {
+			yuv, depth := fm.yuv, fm.depth
+			for _, gc := range av1FilmGrainCases() {
+				if gc.name == "denoised" && yuv == "400" {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s/%s/%s", c.Name, fm.name, gc.name), func(t *testing.T) {
+					data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-d", depth, "-s", "8", "-q", "50"}, gc.opts...)...)
+					got, h, _, err := decodeAV1Frame(t, av1PrimaryItem(t, data))
+					if err != nil {
+						t.Fatalf("DecodeFrame: %v", err)
+					}
+					decoded++
+					if g := h.FilmGrain; g.ApplyGrain {
+						grain++
+						lags[g.ARCoeffLag]++
+						if g.OverlapFlag {
+							overlap++
+						}
+						if g.ChromaScalingFromLuma {
+							fromLuma++
+						}
+						if g.NumCbPoints != 0 {
+							chromaPoints++
+						}
+					}
+					if d := compareSamples(got, avifdecPlanes(t, data)); d != "" {
+						t.Errorf("av1.DecodeFrame against avifdec: %s", d)
+					}
+				})
+			}
+		}
+	}
+	t.Logf("%d frames decoded, %d applying film grain: %d with overlap, %d with chroma scaled from luma, %d with chroma points, ar_coeff_lag 0 to 3 in %v",
+		decoded, grain, overlap, fromLuma, chromaPoints, lags)
+	if grain == 0 || overlap == 0 || overlap == grain || fromLuma == 0 || chromaPoints == 0 || lags[2] == 0 || lags[3] == 0 {
+		t.Error("the frames do not apply film grain in every way listed above")
+	}
+}
+
+// TestAV1DecodeVariedFilmGrainAvifdec encodes corpus images with
+// av1.EncodeVariedFilmGrain, at 8 and 10 bits, in 4:2:0 and monochrome,
+// with film grain parameters chosen at random, and decodes the output
+// with avifdec. The decoded planes must equal exactly the samples that
+// the encoder computes the decoding process to output, with film grain,
+// as must those that av1.DecodeFrame decodes; this reaches every
+// ar_coeff_lag, clipping to the restricted range, and the parameters
+// over their whole ranges, which libaom's test vectors do not.
+func TestAV1DecodeVariedFilmGrainAvifdec(t *testing.T) {
+	var frames, restricted, overlap, fromLuma, chromaPoints int
+	var lags [4]int
+	for _, c := range imagetest.Corpus() {
+		if c.Kind != imagetest.Photo && c.Kind != imagetest.OddSize {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			for _, depth := range []int{8, 10} {
+				name := fmt.Sprintf("%s/420/%d", c.Name, depth)
+				var img image.Image = toYCbCr420(c.Image)
+				if mono {
+					name, img = fmt.Sprintf("%s/400/%d", c.Name, depth), toGrayImage(c.Image)
+				}
+				for seed := range uint64(8) {
+					seed := seed*0x3b + uint64(depth)
+					t.Run(fmt.Sprintf("%s/seed%d", name, seed), func(t *testing.T) {
+						e, want, err := av1.EncodeVariedFilmGrain(img, 120, depth, seed)
+						if err != nil {
+							t.Fatalf("EncodeVariedFilmGrain: %v", err)
+						}
+						data := av1AVIF(t, e)
+						if d := compareSamples(avifdecPlanes(t, data), want); d != "" {
+							t.Errorf("avifdec against the encoder's output: %s", d)
+						}
+						got, h, _, err := decodeAV1Frame(t, av1PrimaryItem(t, data))
+						if err != nil {
+							t.Fatalf("DecodeFrame: %v", err)
+						}
+						if d := compareSamples(got, want); d != "" {
+							t.Errorf("av1.DecodeFrame against the encoder's output: %s", d)
+						}
+						g := h.FilmGrain
+						frames++
+						lags[g.ARCoeffLag]++
+						if g.ClipToRestrictedRange {
+							restricted++
+						}
+						if g.OverlapFlag {
+							overlap++
+						}
+						if g.ChromaScalingFromLuma {
+							fromLuma++
+						}
+						if g.NumCbPoints != 0 {
+							chromaPoints++
+						}
+					})
+				}
+			}
+		}
+	}
+	t.Logf("%d frames: %d clipped to the restricted range, %d with overlap, %d with chroma scaled from luma, %d with chroma points, ar_coeff_lag 0 to 3 in %v",
+		frames, restricted, overlap, fromLuma, chromaPoints, lags)
+	if restricted == 0 || overlap == 0 || fromLuma == 0 || chromaPoints == 0 || slices.Contains(lags[:], 0) {
+		t.Error("the frames do not apply film grain in every way listed above")
+	}
+}
+
 // TestAV1DecodeVariedRestorationAvifdec encodes corpus images with
 // av1.EncodeVariedRestoration, at 8 and 10 bits, in 4:2:0 and
 // monochrome, whose lr_params() and restoration units are chosen at

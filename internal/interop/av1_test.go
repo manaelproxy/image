@@ -24,7 +24,6 @@ package interop
 
 import (
 	"bytes"
-	"errors"
 	"testing"
 
 	"manael.org/x/image/internal/av1"
@@ -37,7 +36,7 @@ import (
 // libaom writes for a still image: each chroma format and bit depth,
 // lossless frames, tiles, delta quantizers, quantizer matrices, loop
 // filter sharpness, loop restoration with both superblock sizes, screen
-// content tools, and film grain, which the parser does not support.
+// content tools, and film grain.
 // libaom enables segmentation for none of them; the unit tests of
 // internal/av1 cover it.
 var av1Cases = []struct {
@@ -45,8 +44,6 @@ var av1Cases = []struct {
 	opts []string
 	// tiles is the number of tiles of the colour image, or 0 for any.
 	tiles int
-	// grain reports film grain, which ParseTemporalUnit rejects.
-	grain bool
 }{
 	{name: "420", opts: []string{"-q", "50", "-y", "420"}},
 	{name: "444", opts: []string{"-q", "50", "-y", "444"}},
@@ -63,7 +60,8 @@ var av1Cases = []struct {
 	{name: "restoration-128x128-superblocks", opts: []string{"-q", "40", "-y", "420", "-s", "4", "-a", "enable-restoration=1", "-a", "sb-size=128"}},
 	{name: "sharpness", opts: []string{"-q", "50", "-y", "420", "-a", "sharpness=5", "-a", "tune=psnr"}},
 	{name: "screen-content", opts: []string{"-q", "50", "-a", "tune-content=screen"}},
-	{name: "film-grain", opts: []string{"-q", "50", "-y", "420", "-a", "c:film-grain-test=1"}, grain: true},
+	{name: "film-grain", opts: []string{"-q", "50", "-y", "420", "-a", "c:film-grain-test=1"}},
+	{name: "film-grain-400", opts: []string{"-q", "50", "-y", "400", "-a", "c:film-grain-test=2"}},
 }
 
 // TestAV1HeadersAvifenc parses the AV1 image items that avifenc writes
@@ -84,13 +82,6 @@ func TestAV1HeadersAvifenc(t *testing.T) {
 						t.Fatalf("heif.Read: %v", err)
 					}
 					tu, err := av1.ParseTemporalUnit(f.Primary.Data, nil)
-					if ac.grain {
-						var ue av1.UnsupportedError
-						if !errors.As(err, &ue) {
-							t.Fatalf("film grain: error %v, want an UnsupportedError", err)
-						}
-						return
-					}
 					if err != nil {
 						t.Fatalf("colour image: %v", err)
 					}
