@@ -1,0 +1,367 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package webp
+
+import (
+	"bytes"
+	"errors"
+	"image"
+	"image/color"
+	"reflect"
+	"testing"
+	"time"
+
+	"manael.org/x/image/internal/imagetest"
+)
+
+// stillSeeds returns still files that reach each path of Decode: the
+// simple lossy and lossless formats, and the extended format with a
+// lossless bitstream, with an 'ALPH' chunk that a lossless bitstream
+// ignores, and with compressed and raw 'ALPH' chunks under each filtering
+// method.
+func stillSeeds(tb testing.TB) [][]byte {
+	tb.Helper()
+	seeds := [][]byte{
+		encode(tb, gradient(17, 9, 0xff), nil),
+		encode(tb, gradient(17, 9, 0x80), &Options{Lossless: true}),
+	}
+	lossless := chunksOf(tb, encode(tb, gradient(17, 9, 0x80), &Options{Lossless: true}))[0]
+	seeds = append(seeds, riffFile(vp8xChunk(0, 17, 9), lossless))
+
+	// Two alpha values in 2x2 pixels are coded raw, and a 17x9 gradient
+	// compressed.
+	small := gradient(2, 2, 0x80)
+	small.SetNRGBA(1, 1, color.NRGBA{A: 0x20})
+	for _, tc := range []struct {
+		m           *image.NRGBA
+		compression byte
+	}{
+		{gradient(17, 9, 0x80), alphaCompressionLossless},
+		{small, alphaCompressionNone},
+	} {
+		cs := chunksOf(tb, encode(tb, tc.m, nil))
+		if len(cs) != 3 || cs[1].id != "ALPH" || cs[1].data[0]&3 != tc.compression {
+			tb.Fatalf("%v image encoded to unexpected chunks", tc.m.Bounds())
+		}
+		for filter := range byte(4) {
+			alpha := bytes.Clone(cs[1].data)
+			alpha[0] = alpha[0]&^0x0c | filter<<2
+			seeds = append(seeds, riffFile(cs[0], chunk{"ALPH", alpha}, cs[2]))
+		}
+		if tc.compression == alphaCompressionLossless {
+			seeds = append(seeds, riffFile(cs[0], cs[1], lossless))
+		}
+	}
+	return seeds
+}
+
+// FuzzDecode checks that Decode and DecodeConfig neither panic nor return
+// undocumented errors, that they agree whenever Decode succeeds, and that
+// DecodeAll then returns the same image as its one frame.
+func FuzzDecode(f *testing.F) {
+	for _, seed := range stillSeeds(f) {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		c, cerr := DecodeConfig(bytes.NewReader(data))
+		if cerr != nil {
+			checkDecodeError(t, cerr)
+		} else if c.Width*c.Height > fuzzMaxPixels {
+			return
+		}
+		m, err := Decode(bytes.NewReader(data))
+		if err != nil {
+			checkDecodeError(t, err)
+			return
+		}
+		if cerr != nil {
+			t.Fatalf("Decode succeeded, DecodeConfig failed: %v", cerr)
+		}
+		if m.Bounds() != image.Rect(0, 0, c.Width, c.Height) || m.ColorModel() != c.ColorModel {
+			t.Fatalf("Decode returned %T with bounds %v, DecodeConfig %dx%d %v", m, m.Bounds(), c.Width, c.Height, c.ColorModel)
+		}
+		a, err := DecodeAll(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("Decode succeeded, DecodeAll failed: %v", err)
+		}
+		if len(a.Frames) != 1 {
+			t.Fatalf("DecodeAll returned %d frames for a still file", len(a.Frames))
+		}
+		if got := a.Frames[0].Image; reflect.TypeOf(got) != reflect.TypeOf(m) {
+			t.Fatalf("DecodeAll returned %T, Decode %T", got, m)
+		} else if d, err := imagetest.Compare(got, m, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+			t.Fatalf("DecodeAll and Decode returned different images: %v %v", d, err)
+		}
+	})
+}
+
+// fuzzImage returns an image of the kind that kind selects, w pixels wide
+// and with bounds starting at (x0, y0), whose pixels come from pix, or nil
+// if pix is too short for one row. NRGBA keeps colour under alpha 0, RGBA
+// is made valid premultiplied colour, and YCbCr and Paletted take their
+// samples and palette from pix as they are.
+func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
+	rect := func(h int) image.Rectangle { return image.Rect(x0, y0, x0+w, y0+h) }
+	switch kind % 5 {
+	case 0:
+		h := min(len(pix)/(4*w), 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewNRGBA(rect(h))
+		copy(m.Pix, pix)
+		return m
+	case 1:
+		h := min(len(pix)/(4*w), 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewRGBA(rect(h))
+		copy(m.Pix, pix)
+		for i := 0; i < len(m.Pix); i += 4 {
+			a := m.Pix[i+3]
+			m.Pix[i], m.Pix[i+1], m.Pix[i+2] = min(m.Pix[i], a), min(m.Pix[i+1], a), min(m.Pix[i+2], a)
+		}
+		return m
+	case 2:
+		h := min(len(pix)/w, 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewGray(rect(h))
+		copy(m.Pix, pix)
+		return m
+	case 3:
+		// 4:2:0 takes 1.5 bytes per pixel on even sizes, and the chroma
+		// planes round up.
+		h := min(len(pix)*2/(3*w), 64)
+		if h == 0 {
+			return nil
+		}
+		// image.NewYCbCr halves coordinates by truncating division, which
+		// makes the chroma planes too small for an odd negative origin.
+		x0, y0 = max(x0, 0), max(y0, 0)
+		m := image.NewYCbCr(rect(h), image.YCbCrSubsampleRatio420)
+		n := copy(m.Y, pix)
+		n += copy(m.Cb, pix[n:])
+		copy(m.Cr, pix[n:])
+		return m
+	default:
+		if len(pix) < 4 {
+			return nil
+		}
+		// The first byte sets the palette size, up to 16 colours.
+		var p color.Palette
+		for i := 1; i+4 <= len(pix) && len(p) <= int(pix[0]%16); i += 4 {
+			p = append(p, color.NRGBA{pix[i], pix[i+1], pix[i+2], pix[i+3]})
+		}
+		if len(p) == 0 {
+			return nil
+		}
+		indices := pix[1+4*len(p):]
+		h := min(len(indices)/w, 64)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewPaletted(rect(h), p)
+		for i := range m.Pix {
+			m.Pix[i] = indices[i] % uint8(len(p))
+		}
+		return m
+	}
+}
+
+// FuzzEncode encodes images of each type, content, origin and quality
+// with Encode, in both formats, and checks the properties that Encode
+// documents: it succeeds for every image of a valid size, and Decode
+// returns the image at the origin, exactly when lossless and with alpha
+// exact when lossy.
+func FuzzEncode(f *testing.F) {
+	f.Add(uint8(0), uint8(16), int8(0), int8(0), uint8(75), false, gradient(17, 9, 0x80).Pix)
+	f.Add(uint8(1), uint8(8), int8(-3), int8(5), uint8(100), true, gradient(9, 9, 0x40).Pix)
+	f.Add(uint8(2), uint8(0), int8(1), int8(1), uint8(1), false, []byte{0x00})
+	f.Add(uint8(3), uint8(4), int8(0), int8(-1), uint8(50), true, bytes.Repeat([]byte{0x10, 0x80, 0xf0}, 32))
+	f.Add(uint8(4), uint8(7), int8(2), int8(0), uint8(90), false, bytes.Repeat([]byte{0x03, 0xff, 0x00, 0x7f, 0x80}, 40))
+	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, quality uint8, lossless bool, pix []byte) {
+		src := fuzzImage(kind, int(width)%64+1, int(x0), int(y0), pix)
+		if src == nil {
+			return
+		}
+		got := decodeBoth(t, encode(t, src, &Options{Quality: int(quality), Lossless: lossless}))
+		d, err := imagetest.Compare(got, src, imagetest.CompareOptions{IgnoreHiddenColor: !lossless})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lossless && d.Mismatched != 0 || d.MaxDelta[3] != 0 {
+			t.Fatalf("%T %v, lossless %v: decoded image differs from the source: %v", src, src.Bounds(), lossless, d)
+		}
+	})
+}
+
+// FuzzDecodeAll checks that DecodeAll and DecodeAllConfig neither panic
+// nor return undocumented errors, that DecodeAllConfig returns the error
+// that DecodeAll returns for the headers and otherwise describes what
+// DecodeAll returns, that the frames are of the types that Decode returns
+// and inside the canvas, and that Canvases assembles them. As in
+// FuzzDecode, only files within a pixel budget are decoded, which
+// DecodeAllConfig reports, as a server would check it.
+func FuzzDecodeAll(f *testing.F) {
+	for _, s := range imagetest.Sequences() {
+		f.Add(sequenceFile(f, &s, color.NRGBA{1, 2, 3, 4}, 2))
+	}
+	for _, seed := range stillSeeds(f) {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		c, cerr := DecodeAllConfig(bytes.NewReader(data))
+		if cerr == nil && c.FramePixels > fuzzMaxPixels {
+			return
+		}
+		a, err := DecodeAll(bytes.NewReader(data))
+		if cerr != nil {
+			checkDecodeError(t, cerr)
+			if err != cerr {
+				t.Fatalf("DecodeAllConfig error = %v, DecodeAll error = %v", cerr, err)
+			}
+			return
+		}
+		if err != nil {
+			checkDecodeError(t, err)
+			return
+		}
+		if want := allConfigOf(a); c != want {
+			t.Fatalf("DecodeAllConfig = %+v, DecodeAll returned %+v", c, want)
+		}
+		canvas := image.Rect(0, 0, a.Config.Width, a.Config.Height)
+		if len(a.Frames) == 0 {
+			t.Fatal("DecodeAll returned no frames")
+		}
+		for i, f := range a.Frames {
+			if b := f.Image.Bounds(); b.Empty() || !b.In(canvas) || b.Min.X%2 != 0 || b.Min.Y%2 != 0 {
+				t.Fatalf("frame %d has bounds %v on the %v canvas", i, b, canvas)
+			}
+			switch f.Image.(type) {
+			case *image.YCbCr, *image.NYCbCrA, *image.NRGBA:
+			default:
+				t.Fatalf("frame %d decoded to %T", i, f.Image)
+			}
+		}
+		if canvas.Dx()*canvas.Dy() <= fuzzMaxPixels {
+			n := 0
+			for range a.Canvases() {
+				n++
+			}
+			if n != len(a.Frames) {
+				t.Fatalf("Canvases yielded %d canvases for %d frames", n, len(a.Frames))
+			}
+		}
+	})
+}
+
+// fuzzAnimation returns an animation on a canvas of cw × ch pixels with up
+// to four frames read from data. Each frame takes a header of six bytes:
+// the image kind and width; the frame offset, X and then Y, signed, so
+// that a frame may lie outside the canvas or at odd coordinates; a byte
+// that is the duration in milliseconds and holds the blending method in
+// its top bit and the disposal method in the next; and n, after which come
+// 4 × (n + 1) bytes of pixels for fuzzImage, or as many as are left.
+func fuzzAnimation(cw, ch uint8, loopCount uint16, data []byte) *Animation {
+	a := &Animation{
+		Config:     image.Config{Width: int(cw)%64 + 1, Height: int(ch)%64 + 1},
+		Background: color.NRGBA{cw, ch, uint8(loopCount), uint8(loopCount >> 8)},
+		LoopCount:  int(loopCount),
+	}
+	for len(a.Frames) < 4 && len(data) >= 6 {
+		h := data[:6]
+		n := min(4*int(h[5])+4, len(data)-6)
+		pix := data[6:][:n]
+		data = data[6+n:]
+		m := fuzzImage(h[0], int(h[1])%64+1, int(int8(h[2])), int(int8(h[3])), pix)
+		if m == nil {
+			continue
+		}
+		a.Frames = append(a.Frames, Frame{
+			Image:    m,
+			Duration: time.Duration(h[4]) * time.Millisecond,
+			Blend:    BlendMethod(h[4] >> 7),
+			Dispose:  DisposalMethod(h[4] >> 6 & 1),
+		})
+	}
+	return a
+}
+
+// FuzzEncodeAll encodes animations of frames of each image type, size and
+// offset with EncodeAll, in both formats, and checks the properties that
+// EncodeAll documents: it succeeds exactly when every frame is inside the
+// canvas at even coordinates, and then DecodeAll returns the frames as they
+// were given, exactly when lossless and with alpha exact when lossy.
+func FuzzEncodeAll(f *testing.F) {
+	seed := func(kind, w, x, y, bits uint8, m *image.NRGBA) []byte {
+		return append([]byte{kind, w - 1, x, y, bits, uint8(len(m.Pix)/4 - 1)}, m.Pix...)
+	}
+	f.Add(uint8(15), uint8(7), uint16(0), false, uint8(75), append(seed(0, 16, 0, 0, 100, gradient(16, 8, 0xff)), seed(0, 8, 4, 2, 0xc5, gradient(8, 4, 0x80))...))
+	f.Add(uint8(31), uint8(31), uint16(3), true, uint8(50), append(seed(1, 8, 2, 2, 0x40, gradient(8, 8, 0x40)), seed(4, 9, 10, 20, 0x80, gradient(9, 4, 0x80))...))
+	f.Add(uint8(9), uint8(9), uint16(1), false, uint8(90), seed(2, 10, 1, 0, 0, gradient(10, 2, 0xff)))
+	f.Fuzz(func(t *testing.T, cw, ch uint8, loopCount uint16, lossless bool, quality uint8, data []byte) {
+		a := fuzzAnimation(cw, ch, loopCount, data)
+		valid := len(a.Frames) > 0
+		canvas := image.Rect(0, 0, a.Config.Width, a.Config.Height)
+		for _, f := range a.Frames {
+			b := f.Image.Bounds()
+			valid = valid && b.In(canvas) && b.Min.X%2 == 0 && b.Min.Y%2 == 0
+		}
+		o := &Options{Quality: int(quality), Lossless: lossless}
+		var buf bytes.Buffer
+		err := EncodeAll(&buf, a, o)
+		if !valid {
+			var fe FormatError
+			if !errors.As(err, &fe) || buf.Len() != 0 {
+				t.Fatalf("EncodeAll of an invalid animation: error %v, %d bytes written", err, buf.Len())
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("EncodeAll: %v", err)
+		}
+		got, err := DecodeAll(&buf)
+		if err != nil {
+			t.Fatalf("DecodeAll: %v", err)
+		}
+		if got.Config.Width != a.Config.Width || got.Config.Height != a.Config.Height || got.Background != a.Background ||
+			got.LoopCount != a.LoopCount || len(got.Frames) != len(a.Frames) {
+			t.Fatalf("DecodeAll returned %+v, want %+v", got, a)
+		}
+		for i, f := range got.Frames {
+			src := a.Frames[i]
+			if f.Image.Bounds() != src.Image.Bounds() || f.Duration != src.Duration || f.Blend != src.Blend || f.Dispose != src.Dispose {
+				t.Fatalf("frame %d: %v %v %d %d, want %v %v %d %d", i,
+					f.Image.Bounds(), f.Duration, f.Blend, f.Dispose, src.Image.Bounds(), src.Duration, src.Blend, src.Dispose)
+			}
+			d, err := imagetest.Compare(f.Image, src.Image, imagetest.CompareOptions{IgnoreHiddenColor: !lossless})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lossless && d.Mismatched != 0 || d.MaxDelta[3] != 0 {
+				t.Fatalf("frame %d, %T, lossless %v: decoded frame differs from the source: %v", i, src.Image, lossless, d)
+			}
+		}
+	})
+}

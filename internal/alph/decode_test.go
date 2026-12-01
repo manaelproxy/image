@@ -438,48 +438,6 @@ func TestCombine(t *testing.T) {
 	}
 }
 
-// fuzzMaxPixels bounds the planes that FuzzDecode decodes, so that a
-// large size does not slow the search down.
-const fuzzMaxPixels = 1 << 20
-
-func FuzzDecode(f *testing.F) {
-	for _, c := range imagetest.Corpus() {
-		a := Plane(c.Image)
-		b := c.Image.Bounds()
-		if a == nil || b.Dx()*b.Dy() > 128*96 {
-			continue
-		}
-		d, err := Encode(a, b.Dx(), b.Dy())
-		if err != nil {
-			f.Fatal(err)
-		}
-		f.Add(uint16(b.Dx()), uint16(b.Dy()), append([]byte{d.Filtering<<2 | d.Compression}, d.Bitstream...))
-	}
-	plane := make([]uint8, 11*7)
-	for i := range plane {
-		plane[i] = uint8(i * 37 % 5 * 60)
-	}
-	for fm := range uint8(4) {
-		for c := range uint8(2) {
-			f.Add(uint16(11), uint16(7), chunk(f, plane, 11, fm, c, uint8(fm&1), 0))
-		}
-	}
-	f.Fuzz(func(t *testing.T, width, height uint16, data []byte) {
-		w, h := int(width%maxDimension)+1, int(height%maxDimension)+1
-		if w*h > fuzzMaxPixels {
-			return
-		}
-		got, err := Decode(data, w, h)
-		if err != nil {
-			checkError(t, "Decode", err)
-			return
-		}
-		if len(got) != w*h {
-			t.Fatalf("Decode returned %d values for %dx%d", len(got), w, h)
-		}
-	})
-}
-
 func BenchmarkDecode(b *testing.B) {
 	for _, c := range imagetest.Corpus() {
 		a := Plane(c.Image)

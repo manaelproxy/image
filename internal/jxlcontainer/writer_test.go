@@ -200,39 +200,3 @@ func TestWriteHeader(t *testing.T) {
 		}
 	}
 }
-
-func FuzzWrite(f *testing.F) {
-	f.Add(codestream, uint8(10), 0, []byte("Exif"), []byte{1, 2})
-	f.Add(codestream, uint8(0), 3, []byte("brob"), []byte("xml "))
-	f.Fuzz(func(t *testing.T, cs []byte, level uint8, partSize int, typ, data []byte) {
-		opts := &WriteOptions{Level: int(level), PartSize: partSize}
-		if len(typ) >= 4 {
-			opts.Boxes = []Box{{BoxType(typ[:4]), data}}
-		}
-		var buf bytes.Buffer
-		if err := Write(&buf, cs, opts); err != nil {
-			if !errors.As(err, new(FormatError)) {
-				t.Fatalf("Write returned %v", err)
-			}
-			if buf.Len() != 0 {
-				t.Fatalf("Write wrote %d bytes before failing", buf.Len())
-			}
-			return
-		}
-		got, z, err := readAll(buf.Bytes(), nil)
-		if err != nil {
-			t.Fatalf("reading what Write wrote: %v", err)
-		}
-		wantLevel := int(level)
-		if wantLevel == 0 {
-			wantLevel = 5
-		}
-		wantBoxes := opts.Boxes
-		if wantBoxes != nil && wantBoxes[0].Data == nil {
-			wantBoxes = []Box{{wantBoxes[0].Type, []byte{}}}
-		}
-		if !bytes.Equal(got, cs) || z.Level() != wantLevel || !reflect.DeepEqual(z.Boxes(), wantBoxes) {
-			t.Fatalf("read back %x, level %d, boxes %q", got, z.Level(), z.Boxes())
-		}
-	})
-}

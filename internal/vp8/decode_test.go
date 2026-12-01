@@ -655,49 +655,6 @@ func TestDecodeAllocation(t *testing.T) {
 	}
 }
 
-// fuzzMaxPixels bounds the frames FuzzDecode decodes, so that it spends
-// its time on the bitstream rather than on allocating large frames.
-const fuzzMaxPixels = 1 << 20
-
-func FuzzDecode(f *testing.F) {
-	for _, c := range imagetest.Corpus() {
-		if b := c.Image.Bounds(); b.Dx()*b.Dy() > 64*64 {
-			continue
-		}
-		frame, err := Encode(c.Image, 60)
-		if err != nil {
-			f.Fatal(err)
-		}
-		f.Add(frame)
-	}
-	for seed := range uint64(6) {
-		f.Add(writeTestFrame(randomFrame(&testRNG{s: seed + 300}, 33, 20)))
-	}
-	f.Fuzz(func(t *testing.T, data []byte) {
-		cfg, err := DecodeConfig(data)
-		if err != nil {
-			if _, err2 := Decode(data); err2 == nil {
-				t.Fatalf("Decode succeeded where DecodeConfig failed: %v", err)
-			}
-			return
-		}
-		if cfg.Width*cfg.Height > fuzzMaxPixels {
-			return
-		}
-		m, err := Decode(data)
-		if err != nil {
-			var fe FormatError
-			if err != io.ErrUnexpectedEOF && !errors.As(err, &fe) {
-				t.Fatalf("Decode: undocumented error %v", err)
-			}
-			return
-		}
-		if m.Bounds() != image.Rect(0, 0, cfg.Width, cfg.Height) {
-			t.Fatalf("Decode returned %v, DecodeConfig %dx%d", m.Bounds(), cfg.Width, cfg.Height)
-		}
-	})
-}
-
 func BenchmarkDecode(b *testing.B) {
 	for _, c := range imagetest.Corpus() {
 		frame, err := Encode(c.Image, 75)
