@@ -157,6 +157,25 @@ func TestWriteError(t *testing.T) {
 	}
 }
 
+func TestCheckParts(t *testing.T) {
+	tests := []struct {
+		n, size uint64
+		ok      bool
+	}{
+		{11, 1, true},
+		{1 << 31, 1, true},
+		{1<<31 + 1, 1, false},
+		{1 << 32, 2, true},
+		{1<<32 + 1, 2, false},
+		{1 << 40, 1 << 9, true},
+	}
+	for _, tt := range tests {
+		if err := checkParts(tt.n, tt.size); (err == nil) != tt.ok {
+			t.Errorf("checkParts(%d, %d) = %v", tt.n, tt.size, err)
+		}
+	}
+}
+
 func TestWriteHeader(t *testing.T) {
 	tests := []struct {
 		n    uint64

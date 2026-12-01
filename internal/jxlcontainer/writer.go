@@ -69,6 +69,11 @@ func Write(w io.Writer, codestream []byte, o *WriteOptions) error {
 	if opts.PartSize < 0 {
 		return FormatError("negative part size")
 	}
+	if opts.PartSize > 0 {
+		if err := checkParts(uint64(len(codestream)), uint64(opts.PartSize)); err != nil {
+			return err
+		}
+	}
 	if len(opts.Boxes) > MaxBoxes {
 		return FormatError("too many boxes")
 	}
@@ -105,14 +110,9 @@ func Write(w io.Writer, codestream []byte, o *WriteOptions) error {
 		bw.box(TypeCodestream, codestream)
 		return bw.err
 	}
-	for i := uint32(0); len(codestream) > 0; i++ {
+	for i := uint32(0); len(codestream) > 0 && bw.err == nil; i++ {
 		part := codestream[:min(len(codestream), opts.PartSize)]
 		codestream = codestream[len(part):]
-		if i == lastPart-1 && len(codestream) > 0 {
-			// Unreachable on any platform: the parts would hold
-			// more than 2^31 bytes each to need more indices.
-			return FormatError("too many 'jxlp' boxes")
-		}
 		index := i
 		if len(codestream) == 0 {
 			index |= lastPart
@@ -122,6 +122,16 @@ func Write(w io.Writer, codestream []byte, o *WriteOptions) error {
 		bw.write(part)
 	}
 	return bw.err
+}
+
+// checkParts checks that a codestream of n bytes split into parts of
+// size bytes needs no more 'jxlp' boxes than their index can count: 31
+// bits, the top bit being the last-box flag.
+func checkParts(n, size uint64) error {
+	if (n+size-1)/size > lastPart {
+		return FormatError("too many 'jxlp' boxes")
+	}
+	return nil
 }
 
 // boxWriter writes boxes to w until the first error.
