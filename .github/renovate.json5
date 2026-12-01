@@ -1,0 +1,21 @@
+// Renovate settings specific to this repository. The settings shared across
+// the manaelproxy organization come from the preset in manaelproxy/.github.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["github>manaelproxy/.github//renovate-config/default.json5"],
+  customManagers: [
+    {
+      customType: "regex",
+      description: "Update Ubuntu runner labels listed in workflow matrices, which the github-actions manager reads only in runs-on",
+      managerFilePatterns: ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      matchStrings: [
+        "[ \\t]-[ \\t]+ubuntu-(?<currentValue>\\d+\\.\\d+(?:-arm)?)[ \\t]*(?:#[^\\n]*)?\\r?\\n",
+      ],
+      datasourceTemplate: "github-runners",
+      depNameTemplate: "ubuntu",
+    },
+  ],
+  // Not combined with a value from the preset: a repository that sets this
+  // array replaces it, so the full list is kept here.
+  postUpdateOptions: ["gomodTidy", "gomodUpdateImportPaths"],
+}
