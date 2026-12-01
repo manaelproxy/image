@@ -28,12 +28,6 @@ import (
 	"io"
 )
 
-// FormatError reports that the input is not a VP8 key frame that a WebP
-// image can hold.
-type FormatError string
-
-func (e FormatError) Error() string { return "vp8: invalid format: " + string(e) }
-
 // errUnexpectedEOF is returned for a frame that ends before the data its
 // header or its partitions need.
 var errUnexpectedEOF = io.ErrUnexpectedEOF

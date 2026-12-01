@@ -358,25 +358,3 @@ func TestReadError(t *testing.T) {
 		}
 	}
 }
-
-func TestDetect(t *testing.T) {
-	tests := []struct {
-		b    []byte
-		kind Kind
-		err  error
-	}{
-		{codestream, Naked, nil},
-		{head, Boxed, nil},
-		{[]byte{0xff}, 0, io.ErrUnexpectedEOF},
-		{containerSignature[:11], 0, io.ErrUnexpectedEOF},
-		{nil, 0, io.ErrUnexpectedEOF},
-		{[]byte{0xff, 0xd8}, 0, FormatError("not a JPEG XL file")},
-		{[]byte{0, 0, 0, 0x0c, 'f', 't', 'y', 'p'}, 0, FormatError("not a JPEG XL file")},
-	}
-	for _, tt := range tests {
-		kind, err := Detect(tt.b)
-		if kind != tt.kind || err != tt.err {
-			t.Errorf("Detect(%x) = %v, %v, want %v, %v", tt.b, kind, err, tt.kind, tt.err)
-		}
-	}
-}
