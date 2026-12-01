@@ -27,6 +27,18 @@ import (
 	"slices"
 )
 
+// numQuantTables is the number of quantisation tables of a VarDCT frame,
+// each of which has a Modular stream in HfGlobal that the indices of the
+// streams of the groups count (kNumQuantTables in libjxl's
+// lib/jxl/quant_weights.h).
+const numQuantTables = 17
+
+// ungrouped is the group size given to decodeModular for the stream of
+// a section, larger than any channel it codes, so that it codes every
+// channel (the default max_chan_size of ModularOptions in libjxl's
+// lib/jxl/modular/options.h).
+const ungrouped = 1<<24 - 1
+
 // almostZero is the smallest LF dequantisation factor that libjxl's
 // decoder accepts (kAlmostZero in lib/jxl/quant_weights.cc).
 const almostZero = 1e-8
@@ -43,19 +55,24 @@ const almostZero = 1e-8
 // frame that is losslessly coded without XYB, they are the samples of
 // the image.
 //
+// The channels are coded in sections (Section 9.1.1; DecodeGlobalInfo
+// and DecodeGroup in lib/jxl/dec_modular.cc): LfGlobal codes those that
+// fit in a group, each LF group the rest of those shifted by 3 or more
+// both ways, and each group, in the pass that their shift selects, the
+// others, each section a Modular stream with transforms of its own,
+// which are undone before its channels are copied into those of the
+// frame. The transforms of LfGlobal are undone once every section is
+// decoded.
+//
 // It returns a FormatError for a malformed stream, io.ErrUnexpectedEOF
 // when a section ends early, and an UnsupportedError for a frame that
-// the package cannot decode yet: a VarDCT frame, one of several groups,
-// one with patches, splines or noise, and one whose stream has
-// transforms.
+// the package cannot decode yet: a VarDCT frame and one with patches,
+// splines or noise.
 func DecodeModular(codestream []byte, h *Headers, fr *Frame) ([]Channel, error) {
 	f := &fr.Header
 	d := &fr.Dimensions
 	if f.Encoding != Modular {
 		return nil, UnsupportedError("VarDCT frame")
-	}
-	if d.NumGroups() > 1 {
-		return nil, UnsupportedError("Modular frame of several groups")
 	}
 	switch {
 	case f.Flags&FlagPatches != 0:
@@ -65,11 +82,10 @@ func DecodeModular(codestream []byte, h *Headers, fr *Frame) ([]Channel, error) 
 	case f.Flags&FlagNoise != 0:
 		return nil, UnsupportedError("noise")
 	}
-	sec := fr.LFGlobal()
-	if sec.Start < 0 || sec.Start > sec.End || sec.End > len(codestream) {
-		return nil, errors.New("jxl: section outside the codestream")
+	r, err := sectionReader(codestream, fr.LFGlobal())
+	if err != nil {
+		return nil, err
 	}
-	r := newBitReader(codestream[sec.Start:sec.End])
 
 	// LfGlobal starts with the features that the flags exclude, and then
 	// the dequantisation factors of the LF image (DequantMatrices::DecodeDC
@@ -126,6 +142,16 @@ func DecodeModular(codestream []byte, h *Headers, fr *Frame) ([]Channel, error) 
 	if r.err != nil {
 		return nil, r.err
 	}
+	sd := &sectionDecoder{codestream: codestream, fr: fr, global: r, image: mi, tree: tree, code: code}
+	if err := sd.decodeGroups(); err != nil {
+		return nil, err
+	}
+	// libjxl's decoder moves the transforms of LfGlobal into the groups
+	// when they are a single RCT, no channel is coded in LfGlobal and
+	// every channel has the same shifts, and undoes the RCT in each group
+	// (DecodeGlobalInfo). An RCT changes each sample from those at the
+	// same position in the other channels, so undoing it here gives the
+	// same samples.
 	mi.undoAll(r, gh.transforms, &gh.wp)
 	if r.err != nil {
 		return nil, r.err
@@ -150,4 +176,179 @@ func (m *modularImage) checkUndone(chans []Channel) error {
 		m.chans[i].HShift, m.chans[i].VShift = s.HShift, s.VShift
 	}
 	return nil
+}
+
+// sectionReader returns a reader of section sec of codestream.
+func sectionReader(codestream []byte, sec Section) (*bitReader, error) {
+	if sec.Start < 0 || sec.Start > sec.End || sec.End > len(codestream) {
+		return nil, errors.New("jxl: section outside the codestream")
+	}
+	return newBitReader(codestream[sec.Start:sec.End]), nil
+}
+
+// sectionDecoder decodes the channels of a Modular frame that its LF
+// groups and groups code, into the channels of image, which LfGlobal
+// coded the rest of with global, whose global tree and entropy code are
+// tree and code.
+type sectionDecoder struct {
+	codestream []byte
+	fr         *Frame
+	global     *bitReader
+	image      *modularImage
+	tree       []maNode
+	code       *entropyCode
+	// first is the first channel that the groups code.
+	first int
+	// tiles are the channels that the sections decoded, until they are
+	// copied into the channels of the frame.
+	tiles []tile
+}
+
+// A tile is the part of channel c of the frame, from column x and row y,
+// that a section decoded.
+type tile struct {
+	c, x, y int
+	pix     Channel
+}
+
+// decodeGroups decodes the LF groups and then the groups of each pass,
+// and copies the channels that they decode into those of the frame
+// (ProcessDCGroup and ProcessACGroup in libjxl's lib/jxl/dec_frame.cc).
+// HfGlobal codes nothing of a Modular frame. Each section is a Modular
+// stream of its own, whose index among the streams of the frame
+// (ModularStreamId::ID in lib/jxl/dec_modular.h) counts, after
+// LfGlobal, a stream of the LF coefficients, one of each LF group and
+// one of the metadata of the blocks of each LF group, which VarDCT
+// frames have, one for each quantisation table, and then the groups of
+// each pass in turn.
+//
+// Nothing is allocated for a section before its stream is decoded, and
+// the channels of the frame are allocated once every section is, so
+// that a codestream that ends early, or a malformed section, takes no
+// more than the sections before it decoded. A channel or part of one
+// that no section codes is 0, as in libjxl.
+func (s *sectionDecoder) decodeGroups() error {
+	d := &s.fr.Dimensions
+	gd := int(d.GroupDim)
+	s.first = s.image.firstGroupChannel(gd)
+	if s.first == len(s.image.chans) {
+		return nil
+	}
+	lfGroups, groups := d.NumLFGroups(), d.NumGroups()
+	for g := range lfGroups {
+		gx, gy := int(g%uint64(d.LFGroupsX)), int(g/uint64(d.LFGroupsX))
+		stream := 1 + lfGroups + g
+		if err := s.decodeGroup(s.fr.LFGroup(int(g)), gx*8*gd, gy*8*gd, 8*gd, 3, maxShift, stream); err != nil {
+			return err
+		}
+	}
+	passes := &s.fr.Header.Passes
+	for p := range int(passes.NumPasses) {
+		lo, hi := passes.shifts(p)
+		for g := range groups {
+			gx, gy := int(g%uint64(d.GroupsX)), int(g/uint64(d.GroupsX))
+			stream := 1 + 3*lfGroups + numQuantTables + groups*uint64(p) + g
+			if err := s.decodeGroup(s.fr.HFGroup(p, int(g)), gx*gd, gy*gd, gd, lo, hi, stream); err != nil {
+				return err
+			}
+		}
+	}
+	s.assemble()
+	return nil
+}
+
+// decodeGroup decodes the section sec, whose stream has the given index,
+// of the region of dim × dim samples from column x0 and row y0 of the
+// frame, which codes the channels from the first that the groups code
+// whose smaller shift is at least lo and at most hi (DecodeGroup in
+// lib/jxl/dec_modular.cc). Each takes the region at its own scale,
+// clipped to the channel, and none if the region leaves it none. The
+// stream must decode to the channels of these sizes once its
+// transforms are undone. A section with no channels to code is not read.
+func (s *sectionDecoder) decodeGroup(sec Section, x0, y0, dim, lo, hi int, stream uint64) error {
+	var chans []Channel
+	var tiles []tile
+	for c := s.first; c < len(s.image.chans); c++ {
+		fc := &s.image.chans[c]
+		// A channel that the groups code is shifted by 0 or more, and by
+		// at most maxShift.
+		hs, vs := fc.HShift, fc.VShift
+		if hs < 0 || vs < 0 || hs > maxShift || vs > maxShift {
+			continue
+		}
+		if sh := min(hs, vs); sh < lo || sh > hi {
+			continue
+		}
+		x, y := x0>>hs, y0>>vs
+		w, h := clipped(x, dim>>hs, fc.Width), clipped(y, dim>>vs, fc.Height)
+		if w == 0 || h == 0 {
+			continue
+		}
+		chans = append(chans, Channel{Width: w, Height: h, HShift: hs, VShift: vs})
+		tiles = append(tiles, tile{c: c, x: x, y: y})
+	}
+	if len(chans) == 0 {
+		return nil
+	}
+	// A frame of one section codes its sections one after another in it.
+	r := s.global
+	if len(s.fr.Sections) > 1 {
+		var err error
+		if r, err = sectionReader(s.codestream, sec); err != nil {
+			return err
+		}
+	}
+	sizes := slices.Clone(chans)
+	m := newModularImage(chans, s.image.bitDepth)
+	// libjxl's decoder keeps the index of the stream, property 1, in 32
+	// bits.
+	gh := decodeModular(r, m, int32(stream), ungrouped, s.tree, s.code)
+	if r.err != nil {
+		return r.err
+	}
+	if m.undoAll(r, gh.transforms, &gh.wp); r.err != nil {
+		return r.err
+	}
+	if err := m.checkUndone(sizes); err != nil {
+		return err
+	}
+	for i := range tiles {
+		if c := m.chans[i]; len(c.Pix) != c.Width*c.Height {
+			return FormatError(fmt.Sprintf("Modular channel %d of a section not decoded", i))
+		}
+		tiles[i].pix = m.chans[i]
+	}
+	s.tiles = append(s.tiles, tiles...)
+	return nil
+}
+
+// clipped returns the size of the part from at of a span of size n that
+// lies within a channel of size end (Rect in libjxl's lib/jxl/image.h).
+func clipped(at, n, end int) int {
+	if at >= end {
+		return 0
+	}
+	return min(n, end-at)
+}
+
+// assemble allocates each channel that the groups code and copies into
+// it the tiles of it that the sections decoded, releasing them.
+func (s *sectionDecoder) assemble() {
+	slices.SortStableFunc(s.tiles, func(a, b tile) int { return a.c - b.c })
+	t := s.tiles
+	for c := s.first; c < len(s.image.chans); c++ {
+		fc := &s.image.chans[c]
+		if fc.Width != 0 && fc.Height != 0 {
+			fc.Pix = make([]int32, fc.Width*fc.Height)
+		}
+		for len(t) > 0 && t[0].c == c {
+			p := &t[0].pix
+			for y := range p.Height {
+				copy(fc.Pix[(t[0].y+y)*fc.Width+t[0].x:], p.Pix[y*p.Width:(y+1)*p.Width])
+			}
+			p.Pix = nil
+			t = t[1:]
+		}
+	}
+	s.tiles = nil
 }

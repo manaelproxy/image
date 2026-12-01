@@ -28,8 +28,8 @@
 // ICC profile and a permuted table of contents are, with the entropy
 // decoder that the decoders of the sections will share, and writes them
 // with the entropy encoder that the image encoders will share. It decodes
-// the channels of a Modular frame of one group, and undoes its
-// transforms.
+// the channels of a Modular frame, from all of its sections, and undoes
+// its transforms.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -233,8 +233,22 @@
 // where 32-bit sums wrap and 64-bit ones are kept in 32 bits. Cloudinary's
 // US 11,064,219 B2 claims squeeze, as PATENTS.md records.
 //
-// The package decodes frames of one group; it returns an
-// UnsupportedError for a VarDCT frame, one of several groups and one with
+// A frame of several groups codes its channels in several sections
+// (Section 9.1.1), each a Modular stream with an index of its own, which
+// property 1 tests, and transforms of its own. LfGlobal codes the
+// meta-channels and the channels up to the first that is larger than a
+// group; each LF group codes, of that channel and those after it, the
+// part of its region of the frame, at their own scale, of those shifted
+// by 3 or more both ways; and each group, in each pass (Section 9.2.1),
+// the part of its region of those whose smaller shift the pass codes, as
+// Passes::GetDownsamplingBracket in libjxl's lib/jxl/frame_header.h
+// selects them. A region is clipped to the channel at the right and
+// bottom edges. Each section undoes its transforms, and must give back
+// the channels of its region, which are then copied into the channels of
+// the frame; once every section is decoded, the transforms of LfGlobal
+// are undone.
+//
+// The package returns an UnsupportedError for a VarDCT frame and one with
 // patches, splines or noise. The decoder takes untrusted input, and
 // returns a FormatError for a malformed stream:
 //
@@ -257,12 +271,17 @@
 //     shift that leaves a group no column or row of a channel that the
 //     groups code; and residuals or a palette that do not fit the
 //     channels when the transforms are undone, or channels that are not
-//     those of the frame once they are.
+//     those of the frame, or of the region of a section, once they are.
 //   - A tree grows a node at a time with the symbols decoded, as do the
 //     context map of its leaves and its entropy code. The samples of a
-//     channel are allocated when its decoding starts, and are bounded by
-//     the group, at most 1024 × 1024, and the channels by the extra
-//     channels that the level allows. The transforms may add at most the
+//     channel of a stream are allocated when its decoding starts, and are
+//     bounded by the group, at most 1024 × 1024, and the channels by the
+//     extra channels that the level allows. A section that codes no
+//     channel is not read. The channels of the frame that the sections
+//     code are allocated once every section has decoded its part of
+//     them, so that what is allocated grows with the sections decoded,
+//     and is bounded by the size of the frame, which ParseFrame checks
+//     against the level. The transforms may add at most the
 //     samples of the largest palette that the format codes, 137,727
 //     colours, for each channel of the frame, and leave at most 64
 //     channels for each channel of the frame and one for each transform,

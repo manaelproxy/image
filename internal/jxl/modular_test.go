@@ -503,6 +503,9 @@ var modularFixtures = []struct{ name, corpus string }{
 	{"lossless-alpha.jxl", "alpha-ramp"},
 	{"level10-brob.jxl", "odd-17x13"},
 	{"icc.jxl", "odd-17x13"},
+	{"permuted.jxl", "odd-129x67"},
+	{"modular-progressive.jxl", "odd-129x67"},
+	{"modular-group-palettes.jxl", "odd-129x67"},
 }
 
 // corpusChannels returns the channels of the corpus image name: grey, or
@@ -564,9 +567,7 @@ func TestDecodeModularFixtures(t *testing.T) {
 
 func TestDecodeModularUnsupported(t *testing.T) {
 	for name, want := range map[string]string{
-		"lossy.jxl":    "VarDCT frame",
-		"groups.jxl":   "Modular frame of several groups",
-		"permuted.jxl": "Modular frame of several groups",
+		"lossy.jxl": "VarDCT frame",
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, err := parseFile(readFixture(t, name))
@@ -687,8 +688,13 @@ func TestDecodeModularFixturesMalformed(t *testing.T) {
 			}
 			f := *p.frames[0]
 			sec := f.Sections[0]
-			// About 200 lengths, the shortest first.
+			// About 200 lengths, the shortest first, of the section of a
+			// frame of one; TestDecodeModularGroupsFixturesMalformed cuts
+			// those of the others.
 			step := max(1, (sec.End-sec.Start)/200)
+			if len(f.Sections) > 1 {
+				step = sec.End - sec.Start
+			}
 			for end := sec.Start; end < sec.End; end += step {
 				f.Sections = []Section{{sec.Start, end}}
 				if _, err := DecodeModular(p.codestream, p.headers, &f); !errors.Is(err, io.ErrUnexpectedEOF) {

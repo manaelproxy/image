@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 )
 
 // FrameType is the type of a frame (Sneyers et al. 2025, Section 3.2.1),
@@ -138,6 +139,33 @@ type Passes struct {
 	// factor. They have the same length, at most 4 and at most
 	// NumPasses; Downsample decreases and LastPass increases.
 	Downsample, LastPass []uint32
+}
+
+// shifts returns the range of shifts, from lo to hi, of the channels of a
+// Modular frame that pass codes in its groups (Sneyers et al. 2025,
+// Section 9.2.1; Passes::GetDownsamplingBracket in libjxl's
+// lib/jxl/frame_header.h): a channel whose smaller shift lies in it. The
+// first pass codes those shifted by at most 2, and each later one those
+// shifted by less than the pass before; the pass after which the image is
+// complete at a downsampling factor of 2^k codes those down to k, and
+// the last those down to 0. Channels shifted by 3 or more are coded in
+// the LF groups.
+func (p *Passes) shifts(pass int) (lo, hi int) {
+	lo, hi = 3, 2
+	for i := 0; ; i++ {
+		for j, last := range p.LastPass {
+			if uint64(i) == uint64(last) {
+				lo = bits.TrailingZeros32(p.Downsample[j])
+			}
+		}
+		if uint64(i)+1 == uint64(p.NumPasses) {
+			lo = 0
+		}
+		if i >= pass {
+			return lo, hi
+		}
+		hi = lo - 1
+	}
 }
 
 // BlendMode is the way a frame is blended onto the frame it is drawn on

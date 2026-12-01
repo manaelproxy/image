@@ -29,6 +29,7 @@ import (
 	"image/color"
 	"image/png"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -381,4 +382,126 @@ func djxlDecodePNG(tb testing.TB, data []byte) []byte {
 	writeFile(tb, dir, "in.jxl", data)
 	djxl.run(tb, dir, "--quiet", "in.jxl", "out.png")
 	return readFile(tb, filepath.Join(dir, "out.png"))
+}
+
+// jxlGroupCase is a way for cjxl to write a lossless Modular frame of
+// several groups. centre puts the centre of a centre-first order of the
+// groups at the bottom right corner of the image, so that the table of
+// contents of a frame of more than one group is permuted.
+type jxlGroupCase struct {
+	name   string
+	opts   []string
+	centre bool
+}
+
+// jxlGroupCases have cjxl write lossless Modular frames in groups of 128
+// to 1024: with the transforms that it chooses itself, in a centre-first
+// order, with squeeze, progressive in passes, and with the palettes of
+// a group (-Y), with and without the other transforms.
+var jxlGroupCases = []jxlGroupCase{
+	{"group-128", []string{"-g", "0"}, false},
+	{"group-256", []string{"-g", "1"}, false},
+	{"group-512", []string{"-g", "2"}, false},
+	{"group-1024", []string{"-g", "3"}, false},
+	{"centre-first", []string{"-g", "0", "--group_order=1"}, true},
+	{"squeeze", []string{"-g", "0", "-R", "1"}, false},
+	{"progressive", []string{"-g", "0", "-p"}, false},
+	{"progressive-256", []string{"-g", "1", "-p"}, false},
+	{"group-palettes", []string{"-g", "0", "-Y", "100"}, false},
+	{"group-palettes-alone", []string{"-g", "0", "-C", "0", "--modular_palette_colors=0", "-X", "0", "-Y", "100"}, false},
+}
+
+// jxlLargeImage returns an image of 2049 × 1187 pixels, which spans
+// several LF groups of groups of 128 and 256, made from the photograph
+// of the corpus repeated in mirror image across and down.
+func jxlLargeImage(tb testing.TB) image.Image {
+	tb.Helper()
+	var m image.Image
+	for _, c := range imagetest.Corpus() {
+		if c.Name == "photo-nagoya-castle" {
+			m = c.Image
+		}
+	}
+	if m == nil {
+		tb.Fatal("no photograph in the corpus")
+	}
+	b := m.Bounds()
+	w, h := b.Dx(), b.Dy()
+	out := image.NewNRGBA(image.Rect(0, 0, 2049, 1187))
+	for y := range out.Rect.Dy() {
+		sy := y % (2 * h)
+		if sy >= h {
+			sy = 2*h - 1 - sy
+		}
+		for x := range out.Rect.Dx() {
+			sx := x % (2 * w)
+			if sx >= w {
+				sx = 2*w - 1 - sx
+			}
+			out.Set(x, y, m.At(b.Min.X+sx, b.Min.Y+sy))
+		}
+	}
+	return out
+}
+
+// TestJXLModularGroupsCjxl decodes the lossless Modular frames of
+// several groups that cjxl writes from the corpus images larger than a
+// group of 128, in 8 and 16 bits, and from jxlLargeImage in 8 bits, with
+// jxl.DecodeModular: their channels must be the samples given to cjxl.
+func TestJXLModularGroupsCjxl(t *testing.T) {
+	type input struct {
+		name string
+		m    image.Image
+		deep bool
+	}
+	var inputs []input
+	for _, c := range imagetest.Corpus() {
+		b := c.Image.Bounds()
+		if b.Dx() <= 128 && b.Dy() <= 128 {
+			continue
+		}
+		inputs = append(inputs, input{c.Name, c.Image, false})
+		if _, gray := c.Image.(*image.Gray); !gray {
+			inputs = append(inputs, input{c.Name + "-16", c.Image, true})
+		}
+	}
+	inputs = append(inputs, input{"large-2049x1187", jxlLargeImage(t), false})
+	for _, in := range inputs {
+		t.Run(in.name, func(t *testing.T) {
+			_, gray := in.m.(*image.Gray)
+			png := jxlModularInput(t, in.m, in.deep)
+			b := in.m.Bounds()
+			for _, gc := range jxlGroupCases {
+				t.Run(gc.name, func(t *testing.T) {
+					opts := append([]string{"-d", "0", "-m", "1", "--patches=0"}, gc.opts...)
+					if gc.centre {
+						opts = append(opts, fmt.Sprintf("--center_x=%d", b.Dx()-1), fmt.Sprintf("--center_y=%d", b.Dy()-1))
+					}
+					data := cjxlEncode(t, t.TempDir(), png, opts...)
+					if gc.centre {
+						checkJXLPermuted(t, data)
+					}
+					checkJXLModular(t, data, png, gray)
+				})
+			}
+		})
+	}
+}
+
+// checkJXLPermuted checks that the sections of the groups of the single
+// frame of data, if it has more than one, are stored out of their
+// order.
+func checkJXLPermuted(t *testing.T, data []byte) {
+	t.Helper()
+	p, err := parseJXL(data)
+	if err != nil {
+		t.Fatalf("parsing: %v", err)
+	}
+	fr := p.frames[0]
+	if fr.Dimensions.NumGroups() < 2 {
+		return
+	}
+	if slices.IsSortedFunc(fr.Sections, func(a, b jxl.Section) int { return a.Start - b.Start }) {
+		t.Fatal("sections of a centre-first order stored in order")
+	}
 }
