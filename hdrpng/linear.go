@@ -21,6 +21,7 @@
 package hdrpng
 
 import (
+	"fmt"
 	"image"
 
 	"manael.org/x/image/internal/hdrcolor"
@@ -117,4 +118,55 @@ func (m *LinearImage) PQ(white float64) (*image.RGBA64, int, error) {
 func (m *LinearImage) HLG(white, peak float64) (*image.RGBA64, int, error) {
 	out, n, err := m.internal().HLG(white, peak)
 	return out, n, publicError(err)
+}
+
+// PQImage encodes m as PQ, as PQ does, and returns it as an Image that
+// Encode writes as an HDR PNG image: its Pixels are the opaque
+// *image.RGBA64 of PQ, which png.Encode writes as 16-bit truecolour, and
+// its Color is a cICP chunk, PNG Third Edition, Section 11.3.2.6, of the
+// code points of ITU-T H.273 for m.Primaries, Table 2, and for PQ, 16 in
+// Table 3, with matrix coefficients 0 and full range, so that Color.Space
+// returns m.Primaries and TransferPQ. It returns the number of samples it
+// clipped, as PQ does. A caller that knows the mastering display or the
+// light levels of the content adds them to Color.
+func (m *LinearImage) PQImage(white float64) (*Image, int, error) {
+	out, n, err := m.PQ(white)
+	if err != nil {
+		return nil, 0, err
+	}
+	return encoded(out, m.Primaries, cicpPQ), n, nil
+}
+
+// HLGImage encodes m as HLG, as HLG does, and returns it as an Image that
+// Encode writes as an HDR PNG image, as PQImage does, with the transfer
+// function of HLG, 18 in ITU-T H.273, Table 3, so that Color.Space
+// returns m.Primaries and TransferHLG. It returns the number of samples
+// it clipped, as HLG does.
+func (m *LinearImage) HLGImage(white, peak float64) (*Image, int, error) {
+	out, n, err := m.HLG(white, peak)
+	if err != nil {
+		return nil, 0, err
+	}
+	return encoded(out, m.Primaries, cicpHLG), n, nil
+}
+
+// encoded returns the samples m, in the primaries p and of the transfer
+// function whose code point in ITU-T H.273, Table 3, is tf, as an Image
+// with the cICP chunk that describes them.
+func encoded(m *image.RGBA64, p Primaries, tf uint8) *Image {
+	return &Image{Pixels: m, Color: Color{CICP: &CICP{ColorPrimaries: cicpPrimaries(p), TransferFunction: tf, FullRange: true}}}
+}
+
+// cicpPrimaries returns the code point of ITU-T H.273, Table 2, for p,
+// which PQ and HLG have checked.
+func cicpPrimaries(p Primaries) uint8 {
+	switch p {
+	case BT709:
+		return cicpBT709
+	case DisplayP3:
+		return cicpDisplayP3
+	case BT2100:
+		return cicpBT2020
+	}
+	panic(fmt.Sprintf("hdrpng: primaries %d", p))
 }
