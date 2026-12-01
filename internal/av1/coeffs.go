@@ -955,11 +955,16 @@ func (t *tileCoder) resetBlockContext() {
 // inverseResidual sets residual to the Residual that the reconstruct
 // process of Section 7.12.3 adds to the prediction of a transform block
 // of plane of size txSz and type typ in the current block, for the
-// levels quant, laid out as Quant: their Dequant, inverse transformed,
-// with the flips applied.
+// levels quant, laid out as Quant: their Dequant, with the quantizer
+// matrix of the block if it has one, inverse transformed, with the flips
+// applied.
 func (t *tileCoder) inverseResidual(residual, quant []int32, plane int, txSz txSize, typ txType) {
 	f := t.f
-	dequantize(t.dequant[:], quant, txSz, t.dcQ[plane], t.acQ[plane], f.bitDepth)
+	qm := qmatrix(f.hdr, plane, t.b.segmentID, txSz, typ)
+	if qm != nil && t.uses != nil {
+		t.uses.qmatrix++
+	}
+	dequantize(t.dequant[:], quant, txSz, t.dcQ[plane], t.acQ[plane], qm, f.bitDepth)
 	inverseTransformScratch(&t.inverseScratch, residual, t.dequant[:], txSz, typ, f.bitDepth, t.b.lossless)
 }
 

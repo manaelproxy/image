@@ -566,7 +566,6 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 	}{
 		{"loop restoration", func(_ *SequenceHeader, h *FrameHeader) { h.LoopRestoration.UsesLr = true }},
 		{"tx mode select", func(_ *SequenceHeader, h *FrameHeader) { h.TxMode = TxModeSelect }},
-		{"quantizer matrices", func(_ *SequenceHeader, h *FrameHeader) { h.Quantization.UsingQMatrix = true }},
 		{"cdef", func(s *SequenceHeader, h *FrameHeader) { s.EnableCDEF, h.CDEF.Bits = true, 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

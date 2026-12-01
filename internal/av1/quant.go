@@ -50,21 +50,61 @@ func dqDenom(txSz txSize) int64 {
 	return 1
 }
 
+// qmTotalSize is QM_TOTAL_SIZE of Section 3, the number of values of a
+// quantizer level and plane type in quantizerMatrix.
+const qmTotalSize = 3344
+
+// qmOffset is Qm_Offset of Section 9.5.3, by txSz: where the matrix of
+// a transform block of size txSz begins in quantizerMatrix. A transform
+// of 64 samples on a side shares the matrix of 32, since step 1 of the
+// reconstruct process reads only Min( 32, w ) by Min( 32, h ) of it.
+var qmOffset = [txSizes]uint16{
+	0, 16, 80, 336, 336, 1360, 1392, 1424, 1552, 1680, 2192,
+	336, 336, 2704, 2768, 2832, 3088, 1680, 2192,
+}
+
+// qmatrix returns the quantizer matrix that step 1 of the reconstruct
+// process of Section 7.12.3 applies to a transform block of size txSz
+// and type typ, PlaneTxType, in plane of a block of segment segmentID:
+// the Min(32, h) rows of Min(32, w) values of Quantizer_Matrix from
+// Qm_Offset[ txSz ], laid out as Quant, or nil if it applies none, when
+// using_qmatrix is 0, typ is IDTX or above, or SegQMLevel[ plane ][
+// segmentID ] is 15.
+func qmatrix(h *FrameHeader, plane, segmentID int, txSz txSize, typ txType) []uint8 {
+	if !h.Quantization.UsingQMatrix || typ >= idtx {
+		return nil
+	}
+	level := h.SegQMLevel[plane][segmentID]
+	if level >= 15 {
+		return nil
+	}
+	n := min(int(txWidth[txSz]), 32) * min(int(txHeight[txSz]), 32)
+	off := int(qmOffset[txSz])
+	return quantizerMatrix[level][min(plane, 1)][off : off+n]
+}
+
 // dequantize sets dequant to Dequant, as step 1 of the reconstruct
 // process of Section 7.12.3 derives it from the Min(32, h) rows of
 // Min(32, w) coefficients of quant, laid out as Quant, for a transform
-// block of size txSz whose quantizers are dc and ac, without quantizer
-// matrices.
-func dequantize(dequant, quant []int32, txSz txSize, dc, ac int32, bitDepth int) {
+// block of size txSz whose quantizers are dc and ac, with the quantizer
+// matrix qm that qmatrix returns, or without one if qm is nil.
+func dequantize(dequant, quant []int32, txSz txSize, dc, ac int32, qm []uint8, bitDepth int) {
 	n := min(int(txWidth[txSz]), 32) * min(int(txHeight[txSz]), 32)
 	den := dqDenom(txSz)
 	lim := int64(1) << (7 + bitDepth)
+	if qm != nil {
+		qm = qm[:n]
+	}
 	for i, v := range quant[:n] {
-		q := ac
+		q := int64(ac)
 		if i == 0 {
-			q = dc
+			q = int64(dc)
 		}
-		dq := int64(v) * int64(q)
+		if qm != nil {
+			// q2 = Round2( q * Quantizer_Matrix[ ... ], 5 ).
+			q = (q*int64(qm[i]) + 16) >> 5
+		}
+		dq := int64(v) * q
 		dq2 := (abs64(dq) & 0xFFFFFF) / den
 		if dq < 0 {
 			dq2 = -dq2
