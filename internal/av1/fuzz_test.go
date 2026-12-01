@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/heif"
+	"manael.org/x/image/internal/ycbcr"
 )
 
 // checkError fails unless err is one of the errors the parsers document.
@@ -703,4 +704,164 @@ func FuzzInverseTransform(f *testing.F) {
 		}
 		checkNoOverflow(t, dequant, txSz, typ, bitDepth, lossless)
 	})
+}
+
+// fuzzFormats are the colour configurations that FuzzFilmGrain and
+// TestSynthesizeGrain synthesize grain for: 4:2:0 and monochrome, those
+// of the Main profile, and 4:4:4 and 4:2:2, the last two with
+// MC_IDENTITY, whose chroma the restricted range clips as luma.
+var fuzzFormats = []ColorConfig{
+	{SubsamplingX: true, SubsamplingY: true},
+	{MonoChrome: true, SubsamplingX: true, SubsamplingY: true},
+	{},
+	{SubsamplingX: true},
+	{MatrixCoefficients: mcIdentity},
+	{SubsamplingX: true, MatrixCoefficients: mcIdentity},
+}
+
+// fuzzFilmGrain returns film_grain_params() that apply grain to a frame
+// of the colour configuration c, taken from data, whose bytes past its
+// end are zero: up to 14 points for luma and 10 for each chroma plane, in
+// increasing order, chroma scaled from luma, the same number of points
+// for both chroma planes or none in 4:2:0, and any value of the other
+// syntax elements, as film_grain_params() reads them.
+func fuzzFilmGrain(data []byte, c *ColorConfig) *FilmGrainParams {
+	next := func() int {
+		if len(data) == 0 {
+			return 0
+		}
+		b := data[0]
+		data = data[1:]
+		return int(b)
+	}
+	// points sets up to n points, the distinct values of n bytes.
+	points := func(n int, values, scalings []uint8) int {
+		var set [256]bool
+		for range n {
+			set[next()] = true
+		}
+		k := 0
+		for v, ok := range set {
+			if ok {
+				values[k], scalings[k] = uint8(v), uint8(next())
+				k++
+			}
+		}
+		return k
+	}
+	g := &FilmGrainParams{ApplyGrain: true, UpdateGrain: true, GrainSeed: uint16(next()<<8 | next())}
+	g.NumYPoints = points(next()%(maxYPoints+1), g.PointYValue[:], g.PointYScaling[:])
+	if !c.MonoChrome {
+		g.ChromaScalingFromLuma = next()&1 != 0
+		if !g.ChromaScalingFromLuma && (!c.SubsamplingX || !c.SubsamplingY || g.NumYPoints != 0) {
+			cb, cr := next()%(maxChromaPoints+1), next()%(maxChromaPoints+1)
+			if c.SubsamplingX && c.SubsamplingY && (cb == 0) != (cr == 0) {
+				cb, cr = max(cb, cr), max(cb, cr)
+			}
+			g.NumCbPoints = points(cb, g.PointCbValue[:], g.PointCbScaling[:])
+			g.NumCrPoints = points(cr, g.PointCrValue[:], g.PointCrScaling[:])
+		}
+	}
+	g.ScalingShift, g.ARCoeffLag = 8+next()%4, next()%4
+	numPosLuma, numPosChroma := g.numPos()
+	if g.NumYPoints != 0 {
+		for i := range numPosLuma {
+			g.ARCoeffsY[i] = int8(next())
+		}
+	}
+	for i := range numPosChroma {
+		if g.ChromaScalingFromLuma || g.NumCbPoints != 0 {
+			g.ARCoeffsCb[i] = int8(next())
+		}
+		if g.ChromaScalingFromLuma || g.NumCrPoints != 0 {
+			g.ARCoeffsCr[i] = int8(next())
+		}
+	}
+	g.ARCoeffShift, g.GrainScaleShift = 6+next()%4, next()%4
+	if g.NumCbPoints != 0 {
+		g.CbMult, g.CbLumaMult, g.CbOffset = uint8(next()), uint8(next()), uint16(next()<<1|next()&1)
+	}
+	if g.NumCrPoints != 0 {
+		g.CrMult, g.CrLumaMult, g.CrOffset = uint8(next()), uint8(next()), uint16(next()<<1|next()&1)
+	}
+	g.OverlapFlag, g.ClipToRestrictedRange = next()&1 != 0, next()&1 != 0
+	return g
+}
+
+// fuzzGrainPlanes returns planes of w × h samples in the format c, at
+// bitDepth, with samples chosen at random from seed, the chroma planes
+// at a stride longer than their width.
+func fuzzGrainPlanes(c *ColorConfig, w, h, bitDepth int, seed uint64) *ycbcr.Planes {
+	r := rand.New(rand.NewPCG(seed, 7))
+	sample := func() uint16 { return uint16(r.IntN(1 << bitDepth)) }
+	p := &ycbcr.Planes{
+		Width: w, Height: h, BitDepth: bitDepth, Monochrome: c.MonoChrome,
+		SubsamplingX: c.SubsamplingX, SubsamplingY: c.SubsamplingY,
+		Y: make([]uint16, w*h), YStride: w,
+	}
+	for i := range p.Y {
+		p.Y[i] = sample()
+	}
+	if !c.MonoChrome {
+		cw, ch := w, h
+		if c.SubsamplingX {
+			cw = (w + 1) >> 1
+		}
+		if c.SubsamplingY {
+			ch = (h + 1) >> 1
+		}
+		p.CStride = cw + 3
+		p.Cb, p.Cr = make([]uint16, p.CStride*ch), make([]uint16, p.CStride*ch)
+		for i := range p.Cb {
+			p.Cb[i], p.Cr[i] = sample(), sample()
+		}
+	}
+	return p
+}
+
+// FuzzFilmGrain checks that the film grain synthesis process adds to
+// planes of w × h samples, in one of fuzzFormats and of 8, 10 or 12
+// bits as format selects, what refSynthesizeGrain adds, as the
+// specification writes the process, for the film grain parameters that
+// fuzzFilmGrain takes from data, and leaves the planes it is given as
+// they are.
+func FuzzFilmGrain(f *testing.F) {
+	f.Add(uint8(40), uint8(24), uint8(0), uint64(1), []byte{0x12, 0x34, 4, 0, 255, 128, 40})
+	f.Add(uint8(255), uint8(70), uint8(6), uint64(2), bytes.Repeat([]byte{0x5a, 0x3c, 0x81, 0xff, 0x07}, 40))
+	f.Add(uint8(33), uint8(65), uint8(13), uint64(3), bytes.Repeat([]byte{0x9e, 0x01, 0x40, 0xc3}, 30))
+	f.Add(uint8(1), uint8(1), uint8(1), uint64(4), bytes.Repeat([]byte{0xff}, 100))
+	f.Add(uint8(97), uint8(33), uint8(16), uint64(5), bytes.Repeat([]byte{14, 10, 10, 3, 0x20, 0xe0, 1}, 30))
+	f.Fuzz(func(t *testing.T, w, h, format uint8, seed uint64, data []byte) {
+		if w == 0 || h == 0 {
+			return
+		}
+		c := fuzzFormats[int(format)%len(fuzzFormats)]
+		bitDepth := []int{8, 10, 12}[int(format)/len(fuzzFormats)%3]
+		g := fuzzFilmGrain(data, &c)
+		checkGrain(t, g, &c, fuzzGrainPlanes(&c, int(w), int(h), bitDepth, seed))
+	})
+}
+
+// checkGrain checks that synthesizeGrain adds to in what
+// refSynthesizeGrain adds, for the parameters g of a frame of the colour
+// configuration c, and leaves in as it is.
+func checkGrain(t *testing.T, g *FilmGrainParams, c *ColorConfig, in *ycbcr.Planes) {
+	t.Helper()
+	before := *in
+	before.Y, before.Cb, before.Cr = slices.Clone(in.Y), slices.Clone(in.Cb), slices.Clone(in.Cr)
+	got := synthesizeGrain(g, c, in)
+	if !reflect.DeepEqual(in, &before) {
+		t.Fatal("the planes given changed")
+	}
+	want := refSynthesizeGrain(g, c, in)
+	if !reflect.DeepEqual(got, want) {
+		for y := range in.Height {
+			for x := range in.Width {
+				if a, b := got.Y[y*got.YStride+x], want.Y[y*want.YStride+x]; a != b {
+					t.Fatalf("luma sample (%d, %d) is %d, want %d", x, y, a, b)
+				}
+			}
+		}
+		t.Fatalf("chroma differs from the specification's process")
+	}
 }

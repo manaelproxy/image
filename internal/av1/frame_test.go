@@ -260,6 +260,61 @@ func frameCases() []frameCase {
 			}},
 		{name: "film grain not applied", seq: withSeq(1000, 600, func(s *SequenceHeader) { s.FilmGrainParamsPresent = true }),
 			f: func(s *SequenceHeader) *FrameHeader { return keyFrame(s, 120) }},
+		{name: "film grain", seq: fullSequence(), h: OBUHeader{Type: OBUFrameHeader, HasExtension: true},
+			f: func(s *SequenceHeader) *FrameHeader {
+				f := keyFrame(s, 120)
+				f.AllowScreenContentTools = true
+				f.FilmGrain = testFilmGrain()
+				return f
+			}},
+		{name: "film grain with chroma scaled from luma", seq: fullSequence(), h: OBUHeader{Type: OBUFrameHeader, HasExtension: true},
+			f: func(s *SequenceHeader) *FrameHeader {
+				f := keyFrame(s, 120)
+				f.AllowScreenContentTools = true
+				f.FilmGrain = FilmGrainParams{
+					ApplyGrain: true, GrainSeed: 1, UpdateGrain: true, NumYPoints: 1, PointYValue: [maxYPoints]uint8{128}, PointYScaling: [maxYPoints]uint8{255},
+					ChromaScalingFromLuma: true, ScalingShift: 8, ARCoeffsCb: [maxARCoeffsUV]int8{-128}, ARCoeffsCr: [maxARCoeffsUV]int8{127},
+					ARCoeffShift: 9, GrainScaleShift: 3,
+				}
+				return f
+			}},
+		{name: "film grain without luma points", seq: fullSequence(), h: OBUHeader{Type: OBUFrameHeader, HasExtension: true},
+			f: func(s *SequenceHeader) *FrameHeader {
+				f := keyFrame(s, 120)
+				f.AllowScreenContentTools = true
+				f.FilmGrain = FilmGrainParams{ApplyGrain: true, GrainSeed: 0xffff, UpdateGrain: true, ScalingShift: 11, ARCoeffLag: 2, ARCoeffShift: 6, ClipToRestrictedRange: true}
+				return f
+			}},
+		{name: "film grain in a hidden showable frame", seq: fullSequence(), h: OBUHeader{Type: OBUFrameHeader, HasExtension: true},
+			f: func(s *SequenceHeader) *FrameHeader {
+				f := keyFrame(s, 120)
+				f.ShowFrame, f.ShowableFrame, f.ErrorResilientMode, f.RefreshFrameFlags = false, true, false, 0x0f
+				f.AllowScreenContentTools = true
+				f.FilmGrain = testFilmGrain()
+				return f
+			}},
+		{name: "film grain in a monochrome frame", seq: withSeq(1000, 600, func(s *SequenceHeader) {
+			s.ColorConfig.MonoChrome, s.FilmGrainParamsPresent = true, true
+		}), f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 120)
+			g := testFilmGrain()
+			g.NumCbPoints, g.PointCbValue, g.PointCbScaling, g.CbMult, g.CbLumaMult, g.CbOffset = 0, [maxChromaPoints]uint8{}, [maxChromaPoints]uint8{}, 0, 0, 0
+			g.NumCrPoints, g.PointCrValue, g.PointCrScaling, g.CrMult, g.CrLumaMult, g.CrOffset = 0, [maxChromaPoints]uint8{}, [maxChromaPoints]uint8{}, 0, 0, 0
+			g.ARCoeffsCb, g.ARCoeffsCr = [maxARCoeffsUV]int8{}, [maxARCoeffsUV]int8{}
+			f.FilmGrain = g
+			return f
+		}},
+		{name: "film grain in 4:4:4 for Cb only", seq: withSeq(1000, 600, func(s *SequenceHeader) {
+			s.Profile, s.FilmGrainParamsPresent = 1, true
+			s.ColorConfig.SubsamplingX, s.ColorConfig.SubsamplingY = false, false
+		}), f: func(s *SequenceHeader) *FrameHeader {
+			f := keyFrame(s, 120)
+			f.FilmGrain = FilmGrainParams{
+				ApplyGrain: true, UpdateGrain: true, NumCbPoints: 2, PointCbValue: [maxChromaPoints]uint8{0, 255}, PointCbScaling: [maxChromaPoints]uint8{9, 99},
+				ScalingShift: 9, ARCoeffLag: 1, ARCoeffsCb: [maxARCoeffsUV]int8{1, 2, 3, 4}, ARCoeffShift: 7, CbMult: 1, CbLumaMult: 2, CbOffset: 511,
+			}
+			return f
+		}},
 		{name: "full sequence", seq: fullSequence(), h: OBUHeader{Type: OBUFrameHeader, HasExtension: true},
 			f: func(s *SequenceHeader) *FrameHeader {
 				f := keyFrame(s, 200)
@@ -416,6 +471,17 @@ func TestParseFrameHeaderErrors(t *testing.T) {
 		w.f(30, 0x2aaaaaaa)
 		return w.buf
 	}
+	grain := withSeq(64, 64, func(s *SequenceHeader) { s.FilmGrainParamsPresent = true })
+	// filmGrain writes a key frame with the parameters of testFilmGrain
+	// changed by mutate.
+	filmGrain := func(mutate func(g *FilmGrainParams)) func(*SequenceHeader) []byte {
+		return func(s *SequenceHeader) []byte {
+			f := keyFrame(s, 30)
+			f.FilmGrain = testFilmGrain()
+			mutate(&f.FilmGrain)
+			return written(s, f)
+		}
+	}
 	for _, c := range []struct {
 		name string
 		seq  *SequenceHeader
@@ -424,23 +490,14 @@ func TestParseFrameHeaderErrors(t *testing.T) {
 	}{
 		{"inter frame", full, func(*SequenceHeader) []byte { return frameType(InterFrame) }, UnsupportedError("")},
 		{"switch frame", full, func(*SequenceHeader) []byte { return frameType(SwitchFrame) }, UnsupportedError("")},
-		{"film grain", withSeq(64, 64, func(s *SequenceHeader) { s.FilmGrainParamsPresent = true }), func(s *SequenceHeader) []byte {
-			f := keyFrame(s, 30)
-			derive(s, f)
-			var w bitWriter
-			f.write(&w, s, h)
-			// Replace apply_grain, the last bit, with 1 and give the
-			// grain parameters some bits.
-			w.nbits--
-			w.buf = w.buf[:(w.nbits+7)/8]
-			if w.nbits&7 != 0 {
-				w.buf[len(w.buf)-1] &^= 0xff >> (w.nbits & 7)
-			}
-			w.flag(true)
-			w.f(32, 0x12345678)
-			w.trailingBits()
-			return w.buf
-		}, UnsupportedError("")},
+		{"15 film grain luma points", grain, filmGrain(func(g *FilmGrainParams) { g.NumYPoints = 15 }), FormatError("")},
+		{"11 film grain Cb points", grain, filmGrain(func(g *FilmGrainParams) { g.NumCbPoints = 11 }), FormatError("")},
+		{"11 film grain Cr points", grain, filmGrain(func(g *FilmGrainParams) { g.NumCrPoints = 11 }), FormatError("")},
+		{"film grain luma points in decreasing order", grain, filmGrain(func(g *FilmGrainParams) { g.PointYValue[3] = 0 }), FormatError("")},
+		{"two film grain Cb points of one value", grain, filmGrain(func(g *FilmGrainParams) { g.PointCbValue[1] = g.PointCbValue[0] }), FormatError("")},
+		{"film grain Cr points in decreasing order", grain, filmGrain(func(g *FilmGrainParams) { g.PointCrValue[9] = 1 }), FormatError("")},
+		{"4:2:0 film grain for Cb only", grain, filmGrain(func(g *FilmGrainParams) { g.NumCrPoints = 0 }), FormatError("")},
+		{"4:2:0 film grain for Cr only", grain, filmGrain(func(g *FilmGrainParams) { g.NumCbPoints = 0 }), FormatError("")},
 		{"intra-only frame refreshing every frame", full, func(s *SequenceHeader) []byte {
 			f := keyFrame(s, 30)
 			f.FrameType, f.ErrorResilientMode, f.ShowableFrame = IntraOnlyFrame, false, true

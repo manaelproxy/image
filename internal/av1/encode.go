@@ -44,9 +44,10 @@ type Encoded struct {
 	// Data: an *image.YCbCr with 4:2:0 subsampling, or an *image.Gray for
 	// a monochrome image, with bounds at the origin.
 	Reconstruction image.Image
-	// samples holds, at its bit depth, the reconstruction of a frame of
-	// more than 8 bits, which only the tests' choosers code and whose
-	// Reconstruction is nil. It is nil for an 8-bit frame, so that the
+	// samples holds, at its bit depth, the samples that the decoding
+	// process outputs for a frame of more than 8 bits or one that applies
+	// film grain, which only the tests' choosers code and whose
+	// Reconstruction is nil. It is nil for any other frame, so that the
 	// output of Encode does not keep CurrFrame, a second and larger copy
 	// of Reconstruction.
 	samples *ycbcr.Planes
@@ -254,6 +255,10 @@ type encodeParams struct {
 	// tests' choosers, and only with choose: rdChooser searches
 	// superblocks of 64 × 64 samples.
 	sb128 bool
+	// filmGrain, if not nil, sets film_grain_params_present in the
+	// sequence header and is the film_grain_params() of the frame, for
+	// the tests: Encode codes no film grain.
+	filmGrain *FilmGrainParams
 	// trace, if not nil, records every symbol written, and levels the
 	// levels of every transform block whose coefficients are coded.
 	trace  *[]int
@@ -346,6 +351,7 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	seq.EnableCDEF = p.cdef
 	seq.EnableRestoration = p.restoration != nil
 	seq.Use128x128Superblock = p.sb128
+	seq.FilmGrainParamsPresent = p.filmGrain != nil
 	denom := superresNum
 	if p.superresDenom != 0 {
 		seq.EnableSuperres, denom = true, p.superresDenom
@@ -354,6 +360,9 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	width := src.width
 	src.crop(hdr.FrameWidth)
 	hdr.AllowScreenContentTools, hdr.AllowIntraBC = p.screenContent || p.intrabc, p.intrabc
+	if p.filmGrain != nil {
+		hdr.FilmGrain = *p.filmGrain
+	}
 	if p.header != nil {
 		p.header(hdr)
 		hdr.Segmentation.derive()
@@ -428,9 +437,12 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	// The reconstruction is what the decoder outputs, after the filters
 	// and the upscaling that a test may turn on; Encode turns none on.
 	f.wrapUp()
-	if f.bitDepth == 8 {
+	switch {
+	case p.filmGrain != nil:
+		e.samples = f.output()
+	case f.bitDepth == 8:
 		e.Reconstruction = f.image(width, src.height)
-	} else {
+	default:
 		e.samples = f.planes(width, src.height)
 	}
 	return e, nil

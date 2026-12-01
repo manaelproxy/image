@@ -148,7 +148,8 @@ type IntraToolUse struct {
 // or monochrome, with the tile syntax of this package, applies the loop
 // filter and CDEF, upscales a frame that uses superres, applies loop
 // restoration, and returns the samples of the frame at its bit depth and
-// its upscaled width. It is built only with the interop build tag.
+// its upscaled width, with film grain added if the frame applies it. It
+// is built only with the interop build tag.
 func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Planes, IntraToolUse, error) {
 	cc := &seq.ColorConfig
 	if cc.BitDepth > 10 || !cc.MonoChrome && (!cc.SubsamplingX || !cc.SubsamplingY) {
@@ -159,7 +160,7 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Pl
 	if err != nil {
 		return nil, IntraToolUse{}, err
 	}
-	return f.planes(hdr.UpscaledWidth, hdr.FrameHeight), IntraToolUse{
+	return f.output(), IntraToolUse{
 		FilterIntra: u.filterIntra, CFL: u.cfl, EdgeFilter: u.edgeFilter, Palette: u.palette, IntraBC: u.intrabc,
 		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF, QMatrix: u.qmatrix,
 		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit, CDEF: u.cdef,
@@ -276,6 +277,85 @@ func EncodeVariedSuperres(img image.Image, baseQIdx uint8, bitDepth int, seed ui
 // build tag.
 func EncodeVariedRestoration(img image.Image, baseQIdx uint8, bitDepth int, seed uint64, superres bool) (*Encoded, *ycbcr.Planes, error) {
 	return encodeVariedFilters(img, baseQIdx, bitDepth, seed, variedFilters{cdef: true, superres: superres, restoration: true})
+}
+
+// EncodeVariedFilmGrain is EncodeVaried at bitDepth, 8 or 10, with
+// film_grain_params_present set and film_grain_params() chosen at random
+// from seed by variedFilmGrain. It returns the samples that the decoding
+// process outputs, with film grain, and the output's Reconstruction is
+// nil. It is built only with the interop build tag.
+func EncodeVariedFilmGrain(img image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*Encoded, *ycbcr.Planes, error) {
+	_, mono := img.(*image.Gray)
+	g := variedFilmGrain(rand.New(rand.NewPCG(seed, 6)), mono)
+	e, err := encode(img, encodeParams{
+		bitDepth: bitDepth, baseQIdx: baseQIdx, filmGrain: g,
+		choose: func(src *source) blockChooser {
+			return &variedChooser{r: rand.New(rand.NewPCG(seed, 0)), quant: &predChooser{src: src}}
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return e, e.samples, nil
+}
+
+// variedFilmGrain returns film_grain_params() chosen by r for a frame
+// with 4:2:0 subsampling, or a monochrome one if mono is set, among those
+// that Section 6.8.20 allows: up to 14 points for luma and 10 for each
+// chroma plane, with values in increasing order and scalings of any
+// value, chroma scaled from luma in one frame in four, the same number of
+// points for both chroma planes or none, and any value of the other
+// syntax elements, the auto-regressive coefficients of half the frames
+// between -32 and 31 so that the filter does not always saturate.
+func variedFilmGrain(r *rand.Rand, mono bool) *FilmGrainParams {
+	g := &FilmGrainParams{ApplyGrain: true, UpdateGrain: true, GrainSeed: uint16(r.Uint32())}
+	points := func(n int, values, scalings []uint8) {
+		v := r.Perm(256)[:n]
+		slices.Sort(v)
+		for i := range n {
+			values[i], scalings[i] = uint8(v[i]), uint8(r.IntN(256))
+		}
+	}
+	g.NumYPoints = r.IntN(maxYPoints + 1)
+	points(g.NumYPoints, g.PointYValue[:], g.PointYScaling[:])
+	if !mono {
+		g.ChromaScalingFromLuma = r.IntN(4) == 0
+		if !g.ChromaScalingFromLuma && g.NumYPoints != 0 {
+			if n := r.IntN(maxChromaPoints + 1); n != 0 {
+				g.NumCbPoints, g.NumCrPoints = n, 1+r.IntN(maxChromaPoints)
+			}
+			points(g.NumCbPoints, g.PointCbValue[:], g.PointCbScaling[:])
+			points(g.NumCrPoints, g.PointCrValue[:], g.PointCrScaling[:])
+		}
+	}
+	g.ScalingShift, g.ARCoeffLag = 8+r.IntN(4), r.IntN(4)
+	coeff := func() int8 { return int8(r.IntN(256) - 128) }
+	if r.IntN(2) == 0 {
+		coeff = func() int8 { return int8(r.IntN(64) - 32) }
+	}
+	numPosLuma, numPosChroma := g.numPos()
+	if g.NumYPoints != 0 {
+		for i := range numPosLuma {
+			g.ARCoeffsY[i] = coeff()
+		}
+	}
+	for i := range numPosChroma {
+		if g.ChromaScalingFromLuma || g.NumCbPoints != 0 {
+			g.ARCoeffsCb[i] = coeff()
+		}
+		if g.ChromaScalingFromLuma || g.NumCrPoints != 0 {
+			g.ARCoeffsCr[i] = coeff()
+		}
+	}
+	g.ARCoeffShift, g.GrainScaleShift = 6+r.IntN(4), r.IntN(4)
+	if g.NumCbPoints != 0 {
+		g.CbMult, g.CbLumaMult, g.CbOffset = uint8(r.IntN(256)), uint8(r.IntN(256)), uint16(r.IntN(512))
+	}
+	if g.NumCrPoints != 0 {
+		g.CrMult, g.CrLumaMult, g.CrOffset = uint8(r.IntN(256)), uint8(r.IntN(256)), uint16(r.IntN(512))
+	}
+	g.OverlapFlag, g.ClipToRestrictedRange = r.IntN(2) == 0, r.IntN(2) == 0
+	return g
 }
 
 // variedFilters are the filters that encodeVariedFilters turns on: CDEF,

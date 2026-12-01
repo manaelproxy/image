@@ -26,8 +26,8 @@
 // the inverse transforms with forward transforms that match them. On
 // them it builds the tile syntax of an intra frame, the intra
 // prediction process, the dequantization and reconstruction, the loop
-// filter, CDEF, the upscaling of superres and loop restoration, and a
-// still-image encoder.
+// filter, CDEF, the upscaling of superres and loop restoration, the
+// film grain synthesis of the output process, and a still-image encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
@@ -52,8 +52,11 @@
 // The requirements that involve the reference frames, such as RefValid
 // and the frame ids, are left to the decoding process that holds them.
 // An inter or switch frame needs that state to be parsed, and returns an
-// UnsupportedError, as does a frame that applies film grain; their
-// syntax is left to the decoders of those tools.
+// UnsupportedError; its syntax is left to the decoder of those frames.
+// The film grain parameters of film_grain_params() (Section 5.9.30) are
+// read into FilmGrainParams, but those that a frame loads from a
+// reference frame with load_grain_params(), without update_grain or with
+// show_existing_frame, are left to the decoding process too.
 //
 // AppendSequenceHeader and AppendFrameHeader write the same headers, and
 // check what they write by reading it back, so that only a header that
@@ -185,6 +188,27 @@
 // it, and works on each part of a plane that lies in one stripe and
 // one unit at once, which gives what the process gives block by block.
 //
+// # Film grain
+//
+// The output process of Section 7.18 adds film grain to a frame whose
+// film_grain_params() sets apply_grain, once the decode frame wrapup
+// process has filtered it: frameState.output takes the samples of the
+// frame, as the intermediate output preparation process of Section
+// 7.18.2 does, and synthesizeGrain applies the film grain synthesis
+// process of Section 7.18.3 to a copy of them, so that the frame that
+// the reference frame update process saves stays free of grain. The
+// specification makes the synthesis part of a conformant decoder's
+// output, which is defined to the sample: the random number process,
+// the generate grain process with its auto-regressive filter, the
+// scaling lookup initialization process and the add noise synthesis
+// process of Sections 7.18.3.2 to 7.18.3.5 are written as they are
+// specified, with Gaussian_Sequence copied from Section 9.3, for 8 to 12
+// bits and every subsampling. The add noise process is specified over
+// whole arrays of noise, noiseStripe and noiseImage; synthesizeGrain
+// makes the noise of one stripe of 32 luma rows at a time, keeping the
+// stripe above for the rows that overlap it, as the note to the process
+// allows, and a test checks it against the process as written.
+//
 // # Encoding
 //
 // Encode writes an 8-bit 4:2:0 or monochrome image as a still picture:
@@ -293,5 +317,10 @@
 // UpscaledWidth, which the caller bounds with the frame size, and reads
 // only the columns of CurrFrame up to MiCols, to which it clamps every
 // tap; ParseFrameHeader rejects a frame whose superres would not widen
-// every plane, as Section 7.16 requires.
+// every plane, as Section 7.16 requires. ParseFrameHeader rejects film
+// grain parameters with more points than Section 6.8.20 allows, points
+// whose values do not increase, which would divide by zero in the
+// scaling lookup initialization process, or 4:2:0 grain for one chroma
+// plane only; the synthesis then reads only inside its grain templates
+// and lookup tables, whatever the other parameters.
 package av1
