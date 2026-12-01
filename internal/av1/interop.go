@@ -103,16 +103,36 @@ func EncodeVariedSegmentation(img image.Image, baseQIdx uint8, seed uint64, preS
 	}})
 }
 
+// EncodeVariedQMatrix is EncodeVaried with using_qmatrix set, qm_y set
+// to qmY and qm_u and qm_v to qmUV, and with segmentation, whose segment
+// 1 is lossless and so takes no quantizer matrix, and whose segment_id
+// of every block is chosen at random. A level of 15 applies no matrix to
+// its planes. It is built only with the interop build tag.
+func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV uint8) (*Encoded, error) {
+	header := func(h *FrameHeader) {
+		s := &h.Segmentation
+		s.Enabled, s.UpdateMap, s.UpdateData = true, true, true
+		s.FeatureEnabled[1][segLvlAltQ], s.FeatureData[1][segLvlAltQ] = true, -255
+		q := &h.Quantization
+		q.UsingQMatrix, q.QMY, q.QMU, q.QMV = true, qmY, qmUV, qmUV
+	}
+	return encode(img, encodeParams{baseQIdx: baseQIdx, header: header, choose: func(src *source) blockChooser {
+		return &variedChooser{r: rand.New(rand.NewPCG(seed, 0)), quant: &predChooser{src: src}, segmentation: true}
+	}})
+}
+
 // IntraToolUse counts what a frame that DecodeFrame decodes uses of the
 // intra prediction tools: the blocks that use filter intra, those whose
 // chroma uses chroma from luma, the transform blocks predicted with a
 // directional mode while the intra edge filter is enabled, the blocks
 // with a palette, and those that use intra block copy. It also counts
-// the blocks of a segment other than 0, and those that code a delta q
-// or a delta lf that is not 0.
+// the blocks of a segment other than 0, those that code a delta q or a
+// delta lf that is not 0, and the transform blocks dequantized with a
+// quantizer matrix.
 type IntraToolUse struct {
 	FilterIntra, CFL, EdgeFilter, Palette, IntraBC int
 	Segment, DeltaQ, DeltaLF                       int
+	QMatrix                                        int
 }
 
 // DecodeFrame decodes the tiles of the 8-bit frame hdr, 4:2:0 or
@@ -133,7 +153,7 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (image.Ima
 	}
 	return f.image(hdr.UpscaledWidth, hdr.FrameHeight), IntraToolUse{
 		FilterIntra: u.filterIntra, CFL: u.cfl, EdgeFilter: u.edgeFilter, Palette: u.palette, IntraBC: u.intrabc,
-		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF,
+		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF, QMatrix: u.qmatrix,
 	}, nil
 }
 

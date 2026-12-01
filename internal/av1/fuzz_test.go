@@ -354,12 +354,12 @@ func FuzzEncode(f *testing.F) {
 // returns only the documented errors for arbitrary tile data, and never
 // panics or loops, with or without filter intra and the intra edge
 // filter, and with or without the screen content tools and intra block
-// copy, and with or without segmentation, delta q and delta lf, as
-// fuzzSegmentation chooses them. The seeds with them are coded with
-// random choices, so that they use filter intra, chroma from luma,
-// palettes, intra block copy, segments and deltas; those with segments
-// and deltas are small, so that a tile fits in the 255 bytes its length
-// byte allows. Those with intra block copy are large enough to have
+// copy, and with or without segmentation, delta q, delta lf and
+// quantizer matrices, as fuzzSegmentation chooses them. The seeds with
+// them are coded with random choices, so that they use filter intra,
+// chroma from luma, palettes, intra block copy, segments, deltas and
+// matrices; those with segments, deltas and matrices are small, so that
+// a tile fits in the 255 bytes its length byte allows. Those with intra block copy are large enough to have
 // INTRABC_DELAY_SB64 superblocks before some blocks, which skipSeedChooser
 // keeps few and skipped, so that a tile fits in the 255 bytes its length
 // byte allows.
@@ -370,7 +370,7 @@ func FuzzDecodeTiles(f *testing.F) {
 	}{{0, 0, 40, 24}, {1, 0, 40, 24}, {6, 0, 40, 24}, {0x08, 0, 40, 24}, {0x40, 0, 40, 24}, {0x80, 0, 40, 24}, {0xc0, 0, 40, 24}, {0xc1, 0, 40, 24},
 		{0x08, 0, 255, 136}, {0x09, 0, 255, 72}, {0xc8, 0, 255, 136},
 		{0, 0x01, 24, 16}, {1, 0x02, 24, 16}, {0, 0x03, 24, 16}, {0, 0x24, 24, 16}, {0, 0x1c, 16, 16}, {1, 0x6d, 24, 16},
-		{2, 0x3e, 24, 16}, {0xc8, 0x05, 24, 16}} {
+		{2, 0x3e, 24, 16}, {0xc8, 0x05, 24, 16}, {0, 0x80, 24, 16}, {0, 0x82, 24, 16}} {
 		flags, seg := s.flags, s.seg
 		p := encodeParams{
 			baseQIdx: testBaseQIdx, tileColsLog2: int(flags >> 1 & 3), filterIntra: flags&0x40 != 0, edgeFilter: flags&0x80 != 0,
@@ -444,7 +444,9 @@ func FuzzDecodeTiles(f *testing.F) {
 // segmentsFew, in bits 0 and 1; delta_q_present, in a frame whose
 // base_q_idx is not 0, in bit 2; delta_lf_present with it, in a frame
 // that does not allow intra block copy, in bit 3; delta_lf_multi in bit
-// 4; and delta_q_res and delta_lf_res, the same, in bits 5 and 6.
+// 4; delta_q_res and delta_lf_res, the same, in bits 5 and 6; and
+// using_qmatrix in bit 7, with qm_y the low four bits of base_q_idx and
+// qm_u and qm_v the high four.
 func fuzzSegmentation(seg uint8, intrabc bool) func(*FrameHeader) {
 	features := [][][3]int{nil, segmentsAll, segmentsPreSkip, segmentsFew}[seg&3]
 	res := int(seg >> 5 & 3)
@@ -452,6 +454,10 @@ func fuzzSegmentation(seg uint8, intrabc bool) func(*FrameHeader) {
 		deltaQ := seg&4 != 0 && h.Quantization.BaseQIdx > 0
 		deltaLF := deltaQ && seg&8 != 0 && !intrabc
 		segmentHeader(features, deltaQ, res, deltaLF, res, deltaLF && seg&0x10 != 0)(h)
+		if q := &h.Quantization; seg&0x80 != 0 {
+			q.UsingQMatrix, q.QMY, q.QMU = true, q.BaseQIdx&15, q.BaseQIdx>>4
+			q.QMV = q.QMU
+		}
 	}
 }
 

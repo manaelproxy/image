@@ -117,8 +117,6 @@ func (f *frameState) planeSubsampling(plane int) (subX, subY int) {
 func (f *frameState) checkTileSyntax() error {
 	s, h := f.seq, f.hdr
 	switch {
-	case h.Quantization.UsingQMatrix:
-		return UnsupportedError("quantizer matrices")
 	case s.EnableCDEF && !h.CodedLossless && h.CDEF.Bits > 0:
 		// read_cdef() reads cdef_idx in a block that is not skipped.
 		return UnsupportedError("CDEF")
@@ -1161,6 +1159,9 @@ type intraToolUse struct {
 	// segment counts the blocks of a segment other than 0, and deltaQ
 	// and deltaLF those that code a delta q or a delta lf that is not 0.
 	segment, deltaQ, deltaLF int
+	// qmatrix counts the transform blocks dequantized with a quantizer
+	// matrix.
+	qmatrix int
 }
 
 // decodeTilesWith is decodeTiles, with setup called on the coder of each

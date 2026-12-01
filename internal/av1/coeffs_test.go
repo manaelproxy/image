@@ -155,7 +155,7 @@ func TestQuantize(t *testing.T) {
 				coeffs[i] = r.Int32N(2*lim+1) - lim
 			}
 			quantize(quant[:], coeffs[:], txSz, dc[0], ac[0], 8)
-			dequantize(dequant[:], quant[:], txSz, dc[0], ac[0], 8)
+			dequantize(dequant[:], quant[:], txSz, dc[0], ac[0], nil, 8)
 			for i := range n {
 				q := ac[0]
 				if i == 0 {

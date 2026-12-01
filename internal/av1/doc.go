@@ -103,17 +103,19 @@
 // Sections 5.11.39 and 5.11.47 with the scans of Section 9.2, before the
 // reconstruct process of Section 7.12.3 dequantizes them with dc_q() and
 // ac_q() of Section 7.12.2, at the quantizer index that the segment and
-// the delta q of the block give, and adds their inverse transform to the
-// prediction. Encode chooses neither chroma from luma nor filter intra,
-// and enables no edge filter, palette, intra block copy, segmentation or
-// delta q. The tile syntax does not code quantizer matrices, CDEF
-// indices, transform size selection or loop restoration, and the reading
+// the delta q of the block give, and with the quantizer matrix of
+// Section 9.5.3 that using_qmatrix and the level of the plane and the
+// segment select, and adds their inverse transform to the prediction.
+// Encode chooses neither chroma from luma nor filter intra, and enables
+// no edge filter, palette, intra block copy, segmentation, delta q or
+// quantizer matrices. The tile syntax does not code CDEF indices,
+// transform size selection or loop restoration, and the reading
 // direction returns an UnsupportedError for a frame that uses them.
 //
-// The tables of Sections 9.2 and 9.3 and the default CDFs, those of
-// the coefficients for each range of base_q_idx that init_coeff_cdfs()
-// selects them by, are copied from the specification, and the comment
-// on each gives its name there.
+// The tables of Sections 9.2, 9.3 and 9.5.3 and the default CDFs, those
+// of the coefficients for each range of base_q_idx that
+// init_coeff_cdfs() selects them by, are copied from the specification,
+// and the comment on each gives its name there.
 //
 // # Encoding
 //

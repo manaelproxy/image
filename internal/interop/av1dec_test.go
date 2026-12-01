@@ -24,11 +24,14 @@ package interop
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
+	"maps"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"manael.org/x/image/internal/av1"
@@ -38,10 +41,9 @@ import (
 
 // av1UnfilteredOpts are the libaom settings, passed through avifenc,
 // that leave out of a frame what the tile syntax of internal/av1 does
-// not decode or apply yet: the loop filter, CDEF, loop restoration and
-// quantizer matrices.
+// not decode or apply yet: the loop filter, CDEF and loop restoration.
 var av1UnfilteredOpts = []string{
-	"-a", "loopfilter-control=0", "-a", "enable-cdef=0", "-a", "enable-restoration=0", "-a", "enable-qm=0",
+	"-a", "loopfilter-control=0", "-a", "enable-cdef=0", "-a", "enable-restoration=0",
 }
 
 // av1DecodableOpts are av1UnfilteredOpts with delta q and the
@@ -511,5 +513,120 @@ func TestAV1DecodeVariedSegmentationAvifdec(t *testing.T) {
 	t.Logf("%d blocks of a segment other than 0, %d with a delta q, %d with a delta lf", uses.Segment, uses.DeltaQ, uses.DeltaLF)
 	if uses.Segment == 0 || uses.DeltaQ == 0 || uses.DeltaLF == 0 {
 		t.Errorf("%d blocks of a segment other than 0, %d with a delta q, %d with a delta lf; want all three", uses.Segment, uses.DeltaQ, uses.DeltaLF)
+	}
+}
+
+// av1QMatrixCases are the libaom settings, passed through avifenc, that
+// code quantizer matrices: libaom's own levels, which it chooses from
+// the quantizer index, and the whole range of levels, which spreads
+// them over the qualities.
+var av1QMatrixCases = []struct {
+	name string
+	opts []string
+}{
+	{name: "default", opts: []string{"-a", "enable-qm=1"}},
+	{name: "all-levels", opts: []string{"-a", "tune=psnr", "-a", "enable-qm=1", "-a", "qm-min=0", "-a", "qm-max=15"}},
+}
+
+// TestAV1DecodeQMatrixAvifenc decodes with av1.DecodeFrame the corpus as
+// avifenc (libaom) encodes it with each case of av1QMatrixCases, as
+// 4:2:0 and as monochrome, at three speeds and four qualities, and
+// compares the planes with those that avifdec (dav1d) decodes, which
+// must match exactly. Each case must decode frames whose transform
+// blocks are dequantized with a matrix.
+func TestAV1DecodeQMatrixAvifenc(t *testing.T) {
+	for _, tc := range av1QMatrixCases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := append(append([]string{}, av1DecodableOpts...), tc.opts...)
+			var decoded, qmatrix int
+			levels := map[[2]uint8]bool{}
+			for _, c := range imagetest.Corpus() {
+				if c.Kind == imagetest.Alpha {
+					continue
+				}
+				for _, yuv := range []string{"420", "400"} {
+					for _, speed := range []string{"2", "6", "8"} {
+						for _, q := range []string{"10", "40", "70", "90"} {
+							t.Run(fmt.Sprintf("%s/%s/s%s/q%s", c.Name, yuv, speed, q), func(t *testing.T) {
+								data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-s", speed, "-q", q}, opts...)...)
+								got, h, u, err := decodeAV1Frame(t, av1PrimaryItem(t, data))
+								var ue av1.UnsupportedError
+								if errors.As(err, &ue) {
+									t.Skipf("libaom chose syntax that the decoder does not read yet: %v", err)
+								}
+								if err != nil {
+									t.Fatalf("DecodeFrame: %v", err)
+								}
+								decoded++
+								qmatrix += u.QMatrix
+								if qp := h.Quantization; qp.UsingQMatrix {
+									levels[[2]uint8{qp.QMY, qp.QMU}] = true
+								}
+								if d := comparePlanes(got, avifdecDecodeY4M(t, data)); d != "" {
+									t.Errorf("av1.DecodeFrame against avifdec: %s", d)
+								}
+							})
+						}
+					}
+				}
+			}
+			t.Logf("%d frames decoded, %d transform blocks dequantized with a matrix; qm_y and qm_u %v", decoded, qmatrix, slices.SortedFunc(maps.Keys(levels), func(a, b [2]uint8) int {
+				return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1]))
+			}))
+			if qmatrix == 0 {
+				t.Fatalf("%d frames decoded, no transform block dequantized with a matrix", decoded)
+			}
+		})
+	}
+}
+
+// TestAV1DecodeVariedQMatrixAvifdec encodes corpus images with
+// av1.EncodeVariedQMatrix, at each level of the quantizer matrices for
+// luma, with another for chroma, and decodes the output with avifdec.
+// The decoded planes must equal the encoder's reconstruction exactly;
+// this reaches every level and plane type of Quantizer_Matrix at every
+// transform size and type, and a lossless segment, which takes no
+// matrix, that libaom's choices do not. av1.DecodeFrame must decode them
+// to the same planes, with transform blocks dequantized with a matrix.
+func TestAV1DecodeVariedQMatrixAvifdec(t *testing.T) {
+	var qmatrix, lossless int
+	for _, c := range imagetest.Corpus() {
+		if c.Kind != imagetest.Photo && c.Kind != imagetest.OddSize {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			name := c.Name + "/420"
+			var img image.Image = toYCbCr420(c.Image)
+			if mono {
+				name, img = c.Name+"/400", toGrayImage(c.Image)
+			}
+			for _, q := range []uint8{60, 200} {
+				for level := range uint8(16) {
+					t.Run(fmt.Sprintf("%s/q%d/level%d", name, q, level), func(t *testing.T) {
+						e, err := av1.EncodeVariedQMatrix(img, q, uint64(level), level, (level+7)%16)
+						if err != nil {
+							t.Fatalf("EncodeVariedQMatrix: %v", err)
+						}
+						data := av1AVIF(t, e)
+						if d := comparePlanes(avifdecDecodeY4M(t, data), e.Reconstruction); d != "" {
+							t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+						}
+						got, u, err := decodeAV1Primary(t, data)
+						if err != nil {
+							t.Fatalf("DecodeFrame: %v", err)
+						}
+						if d := comparePlanes(got, e.Reconstruction); d != "" {
+							t.Errorf("av1.DecodeFrame against the encoder's reconstruction: %s", d)
+						}
+						qmatrix += u.QMatrix
+						lossless += u.Segment
+					})
+				}
+			}
+		}
+	}
+	t.Logf("%d transform blocks dequantized with a matrix, %d blocks of the lossless segment", qmatrix, lossless)
+	if qmatrix == 0 || lossless == 0 {
+		t.Errorf("%d transform blocks dequantized with a matrix, %d blocks of the lossless segment; want both", qmatrix, lossless)
 	}
 }
