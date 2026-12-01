@@ -21,7 +21,9 @@
 // Package jxl reads the codestream of JPEG XL. It reads the headers at the
 // start of a codestream: the image dimensions, the image metadata, with
 // the colour encoding, the extra channels, tone mapping and the preview
-// and animation headers, and the custom transform data.
+// and animation headers, and the custom transform data. It then reads the
+// header and the table of contents of each frame, and returns the byte
+// range of each section of the frame, for the decoders of its groups.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -66,7 +68,8 @@
 //     each side, 2^28 pixels and 4 extra channels for level 5, and 2^30,
 //     2^40 and 256 for level 10. They are checked as soon as they are
 //     read, in 64 bits, before anything is allocated from them. The other
-//     limits of level 5 concern frames and are not checked here.
+//     limits of level 5 concern the coded data of frames and are not
+//     checked here.
 //   - An embedded ICC profile is entropy coded, and is unsupported until
 //     the entropy decoder is written. So is a NonOptional extra channel,
 //     whose meaning only its name gives.
@@ -77,4 +80,45 @@
 // are allocated, and the upsampling weights are of fixed numbers. The
 // bit reader never reads past the data, and an extension is skipped only
 // when its bits are present.
+//
+// # Frames
+//
+// The first frame starts at the end of the headers, and each frame at
+// the end of the one before (Sneyers et al. 2025, Section 9.1). A frame
+// starts with a FrameHeader (Section 3.2): its type, its mode, its flags,
+// its colour transform and chroma subsampling, its upsampling, its passes,
+// its crop, how it is blended, its duration, whether it is the last, the
+// reference slot it is kept in, its name, the parameters of the
+// restoration filters (Section 7.2) and extensions, which are skipped.
+// The dimensions of the frame then give its groups and LF groups
+// (Sections 2.3.3 and 9.1), and so the number of its sections: LfGlobal,
+// each LF group, HfGlobal and each group in each pass, or one section for
+// a frame of one group and one pass. The table of contents that follows
+// gives the size of each section in bytes (Section 9.1.2), and the
+// sections follow it. The coding of each field, its default and the
+// checks on it are those of libjxl's FrameHeader, LoopFilter and ReadToc.
+//
+// ParseFrame takes untrusted input, and returns errors as ParseHeaders
+// does:
+//
+//   - Values outside those defined, a blending alpha channel that does
+//     not exist, extra channels upsampled less than the colour channels
+//     or by more than 8, downsampling factors that do not decrease or
+//     last passes that do not increase, a crop of zero width or height, a
+//     preview frame that is not a RegularFrame replacing the whole canvas,
+//     a ReferenceOnly frame kept after its colour transform that does not
+//     cover the canvas, a Gabor-like kernel that sums to about 0, a
+//     non-positive sigma for a Modular frame, chroma subsampling in a
+//     VarDCT frame that smooths its LF image, and non-zero padding are
+//     malformed.
+//   - A frame larger than the level allows the image to be is
+//     unsupported, so that it bounds what is allocated for the frame as
+//     the image is. So is a displayed frame of an animation that is not
+//     the last, since the package decodes still images, and a permuted
+//     table of contents, which is entropy coded.
+//   - The number of sections follows from the checked dimensions, and the
+//     sizes are allocated only once the 12 bits that each takes at least
+//     are known to be present. The sections are checked to lie within
+//     the codestream as their sizes are added, so that the sum cannot
+//     overflow.
 package jxl
