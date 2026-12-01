@@ -140,12 +140,11 @@ type IntraToolUse struct {
 }
 
 // DecodeFrame decodes the tiles of the frame hdr, 8-bit or 10-bit, 4:2:0
-// or monochrome, with the tile syntax of this package, and returns the
-// samples of the frame at its bit depth, as it stands before the loop
-// filter, CDEF and loop restoration, which this package does not apply
-// yet. It returns an UnsupportedError for a frame that uses superres,
-// whose upscaling it does not apply either. It is built only with the
-// interop build tag.
+// or monochrome, with the tile syntax of this package, applies the loop
+// filter, and returns the samples of the frame at its bit depth. It
+// returns an UnsupportedError for a frame that uses CDEF, loop
+// restoration or superres, which this package does not apply yet. It is
+// built only with the interop build tag.
 func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Planes, IntraToolUse, error) {
 	cc := &seq.ColorConfig
 	if cc.BitDepth > 10 || !cc.MonoChrome && (!cc.SubsamplingX || !cc.SubsamplingY) {
@@ -155,7 +154,7 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Pl
 		return nil, IntraToolUse{}, UnsupportedError("superres")
 	}
 	var u intraToolUse
-	f, err := decodeTilesWith(seq, hdr, tiles, func(t *tileCoder) { t.uses = &u })
+	f, err := decodeFrame(seq, hdr, tiles, func(t *tileCoder) { t.uses = &u })
 	if err != nil {
 		return nil, IntraToolUse{}, err
 	}
@@ -215,10 +214,65 @@ func EncodeVariedHighBitDepth(img image.Image, baseQIdx uint8, seed uint64) (*En
 	return e, e.samples, nil
 }
 
+// EncodeVariedLoopFilter is EncodeVariedTxSize, with the intra
+// prediction tools, of a frame of bitDepth 8 or 10, whose samples are
+// those of img multiplied by 1 << (bitDepth - 8), with the loop filter
+// on. Its levels, at least 1 for vertical luma edges and any for the
+// others, loop_filter_sharpness, loop_filter_delta_enabled and the
+// loop_filter_ref_deltas of INTRA_FRAME are chosen from seed. It has
+// segmentation, one of whose segments is lossless and whose segments
+// add levels chosen from seed to those of the frame, and, where baseQIdx
+// is not 0, delta q and delta lf, for every plane with delta_lf_multi
+// as seed chooses. It returns the samples of the frame after the loop
+// filter, at 10 bits, and nil at 8 bits, where the output's
+// Reconstruction holds them. It is built only with the interop build
+// tag.
+func EncodeVariedLoopFilter(img image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*Encoded, *ycbcr.Planes, error) {
+	r := rand.New(rand.NewPCG(seed, 1))
+	_, mono := img.(*image.Gray)
+	header := func(h *FrameHeader) {
+		l := &h.LoopFilter
+		l.Level[0], l.Level[1] = uint8(1+r.IntN(maxLoopFilter)), uint8(r.IntN(maxLoopFilter+1))
+		if !mono {
+			l.Level[2], l.Level[3] = uint8(r.IntN(maxLoopFilter+1)), uint8(r.IntN(maxLoopFilter+1))
+		}
+		l.Sharpness = uint8(r.IntN(8))
+		l.DeltaEnabled = r.IntN(4) != 0
+		if l.DeltaEnabled && r.IntN(2) == 0 {
+			l.DeltaUpdate, l.RefDeltas[intraFrame] = true, int8(r.IntN(128)-64)
+		}
+		s := &h.Segmentation
+		s.Enabled, s.UpdateMap, s.UpdateData = true, true, true
+		for i, q := range []int16{0, -255, 40, -60} {
+			s.FeatureEnabled[i][segLvlAltQ], s.FeatureData[i][segLvlAltQ] = true, q
+			for j := range frameLFCount {
+				if r.IntN(2) == 0 {
+					s.FeatureEnabled[i][segLvlAltLFYV+j] = true
+					s.FeatureData[i][segLvlAltLFYV+j] = int16(r.IntN(2*maxLoopFilter+1) - maxLoopFilter)
+				}
+			}
+		}
+		if baseQIdx > 0 {
+			h.DeltaQPresent, h.DeltaQRes = true, uint8(r.IntN(4))
+			h.DeltaLFPresent, h.DeltaLFRes, h.DeltaLFMulti = true, uint8(r.IntN(4)), r.IntN(2) == 0
+		}
+	}
+	e, err := encode(img, encodeParams{
+		bitDepth: bitDepth, baseQIdx: baseQIdx, header: header, txModeSelect: true, filterIntra: true, edgeFilter: true,
+		choose: func(src *source) blockChooser {
+			return &variedChooser{r: rand.New(rand.NewPCG(seed, 0)), quant: &predChooser{src: src}, intraTools: true, segmentation: true, txSizes: true}
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return e, e.samples, nil
+}
+
 // variedChooser makes the choices of EncodeVaried,
 // EncodeVariedIntraTools, EncodeVariedScreenContent,
-// EncodeVariedSegmentation, EncodeVariedTxSize and
-// EncodeVariedHighBitDepth.
+// EncodeVariedSegmentation, EncodeVariedTxSize,
+// EncodeVariedHighBitDepth and EncodeVariedLoopFilter.
 type variedChooser struct {
 	r     *rand.Rand
 	quant *predChooser

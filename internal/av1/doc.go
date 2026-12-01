@@ -25,8 +25,8 @@
 // the symbol decoder and encoder with the adaptation of their CDFs, and
 // the inverse transforms with forward transforms that match them. On
 // them it builds the tile syntax of an intra frame, the intra
-// prediction process, the dequantization and reconstruction, and a
-// still-image encoder.
+// prediction process, the dequantization and reconstruction, the loop
+// filter, and a still-image encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
@@ -111,9 +111,9 @@
 // segment select, and adds their inverse transform to the prediction.
 // Encode chooses neither chroma from luma nor filter intra, and enables
 // no edge filter, palette, intra block copy, segmentation, delta q,
-// quantizer matrices or TX_MODE_SELECT. The tile syntax does not code
-// CDEF indices or loop restoration, and the reading direction returns an
-// UnsupportedError for a frame that uses them.
+// quantizer matrices, TX_MODE_SELECT or loop filter. The tile syntax
+// does not code CDEF indices or loop restoration, and the reading
+// direction returns an UnsupportedError for a frame that uses them.
 //
 // The tile syntax decodes frames of 8 and 10 bits, those of the Main
 // profile. The bit depth selects the column of Dc_Qlookup and Ac_Qlookup
@@ -130,6 +130,21 @@
 // of the coefficients for each range of base_q_idx that
 // init_coeff_cdfs() selects them by, are copied from the specification,
 // and the comment on each gives its name there.
+//
+// # Filters
+//
+// Once the last tile of a frame is decoded, the decode frame wrapup
+// process of Section 7.4 filters it in a fixed order: the loop filter,
+// CDEF, the upscaling of superres and loop restoration. decodeFrame
+// runs the tiles and then wrapUp, the step that applies those of them
+// that the package implements, which is the loop filter process of
+// Section 7.14 so far; the tile syntax records LoopfilterTxSizes for it
+// as transform_block() does, in a frame whose loop filter levels are not
+// all 0. The loop filter takes the level of each edge from the segment
+// and the delta lf of its block, filters only the edges of transform
+// blocks, since every block of an intra frame is intra, and filters
+// every vertical edge of a plane before any horizontal one, as the
+// process requires.
 //
 // # Encoding
 //
@@ -228,5 +243,8 @@
 // frame from the frame size, which its caller bounds. Every count the
 // coefficient syntax reads is bounded by the size of the transform
 // block, and the Exp-Golomb code of a level by the 20 bits that Section
-// 6.10.34 allows, beyond which it returns a FormatError.
+// 6.10.34 allows, beyond which it returns a FormatError. The loop filter
+// walks the edges that the frame size determines, and reads no sample
+// outside CurrFrame: the filter size of an edge is at most the size of
+// the transform blocks on either side of it, which the frame holds.
 package av1
