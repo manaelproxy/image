@@ -33,10 +33,10 @@ Long-lived documentation and code comments state the rule or decision and the re
 
 Run the checks for what changed, from the repository root, and do not describe an unrun command as passing.
 
-| Changed area                       | Command                                                                                                                                                                       |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Go code (`*.go`)                   | `go build ./...`, `go vet ./...`, `go test ./...`, `golangci-lint run`                                                                                                        |
-| Interop-tagged code or a new codec | `go vet -tags interop ./...`, `golangci-lint run --build-tags interop`, and `go test -tags interop ./internal/interop/` with the reference codecs installed (CONTRIBUTING.md) |
+| Changed area                       | Command                                                                                                                                                                                    |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Go code (`*.go`)                   | `go build ./...`, `go vet ./...`, `go test ./...`, `golangci-lint run`                                                                                                                     |
+| Interop-tagged code or a new codec | `go vet -tags interop ./...`, `golangci-lint run --build-tags interop`, and `go test -tags interop -timeout 30m ./internal/interop/` with the reference codecs installed (CONTRIBUTING.md) |
 
 ## Implementation constraints
 

@@ -51,8 +51,10 @@ These tests run external executables, so they build only with the `interop` buil
 
 ```console
 $ scripts/install-reference-codecs.sh
-$ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -v ./internal/interop/
+$ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -timeout 30m -v ./internal/interop/
 ```
+
+The tests take more than ten minutes, `go test`'s default limit, because they decode each libaom case at 8 and 10 bits; `-timeout` raises it.
 
 Prebuilt releases exist for Linux on x86-64, and of libwebp and libjxl on arm64; on another platform, build the pinned versions and point `CWEBP`, `DWEBP`, `IMG2WEBP`, `WEBPMUX`, `ANIM_DUMP`, `AVIFENC`, `AVIFDEC`, `CJXL`, `DJXL`, `JXLINFO`, `ULTRAHDR_APP` and `FFMPEG` at them. The [Interop workflow](.github/workflows/interop.yml) runs the same tests on every pull request, as an informative check.
 
