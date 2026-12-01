@@ -117,6 +117,33 @@ Without the normative text, conformance to ISO 21496-1 is not claimed. Correctne
 
 Tone mapping to SDR, which none of them defines, uses the global operator of equation 4 of Reinhard, Stark, Shirley and Ferwerda, [Photographic Tone Reproduction for Digital Images](https://www.cs.utah.edu/docs/techreports/2002/pdf/UUCS-02-001.pdf) (University of Utah, UUCS-02-01, 2002), cited by equation. libultrahdr, which applies the same curve, is read for comparison only; a new algorithm is checked against [PATENTS.md](PATENTS.md) before it is added, as the tone mapping was.
 
+## Package layout
+
+Every package lays out its files by the same rules, so that a reader finds `Encode`, `Decode`, the error types or the Fuzz targets in the same file of every package, and a new package follows these rules rather than whichever package it was modelled on.
+
+A public package has these files:
+
+- `doc.go` holds the package documentation and nothing else.
+- `<package>.go`, such as `apng.go`, holds the error types, and the types, constants and methods that reading and writing share, the animation types included.
+- `reader.go` holds `Decode`, `DecodeConfig`, `DecodeAll` and `DecodeAllConfig`, with their helpers.
+- `writer.go` holds `DefaultQuality`, `Options`, `Encode` and `EncodeAll`, with their helpers.
+- Code that is neither reading nor writing is in a file named after what it does, such as `canvas.go` in `apng`, `linear.go` in `hdrpng` or `generate.go` in `ultrahdr`.
+
+An internal package follows the same rules, by the kind of package it is:
+
+- Every package has a `doc.go`, and its error types are in `<package>.go`.
+- A container package, such as `internal/heif` or `internal/jxlcontainer`, reads in `reader.go` and writes in `writer.go`.
+- A bitstream codec, such as `internal/vp8` or `internal/av1`, has its entry points in `decode.go` and `encode.go`, and the rest of its code in files named after the part of the format they implement, such as `loopfilter.go`.
+- A file of encoding-side code that pairs with a file reading the same syntax is named after it with `enc`, as `ansenc.go` and `prefixenc.go` in `internal/jxl` write what `ans.go` and `prefix.go` read.
+
+Tests are laid out by the code they test:
+
+- A test file is named after the file whose code it tests, such as `writer_test.go` for `writer.go`.
+- Every Fuzz target of a package is in its `fuzz_test.go`, so that what a package's fuzzing covers is read in one place.
+- Examples are in `example_test.go`, and the constant that tells a test whether the race detector is on is in `race_test.go` and `norace_test.go`.
+- Test code that tests no one file is in a file named after what it holds, and never after a source file, so that it is not taken for that file's tests: the fixtures and the files under `testdata` are read in `fixtures_test.go`, a writer of bitstreams for testing a decoder is named after what it writes, such as `framewriter_test.go` in `internal/vp8`, a plain model of the code in `<file>.go` that its tests compare it with is in `<file>_ref_test.go`, and a hash that pins the results of the whole package is in `regression_test.go`.
+- `internal/interop` holds tests only, and names each file after the codec and the direction it checks, such as `av1dec_test.go`.
+
 ## Dependencies
 
 Production code uses only the standard library and maintained `golang.org/x` packages, and must build with `CGO_ENABLED=0`. It contains no cgo, WASM runtimes, external executables, handwritten assembly, or experimental SIMD packages, so that it stays portable and auditable. Tests follow the same rule, except the interoperability tests above, which run the reference codecs only under the `interop` build tag.
