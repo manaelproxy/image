@@ -30,7 +30,8 @@
 // with the entropy encoder that the image encoders will share. It decodes
 // the channels of a Modular frame, from all of its sections, and undoes
 // its transforms, and decodes a still image of a single Modular frame to
-// its samples.
+// its samples. It encodes the channels of an image of one group as a
+// lossless Modular frame.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -354,4 +355,45 @@
 // multiply-adds to upsample one. An image or a frame of more samples
 // than an int can count on the platform, which only a 32-bit platform
 // reaches within a level, is unsupported.
+//
+// # Modular encoding
+//
+// EncodeModular writes a codestream of the headers it is given and a
+// single lossless Modular frame of the channels it is given, which
+// DecodeModular returns as they were. It writes the headers with the
+// writers that read them back field by field, and refuses headers that
+// ParseHeaders does not read back as given. The frame has no colour
+// transform, filter or other feature, and a single group of 128 × 128 to
+// 1024 × 1024, whose section, LfGlobal, holds the default LF
+// dequantisation factors and the Modular stream that codes every channel
+// (Sneyers et al. 2025, Sections 5 and 9.1.1): a group header without
+// transforms and with the default parameters of the self-correcting
+// predictor, an MA tree of the stream's own and the residual of each
+// sample, its value less the prediction of the leaf that its properties
+// reach, coded with the entropy encoder. The decoder and the encoder walk
+// a channel with the same code, predictChannel, so that they compute the
+// same properties and predictions.
+//
+// The tree is one of a few fixed in fixedtrees.go, whose decisions and
+// predictors depend on the number of channels and the bit depth and not
+// on the samples: the gradient predictor, the self-correcting predictor
+// with contexts by its largest error around the sample, and, for several
+// channels, the channels after the first predicted by the gradient
+// predictor with contexts by the error of the channel before at the same
+// position. The encoder writes the stream with each tree and keeps the
+// smallest, counted exactly. It builds no tree from the samples, for the
+// reason PATENTS.md gives, and compresses less than libjxl's encoder,
+// which does; it applies no transform yet.
+//
+// The encoder writes integer samples of up to 16 bits, and declares that
+// 16-bit buffers are enough for the Modular data when every channel has
+// 12 bits or fewer, which a codestream of level 5 must declare
+// (VerifyLevelSettings in libjxl's lib/jxl/encode.cc); it returns level
+// 10 for a codestream that does not, or that exceeds the other limits of
+// level 5, which then needs a container with a 'jxll' box. It returns an
+// UnsupportedError for an image larger than one group, and for XYB,
+// floating-point samples, previews, animations and extensions. The
+// encoder allocates the residuals of every sample, 8 bytes each, and the
+// stream of each tree, and its work is a fixed amount for each sample and
+// tree besides that of the entropy encoder.
 package jxl
