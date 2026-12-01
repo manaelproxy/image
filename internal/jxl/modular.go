@@ -23,10 +23,11 @@ package jxl
 // A Channel is a channel of a Modular image (Sneyers et al. 2025,
 // Section 5): Width × Height integer samples, row by row in Pix. HShift
 // and VShift give the scale of the channel against the frame, which is
-// 2^HShift wider and 2^VShift taller than it is.
+// 2^HShift wider and 2^VShift taller than it is; they are -1 for the
+// meta-channel of a palette, which has no place in the frame.
 type Channel struct {
 	Width, Height  int
-	HShift, VShift uint
+	HShift, VShift int
 	Pix            []int32
 }
 
@@ -42,31 +43,60 @@ type modularStream struct {
 	stream int32
 }
 
-// readGroupHeader reads the header of a Modular stream (GroupHeader in
+// groupHeader is the header of a Modular stream (GroupHeader in
 // lib/jxl/modular/encoding/encoding.h): whether it uses the global tree,
 // the parameters of the self-correcting predictor and its transforms
-// (Section 5.1), which this package cannot undo yet.
-func readGroupHeader(r *bitReader) (useGlobalTree bool, wp wpHeader) {
-	useGlobalTree = r.bool()
-	wp = readWPHeader(r)
-	if n := r.u32([4]dist{val(0), val(1), bitsOffset(4, 2), bitsOffset(8, 18)}); r.err == nil && n != 0 {
-		r.fail(UnsupportedError("Modular transforms"))
-	}
-	return useGlobalTree, wp
+// (Section 5.1), in the order the encoder applied them.
+type groupHeader struct {
+	useGlobalTree bool
+	wp            wpHeader
+	transforms    []transform
 }
 
-// decodeModular decodes the channels of the Modular stream that r reads,
-// whose index among the streams of the frame is stream, with the global
-// tree and entropy code of the frame if it has them (Section 5;
-// ModularDecode in lib/jxl/modular/encoding/encoding.cc). The channels
-// give the dimensions of each; their samples are allocated as each is
-// decoded, so that a stream that ends early has not taken what its
-// channels would. An empty channel is skipped.
-func decodeModular(r *bitReader, chans []Channel, stream int32, globalTree []maNode, globalCode *entropyCode) {
-	useGlobalTree, wp := readGroupHeader(r)
-	if r.err != nil {
-		return
+// readGroupHeader reads the header of a Modular stream, with at most
+// maxTransforms transforms.
+func readGroupHeader(r *bitReader) groupHeader {
+	var h groupHeader
+	h.useGlobalTree = r.bool()
+	h.wp = readWPHeader(r)
+	n := r.u32(numTransformsDist)
+	for range n {
+		if r.err != nil {
+			break
+		}
+		h.transforms = append(h.transforms, readTransform(r))
 	}
+	return h
+}
+
+// decodeModular decodes the Modular stream that r reads into the
+// channels of m, whose index among the streams of the frame is stream,
+// with the global tree and entropy code of the frame if it has them
+// (Section 5; ModularDecode in lib/jxl/modular/encoding/encoding.cc).
+// The channels of m give the dimensions of each. The transforms of the
+// stream change them first, and groupDim bounds the shifts that they
+// leave; it returns the header of the stream, whose transforms the
+// caller undoes once every channel is decoded. The samples are allocated
+// as each channel is decoded, so that a stream that ends early has not
+// taken what its channels would. An empty channel is skipped.
+//
+// libjxl's decoder decodes in this stream only the channels up to the
+// first that is larger than a group, which a frame of one group does not
+// have.
+func decodeModular(r *bitReader, m *modularImage, stream int32, groupDim int, globalTree []maNode, globalCode *entropyCode) groupHeader {
+	h := readGroupHeader(r)
+	if r.err != nil {
+		return h
+	}
+	for i := range h.transforms {
+		if !m.metaApply(r, &h.transforms[i]) {
+			return h
+		}
+	}
+	if !m.checkGroupDimensions(r, groupDim) {
+		return h
+	}
+	chans := m.chans
 	// The width of the widest channel is the row width of the special
 	// distances of LZ77 (Section 8.1.5).
 	var pixels uint64
@@ -78,20 +108,20 @@ func decodeModular(r *bitReader, chans []Channel, stream int32, globalTree []maN
 		}
 	}
 	if widest == 0 {
-		return
+		return h
 	}
-	s := &modularStream{wp: wp, stream: stream}
-	if useGlobalTree {
+	s := &modularStream{wp: h.wp, stream: stream}
+	if h.useGlobalTree {
 		if globalTree == nil {
 			r.invalid("Modular stream without a global tree uses it")
-			return
+			return h
 		}
 		s.tree, s.code = globalTree, globalCode
 	} else {
 		// A local tree has at most 1024 nodes more than the samples of
 		// the stream, and at most 2^20 (ModularDecode).
 		if s.tree, s.code = readTree(r, min(1<<20, 1024+pixels)); s.tree == nil {
-			return
+			return h
 		}
 	}
 	d := newSymbolDecoder(r, s.code, uint32(widest))
@@ -100,10 +130,11 @@ func decodeModular(r *bitReader, chans []Channel, stream int32, globalTree []maN
 			continue
 		}
 		if s.decodeChannel(r, d, chans, i); r.err != nil {
-			return
+			return h
 		}
 	}
 	d.checkFinalState(r)
+	return h
 }
 
 // decodeChannel decodes channel i of chans, which follows the channels

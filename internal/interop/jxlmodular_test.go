@@ -28,6 +28,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"path/filepath"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -213,6 +214,19 @@ func TestJXLModularCjxl(t *testing.T) {
 // channels with the samples of the PNG file in.
 func checkJXLModular(t *testing.T, data, in []byte, gray bool) {
 	t.Helper()
+	compareJXLModular(t, data, in, gray, false)
+}
+
+// checkJXLModularClamped compares as checkJXLModular does, with each
+// sample clamped to the range of the bit depth, as a decoder writes it
+// to a file.
+func checkJXLModularClamped(t *testing.T, data, in []byte, gray bool) {
+	t.Helper()
+	compareJXLModular(t, data, in, gray, true)
+}
+
+func compareJXLModular(t *testing.T, data, in []byte, gray, clamp bool) {
+	t.Helper()
 	p, err := parseJXL(data)
 	if err != nil {
 		t.Fatalf("parsing: %v", err)
@@ -243,10 +257,128 @@ func checkJXLModular(t *testing.T, data, in []byte, gray bool) {
 		if ch.Width != int(s.Width) || ch.Height != int(s.Height) || ch.HShift != 0 || ch.VShift != 0 {
 			t.Fatalf("channel %d of %d×%d shifted by %d, %d, want %v", i, ch.Width, ch.Height, ch.HShift, ch.VShift, s)
 		}
+		top := int32(1)<<p.headers.Metadata.BitDepth.BitsPerSample - 1
 		for j, v := range ch.Pix {
+			if clamp {
+				v = min(max(v, 0), top)
+			}
 			if v != want[i][j] {
 				t.Fatalf("channel %d: sample %d at (%d, %d), want %d", i, v, j%ch.Width, j/ch.Width, want[i][j])
 			}
 		}
 	}
+}
+
+// jxlTransformCase is a way for cjxl to write a lossless Modular frame
+// with transforms. An RCT applies to colour images only, and is checked
+// on the 8-bit images of at most 128 × 128 pixels, to bound the number of
+// files that 41 of them take.
+type jxlTransformCase struct {
+	name string
+	opts []string
+	rct  bool
+}
+
+// jxlTransformCases have cjxl write lossless Modular frames with
+// transforms, in groups of 1024 × 1024 so that the corpus images take
+// one: each of the 41 RCTs with no palette; a palette of every channel,
+// or of every channel but alpha, and palettes of single channels, with
+// no RCT; the transforms that cjxl chooses itself at efforts 3, 7 and 9;
+// and squeeze. libjxl's encoder applies palettes of a group, as -Y
+// asks, only to frames of several groups.
+var jxlTransformCases = func() []jxlTransformCase {
+	noPalette := []string{"--modular_palette_colors=0", "-X", "0", "-Y", "0"}
+	cases := []jxlTransformCase{
+		{"palette", []string{"-C", "0", "--modular_palette_colors=70000", "-X", "0"}, false},
+		{"channel-palettes", []string{"-C", "0", "--modular_palette_colors=0", "-X", "100"}, false},
+		{"default", nil, false},
+		{"effort-3", []string{"-e", "3"}, false},
+		{"effort-9", []string{"-e", "9"}, false},
+		{"squeeze", []string{"-R", "1"}, false},
+		{"squeeze-no-rct", append([]string{"-R", "1", "-C", "0"}, noPalette...), false},
+	}
+	for k := 1; k < 42; k++ {
+		cases = append(cases, jxlTransformCase{fmt.Sprintf("rct-%d", k), append([]string{"-C", fmt.Sprint(k)}, noPalette...), true})
+	}
+	return cases
+}()
+
+// TestJXLModularTransformsCjxl decodes the lossless Modular frames with
+// transforms that cjxl writes from the corpus images, in 8 and 16 bits,
+// with jxl.DecodeModular: their channels must be the samples given to
+// cjxl.
+func TestJXLModularTransformsCjxl(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		b := c.Image.Bounds()
+		if b.Dx() > 1024 || b.Dy() > 1024 {
+			continue
+		}
+		t.Run(c.Name, func(t *testing.T) {
+			_, gray := c.Image.(*image.Gray)
+			for _, deep := range []bool{false, true} {
+				if deep && gray {
+					continue
+				}
+				in := jxlModularInput(t, c.Image, deep)
+				for _, tc := range jxlTransformCases {
+					if tc.rct && (gray || deep || b.Dx()*b.Dy() > 128*128) {
+						continue
+					}
+					name := tc.name
+					if deep {
+						name += "-16"
+					}
+					t.Run(name, func(t *testing.T) {
+						opts := append([]string{"-d", "0", "-m", "1", "--patches=0", "-g", "3"}, tc.opts...)
+						data := cjxlEncode(t, t.TempDir(), in, opts...)
+						checkJXLModular(t, data, in, gray)
+					})
+				}
+			}
+		})
+	}
+}
+
+// TestJXLModularLossyPaletteCjxl decodes the frames that cjxl writes with
+// a lossy palette, of delta entries added to a prediction, from the
+// corpus images, in 8 and 16 bits: the channels of jxl.DecodeModular,
+// clamped to the range of the bit depth, must be the samples that djxl
+// decodes.
+func TestJXLModularLossyPaletteCjxl(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		b := c.Image.Bounds()
+		if b.Dx() > 1024 || b.Dy() > 1024 {
+			continue
+		}
+		t.Run(c.Name, func(t *testing.T) {
+			_, gray := c.Image.(*image.Gray)
+			for _, deep := range []bool{false, true} {
+				if deep && gray {
+					continue
+				}
+				in := jxlModularInput(t, c.Image, deep)
+				for _, colors := range []string{"0", "1024"} {
+					name := "colors-" + colors
+					if deep {
+						name += "-16"
+					}
+					t.Run(name, func(t *testing.T) {
+						data := cjxlEncode(t, t.TempDir(), in, "-d", "0", "-m", "1", "--patches=0", "-g", "3",
+							"--modular_lossy_palette", "--modular_palette_colors="+colors)
+						checkJXLModularClamped(t, data, djxlDecodePNG(t, data), gray)
+					})
+				}
+			}
+		})
+	}
+}
+
+// djxlDecodePNG decodes data with djxl to a PNG file of the bit depth of
+// the image.
+func djxlDecodePNG(tb testing.TB, data []byte) []byte {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeFile(tb, dir, "in.jxl", data)
+	djxl.run(tb, dir, "--quiet", "in.jxl", "out.png")
+	return readFile(tb, filepath.Join(dir, "out.png"))
 }

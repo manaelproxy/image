@@ -100,9 +100,19 @@ func (w *bitWriter) wpHeader(h *wpHeader) {
 // predictor, or the default ones for nil.
 func (w *bitWriter) modularStream(t testing.TB, wp *wpHeader, nodes []testNode, res []residual, distanceMultiplier uint32) {
 	t.Helper()
+	w.transformedStream(t, wp, nil, nodes, res, distanceMultiplier)
+}
+
+// transformedStream writes a Modular stream as modularStream does, with
+// the transforms ts.
+func (w *bitWriter) transformedStream(t testing.TB, wp *wpHeader, ts []transform, nodes []testNode, res []residual, distanceMultiplier uint32) {
+	t.Helper()
 	w.bool(false) // use_global_tree
 	w.wpHeader(wp)
-	w.u32([4]dist{val(0), val(1), bitsOffset(4, 2), bitsOffset(8, 18)}, 0)
+	w.u32(numTransformsDist, uint32(len(ts)))
+	for _, tr := range ts {
+		w.modularTransform(tr)
+	}
 	if err := writeEntropyStream(w, numTreeContexts, treeSymbols(nodes), entropyOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -130,8 +140,12 @@ func decodeStream(b []byte, sizes ...image.Point) ([]Channel, error) {
 		chans[i].Width, chans[i].Height = s.X, s.Y
 	}
 	r := newBitReader(b)
-	decodeModular(r, chans, 0, nil, nil)
-	return chans, r.err
+	m := newModularImage(chans, 8)
+	h := decodeModular(r, m, 0, 1024, nil, nil)
+	if r.err == nil {
+		m.undoAll(r, h.transforms, &h.wp)
+	}
+	return m.chans, r.err
 }
 
 // residuals returns the residuals vs, all in the context of leaf.
@@ -204,7 +218,7 @@ func TestDecodeModularEmptyChannels(t *testing.T) {
 	var w bitWriter
 	w.bool(false)
 	w.wpHeader(nil)
-	w.u32([4]dist{val(0), val(1), bitsOffset(4, 2), bitsOffset(8, 18)}, 0)
+	w.u32(numTransformsDist, 0)
 	chans, err := decodeStream(w.b, image.Pt(0, 3), image.Pt(2, 0))
 	if err != nil || chans[0].Pix != nil || chans[1].Pix != nil {
 		t.Fatalf("decoded %v, %v", chans, err)
@@ -336,20 +350,8 @@ func TestDecodeModularMalformed(t *testing.T) {
 		var w bitWriter
 		w.bool(true)
 		w.wpHeader(nil)
-		w.u32([4]dist{val(0), val(1), bitsOffset(4, 2), bitsOffset(8, 18)}, 0)
+		w.u32(numTransformsDist, 0)
 		if _, err := decodeStream(w.b, image.Pt(1, 1)); errorKind(err) != "format" {
-			t.Fatalf("returned %v", err)
-		}
-	})
-
-	t.Run("transforms", func(t *testing.T) {
-		var w bitWriter
-		w.bool(false)
-		w.wpHeader(nil)
-		w.u32([4]dist{val(0), val(1), bitsOffset(4, 2), bitsOffset(8, 18)}, 1)
-		w.u32([4]dist{val(0), val(1), val(2), val(3)}, 0)
-		_, err := decodeStream(w.b, image.Pt(1, 1))
-		if err != UnsupportedError("Modular transforms") {
 			t.Fatalf("returned %v", err)
 		}
 	})
@@ -490,13 +492,17 @@ func TestWeightedArithmetic(t *testing.T) {
 }
 
 // modularFixtures are the fixtures that DecodeModular decodes, and the
-// corpus images they were encoded from, as writeInputPNG in
+// corpus images they were losslessly encoded from, as writeInputPNG in
 // internal/interop writes them, or as they are for a greyscale image.
 var modularFixtures = []struct{ name, corpus string }{
 	{"modular.jxl", "odd-17x13"},
 	{"modular-weighted-alpha.jxl", "alpha-ramp"},
 	{"modular-gray.jxl", "gradient-gray-vertical"},
 	{"modular-no-tree.jxl", "odd-1x37"},
+	{"modular-squeeze.jxl", "odd-17x13"},
+	{"lossless-alpha.jxl", "alpha-ramp"},
+	{"level10-brob.jxl", "odd-17x13"},
+	{"icc.jxl", "odd-17x13"},
 }
 
 // corpusChannels returns the channels of the corpus image name: grey, or
@@ -558,11 +564,9 @@ func TestDecodeModularFixtures(t *testing.T) {
 
 func TestDecodeModularUnsupported(t *testing.T) {
 	for name, want := range map[string]string{
-		"lossy.jxl":          "VarDCT frame",
-		"groups.jxl":         "Modular frame of several groups",
-		"permuted.jxl":       "Modular frame of several groups",
-		"lossless-alpha.jxl": "Modular transforms",
-		"icc.jxl":            "Modular transforms",
+		"lossy.jxl":    "VarDCT frame",
+		"groups.jxl":   "Modular frame of several groups",
+		"permuted.jxl": "Modular frame of several groups",
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, err := parseFile(readFixture(t, name))
@@ -642,7 +646,7 @@ func TestDecodeModularChannelShapes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shifts := []uint{1, 0, 1, 1}
+	shifts := []int{1, 0, 1, 1}
 	for i, c := range chans {
 		if c.Width != sizes[i].X || c.Height != sizes[i].Y || c.HShift != shifts[i] || c.VShift != shifts[i] {
 			t.Errorf("channel %d of %d×%d shifted by %d, %d; want %v shifted by %d", i, c.Width, c.Height, c.HShift, c.VShift, sizes[i], shifts[i])
