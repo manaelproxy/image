@@ -159,6 +159,9 @@ func jxlModularWant(tb testing.TB, in []byte, gray, alpha bool) [][]int32 {
 			case *image.Gray:
 				v := int32(m.GrayAt(x, y).Y)
 				add(v, v, v, 255)
+			case *image.Gray16:
+				v := int32(m.Gray16At(x, y).Y)
+				add(v, v, v, 65535)
 			case *image.RGBA:
 				// image/png decodes an opaque RGB file as RGBA.
 				c := m.RGBAAt(x, y)

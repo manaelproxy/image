@@ -398,3 +398,46 @@ func FuzzDecodeModular(f *testing.F) {
 		}
 	})
 }
+
+// FuzzDecode decodes a codestream to its image, which must have a channel
+// of samples of the size of the image for each channel it has, held as
+// their bit depth says. It skips images and frames of more than
+// maxFuzzSamples samples, as FuzzDecodeModular does.
+func FuzzDecode(f *testing.F) {
+	codestreams, _ := fixtureCodestreams(f)
+	for _, cs := range codestreams {
+		f.Add(cs)
+	}
+	for _, g := range groupedFrames(f) {
+		cs, _, _ := g.encode(f)
+		f.Add(cs)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		h, err := ParseHeaders(data, 5)
+		if err != nil || uint64(h.Size.Width)*uint64(h.Size.Height) > maxFuzzSamples {
+			return
+		}
+		for offset := h.Len; ; {
+			fr, err := ParseFrame(data, offset, h, 5)
+			if err != nil {
+				return
+			}
+			d := &fr.Dimensions
+			if uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight) > maxFuzzSamples {
+				return
+			}
+			if !fr.Preview {
+				break
+			}
+			offset = fr.End
+		}
+		img, err := Decode(data, h, 5)
+		if err != nil {
+			if k := errorKind(err); k != "format" && k != "unsupported" && k != "eof" {
+				t.Fatalf("returned %v", err)
+			}
+			return
+		}
+		checkImage(t, img, h)
+	})
+}

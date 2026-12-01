@@ -29,7 +29,8 @@
 // decoder that the decoders of the sections will share, and writes them
 // with the entropy encoder that the image encoders will share. It decodes
 // the channels of a Modular frame, from all of its sections, and undoes
-// its transforms.
+// its transforms, and decodes a still image of a single Modular frame to
+// its samples.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -288,4 +289,69 @@
 //     where libjxl's decoder has no bound; the default steps of Squeeze
 //     leave at most 57 for each. A residual, a multiplier and an offset
 //     can make a sample overflow 32 bits, which then wraps, as in libjxl.
+//
+// # Pixels
+//
+// Decode decodes a still image whose codestream holds one frame, besides
+// a preview frame, which it skips, to the samples of each channel on the
+// canvas of the image, as the render pipeline of libjxl's decoder
+// produces them for a Modular frame (PassesDecoderState::PreparePipeline
+// in lib/jxl/dec_cache.cc). It does not apply the orientation of the
+// image metadata, and returns the samples in the colour space of the
+// image: it does not render spot colours into the colour channels, and
+// leaves premultiplied colour premultiplied.
+//
+//   - The samples of a channel of integers of at most 16 bits are those
+//     that DecodeModular decodes, clamped to the range of the bit depth
+//     (Sneyers et al. 2025, Section 4.1.4). libjxl's decoder converts
+//     them to floating point, dividing by 2^bits − 1, and back when it
+//     writes them, which gives back each integer in the range. Integers
+//     of more bits are its floating-point samples, divided in float32 or,
+//     when the colour channels have 23 bits or more, in float64, and a
+//     floating-point sample, which the channel codes as the bits of a
+//     number of 2 to 8 bits of exponent and 2 to 23 of mantissa, is
+//     converted to binary32 as libjxl's int_to_float converts it.
+//   - An extra channel coded at a lower resolution is upsampled by 2, 4 or
+//     8 with the non-separable filter of Section 7.3, of the weights of
+//     the custom transform data or the default ones, which Figure 39 of
+//     the article gives rounded and libjxl's lib/jxl/image_metadata.cc
+//     exactly. Each output sample is a weighted sum of the 5 × 5 samples
+//     around the one it comes from, mirrored at the edges, clamped to the
+//     smallest and largest of them, and summed in the order and with the
+//     fused multiply-adds of libjxl's UpsamplingStage.
+//   - A frame that is cropped (Section 3.2.4), or that blends a channel
+//     by another mode than replacing, is blended onto the reference frame
+//     it names (Section 9.3.2), which no earlier frame filled and which
+//     is therefore zero: replacing, adding, alpha blending, premultiplied
+//     or not, adding weighted by alpha and multiplying, with the
+//     arithmetic of libjxl's PerformBlending, and the canvas that the
+//     frame does not cover is zero.
+//   - Where libjxl computes in floating point, to upsample or blend, the
+//     samples are its results, and integers of at most 16 bits are
+//     rounded from them to the nearest, half to even, as libjxl rounds
+//     them into a buffer of 16-bit samples; into one of 8 bits libjxl
+//     dithers them, which the package does not.
+//
+// The package returns an UnsupportedError for what it cannot decode yet:
+// an image of several frames, among them animations and layers that are
+// blended onto each other, a VarDCT frame, XYB or YCbCr in a Modular
+// frame, a frame that uses an LF frame, patches, splines and noise,
+// upsampling of the colour channels and the restoration filters.
+//
+// Decode takes untrusted input, and returns the errors of ParseFrame and
+// DecodeModular. What it allocates is bounded by the level of the
+// codestream, through the size of the frame and of the image that
+// ParseHeaders and ParseFrame check against it, and the number of extra
+// channels: besides the channels that DecodeModular allocates, 4 bytes
+// for each sample of the frame, it allocates the samples of the image,
+// 2 bytes each for integers of at most 16 bits and 4 for the others. A
+// channel that it upsamples or blends takes, in addition, 4 bytes for
+// each of its samples at the resolution at which it is coded and for
+// each sample of the frame on the canvas, and a blended frame 4 bytes
+// for each sample of the canvas while it is converted. The channels of
+// the frame are released as each is converted. The work is a fixed
+// amount for each sample of the frame and of the canvas, of at most 25
+// multiply-adds to upsample one. An image or a frame of more samples
+// than an int can count on the platform, which only a 32-bit platform
+// reaches within a level, is unsupported.
 package jxl
