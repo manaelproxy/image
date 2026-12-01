@@ -51,7 +51,7 @@ func upscaleRef(frame *plane, downscaledPlaneW, upscaledPlaneW, planeH, miW, bit
 				px := int32(frame.pix[y*frame.stride+sampleX])
 				sum += px * upscaleFilter[srcXSubpel][k]
 			}
-			out[y*upscaledPlaneW+x] = uint16(min(max(round2(sum, upscaleFilterBits), 0), 1<<bitDepth-1))
+			out[y*upscaledPlaneW+x] = uint16(min(max(round2(sum, filterBits), 0), 1<<bitDepth-1))
 		}
 	}
 	return out

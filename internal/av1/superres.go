@@ -30,7 +30,7 @@ const (
 	superresScaleBits    = 14                      // SUPERRES_SCALE_BITS
 	superresScaleMask    = 1<<14 - 1               // SUPERRES_SCALE_MASK
 	superresExtraBits    = 8                       // SUPERRES_EXTRA_BITS
-	upscaleFilterBits    = 7                       // FILTER_BITS
+	filterBits           = 7                       // FILTER_BITS
 )
 
 // upscaleFilter is Upscale_Filter of Section 7.16.
@@ -89,23 +89,21 @@ func superresWidths(cc *ColorConfig, hdr *FrameHeader) bool {
 	return (hdr.UpscaledWidth+1)>>1 > (hdr.FrameWidth+1)>>1
 }
 
-// upscale carries out the upscaling process of Section 7.16 on CurrFrame
-// if the frame uses superres, so that each plane becomes upscaledPlaneW,
-// Round2( UpscaledWidth, subX ), samples wide. The decode frame wrapup
-// process of Section 7.4 upscales both CdefFrame and CurrFrame for loop
-// restoration, which reads them both; the package does not apply loop
-// restoration yet, so that only CdefFrame, which CurrFrame holds once
-// wrapUp has applied CDEF, is upscaled.
-func (f *frameState) upscale() {
+// upscale returns the frame planes, CdefFrame or CurrFrame, as the
+// upscaling process of Section 7.16 upscales it if the frame uses
+// superres, each plane upscaledPlaneW, Round2( UpscaledWidth, subX ),
+// samples wide; otherwise it returns planes as they are.
+func (f *frameState) upscale(planes [3]plane) [3]plane {
 	if !f.hdr.UseSuperres {
-		return
+		return planes
 	}
 	for p := range f.numPlanes {
 		subX, subY := f.planeSubsampling(p)
-		f.cur[p] = upscalePlane(&f.cur[p],
+		planes[p] = upscalePlane(&planes[p],
 			(f.hdr.FrameWidth+subX)>>subX, (f.hdr.UpscaledWidth+subX)>>subX, (f.hdr.FrameHeight+subY)>>subY,
 			(f.miCols>>subX)*4-1, f.bitDepth)
 	}
+	return planes
 }
 
 // upscalePlane returns the plane src, coded downW samples wide, upscaled
@@ -151,7 +149,7 @@ func upscalePlane(src *plane, downW, upW, h, maxX, bitDepth int) plane {
 			c := &upscaleFilter[filter[x]]
 			sum := taps[0]*c[0] + taps[1]*c[1] + taps[2]*c[2] + taps[3]*c[3] +
 				taps[4]*c[4] + taps[5]*c[5] + taps[6]*c[6] + taps[7]*c[7]
-			dst[x] = uint16(min(max(round2(sum, upscaleFilterBits), 0), maxV))
+			dst[x] = uint16(min(max(round2(sum, filterBits), 0), maxV))
 		}
 	}
 	return out

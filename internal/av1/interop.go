@@ -131,23 +131,24 @@ func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV
 // the blocks of a segment other than 0, those that code a delta q or a
 // delta lf that is not 0, the transform blocks dequantized with a
 // quantizer matrix, the blocks whose tx_depth is not 0, those that use
-// intra block copy and split a transform block with txfm_split, and the
-// 64 × 64 blocks of luma samples whose cdef_idx is coded.
+// intra block copy and split a transform block with txfm_split, the 64
+// × 64 blocks of luma samples whose cdef_idx is coded, and the loop
+// restoration units coded with the Wiener filter and with the self
+// guided filter.
 type IntraToolUse struct {
 	FilterIntra, CFL, EdgeFilter, Palette, IntraBC int
 	Segment, DeltaQ, DeltaLF                       int
 	QMatrix                                        int
 	TxDepth, TxfmSplit                             int
 	CDEF                                           int
+	Wiener, SelfGuided                             int
 }
 
 // DecodeFrame decodes the tiles of the frame hdr, 8-bit or 10-bit, 4:2:0
 // or monochrome, with the tile syntax of this package, applies the loop
-// filter and CDEF, upscales a frame that uses superres, and returns the
-// samples of the frame at its bit depth and its upscaled width. It
-// returns an UnsupportedError for a frame that uses loop restoration,
-// which this package does not apply yet. It is built only with the
-// interop build tag.
+// filter and CDEF, upscales a frame that uses superres, applies loop
+// restoration, and returns the samples of the frame at its bit depth and
+// its upscaled width. It is built only with the interop build tag.
 func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Planes, IntraToolUse, error) {
 	cc := &seq.ColorConfig
 	if cc.BitDepth > 10 || !cc.MonoChrome && (!cc.SubsamplingX || !cc.SubsamplingY) {
@@ -162,6 +163,7 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Pl
 		FilterIntra: u.filterIntra, CFL: u.cfl, EdgeFilter: u.edgeFilter, Palette: u.palette, IntraBC: u.intrabc,
 		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF, QMatrix: u.qmatrix,
 		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit, CDEF: u.cdef,
+		Wiener: u.wiener, SelfGuided: u.sgrproj,
 	}, nil
 }
 
@@ -228,7 +230,7 @@ func EncodeVariedHighBitDepth(img image.Image, baseQIdx uint8, seed uint64) (*En
 // Reconstruction holds them. It is built only with the interop build
 // tag.
 func EncodeVariedLoopFilter(img image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*Encoded, *ycbcr.Planes, error) {
-	return encodeVariedFilters(img, baseQIdx, bitDepth, seed, false, false)
+	return encodeVariedFilters(img, baseQIdx, bitDepth, seed, variedFilters{})
 }
 
 // EncodeVariedCDEF is EncodeVariedLoopFilter with enable_cdef set, with
@@ -241,7 +243,7 @@ func EncodeVariedLoopFilter(img image.Image, baseQIdx uint8, bitDepth int, seed 
 // output's Reconstruction holds them. It is built only with the interop
 // build tag.
 func EncodeVariedCDEF(img image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*Encoded, *ycbcr.Planes, error) {
-	return encodeVariedFilters(img, baseQIdx, bitDepth, seed, true, false)
+	return encodeVariedFilters(img, baseQIdx, bitDepth, seed, variedFilters{cdef: true})
 }
 
 // EncodeVariedSuperres is EncodeVariedCDEF with enable_superres set, of
@@ -254,15 +256,42 @@ func EncodeVariedCDEF(img image.Image, baseQIdx uint8, bitDepth int, seed uint64
 // the output's Reconstruction holds them. It is built only with the
 // interop build tag.
 func EncodeVariedSuperres(img image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*Encoded, *ycbcr.Planes, error) {
-	return encodeVariedFilters(img, baseQIdx, bitDepth, seed, true, true)
+	return encodeVariedFilters(img, baseQIdx, bitDepth, seed, variedFilters{cdef: true, superres: true})
 }
 
-// encodeVariedFilters is EncodeVariedSuperres if superres is set, and
-// otherwise EncodeVariedCDEF if cdef is set, and EncodeVariedLoopFilter
-// if not.
-func encodeVariedFilters(img image.Image, baseQIdx uint8, bitDepth int, seed uint64, cdef, superres bool) (*Encoded, *ycbcr.Planes, error) {
+// EncodeVariedRestoration is EncodeVariedCDEF with enable_restoration
+// set, and with EncodeVariedSuperres's superres too if superres is set,
+// in superblocks of 128 × 128 samples where (seed / 2) % 2 is 1, and in
+// one or two tile columns as seed chooses. lr_params() is chosen from
+// seed: the FrameRestorationType of luma is not RESTORE_NONE, that of
+// each chroma plane is any, and LoopRestorationSize is any that the
+// superblock size allows, for chroma half that of luma or not. Every
+// restoration unit is of a type chosen at random among those that
+// FrameRestorationType allows, RESTORE_NONE in one unit in four where it
+// allows one other, with coefficients and a self guided filter set
+// chosen at random in the ranges that read_lr_unit() codes. It returns
+// the samples of the frame after the loop filter, CDEF, the upscaling
+// and loop restoration, at 10 bits, and nil at 8 bits, where the
+// output's Reconstruction holds them. It is built only with the interop
+// build tag.
+func EncodeVariedRestoration(img image.Image, baseQIdx uint8, bitDepth int, seed uint64, superres bool) (*Encoded, *ycbcr.Planes, error) {
+	return encodeVariedFilters(img, baseQIdx, bitDepth, seed, variedFilters{cdef: true, superres: superres, restoration: true})
+}
+
+// variedFilters are the filters that encodeVariedFilters turns on: CDEF,
+// superres and loop restoration, and with none of them the loop filter
+// alone.
+type variedFilters struct{ cdef, superres, restoration bool }
+
+// encodeVariedFilters is EncodeVariedRestoration if filters.restoration
+// is set, and otherwise EncodeVariedSuperres if filters.superres is set,
+// EncodeVariedCDEF if filters.cdef is set, and EncodeVariedLoopFilter if
+// none of them is.
+func encodeVariedFilters(img image.Image, baseQIdx uint8, bitDepth int, seed uint64, filters variedFilters) (*Encoded, *ycbcr.Planes, error) {
 	r := rand.New(rand.NewPCG(seed, 1))
 	_, mono := img.(*image.Gray)
+	cdef := filters.cdef
+	sb128 := filters.restoration && seed/2%2 == 1
 	header := func(h *FrameHeader) {
 		if !cdef || seed%4 != 3 {
 			l := &h.LoopFilter
@@ -278,6 +307,9 @@ func encodeVariedFilters(img image.Image, baseQIdx uint8, bitDepth int, seed uin
 		}
 		if cdef {
 			variedCDEF(h, mono, seed)
+		}
+		if filters.restoration {
+			variedRestoration(h, mono, sb128, seed)
 		}
 		s := &h.Segmentation
 		s.Enabled, s.UpdateMap, s.UpdateData = true, true, true
@@ -301,15 +333,66 @@ func encodeVariedFilters(img image.Image, baseQIdx uint8, bitDepth int, seed uin
 			return &variedChooser{r: rand.New(rand.NewPCG(seed, 0)), quant: &predChooser{src: src}, intraTools: true, segmentation: true, txSizes: true}
 		},
 	}
-	if superres {
+	if filters.superres {
 		r := rand.New(rand.NewPCG(seed, 3))
 		p.superresDenom, p.tileColsLog2 = superresDenomMin+r.IntN(2*superresNum-superresDenomMin+1), r.IntN(2)
+	}
+	if filters.restoration {
+		p.sb128 = sb128
+		p.tileColsLog2 = int(seed / 4 % 2)
+		p.restoration = func(f *frameState) { variedUnits(f, rand.New(rand.NewPCG(seed, 5))) }
 	}
 	e, err := encode(img, p)
 	if err != nil {
 		return nil, nil, err
 	}
 	return e, e.samples, nil
+}
+
+// variedRestoration sets in the frame header h, of a monochrome frame if
+// mono is set and with 128 × 128 superblocks if sb128 is set, the
+// lr_params() of EncodeVariedRestoration for seed.
+func variedRestoration(h *FrameHeader, mono, sb128 bool, seed uint64) {
+	r := rand.New(rand.NewPCG(seed, 4))
+	l := &h.LoopRestoration
+	l.Type[0] = RestorationType(1 + r.IntN(3))
+	if !mono {
+		l.Type[1], l.Type[2] = RestorationType(r.IntN(4)), RestorationType(r.IntN(4))
+	}
+	shift := r.IntN(3)
+	if sb128 {
+		shift = 1 + r.IntN(2)
+	}
+	l.setSizes(restorationTileSizeMax>>(2-shift), r.IntN(2))
+}
+
+// variedUnits sets each restoration unit of the frame f to one chosen
+// with r, as EncodeVariedRestoration chooses them. The coefficients that
+// read_lr_unit() derives rather than codes are left for it to set.
+func variedUnits(f *frameState, r *rand.Rand) {
+	for p := range f.numPlanes {
+		frameType := f.hdr.LoopRestoration.Type[p]
+		for i := range f.lr[p].units {
+			u := &f.lr[p].units[i]
+			switch frameType {
+			case RestoreWiener, RestoreSgrproj:
+				if r.IntN(4) != 0 {
+					u.typ = frameType
+				}
+			default:
+				u.typ = RestorationType(r.IntN(3))
+			}
+			for pass := range u.wiener {
+				for j := range u.wiener[pass] {
+					u.wiener[pass][j] = int8(wienerTapsMin[j] + r.IntN(wienerTapsMax[j]-wienerTapsMin[j]+1))
+				}
+			}
+			u.sgrSet = uint8(r.IntN(1 << sgrprojParamsBits))
+			for k := range u.sgrXqd {
+				u.sgrXqd[k] = int8(sgrprojXqdMin[k] + r.IntN(sgrprojXqdMax[k]-sgrprojXqdMin[k]+1))
+			}
+		}
+	}
 }
 
 // variedCDEF sets in the frame header h, of a monochrome frame if mono
@@ -334,9 +417,9 @@ func variedCDEF(h *FrameHeader, mono bool, seed uint64) {
 // variedChooser makes the choices of EncodeVaried,
 // EncodeVariedIntraTools, EncodeVariedScreenContent,
 // EncodeVariedSegmentation, EncodeVariedTxSize,
-// EncodeVariedHighBitDepth, EncodeVariedLoopFilter, EncodeVariedCDEF
-// and EncodeVariedSuperres, cdef_idx among them where the frame codes
-// it.
+// EncodeVariedHighBitDepth, EncodeVariedLoopFilter, EncodeVariedCDEF,
+// EncodeVariedSuperres and EncodeVariedRestoration, cdef_idx among them
+// where the frame codes it.
 type variedChooser struct {
 	r     *rand.Rand
 	quant *predChooser

@@ -69,6 +69,10 @@ type frameState struct {
 	// of them to a row, kept only in a frame where read_cdef() reads it.
 	cdefIdx  []int8
 	cdefCols int
+	// lr holds the loop restoration units of each plane, which read_lr()
+	// codes, kept only for a plane whose FrameRestorationType is not
+	// RESTORE_NONE.
+	lr [3]lrPlane
 }
 
 // newFrameState returns the state of the frame hdr before its first
@@ -125,6 +129,7 @@ func newFrameState(seq *SequenceHeader, hdr *FrameHeader) *frameState {
 		f.cdefCols = (f.miCols + cdefSize4 - 1) / cdefSize4
 		f.cdefIdx = make([]int8, f.cdefCols*((f.miRows+cdefSize4-1)/cdefSize4))
 	}
+	f.initRestoration()
 	return f
 }
 
@@ -134,17 +139,6 @@ func (f *frameState) planeSubsampling(plane int) (subX, subY int) {
 		return 0, 0
 	}
 	return f.subX, f.subY
-}
-
-// checkTileSyntax returns an UnsupportedError if the frame uses syntax
-// that the tile syntax of this package does not read or write, so that
-// the decoding direction rejects such a frame before reading it rather
-// than producing incorrect pixels.
-func (f *frameState) checkTileSyntax() error {
-	if f.hdr.LoopRestoration.UsesLr {
-		return UnsupportedError("loop restoration")
-	}
-	return nil
 }
 
 // blockChooser makes the choices that the syntax leaves to the encoder.
@@ -301,6 +295,11 @@ type tileCoder struct {
 	readDeltas    bool
 	qindex        int
 	dcQ, acQ      [3]int32
+	// refLrWiener and refSgrXqd are RefLrWiener and RefSgrXqd, by plane,
+	// the coefficients of the last restoration unit of the tile that
+	// coded them, which read_lr_unit() codes those of the next against.
+	refLrWiener [3][2][wienerCoeffs]int8
+	refSgrXqd   [3][2]int8
 	// err is the first error the decoding direction finds; the syntax
 	// stops at it.
 	err error
@@ -399,6 +398,7 @@ func newTileCoderCDFs(f *frameState, tileRow, tileCol int, cdf *cdfs) *tileCoder
 		currentQIndex: q, qindex: q,
 	}
 	t.dcQ, t.acQ = planeQuantizers(&f.hdr.Quantization, q, f.bitDepth)
+	t.resetLRRefs()
 	// A block of 128 × 128 samples that starts inside the frame ends
 	// up to 31 units of 4 samples past it.
 	const pad = 32
@@ -470,11 +470,11 @@ func (t *tileCoder) isInside(r, c int) bool {
 // mi returns the index of mode info position r, c in the arrays of f.
 func (t *tileCoder) mi(r, c int) int { return r*t.f.miCols + c }
 
-// tile codes decode_tile(), Section 5.11.2, whose DeltaLF the coder
-// starts with cleared. Of the contexts that clear_above_context() and
-// clear_left_context() reset, the segment prediction contexts, which
-// only an inter frame reads, and the loop restoration references it
-// sets, are those of syntax this package does not code yet.
+// tile codes decode_tile(), Section 5.11.2, whose DeltaLF, RefSgrXqd
+// and RefLrWiener the coder starts with set. Of the contexts that
+// clear_above_context() and clear_left_context() reset, the segment
+// prediction contexts, which only an inter frame reads, are those of
+// syntax this package does not code yet.
 func (t *tileCoder) tile() {
 	sb4 := t.f.sbSize4
 	for r := t.miRowStart; r < t.miRowEnd; r += sb4 {
@@ -502,6 +502,7 @@ func (t *tileCoder) superblock(r, c int) {
 	t.readDeltas = t.f.hdr.DeltaQPresent
 	t.clearCDEF(r, c)
 	t.clearBlockDecodedFlags(r, c)
+	t.readLR(r, c)
 	t.partition(r, c, t.f.sbSize)
 }
 
@@ -1201,17 +1202,16 @@ type intraToolUse struct {
 	// txfm_split.
 	txDepth, txfmSplit int
 	// cdef counts the 64 × 64 blocks of luma samples whose cdef_idx is
-	// coded.
-	cdef int
+	// coded, and wiener and sgrproj the loop restoration units coded with
+	// RESTORE_WIENER and RESTORE_SGRPROJ.
+	cdef            int
+	wiener, sgrproj int
 }
 
 // decodeTilesWith is decodeTiles, with setup, if it is not nil, called
 // on the coder of each tile before it reads the tile.
 func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup func(*tileCoder)) (*frameState, error) {
 	f := newFrameState(seq, hdr)
-	if err := f.checkTileSyntax(); err != nil {
-		return nil, err
-	}
 	if len(tiles) != hdr.TileInfo.NumTiles() {
 		return nil, FormatError("missing tiles")
 	}
@@ -1248,9 +1248,8 @@ func decodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup func
 
 // planes returns the samples of the frame f, of width × height luma
 // samples, at the bit depth of the frame, as the output process of
-// Section 7.18 outputs them once wrapUp has filtered them; loop
-// restoration is not applied yet. They share CurrFrame's storage, whose
-// rows may be longer than width.
+// Section 7.18 outputs them once wrapUp has filtered them. They share
+// CurrFrame's storage, whose rows may be longer than width.
 func (f *frameState) planes(width, height int) *ycbcr.Planes {
 	p := &ycbcr.Planes{
 		Width: width, Height: height, BitDepth: f.bitDepth,

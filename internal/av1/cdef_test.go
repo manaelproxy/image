@@ -63,11 +63,15 @@ func fuzzLoopHeader(lf uint8) func(*FrameHeader) {
 	return func(h *FrameHeader) { fuzzLoopFilter(h, 3, lf) }
 }
 
-// monochromeHeader clears in a frame header the loop filter levels and
-// the CDEF strengths for chroma, which a monochrome frame does not code.
+// monochromeHeader clears in a frame header the loop filter levels, the
+// CDEF strengths and the FrameRestorationType for chroma, which a
+// monochrome frame does not code.
 func monochromeHeader(h *FrameHeader) {
 	h.LoopFilter.Level[2], h.LoopFilter.Level[3] = 0, 0
 	h.CDEF.UVPriStrength, h.CDEF.UVSecStrength = [8]uint8{}, [8]uint8{}
+	l := &h.LoopRestoration
+	l.Type[1], l.Type[2] = RestoreNone, RestoreNone
+	l.setSizes(l.Size[0], 0)
 }
 
 // cdefTestFrame returns the state of a monochrome frame of w × h

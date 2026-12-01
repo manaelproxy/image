@@ -24,16 +24,30 @@ package av1
 // the filters of the decode frame wrapup process of Section 7.4, in its
 // order: the loop filter process of Section 7.14 if loop_filter_level[
 // 0 ] or loop_filter_level[ 1 ] is not 0, then the CDEF process of
-// Section 7.15, whose CdefFrame takes the place of CurrFrame, and then
-// the upscaling process of Section 7.16, which widens a frame that uses
-// superres to UpscaledWidth. Loop restoration follows them there, and is
-// not applied yet: checkTileSyntax rejects a frame that uses it.
+// Section 7.15, which makes CdefFrame of CurrFrame, then the upscaling
+// process of Section 7.16, which widens CdefFrame and CurrFrame of a
+// frame that uses superres to UpscaledWidth, and then the loop
+// restoration process of Section 7.17, which filters UpscaledCdefFrame
+// with the samples of UpscaledCurrFrame around each stripe. The frame
+// that the last of them makes takes the place of CurrFrame. CurrFrame
+// before CDEF is kept and upscaled only for loop restoration, and only
+// if CDEF has filtered the frame: otherwise CdefFrame is CurrFrame.
 func (f *frameState) wrapUp() {
 	if filtersLoop(f.hdr) {
 		f.loopFilter()
 	}
-	f.cdef()
-	f.upscale()
+	curr := f.cur
+	filtered := f.cdef()
+	f.cur = f.upscale(f.cur)
+	if !f.restores() {
+		return
+	}
+	if filtered {
+		curr = f.upscale(curr)
+	} else {
+		curr = f.cur
+	}
+	f.loopRestore(&curr)
 }
 
 // filtersLoop reports whether the decode frame wrapup process applies

@@ -760,13 +760,29 @@ func (l *LoopRestorationParams) parse(r *bitReader, skip bool, seq *SequenceHead
 	} else if shift != 0 {
 		shift += int(r.f(1)) // lr_unit_extra_shift
 	}
-	l.Size[0] = restorationTileSizeMax >> (2 - shift)
 	uvShift := 0
 	if seq.ColorConfig.SubsamplingX && seq.ColorConfig.SubsamplingY && usesChromaLr {
 		uvShift = int(r.f(1))
 	}
-	l.Size[1] = l.Size[0] >> uvShift
-	l.Size[2] = l.Size[0] >> uvShift
+	l.setSizes(restorationTileSizeMax>>(2-shift), uvShift)
+}
+
+// setSizes sets UsesLr from the FrameRestorationType of l, and
+// LoopRestorationSize as lr_params() (Section 5.9.20) sets it: to size
+// for luma and to size >> uvShift for chroma, where a plane uses loop
+// restoration, and to size for chroma where no chroma plane does, as
+// lr_params() codes no lr_uv_shift then. Where no plane uses loop
+// restoration, LoopRestorationSize is left 0.
+func (l *LoopRestorationParams) setSizes(size, uvShift int) {
+	l.UsesLr = l.Type != [3]RestorationType{}
+	if !l.UsesLr {
+		l.Size = [3]int{}
+		return
+	}
+	if l.Type[1] == RestoreNone && l.Type[2] == RestoreNone {
+		uvShift = 0
+	}
+	l.Size = [3]int{size, size >> uvShift, size >> uvShift}
 }
 
 // AppendFrameHeader appends the uncompressed_header() of f, which must

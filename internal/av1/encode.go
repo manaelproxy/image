@@ -241,6 +241,19 @@ type encodeParams struct {
 	// widens back to the width of the source. Encode codes no frame with
 	// superres.
 	superresDenom int
+	// restoration, if not nil, sets enable_restoration in the sequence
+	// header, for the tests' choosers, and only with choose: rdChooser
+	// codes no restoration unit. header sets lr_params() in the frame
+	// header, which encode clears in a frame where the syntax codes none,
+	// one coded all lossless or that allows intra block copy; then
+	// restoration is called with the state of the frame before its tiles
+	// are coded, and sets the restoration units of f.lr that read_lr()
+	// writes, which are those of RESTORE_NONE until it does.
+	restoration func(f *frameState)
+	// sb128 sets use_128x128_superblock in the sequence header, for the
+	// tests' choosers, and only with choose: rdChooser searches
+	// superblocks of 64 × 64 samples.
+	sb128 bool
 	// trace, if not nil, records every symbol written, and levels the
 	// levels of every transform block whose coefficients are coded.
 	trace  *[]int
@@ -313,6 +326,8 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	}
 	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = p.filterIntra, p.edgeFilter
 	seq.EnableCDEF = p.cdef
+	seq.EnableRestoration = p.restoration != nil
+	seq.Use128x128Superblock = p.sb128
 	denom := superresNum
 	if p.superresDenom != 0 {
 		seq.EnableSuperres, denom = true, p.superresDenom
@@ -333,7 +348,13 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	if p.txModeSelect && !hdr.CodedLossless {
 		hdr.TxMode = TxModeSelect
 	}
+	if !seq.EnableRestoration || hdr.AllLossless || hdr.AllowIntraBC {
+		hdr.LoopRestoration = LoopRestorationParams{}
+	}
 	f := newFrameState(seq, hdr)
+	if p.restoration != nil {
+		p.restoration(f)
+	}
 	var codeTile func(row, col int) []byte
 	if p.choose != nil {
 		choose := p.choose(src)

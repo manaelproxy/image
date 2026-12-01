@@ -39,9 +39,14 @@ import (
 	"manael.org/x/image/internal/ycbcr"
 )
 
-// av1CDEFOpts are the libaom settings, passed through avifenc, that
-// leave out of a frame what internal/av1 does not apply yet: loop
-// restoration. The loop filter and CDEF stay on.
+// av1RestorationOpts are the libaom settings, passed through avifenc,
+// that turn loop restoration on, which libaom then writes at speed 4 and
+// below. The loop filter and CDEF stay on.
+var av1RestorationOpts = []string{"-a", "enable-cdef=1", "-a", "enable-restoration=1"}
+
+// av1CDEFOpts are av1RestorationOpts with loop restoration off, for the
+// tests of CDEF, which leave loop restoration to
+// TestAV1DecodeRestorationAvifenc.
 var av1CDEFOpts = []string{"-a", "enable-cdef=1", "-a", "enable-restoration=0"}
 
 // av1FilteredOpts are av1CDEFOpts with CDEF off too, for the tests of
@@ -597,6 +602,186 @@ func TestAV1DecodeVariedSuperresAvifdec(t *testing.T) {
 	}
 	if tiled == 0 {
 		t.Error("no frame in two tile columns")
+	}
+}
+
+// TestAV1DecodeRestorationAvifenc decodes with av1.DecodeFrame, which
+// applies loop restoration, the corpus as avifenc (libaom) encodes it
+// with loop restoration on and its other tools left as they are, in each
+// of av1DecodeFormats, at speeds 2 and 4, below which libaom writes it,
+// and three qualities, as a still image and as the key frame of an image
+// sequence, which avifenc encodes with libaom's good quality usage. It
+// compares the planes with those that avifdec (dav1d) decodes, which
+// must match exactly, since the loop restoration process defines every
+// filtered sample. The frames must code each FrameRestorationType, in
+// luma and in chroma, units of both filters, and 128 × 128 superblocks,
+// which libaom chooses only in an image sequence.
+func TestAV1DecodeRestorationAvifenc(t *testing.T) {
+	var decoded, restored, sb128 int
+	var types [2][4]int
+	var units av1.IntraToolUse
+	for _, c := range imagetest.Corpus() {
+		if c.Kind == imagetest.Alpha {
+			continue
+		}
+		for _, fm := range av1DecodeFormats {
+			yuv, depth := fm.yuv, fm.depth
+			for _, sequence := range []bool{false, true} {
+				for _, speed := range []string{"2", "4"} {
+					for _, q := range []string{"20", "50", "80"} {
+						name := fmt.Sprintf("%s/%s/still/s%s/q%s", c.Name, fm.name, speed, q)
+						if sequence {
+							name = fmt.Sprintf("%s/%s/sequence/s%s/q%s", c.Name, fm.name, speed, q)
+						}
+						t.Run(name, func(t *testing.T) {
+							args := append([]string{"-y", yuv, "-d", depth, "-s", speed, "-q", q}, av1RestorationOpts...)
+							var data, frame []byte
+							if sequence {
+								data = avifencEncodeSequence(t, c.Image, 2, args...)
+								frame = av1FirstSample(t, data)
+							} else {
+								data = avifencEncode(t, c.Image, args...)
+								frame = av1PrimaryItem(t, data)
+							}
+							got, h, u, err := decodeAV1Frame(t, frame)
+							if err != nil {
+								t.Fatalf("DecodeFrame: %v", err)
+							}
+							decoded++
+							if l := h.LoopRestoration; l.UsesLr {
+								restored++
+								types[0][l.Type[0]]++
+								types[1][l.Type[1]]++
+								types[1][l.Type[2]]++
+								tu, err := av1.ParseTemporalUnit(frame, nil)
+								if err != nil {
+									t.Fatal(err)
+								}
+								if tu.Sequence.Use128x128Superblock {
+									sb128++
+								}
+							}
+							units.Wiener += u.Wiener
+							units.SelfGuided += u.SelfGuided
+							if d := compareSamples(got, avifdecPlanes(t, data)); d != "" {
+								t.Errorf("av1.DecodeFrame against avifdec: %s", d)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d frames decoded, %d with loop restoration, %d of them with 128 × 128 superblocks; FrameRestorationType of luma %v and of chroma %v; %d Wiener and %d self guided units",
+		decoded, restored, sb128, types[0], types[1], units.Wiener, units.SelfGuided)
+	for p, name := range []string{"luma", "chroma"} {
+		for typ := 1; typ < 4; typ++ {
+			if types[p][typ] == 0 {
+				t.Errorf("no frame with FrameRestorationType %d for %s", typ, name)
+			}
+		}
+	}
+	if sb128 == 0 || units.Wiener == 0 || units.SelfGuided == 0 {
+		t.Errorf("%d frames with loop restoration and 128 × 128 superblocks, %d Wiener and %d self guided units; want all of them", sb128, units.Wiener, units.SelfGuided)
+	}
+}
+
+// TestAV1DecodeVariedRestorationAvifdec encodes corpus images with
+// av1.EncodeVariedRestoration, at 8 and 10 bits, in 4:2:0 and
+// monochrome, whose lr_params() and restoration units are chosen at
+// random after the loop filter and CDEF of EncodeVariedCDEF, with
+// superres in the odd seeds, 128 × 128 superblocks and one or two tile
+// columns as the seed chooses, and decodes the output with avifdec. The
+// decoded planes must equal the encoder's reconstruction after loop
+// restoration exactly, as must those that av1.DecodeFrame decodes, since
+// the process defines every restored sample; this reaches every
+// LoopRestorationSize, Wiener coefficients and self guided filter sets
+// and projections over their whole ranges, and units with superres,
+// that libaom's choices may not. Every FrameRestorationType must be
+// coded, each LoopRestorationSize of luma, chroma units of half its
+// size, and frames with superres, with 128 × 128 superblocks and in two
+// tile columns. As in TestAV1DecodeVariedSuperresAvifdec, images
+// narrower than 32 samples are coded without superres.
+func TestAV1DecodeVariedRestorationAvifdec(t *testing.T) {
+	var types [4]int
+	sizes := map[int]int{}
+	var halfChroma, superres, sb128, tiled int
+	var units av1.IntraToolUse
+	for _, c := range imagetest.Corpus() {
+		if c.Kind != imagetest.Photo && c.Kind != imagetest.Illustration && c.Kind != imagetest.OddSize {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			for _, depth := range []int{8, 10} {
+				name := fmt.Sprintf("%s/420/%d", c.Name, depth)
+				var img image.Image = toYCbCr420(c.Image)
+				if mono {
+					name, img = fmt.Sprintf("%s/400/%d", c.Name, depth), toGrayImage(c.Image)
+				}
+				for _, q := range []uint8{60, 200} {
+					for seed := range uint64(8) {
+						seed := seed*0x35 + uint64(q) + uint64(depth)
+						t.Run(fmt.Sprintf("%s/q%d/seed%d", name, q, seed), func(t *testing.T) {
+							e, want, err := av1.EncodeVariedRestoration(img, q, depth, seed, seed%2 == 1 && img.Bounds().Dx() >= 32)
+							if err != nil {
+								t.Fatalf("EncodeVariedRestoration: %v", err)
+							}
+							if want == nil {
+								want = imageSamples(e.Reconstruction)
+							}
+							data := av1AVIF(t, e)
+							if d := compareSamples(avifdecPlanes(t, data), want); d != "" {
+								t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+							}
+							got, h, u, err := decodeAV1Frame(t, av1PrimaryItem(t, data))
+							if err != nil {
+								t.Fatalf("DecodeFrame: %v", err)
+							}
+							if d := compareSamples(got, want); d != "" {
+								t.Errorf("av1.DecodeFrame against the encoder's reconstruction: %s", d)
+							}
+							l := h.LoopRestoration
+							if !l.UsesLr {
+								t.Fatal("frame without loop restoration")
+							}
+							for _, typ := range l.Type {
+								types[typ]++
+							}
+							sizes[l.Size[0]]++
+							if l.Type[1] != av1.RestoreNone && l.Size[1] < l.Size[0] {
+								halfChroma++
+							}
+							if h.UseSuperres {
+								superres++
+							}
+							if e.Sequence.Use128x128Superblock {
+								sb128++
+							}
+							if h.TileInfo.TileCols > 1 {
+								tiled++
+							}
+							units.Wiener += u.Wiener
+							units.SelfGuided += u.SelfGuided
+						})
+					}
+				}
+			}
+		}
+	}
+	t.Logf("FrameRestorationType of the planes %v, LoopRestorationSize of luma %v, %d frames with chroma units of half the size, %d with superres, %d with 128 × 128 superblocks, %d in two tile columns; %d Wiener and %d self guided units",
+		types, sizes, halfChroma, superres, sb128, tiled, units.Wiener, units.SelfGuided)
+	for typ, n := range types {
+		if n == 0 {
+			t.Errorf("no plane with FrameRestorationType %d", typ)
+		}
+	}
+	for _, size := range []int{64, 128, 256} {
+		if sizes[size] == 0 {
+			t.Errorf("no frame with a LoopRestorationSize of %d for luma", size)
+		}
+	}
+	if halfChroma == 0 || superres == 0 || sb128 == 0 || tiled == 0 || units.Wiener == 0 || units.SelfGuided == 0 {
+		t.Error("want frames with chroma units of half the size, with superres, with 128 × 128 superblocks and in two tile columns, and units of both filters")
 	}
 }
 

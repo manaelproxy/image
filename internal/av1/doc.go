@@ -26,7 +26,8 @@
 // the inverse transforms with forward transforms that match them. On
 // them it builds the tile syntax of an intra frame, the intra
 // prediction process, the dequantization and reconstruction, the loop
-// filter, CDEF and the upscaling of superres, and a still-image encoder.
+// filter, CDEF, the upscaling of superres and loop restoration, and a
+// still-image encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
@@ -111,10 +112,12 @@
 // segment select, and adds their inverse transform to the prediction.
 // Encode chooses neither chroma from luma nor filter intra, and enables
 // no edge filter, palette, intra block copy, segmentation, delta q,
-// quantizer matrices, TX_MODE_SELECT, loop filter, CDEF or superres.
-// The tile syntax codes the cdef_idx of read_cdef() (Section 5.11.56),
-// but not loop restoration, and the reading direction returns an
-// UnsupportedError for a frame that uses it.
+// quantizer matrices, TX_MODE_SELECT, loop filter, CDEF, superres or
+// loop restoration. The tile syntax codes the cdef_idx of read_cdef()
+// (Section 5.11.56), and the restoration units of read_lr() and
+// read_lr_unit() (Sections 5.11.57 and 5.11.58) at the start of each
+// superblock, against the references that each tile starts at
+// Wiener_Taps_Mid and Sgrproj_Xqd_Mid.
 //
 // The tile syntax decodes frames of 8 and 10 bits, those of the Main
 // profile. The bit depth selects the column of Dc_Qlookup and Ac_Qlookup
@@ -137,27 +140,33 @@
 // Once the last tile of a frame is decoded, the decode frame wrapup
 // process of Section 7.4 filters it in a fixed order: the loop filter,
 // CDEF, the upscaling of superres and loop restoration. decodeFrame
-// runs the tiles and then wrapUp, the step that applies those of them
-// that the package implements, which are the loop filter process of
-// Section 7.14, the CDEF process of Section 7.15 and the upscaling
-// process of Section 7.16 so far; the tile syntax records
-// LoopfilterTxSizes for the first as transform_block() does, in a frame
-// whose loop filter levels are not all 0, and cdef_idx for the second. The loop filter takes the level of each edge from the
-// segment and the delta lf of its block, filters only the edges of
-// transform blocks, since every block of an intra frame is intra, and
-// filters every vertical edge of a plane before any horizontal one, as
-// the process requires. CDEF filters each 8 × 8 block of luma samples
-// that is not wholly skipped, and the chroma at the same place, with
-// the strengths that the cdef_idx of its 64 × 64 block selects, reading
-// the samples that the loop filter leaves and writing a new frame, so
-// that no block reads a sample that another has filtered. A frame that
-// uses superres is coded FrameWidth samples wide, and the upscaling
-// widens each row of the frame that CDEF leaves to UpscaledWidth with
-// the 8-tap filters of Upscale_Filter, at the positions that
-// SuperresDenom gives, into a new frame that the decoder returns. The
-// process upscales the frame before CDEF too, for loop restoration,
-// which the package does not apply yet, so that only the frame after
-// CDEF is upscaled.
+// runs the tiles and then wrapUp, which applies them: the loop filter
+// process of Section 7.14, the CDEF process of Section 7.15, the
+// upscaling process of Section 7.16 and the loop restoration process of
+// Section 7.17. The tile syntax records LoopfilterTxSizes for the first
+// as transform_block() does, in a frame whose loop filter levels are not
+// all 0, cdef_idx for the second, and the restoration units for the
+// last. The loop filter takes the level of each edge from the segment
+// and the delta lf of its block, filters only the edges of transform
+// blocks, since every block of an intra frame is intra, and filters
+// every vertical edge of a plane before any horizontal one, as the
+// process requires. CDEF filters each 8 × 8 block of luma samples that
+// is not wholly skipped, and the chroma at the same place, with the
+// strengths that the cdef_idx of its 64 × 64 block selects, reading the
+// samples that the loop filter leaves and writing a new frame, so that
+// no block reads a sample that another has filtered. A frame that uses
+// superres is coded FrameWidth samples wide, and the upscaling widens
+// each row of the frame that CDEF leaves to UpscaledWidth with the
+// 8-tap filters of Upscale_Filter, at the positions that SuperresDenom
+// gives, into a new frame; for loop restoration it upscales the frame
+// before CDEF too. Loop restoration filters each restoration unit of a
+// plane with the Wiener filter of Section 7.17.4 or the self guided
+// filter of Section 7.17.2, or leaves it as it is, as its LrType says,
+// into a new frame that the decoder returns. It reads the samples that
+// CDEF leaves inside the stripe of 64 luma rows that holds each sample,
+// and those that the loop filter leaves in the two rows above and below
+// it, and works on each part of a plane that lies in one stripe and
+// one unit at once, which gives what the process gives block by block.
 //
 // # Encoding
 //

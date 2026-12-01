@@ -240,6 +240,10 @@ type cdfs struct {
 	tx32x32   [txSizeContexts][maxTxDepth + 2]uint16
 	tx64x64   [txSizeContexts][maxTxDepth + 2]uint16
 	txfmSplit [txfmPartitionContexts][3]uint16
+	// The CDFs of use_wiener, use_sgrproj and restoration_type.
+	useWiener       [3]uint16
+	useSgrproj      [3]uint16
+	restorationType [RestoreSwitchable + 1]uint16
 	// coeff holds the CDFs of the coefficients, whose defaults depend
 	// on base_q_idx.
 	coeff coeffCDFs

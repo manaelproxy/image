@@ -539,6 +539,26 @@ func TestEncodeRandomChoices(t *testing.T) {
 		{name: "superres-tiles", w: 640, h: 330, params: encodeParams{baseQIdx: q, superresDenom: 11, tileColsLog2: 1, tileRowsLog2: 1}},
 		{name: "superres-lossless", w: 100, h: 60, params: encodeParams{superresDenom: 12}},
 		{name: "10-bit-superres", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: q, superresDenom: 14, cdef: true, header: headers(cdefHeader(3, 11), fuzzLoopHeader(0x5c))}},
+		// Loop restoration of each FrameRestorationType, at each
+		// LoopRestorationSize, with chroma units of half the size of luma
+		// ones, after the loop filter and CDEF, with superres, whose units
+		// read_lr() counts in the upscaled frame, with tiles, with 128 ×
+		// 128 superblocks, in a frame coded lossless that superres keeps
+		// from being all lossless, and at 10 bits; and in a frame that
+		// allows intra block copy, where neither lr_params() nor read_lr()
+		// codes anything.
+		{name: "restoration-wiener", w: 100, h: 60, params: encodeParams{baseQIdx: q, header: restorationHeader([3]RestorationType{RestoreWiener, RestoreWiener, RestoreWiener}, 0, 0), restoration: randomUnits(1)}},
+		{name: "restoration-sgrproj", w: 256, h: 192, params: encodeParams{baseQIdx: q, header: restorationHeader([3]RestorationType{RestoreSgrproj, RestoreSgrproj, RestoreSgrproj}, 1, 1), restoration: randomUnits(2)}},
+		{name: "restoration-switchable", w: 256, h: 192, params: encodeParams{baseQIdx: q, header: restorationHeader([3]RestorationType{RestoreSwitchable, RestoreWiener, RestoreSgrproj}, 2, 1), restoration: randomUnits(3)}},
+		{name: "restoration-chroma", w: 100, h: 60, params: encodeParams{baseQIdx: q, header: restorationHeader([3]RestorationType{RestoreNone, RestoreSwitchable, RestoreNone}, 0, 1), restoration: randomUnits(4)}},
+		{name: "restoration-filters", w: 256, h: 192, params: encodeParams{baseQIdx: q, cdef: true, header: headers(cdefHeader(3, 12), fuzzLoopHeader(0x93), restorationHeader([3]RestorationType{RestoreSwitchable, RestoreSwitchable, RestoreSwitchable}, 0, 1)), restoration: randomUnits(5)}},
+		{name: "restoration-superres", w: 256, h: 192, params: encodeParams{baseQIdx: q, superresDenom: 13, header: restorationHeader([3]RestorationType{RestoreSwitchable, RestoreSwitchable, RestoreSwitchable}, 0, 1), restoration: randomUnits(6)}},
+		{name: "restoration-tiles", w: 640, h: 330, params: encodeParams{baseQIdx: q, tileColsLog2: 1, tileRowsLog2: 1, header: restorationHeader([3]RestorationType{RestoreSwitchable, RestoreSwitchable, RestoreSwitchable}, 0, 0), restoration: randomUnits(7)}},
+		{name: "restoration-sb128", w: 640, h: 330, params: encodeParams{baseQIdx: q, sb128: true, tileColsLog2: 1, header: restorationHeader([3]RestorationType{RestoreSwitchable, RestoreSwitchable, RestoreSwitchable}, 1, 1), restoration: randomUnits(8)}},
+		{name: "restoration-superres-sb128", w: 640, h: 330, params: encodeParams{baseQIdx: q, sb128: true, superresDenom: 16, tileColsLog2: 1, header: restorationHeader([3]RestorationType{RestoreSwitchable, RestoreSwitchable, RestoreSwitchable}, 1, 1), restoration: randomUnits(9)}},
+		{name: "restoration-lossless-superres", w: 100, h: 60, params: encodeParams{superresDenom: 12, header: restorationHeader([3]RestorationType{RestoreSwitchable, RestoreSwitchable, RestoreSwitchable}, 0, 1), restoration: randomUnits(10)}},
+		{name: "restoration-intrabc", w: 320, h: 320, params: encodeParams{baseQIdx: q, intrabc: true, header: restorationHeader([3]RestorationType{RestoreSwitchable, RestoreSwitchable, RestoreSwitchable}, 0, 0), restoration: randomUnits(11)}},
+		{name: "10-bit-restoration", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: q, superresDenom: 10, cdef: true, header: headers(cdefHeader(3, 13), fuzzLoopHeader(0x5c), restorationHeader([3]RestorationType{RestoreSwitchable, RestoreSwitchable, RestoreSwitchable}, 1, 1)), restoration: randomUnits(12)}},
 	} {
 		for _, mono := range []bool{false, true} {
 			name := tc.name + "/420"
@@ -699,29 +719,6 @@ func TestEncodeColor(t *testing.T) {
 		if !errors.As(err, &fe) {
 			t.Errorf("MC_IDENTITY for %T: error %v, want a FormatError", img, err)
 		}
-	}
-}
-
-// TestDecodeTilesUnsupported checks that the reading direction rejects
-// the syntax it does not read rather than misreading it.
-func TestDecodeTilesUnsupported(t *testing.T) {
-	src := &source{width: 16, height: 16, numPlanes: 3}
-	for _, tc := range []struct {
-		name   string
-		mutate func(*SequenceHeader, *FrameHeader)
-	}{
-		{"loop restoration", func(_ *SequenceHeader, h *FrameHeader) { h.LoopRestoration.UsesLr = true }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := encoderSequence(src)
-			h := encoderFrameHeader(s, testBaseQIdx, 0, 0, superresNum)
-			tc.mutate(s, h)
-			_, err := decodeTiles(s, h, []Tile{{Data: []byte{0}}}, nil)
-			var ue UnsupportedError
-			if !errors.As(err, &ue) {
-				t.Errorf("error %v, want an UnsupportedError", err)
-			}
-		})
 	}
 }
 
