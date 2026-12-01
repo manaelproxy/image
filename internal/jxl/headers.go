@@ -73,6 +73,18 @@ var (
 	level10 = levelLimits{maxDimension: 1 << 30, maxPixels: 1 << 40, maxExtraChannel: 256}
 )
 
+// limitsOf returns the limits of level, 5 or 10, and an UnsupportedError
+// for any other level.
+func limitsOf(level int) (levelLimits, error) {
+	switch level {
+	case 5:
+		return level5, nil
+	case 10:
+		return level10, nil
+	}
+	return levelLimits{}, UnsupportedError(fmt.Sprintf("level %d", level))
+}
+
 // ParseHeaders reads the headers at the start of codestream, which begins
 // with the signature, for a codestream of the given level, 5 or 10 as
 // jxlcontainer.Reader.Level returns it.
@@ -83,14 +95,9 @@ var (
 // this package cannot parse yet: one with an embedded ICC profile, which
 // is entropy coded, or an extra channel of a type it does not know.
 func ParseHeaders(codestream []byte, level int) (*Headers, error) {
-	var limits levelLimits
-	switch level {
-	case 5:
-		limits = level5
-	case 10:
-		limits = level10
-	default:
-		return nil, UnsupportedError(fmt.Sprintf("level %d", level))
+	limits, err := limitsOf(level)
+	if err != nil {
+		return nil, err
 	}
 	if len(codestream) < len(signature) {
 		if string(codestream) == string(signature[:len(codestream)]) {
