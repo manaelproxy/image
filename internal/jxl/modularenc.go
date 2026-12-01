@@ -190,6 +190,11 @@ func checkEncodable(h *Headers) error {
 			return errors.New("jxl: upsampling weights not exact in binary16")
 		}
 	}
+	// More extra channels than level 10 allows would not fit the U32 that
+	// codes their number.
+	if len(m.ExtraChannels) > int(level10.maxExtraChannel) {
+		return fmt.Errorf("jxl: %d extra channels, more than %d", len(m.ExtraChannels), level10.maxExtraChannel)
+	}
 	for i, e := range m.ExtraChannels {
 		if err := checkEncodedBitDepth(e.BitDepth); err != nil {
 			return err

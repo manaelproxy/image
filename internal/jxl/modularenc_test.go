@@ -433,6 +433,24 @@ func TestEncodeModularErrors(t *testing.T) {
 		{"extra-name", withExtra(longName), false},
 		{"extra-shift", withExtra(shifted), false},
 		{"spot-color", withExtra(spot), false},
+		{"too-many-extra-channels", func(h *Headers, c []Channel) []Channel {
+			// One more than the U32 of their number codes, and each
+			// valid.
+			h.Metadata.ExtraChannels = make([]ExtraChannelInfo, 4097)
+			for i := range h.Metadata.ExtraChannels {
+				h.Metadata.ExtraChannels[i] = defaultExtraChannelInfo
+				c = append(c, c[0])
+			}
+			return c
+		}, false},
+		{"257-extra-channels", func(h *Headers, c []Channel) []Channel {
+			h.Metadata.ExtraChannels = make([]ExtraChannelInfo, 257)
+			for i := range h.Metadata.ExtraChannels {
+				h.Metadata.ExtraChannels[i] = defaultExtraChannelInfo
+				c = append(c, c[0])
+			}
+			return c
+		}, false},
 		{"missing-channel", func(h *Headers, c []Channel) []Channel { return c[:2] }, false},
 		{"extra-channel", func(h *Headers, c []Channel) []Channel { return append(c, c[0]) }, false},
 		{"width", func(h *Headers, c []Channel) []Channel { c[1].Width = 3; return c }, false},
