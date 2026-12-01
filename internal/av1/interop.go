@@ -127,12 +127,14 @@ func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV
 // directional mode while the intra edge filter is enabled, the blocks
 // with a palette, and those that use intra block copy. It also counts
 // the blocks of a segment other than 0, those that code a delta q or a
-// delta lf that is not 0, and the transform blocks dequantized with a
-// quantizer matrix.
+// delta lf that is not 0, the transform blocks dequantized with a
+// quantizer matrix, the blocks whose tx_depth is not 0, and those that
+// use intra block copy and split a transform block with txfm_split.
 type IntraToolUse struct {
 	FilterIntra, CFL, EdgeFilter, Palette, IntraBC int
 	Segment, DeltaQ, DeltaLF                       int
 	QMatrix                                        int
+	TxDepth, TxfmSplit                             int
 }
 
 // DecodeFrame decodes the tiles of the 8-bit frame hdr, 4:2:0 or
@@ -154,19 +156,37 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (image.Ima
 	return f.image(hdr.UpscaledWidth, hdr.FrameHeight), IntraToolUse{
 		FilterIntra: u.filterIntra, CFL: u.cfl, EdgeFilter: u.edgeFilter, Palette: u.palette, IntraBC: u.intrabc,
 		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF, QMatrix: u.qmatrix,
+		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit,
 	}, nil
 }
 
+// EncodeVariedTxSize is EncodeVaried with TX_MODE_SELECT, where baseQIdx
+// is not 0, and with the transform size of each block split a random
+// number of times, and a random transform size tree for each block that
+// uses intra block copy and is not skipped. With tools set, it chooses
+// the tools of EncodeVariedIntraTools and EncodeVariedScreenContent at
+// random too, whose prediction is made by transform blocks. It is built
+// only with the interop build tag.
+func EncodeVariedTxSize(img image.Image, baseQIdx uint8, seed uint64, tools bool) (*Encoded, error) {
+	return encode(img, encodeParams{
+		baseQIdx: baseQIdx, txModeSelect: true, filterIntra: tools, edgeFilter: tools, intrabc: tools,
+		choose: func(src *source) blockChooser {
+			return &variedChooser{r: rand.New(rand.NewPCG(seed, 0)), quant: &predChooser{src: src}, intraTools: tools, screenContent: tools, txSizes: true}
+		},
+	})
+}
+
 // variedChooser makes the choices of EncodeVaried,
-// EncodeVariedIntraTools, EncodeVariedScreenContent and
-// EncodeVariedSegmentation.
+// EncodeVariedIntraTools, EncodeVariedScreenContent,
+// EncodeVariedSegmentation and EncodeVariedTxSize.
 type variedChooser struct {
 	r     *rand.Rand
 	quant *predChooser
-	// intraTools chooses filter intra and chroma from luma too,
-	// screenContent palettes and intra block copy, and segmentation the
-	// segment_id and the deltas.
-	intraTools, screenContent, segmentation bool
+	// intraTools chooses filter intra and chroma from luma too, in the
+	// blocks without palettes or intra block copy, screenContent
+	// palettes and intra block copy, segmentation the segment_id and the
+	// deltas, and txSizes the transform sizes.
+	intraTools, screenContent, segmentation, txSizes bool
 }
 
 func (c *variedChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) (partition, bool) {
@@ -192,21 +212,78 @@ func (c *variedChooser) modes(t *tileCoder) {
 	if c.screenContent {
 		c.screenContentModes(t)
 	}
-	if !c.intraTools {
-		return
+	if c.intraTools && !b.useIntrabc {
+		c.intraToolModes(t)
 	}
+	if c.txSizes {
+		c.txSizeModes(t)
+	}
+}
+
+// intraToolModes gives the current block filter intra and chroma from
+// luma at random, where it can code them and has no palette for the
+// plane.
+func (c *variedChooser) intraToolModes(t *tileCoder) {
+	b := &t.b
 	// filter_intra_mode_info() codes filter intra only for DC_PRED, and
 	// only in a block of up to 32 × 32 samples, which it checks.
-	if t.f.seq.EnableFilterIntra && c.r.IntN(3) == 0 {
+	if t.f.seq.EnableFilterIntra && b.paletteSizeY == 0 && c.r.IntN(3) == 0 {
 		b.yMode, b.useFilterIntra = dcPred, true
 		b.filterIntraMode = filterIntraMode(c.r.IntN(intraFilterModes))
 	}
-	if t.cflAllowed() && c.r.IntN(3) == 0 {
+	if t.cflAllowed() && b.paletteSizeUV == 0 && c.r.IntN(3) == 0 {
 		b.uvMode = uvCflPred
 		for b.cflAlphaU == 0 && b.cflAlphaV == 0 {
 			b.cflAlphaU, b.cflAlphaV = c.r.IntN(2*cflAlphabetSize+1)-cflAlphabetSize, c.r.IntN(2*cflAlphabetSize+1)-cflAlphabetSize
 		}
 	}
+}
+
+// txSizeModes gives the current block, whose other modes are chosen, in
+// a frame with TX_MODE_SELECT, its transform size split a random number
+// of times, or if it uses intra block copy and codes a transform size
+// tree, a random tree, where the block can code them.
+func (c *variedChooser) txSizeModes(t *tileCoder) {
+	b := &t.b
+	if t.f.hdr.TxMode != TxModeSelect || b.lossless || b.miSize == block4x4 {
+		return
+	}
+	if !b.useIntrabc {
+		for range c.r.IntN(min(int(maxTxDepthOf[b.miSize]), maxTxDepth) + 1) {
+			b.txSize = splitTxSize[b.txSize]
+		}
+		return
+	}
+	if b.skip {
+		return
+	}
+	maxTxSz := maxTxSizeRect[b.miSize]
+	txW4, txH4 := int(txWidth[maxTxSz])>>2, int(txHeight[maxTxSz])>>2
+	for row := b.miRow; row < b.miRow+int(numH4[b.miSize]); row += txH4 {
+		for col := b.miCol; col < b.miCol+int(numW4[b.miSize]); col += txW4 {
+			c.varTx(t, row, col, maxTxSz, 0)
+		}
+	}
+}
+
+// varTx sets InterTxSizes over the transform block of size txSz at mode
+// info position row, col to a random tree, which read_var_tx_size()
+// codes at depth.
+func (c *variedChooser) varTx(t *tileCoder, row, col int, txSz txSize, depth int) {
+	if row >= t.f.miRows || col >= t.f.miCols {
+		return
+	}
+	w4, h4 := int(txWidth[txSz])>>2, int(txHeight[txSz])>>2
+	if txSz != tx4x4 && depth < maxVarTxDepth && c.r.IntN(2) == 0 {
+		sub := splitTxSize[txSz]
+		for i := 0; i < h4; i += int(txHeight[sub]) >> 2 {
+			for j := 0; j < w4; j += int(txWidth[sub]) >> 2 {
+				c.varTx(t, row+i, col+j, sub, depth+1)
+			}
+		}
+		return
+	}
+	t.setInterTxSizes(row, col, w4, h4, txSz)
 }
 
 func (c *variedChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txType, quant []int32) txType {

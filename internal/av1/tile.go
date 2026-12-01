@@ -55,6 +55,10 @@ type frameState struct {
 	// has no delta lf.
 	segmentIDs []uint8
 	deltaLFs   [][frameLFCount]int8
+	// interTxSizes is InterTxSizes, kept only in a frame with
+	// TX_MODE_SELECT, whose contexts of tx_depth and txfm_split read it;
+	// without it every block is coded with one transform size.
+	interTxSizes []txSize
 }
 
 // newFrameState returns the state of the frame hdr before its first
@@ -99,6 +103,9 @@ func newFrameState(seq *SequenceHeader, hdr *FrameHeader) *frameState {
 	if hdr.DeltaLFPresent {
 		f.deltaLFs = make([][frameLFCount]int8, n)
 	}
+	if hdr.TxMode == TxModeSelect {
+		f.interTxSizes = make([]txSize, n)
+	}
 	return f
 }
 
@@ -122,8 +129,6 @@ func (f *frameState) checkTileSyntax() error {
 		return UnsupportedError("CDEF")
 	case h.LoopRestoration.UsesLr:
 		return UnsupportedError("loop restoration")
-	case h.TxMode == TxModeSelect:
-		return UnsupportedError("transform size selection")
 	}
 	return nil
 }
@@ -142,9 +147,14 @@ type blockChooser interface {
 	// size, availability and transform size are set, to values that
 	// intra_frame_mode_info() can code for it, and in a frame with
 	// segmentation or delta q its segment_id, with setSegment, and its
-	// deltas. A chooser that predicts the block here does so only in a
-	// frame without them, since the quantizers of the block are set only
-	// once they are coded. It may predict and
+	// deltas. In a frame with TX_MODE_SELECT, after the segment, it may
+	// set TxSize to one that tx_depth codes, and for a block that uses
+	// intra block copy and is neither skipped nor lossless, it sets
+	// InterTxSizes over the block, with setInterTxSizes, to the transform
+	// sizes of a tree that read_var_tx_size() codes. A chooser that
+	// predicts the block here does so only in a frame without them,
+	// since the quantizers of the block are set only once they are
+	// coded. It may predict and
 	// reconstruct the block to choose them, setting t.blockDecoded back
 	// with clearDecoded, with t.trial set while it reconstructs. While t.est
 	// is set, it may set t.b.reconstructed, if the block is not skipped
@@ -661,14 +671,15 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 	}
 	// Lossless and TxSize are set before the mode info, for segment 0,
 	// so that the encoder predicts the candidates of a block in a frame
-	// without segmentation with the transform blocks the block is coded
-	// with.
+	// without segmentation or TX_MODE_SELECT with the transform blocks
+	// the block is coded with.
 	t.setSegment(0)
 	t.intraFrameModeInfo()
 	if t.err != nil {
 		return
 	}
 	t.paletteTokens()
+	t.blockTxSize()
 	if t.uses != nil {
 		t.uses.filterIntra += b2i(b.useFilterIntra)
 		t.uses.cfl += b2i(b.hasChroma && b.uvMode == uvCflPred)
@@ -979,6 +990,10 @@ func (t *tileCoder) residual(first, end int) {
 				subX, subY := f.planeSubsampling(p)
 				planeSz := subsampledSize[miSizeChunk][subX][subY]
 				num4x4W, num4x4H := int(numW4[planeSz]), int(numH4[planeSz])
+				if b.useIntrabc && !b.lossless && p == 0 {
+					t.transformTree((b.miCol+chunkX<<4)*4, (b.miRow+chunkY<<4)*4, num4x4W*4, num4x4H*4)
+					continue
+				}
 				baseXBlock := b.miCol >> subX * 4
 				baseYBlock := b.miRow >> subY * 4
 				for y := 0; y < num4x4H; y += stepY {
@@ -1013,11 +1028,8 @@ func (t *tileCoder) txSize(plane int) txSize {
 // transformBlock codes transform_block(), Section 5.11.35, for a block
 // of an intra frame: it predicts the transform block of an intra block,
 // with its palette or by intra prediction, and, unless the block is
-// skipped, codes its coefficients and reconstructs it. In a block that
-// uses intra block copy, which is predicted whole, residual() codes the
-// luma transform blocks with transform_tree(), which visits the same
-// transform blocks in the same order, since a block without
-// TX_MODE_SELECT has one transform size.
+// skipped, codes its coefficients and reconstructs it. A block that
+// uses intra block copy is predicted whole, before its transform blocks.
 func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 	f, b := t.f, &t.b
 	startX, startY := baseX+4*x, baseY+4*y
@@ -1162,6 +1174,10 @@ type intraToolUse struct {
 	// qmatrix counts the transform blocks dequantized with a quantizer
 	// matrix.
 	qmatrix int
+	// txDepth counts the blocks whose tx_depth is not 0, and txfmSplit
+	// those that use intra block copy and split a transform block with
+	// txfm_split.
+	txDepth, txfmSplit int
 }
 
 // decodeTilesWith is decodeTiles, with setup called on the coder of each

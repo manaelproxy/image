@@ -36,16 +36,17 @@ func (f *FrameHeader) segFeatureActive(segmentID, feature int) bool {
 
 // setSegment sets segment_id of the current block to id, and Lossless
 // to LosslessArray[ id ] as intra_segment_id() of Section 5.11.8 sets
-// it, with the transform size that Lossless gives the block. A chooser
-// that codes a frame with segmentation calls it in modes, before it
-// chooses what depends on Lossless.
+// it, with the transform size that Lossless gives the block without
+// TX_MODE_SELECT. A chooser that codes a frame with segmentation calls
+// it in modes, before it chooses what depends on Lossless.
 func (t *tileCoder) setSegment(id int) {
 	b := &t.b
 	b.segmentID = id
 	b.lossless = t.f.hdr.LosslessArray[id]
-	// read_block_tx_size() (Section 5.11.16) reads nothing for an intra
-	// block without TX_MODE_SELECT, so TxSize depends only on the block
-	// size and Lossless.
+	// read_tx_size() (Section 5.11.15) reads nothing without
+	// TX_MODE_SELECT, so that TxSize depends only on the block size and
+	// Lossless; with it, read_block_tx_size() sets it once the mode info
+	// is coded.
 	b.txSize = maxTxSizeRect[b.miSize]
 	if b.lossless {
 		b.txSize = tx4x4
@@ -126,7 +127,7 @@ func (t *tileCoder) intraSegmentID(skip bool) {
 	b := &t.b
 	s := &t.f.hdr.Segmentation
 	if !s.Enabled {
-		t.setSegment(0)
+		// block() has set segment 0.
 		return
 	}
 	pred, ctx := t.segmentPred()
@@ -148,7 +149,11 @@ func (t *tileCoder) intraSegmentID(skip bool) {
 		t.err = FormatError("segment_id past LastActiveSegId")
 		return
 	}
-	t.setSegment(id)
+	// When writing, the chooser has set the segment, and may have chosen
+	// TxSize with it, which setSegment would set back.
+	if t.dec != nil {
+		t.setSegment(id)
+	}
 }
 
 // skipFlag codes read_skip() of Section 5.11.11, which sets skip without

@@ -95,11 +95,14 @@
 // of bits rather than writing it. It codes partitions, segment_id,
 // skip, the deltas of the quantizer index and the loop filter levels,
 // the luma and chroma modes and their angle deltas, the alphas of
-// chroma from luma, filter intra, palettes and intra block copy,
-// predicts each transform block with the intra prediction process of
-// Section 7.11.2, with the intra edge filter when the sequence header
-// enables it, and the predict chroma from luma process of Section
-// 7.11.5, and codes its coefficients, coeffs() and transform_type() of
+// chroma from luma, filter intra, palettes and intra block copy, and
+// the transform sizes of read_block_tx_size() (Section 5.11.16), with
+// which it splits each block into its transform blocks, those of a
+// block that uses intra block copy in the order of transform_tree()
+// (Section 5.11.36); it predicts each transform block with the intra
+// prediction process of Section 7.11.2, with the intra edge filter when
+// the sequence header enables it, and the predict chroma from luma
+// process of Section 7.11.5, and codes its coefficients, coeffs() and transform_type() of
 // Sections 5.11.39 and 5.11.47 with the scans of Section 9.2, before the
 // reconstruct process of Section 7.12.3 dequantizes them with dc_q() and
 // ac_q() of Section 7.12.2, at the quantizer index that the segment and
@@ -107,10 +110,10 @@
 // Section 9.5.3 that using_qmatrix and the level of the plane and the
 // segment select, and adds their inverse transform to the prediction.
 // Encode chooses neither chroma from luma nor filter intra, and enables
-// no edge filter, palette, intra block copy, segmentation, delta q or
-// quantizer matrices. The tile syntax does not code CDEF indices,
-// transform size selection or loop restoration, and the reading
-// direction returns an UnsupportedError for a frame that uses them.
+// no edge filter, palette, intra block copy, segmentation, delta q,
+// quantizer matrices or TX_MODE_SELECT. The tile syntax does not code
+// CDEF indices or loop restoration, and the reading direction returns an
+// UnsupportedError for a frame that uses them.
 //
 // The tables of Sections 9.2, 9.3 and 9.5.3 and the default CDFs, those
 // of the coefficients for each range of base_q_idx that

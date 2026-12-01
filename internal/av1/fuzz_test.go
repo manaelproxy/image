@@ -329,7 +329,8 @@ func fuzzImage(w, h int, mono bool, data []byte) image.Image {
 // with random ones, parses, reads back to the symbols and the levels it
 // wrote, and decodes to its reconstruction, for images of any small
 // size, tiles and any base_q_idx, lossless at 0, and with the random
-// choices, with or without filter intra and the intra edge filter.
+// choices, with or without filter intra and the intra edge filter, and
+// with or without TX_MODE_SELECT, as the low bit of seed chooses.
 func FuzzEncode(f *testing.F) {
 	f.Add(uint8(1), uint8(1), uint8(0), uint8(testBaseQIdx), uint64(0), []byte{0})
 	f.Add(uint8(17), uint8(13), uint8(1), uint8(0), uint64(1), []byte{1, 2, 3, 200})
@@ -345,6 +346,7 @@ func FuzzEncode(f *testing.F) {
 		if random {
 			p.choose = func(*source) blockChooser { return &randomChooser{r: rand.New(rand.NewPCG(seed, 3))} }
 			p.filterIntra, p.edgeFilter = flags&0x80 != 0, flags&0x80 != 0
+			p.txModeSelect = seed&1 != 0
 		}
 		checkRoundTrip(t, fuzzImage(int(w), int(h), mono, data), p)
 	})
@@ -354,15 +356,17 @@ func FuzzEncode(f *testing.F) {
 // returns only the documented errors for arbitrary tile data, and never
 // panics or loops, with or without filter intra and the intra edge
 // filter, and with or without the screen content tools and intra block
-// copy, and with or without segmentation, delta q, delta lf and
-// quantizer matrices, as fuzzSegmentation chooses them. The seeds with
-// them are coded with random choices, so that they use filter intra,
-// chroma from luma, palettes, intra block copy, segments, deltas and
-// matrices; those with segments, deltas and matrices are small, so that
-// a tile fits in the 255 bytes its length byte allows. Those with intra block copy are large enough to have
-// INTRABC_DELAY_SB64 superblocks before some blocks, which skipSeedChooser
-// keeps few and skipped, so that a tile fits in the 255 bytes its length
-// byte allows.
+// copy, with or without segmentation, delta q, delta lf and quantizer
+// matrices, as fuzzSegmentation chooses them, and with or without
+// TX_MODE_SELECT. The seeds with them are coded with random choices, so
+// that they use filter intra, chroma from luma, palettes, intra block
+// copy, segments, deltas, matrices and transform sizes smaller than the
+// largest; those with segments, deltas and matrices are small, so that a
+// tile fits in the 255 bytes its length byte allows. Those with intra
+// block copy are large enough to have INTRABC_DELAY_SB64 superblocks
+// before some blocks, which skipSeedChooser keeps few and skipped, and
+// varTxSeedChooser few and with no levels, so that a tile fits in the
+// 255 bytes its length byte allows.
 func FuzzDecodeTiles(f *testing.F) {
 	for _, s := range []struct {
 		flags, seg uint8
@@ -370,18 +374,23 @@ func FuzzDecodeTiles(f *testing.F) {
 	}{{0, 0, 40, 24}, {1, 0, 40, 24}, {6, 0, 40, 24}, {0x08, 0, 40, 24}, {0x40, 0, 40, 24}, {0x80, 0, 40, 24}, {0xc0, 0, 40, 24}, {0xc1, 0, 40, 24},
 		{0x08, 0, 255, 136}, {0x09, 0, 255, 72}, {0xc8, 0, 255, 136},
 		{0, 0x01, 24, 16}, {1, 0x02, 24, 16}, {0, 0x03, 24, 16}, {0, 0x24, 24, 16}, {0, 0x1c, 16, 16}, {1, 0x6d, 24, 16},
-		{2, 0x3e, 24, 16}, {0xc8, 0x05, 24, 16}, {0, 0x80, 24, 16}, {0, 0x82, 24, 16}} {
+		{2, 0x3e, 24, 16}, {0xc8, 0x05, 24, 16}, {0, 0x80, 24, 16}, {0, 0x82, 24, 16},
+		{0x20, 0, 24, 16}, {0x21, 0, 40, 24}, {0xe0, 0x02, 24, 16}, {0x28, 0, 255, 136}} {
 		flags, seg := s.flags, s.seg
 		p := encodeParams{
 			baseQIdx: testBaseQIdx, tileColsLog2: int(flags >> 1 & 3), filterIntra: flags&0x40 != 0, edgeFilter: flags&0x80 != 0,
-			intrabc: flags&0x08 != 0, header: fuzzSegmentation(seg, flags&0x08 != 0),
+			intrabc: flags&0x08 != 0, header: fuzzSegmentation(seg, flags&0x08 != 0), txModeSelect: flags&0x20 != 0,
 		}
 		switch {
+		case s.w > 40 && p.txModeSelect:
+			p.choose = func(*source) blockChooser {
+				return &varTxSeedChooser{skipSeedChooser{randomChooser{r: rand.New(rand.NewPCG(uint64(flags), 6))}}}
+			}
 		case s.w > 40:
 			p.choose = func(*source) blockChooser {
 				return &skipSeedChooser{randomChooser{r: rand.New(rand.NewPCG(uint64(flags), 6))}}
 			}
-		case p.filterIntra || p.edgeFilter || p.intrabc || seg != 0:
+		case p.filterIntra || p.edgeFilter || p.intrabc || p.txModeSelect || seg != 0:
 			p.choose = func(*source) blockChooser {
 				return &randomChooser{r: rand.New(rand.NewPCG(uint64(flags)<<8|uint64(seg), 6))}
 			}
@@ -411,13 +420,16 @@ func FuzzDecodeTiles(f *testing.F) {
 		}
 		seq := encoderSequence(src)
 		seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = flags&0x40 != 0, flags&0x80 != 0
-		hdr := encoderFrameHeader(seq, q, int(flags>>1&3), int(flags>>4&3))
+		hdr := encoderFrameHeader(seq, q, int(flags>>1&3), int(flags>>4&1))
 		hdr.AllowScreenContentTools, hdr.AllowIntraBC = flags&0x08 != 0, flags&0x08 != 0
 		fuzzSegmentation(seg, hdr.AllowIntraBC)(hdr)
 		hdr.Segmentation.derive()
 		hdr.deriveLossless()
-		if hdr.CodedLossless {
+		switch {
+		case hdr.CodedLossless:
 			hdr.TxMode = Only4x4
+		case flags&0x20 != 0:
+			hdr.TxMode = TxModeSelect
 		}
 		// Each tile is a length byte and that many bytes of data.
 		var tiles []Tile
@@ -481,6 +493,24 @@ func (c *skipSeedChooser) modes(t *tileCoder) {
 	c.randomChooser.modes(t)
 	t.b.skip = true
 	t.b.paletteSizeY, t.b.paletteSizeUV = 0, 0
+}
+
+// varTxSeedChooser is skipSeedChooser with the blocks that use intra
+// block copy not skipped, so that they code transform size trees, and
+// with every level zero.
+type varTxSeedChooser struct{ skipSeedChooser }
+
+func (c *varTxSeedChooser) modes(t *tileCoder) {
+	c.skipSeedChooser.modes(t)
+	if t.b.useIntrabc {
+		t.b.skip = false
+		randomTxSize(c.r, t)
+	}
+}
+
+func (c *varTxSeedChooser) quantize(_ *tileCoder, _, _, _ int, txSz txSize, types []txType, quant []int32) txType {
+	clear(quant[:min(int(txWidth[txSz]), 32)*min(int(txHeight[txSz]), 32)])
+	return types[0]
 }
 
 // FuzzInverseTransform checks that inverseTransform takes any

@@ -209,6 +209,54 @@ func (c *randomChooser) modes(t *tileCoder) {
 		}
 	}
 	randomScreenContent(c.r, t)
+	randomTxSize(c.r, t)
+}
+
+// randomTxSize gives the current block, whose other modes are chosen, in
+// a frame with TX_MODE_SELECT, a transform size split a random number of
+// times, or if it uses intra block copy and codes a transform size tree,
+// a random tree, where the block can code them.
+func randomTxSize(r *rand.Rand, t *tileCoder) {
+	b := &t.b
+	if t.f.hdr.TxMode != TxModeSelect || b.lossless || b.miSize == block4x4 {
+		return
+	}
+	if !b.useIntrabc {
+		for range r.IntN(min(int(maxTxDepthOf[b.miSize]), maxTxDepth) + 1) {
+			b.txSize = splitTxSize[b.txSize]
+		}
+		return
+	}
+	if b.skip {
+		return
+	}
+	maxTxSz := maxTxSizeRect[b.miSize]
+	txW4, txH4 := int(txWidth[maxTxSz])>>2, int(txHeight[maxTxSz])>>2
+	for row := b.miRow; row < b.miRow+int(numH4[b.miSize]); row += txH4 {
+		for col := b.miCol; col < b.miCol+int(numW4[b.miSize]); col += txW4 {
+			randomVarTx(r, t, row, col, maxTxSz, 0)
+		}
+	}
+}
+
+// randomVarTx sets InterTxSizes over the transform block of size txSz at
+// mode info position row, col to a random tree, which read_var_tx_size()
+// codes at depth.
+func randomVarTx(r *rand.Rand, t *tileCoder, row, col int, txSz txSize, depth int) {
+	if row >= t.f.miRows || col >= t.f.miCols {
+		return
+	}
+	w4, h4 := int(txWidth[txSz])>>2, int(txHeight[txSz])>>2
+	if txSz != tx4x4 && depth < maxVarTxDepth && r.IntN(2) == 0 {
+		sub := splitTxSize[txSz]
+		for i := 0; i < h4; i += int(txHeight[sub]) >> 2 {
+			for j := 0; j < w4; j += int(txWidth[sub]) >> 2 {
+				randomVarTx(r, t, row+i, col+j, sub, depth+1)
+			}
+		}
+		return
+	}
+	t.setInterTxSizes(row, col, w4, h4, txSz)
 }
 
 // randomScreenContent gives the current block, whose other modes are
@@ -396,6 +444,16 @@ func TestEncodeRandomChoices(t *testing.T) {
 		{name: "segmentation-delta-lossless", w: 256, h: 192, params: encodeParams{baseQIdx: q, header: segmentHeader(segmentsLossless, true, 0, true, 0, false)}},
 		{name: "segmentation-delta-tools", w: 256, h: 192, params: encodeParams{baseQIdx: q, filterIntra: true, edgeFilter: true, screenContent: true, header: segmentHeader(segmentsPreSkip, true, 1, true, 1, true)}},
 		{name: "segmentation-delta-intrabc", w: 320, h: 320, params: encodeParams{baseQIdx: q, intrabc: true, header: segmentHeader(segmentsAll, true, 1, false, 0, false)}},
+		// TX_MODE_SELECT, with the other tools, with intra block copy,
+		// whose blocks code transform size trees, with a lossless
+		// segment, whose blocks code no transform size, and with tiles.
+		{name: "tx-select", w: 256, h: 192, params: encodeParams{baseQIdx: q, txModeSelect: true}},
+		{name: "tx-select-q1", w: 100, h: 60, params: encodeParams{baseQIdx: 1, txModeSelect: true}},
+		{name: "tx-select-tools", w: 256, h: 192, params: encodeParams{baseQIdx: q, txModeSelect: true, filterIntra: true, edgeFilter: true, screenContent: true}},
+		{name: "tx-select-intrabc", w: 320, h: 320, params: encodeParams{baseQIdx: q, txModeSelect: true, intrabc: true}},
+		{name: "tx-select-segmentation", w: 256, h: 192, params: encodeParams{baseQIdx: q, txModeSelect: true, header: segmentHeader(segmentsLossless, true, 1, true, 0, false)}},
+		{name: "tx-select-intrabc-segmentation", w: 320, h: 320, params: encodeParams{baseQIdx: q, txModeSelect: true, intrabc: true, header: segmentHeader(segmentsAll, true, 1, false, 0, false)}},
+		{name: "tx-select-tiles", w: 640, h: 330, params: encodeParams{baseQIdx: q, txModeSelect: true, intrabc: true, tileColsLog2: 1, tileRowsLog2: 1}},
 	} {
 		for _, mono := range []bool{false, true} {
 			name := tc.name + "/420"
@@ -565,7 +623,6 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 		mutate func(*SequenceHeader, *FrameHeader)
 	}{
 		{"loop restoration", func(_ *SequenceHeader, h *FrameHeader) { h.LoopRestoration.UsesLr = true }},
-		{"tx mode select", func(_ *SequenceHeader, h *FrameHeader) { h.TxMode = TxModeSelect }},
 		{"cdef", func(s *SequenceHeader, h *FrameHeader) { s.EnableCDEF, h.CDEF.Bits = true, 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
