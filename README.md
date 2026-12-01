@@ -5,7 +5,7 @@
 
 Pure Go image codecs for WebP, AVIF, animated PNG, HDR PNG and Ultra HDR JPEG, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes PNG images with HDR colour signalling, and the `ultrahdr` package decodes and encodes Ultra HDR JPEG images. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, and the `ultrahdr` package decodes and encodes Ultra HDR JPEG images. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
@@ -27,7 +27,7 @@ All live in a single module, `manael.org/x/image`, and are versioned together. C
 
 ## Initial scope
 
-The first releases cover **still images**, animated WebP, animated PNG, the decoding of PNG images with HDR colour signalling, and the decoding and encoding of Ultra HDR JPEG.
+The first releases cover **still images**, animated WebP, animated PNG, the decoding and encoding of PNG images with HDR colour signalling, and the decoding and encoding of Ultra HDR JPEG.
 
 ### WebP
 
@@ -138,22 +138,22 @@ Measured on 29 November 2026 with `BenchmarkUltraHDREncode` over the 11 opaque i
 
 ### HDR PNG
 
-| Feature                                                                              | Decode                                                      | Encode  |
-| ------------------------------------------------------------------------------------ | ----------------------------------------------------------- | ------- |
-| Every colour type and bit depth, as `image/png` decodes them, with alpha             | Supported                                                   | Planned |
-| `cICP`, `mDCV` and `cLLI` (Section 11.3.2)                                           | Read and checked, kept as coded                             | Planned |
-| `iCCP`, `sRGB`, `gAMA` and `cHRM`                                                    | Read and checked, kept as coded; the profile is not applied | Planned |
-| Linear light from sRGB, PQ or HLG, BT.709, Display P3 or BT.2100 primaries           | Supported, full range                                       | —       |
-| Linear light from an ICC profile, `gAMA` and `cHRM`, narrow range, other code points | Unsupported                                                 | —       |
-| APNG frames                                                                          | Skipped; the default image is read                          | —       |
+| Feature                                                                              | Decode                                                      | Encode                                                |
+| ------------------------------------------------------------------------------------ | ----------------------------------------------------------- | ----------------------------------------------------- |
+| Every colour type and bit depth, as `image/png` decodes them, with alpha             | Supported                                                   | As `png.Encode` writes them                           |
+| `cICP`, `mDCV` and `cLLI` (Section 11.3.2)                                           | Read and checked, kept as coded                             | Checked and written as given                          |
+| `iCCP`, `sRGB`, `gAMA` and `cHRM`                                                    | Read and checked, kept as coded; the profile is not applied | Checked and written as given; the profile is not read |
+| Linear light from sRGB, PQ or HLG, BT.709, Display P3 or BT.2100 primaries           | Supported, full range                                       | Encoded as PQ or HLG with its `cICP`                  |
+| Linear light from an ICC profile, `gAMA` and `cHRM`, narrow range, other code points | Unsupported                                                 | —                                                     |
+| APNG frames                                                                          | Skipped; the default image is read                          | Not written                                           |
 
-The decoder reads and checks the chunks itself, from the specification, and decodes the image with `image/png`, from a datastream of the `IHDR`, `PLTE`, `tRNS`, `IDAT` and `IEND` chunks, so the samples are exactly those that `png.Decode` returns and the zlib decompression, filtering and interlacing are the standard library's. It takes the colour space from the colour chunk of highest precedence (Section 4.3, Table 1), and converts it to linear light with the colour handling of `internal/hdrcolor`. Its output is checked against FFmpeg's `png` encoder and decoder and against `avifdec`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
+The decoder reads and checks the chunks itself, from the specification, and decodes the image with `image/png`, from a datastream of the `IHDR`, `PLTE`, `tRNS`, `IDAT` and `IEND` chunks, so the samples are exactly those that `png.Decode` returns and the zlib decompression, filtering and interlacing are the standard library's. It takes the colour space from the colour chunk of highest precedence (Section 4.3, Table 1), and converts it to linear light with the colour handling of `internal/hdrcolor`. The encoder writes the colour chunks as they are given between the `IHDR` chunk and the image data that `png.Encoder` writes, so a file read is written again with its colour chunks and the compression is the standard library's; it checks them against the rules of PNG Third Edition before writing anything. Both are checked against FFmpeg's `png` encoder and decoder, and the decoder also against `avifdec`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
 ### Limitations
 
 - `Decode` and `DecodeConfig` reject animated WebP and AVIF image sequences with an unsupported-feature error rather than decode them as their first frame, so callers can tell them apart from a still image. Animated WebP is decoded by `webp.DecodeAll` instead.
 - A binary that includes the `avif` package must carry [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE) in its legal notices, as Section 1.2.1 of that licence requires.
-- Colour management is limited to what HDR renditions need, described under [HDR colour](#hdr-colour): ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space. The `hdrpng` package returns the colour chunks of a PNG image as they are coded, and converts sRGB, PQ and HLG samples in the BT.709, Display P3 and BT.2100 primaries to linear light, but applies no ICC profile. The `ultrahdr` package returns the primary image's ICC profile and the primaries it names, which an HDR rendition shares, and on request converts an HDR rendition between BT.709, Display P3 and BT.2100 primaries, tone-maps it to SDR and encodes it as sRGB, PQ or HLG, but applies no profile.
+- Colour management is limited to what HDR renditions need, described under [HDR colour](#hdr-colour): ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space. The `hdrpng` package returns the colour chunks of a PNG image as they are coded and writes them as they are given, converts sRGB, PQ and HLG samples in the BT.709, Display P3 and BT.2100 primaries to linear light, and encodes linear light as PQ or HLG, but applies no ICC profile. The `ultrahdr` package returns the primary image's ICC profile and the primaries it names, which an HDR rendition shares, and on request converts an HDR rendition between BT.709, Display P3 and BT.2100 primaries, tone-maps it to SDR and encodes it as sRGB, PQ or HLG, but applies no profile.
 - The WebP encoders' size, speed and memory against `cwebp`, and the trade-offs behind them, are described under [Compression](#compression). The AVIF encoder targets correct, conformant output first; compression efficiency and speed come after.
 
 ## API conventions
@@ -191,7 +191,7 @@ The colour description that applies is that of the `colr` property of the image 
 
 `Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`. `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
 
-APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLevel` of `png.Encoder`, applied to every image, and `ReduceFrames`, described with `apng.EncodeAll` below; a nil `*Options` means `png.DefaultCompression` with frames written as they are given.
+APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLevel` of `png.Encoder`, applied to every image, and `ReduceFrames`, described with `apng.EncodeAll` below; a nil `*Options` means `png.DefaultCompression` with frames written as they are given. `hdrpng.Options` holds only the `CompressionLevel`, applied to the image data and to the ICC profile, and a nil `*Options` means `png.DefaultCompression`.
 
 No `Options` sets how many goroutines an encoder runs in, since the output does not depend on it; see [Concurrency and cancellation](#concurrency-and-cancellation).
 
@@ -291,13 +291,16 @@ The SDR fallback that the specification asks for is explicit, and departs from t
 
 ### HDR PNG
 
-The `hdrpng` package departs from `Decode` and `DecodeConfig` of `image/png` in what they return, since an HDR PNG image is its samples and the colour chunks that say how to read them, and `image.Image` has no room for the latter:
+The `hdrpng` package departs from `Decode`, `DecodeConfig` and `Encode` of `image/png` in what they take and return, since an HDR PNG image is its samples and the colour chunks that say how to read them, and `image.Image` has no room for the latter:
 
 ```go
 func Decode(r io.Reader) (*Image, error)
 func DecodeConfig(r io.Reader) (Config, error)
+func Encode(w io.Writer, m *Image, o *Options) error
 func (c *Color) Space() (Primaries, Transfer, error)
 func (m *Image) Linear(white, peak float64) (*LinearImage, error)
+func (m *LinearImage) PQImage(white float64) (*Image, int, error)
+func (m *LinearImage) HLGImage(white, peak float64) (*Image, int, error)
 ```
 
 `Image.Pixels` is the image that `png.Decode` returns for the file, of the standard library type for its colour type and bit depth, with its alpha, and `Image.Color` holds the colour chunks as they are coded, `cICP`, `mDCV`, `cLLI`, `iCCP` with its profile decompressed, `sRGB`, `gAMA` and `cHRM`, in the units of each chunk, so that nothing is rounded. `Config` is the `image.Config` that `png.DecodeConfig` returns, with the same `Color`.
@@ -305,6 +308,10 @@ func (m *Image) Linear(white, peak float64) (*LinearImage, error)
 A 16-bit image is not taken for an HDR one. `Color.Space` returns the primaries and transfer function from the colour chunk of highest precedence, cICP, then iCCP, then sRGB, then cHRM and gAMA (PNG Third Edition, Section 4.3, Table 1), and `Transfer.HDR` reports whether that is PQ or HLG. A file without colour chunks is sRGB with the BT.709 primaries, as browsers display it and as Section 13.14 suggests. An ICC profile, cHRM and gAMA, narrow range, and code points other than those of BT.709, Display P3 and BT.2100 with sRGB, PQ or HLG return an `UnsupportedError` rather than being taken for sRGB. `Image.Linear` converts the samples to a `LinearImage`, whose methods are those of `ultrahdr.LinearImage`, under [HDR colour](#hdr-colour): PQ takes the luminance of SDR white, usually `ReferenceWhite`, and HLG also the peak of the display its OOTF renders for, usually `DefaultHLGPeak`, 1000 cd/m². The mDCV and cLLI metadata are returned, not applied; a caller that tone-maps can take its headroom from them.
 
 `Decode` departs from `png.Decode` in what it rejects, too. Section 13.2 suggests that a decoder ignore an ancillary chunk with an unexpected value, but a wrong colour chunk would have the samples read in the wrong colour space, so `Decode` returns a `FormatError` for a colour chunk with a wrong length or value, one after `PLTE` or `IDAT` or given twice, an `mDCV` chunk without `cICP`, IDAT chunks that are not consecutive, and a CRC error in any chunk, and an `UnsupportedError` for an unknown critical chunk, all of which `png.Decode` may accept. A caller that wants the samples whatever the colour chunks hold calls `png.Decode`.
+
+`Encode` writes an `Image`, the one that `Decode` returns or one that `PQImage` or `HLGImage` makes, so that a file read is written again with its colour chunks. `Image.Pixels` is written by `png.Encoder`, in the colour type and at the bit depth that `png.Encode` chooses for it, and an `Image` without colour chunks is written byte for byte as `png.Encode` writes its pixels. The colour chunks are written as given, after `IHDR` in the order of their precedence, and none is chosen or converted; the ICC profile is compressed but not read. `Encode` returns a `FormatError`, before writing anything, for what PNG Third Edition does not allow, among them `cICP` matrix coefficients other than 0, `mDCV` without `cICP`, an invalid `iCCP` profile name, `iCCP` with `sRGB`, an unknown rendering intent, `gAMA` or `cHRM` values other than those of Table 17 with `sRGB`, and values above 2<sup>31</sup> − 1. A `Gamma` of 0 stands for no `gAMA` chunk and `CICP.FullRange` is a flag, so neither a zero gamma nor a full-range flag other than 0 or 1 can be given.
+
+`PQImage` and `HLGImage` encode a `LinearImage` as `PQ` and `HLG` do and return it as an `Image` with the `cICP` chunk of its primaries and transfer function, in full range, with the number of samples they clipped; a caller that knows the mastering display or the light levels of the content adds `mDCV` or `cLLI` to it.
 
 ### HDR colour
 

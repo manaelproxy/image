@@ -123,3 +123,99 @@ func checkDecode(t *testing.T, data []byte) {
 		t.Fatalf("Linear returned %v for an image of %v", l.Rect, m.Pixels.Bounds())
 	}
 }
+
+// FuzzEncode checks that Encode either returns a documented error before
+// writing anything, or writes a datastream that Decode reads back with
+// the same colour chunks and the samples that png.Decode returns for what
+// png.Encode writes. The image is the one that data decodes to, with its
+// colour chunks, or a gradient with colour chunks made from the other
+// arguments: flags says which chunks it has, and whether they replace
+// those of the decoded image.
+func FuzzEncode(f *testing.F) {
+	b, _ := testFile(rgb16, false, hlgChunk, mdcvChunk, clliChunk, iccpChunk("a b", testICC), gamaChunk, chrmChunk)
+	f.Add(b, uint16(0), uint32(0), "", []byte(nil), uint32(0), uint32(0), uint8(0))
+	b, _ = testFile(apngtest.Format{ColorType: 3, Depth: 4}, true, srgbChunk, gamaChunk, chrmChunk)
+	f.Add(b, uint16(0), uint32(0), "", []byte(nil), uint32(0), uint32(0), uint8(0))
+	f.Add([]byte(nil), uint16(0xff), uint32(0x09100001), "Café", testICC, uint32(45455), uint32(10000000), uint8(1))
+	f.Add([]byte(nil), uint16(0x1ef), uint32(0x0c0d0001), "a", testICC, uint32(45455), uint32(10000000), uint8(0))
+	f.Add([]byte(nil), uint16(0x1e1), uint32(0), "", []byte(nil), uint32(45455), uint32(0), uint8(3))
+	f.Fuzz(checkEncode)
+}
+
+func checkEncode(t *testing.T, data []byte, flags uint16, cicp uint32, name string, profile []byte, gamma, lum uint32, ri uint8) {
+	m := &Image{Pixels: apngtest.Gradient(5, 3)}
+	decoded := false
+	if wc, err := png.DecodeConfig(bytes.NewReader(data)); err == nil && wc.Width*wc.Height <= fuzzMaxPixels {
+		if d, err := Decode(bytes.NewReader(data)); err == nil {
+			m, decoded = d, true
+		}
+	}
+	if !decoded || flags&1 != 0 {
+		decoded = false
+		m.Color = fuzzColor(flags, cicp, name, profile, gamma, lum, ri)
+	}
+	var buf bytes.Buffer
+	err := Encode(&buf, m, nil)
+	if err != nil {
+		checkError(t, "Encode", err)
+		if buf.Len() != 0 {
+			t.Fatalf("Encode wrote %d bytes before it returned %v", buf.Len(), err)
+		}
+		// Decode reads what Encode rejects only for the rules that PNG
+		// Third Edition sets for encoders: no iCCP with sRGB, and only
+		// the gAMA and cHRM values of sRGB with it.
+		c := &m.Color
+		encoderOnly := c.SRGB != nil && (c.ICCProfile != nil || c.Gamma != 0 && c.Gamma != srgbGamma ||
+			c.Chromaticities != nil && *c.Chromaticities != srgbChromaticities)
+		if decoded && !encoderOnly {
+			t.Fatalf("Encode of a decoded image returned %v", err)
+		}
+		return
+	}
+	got, err := Decode(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("Decode of what Encode wrote: %v", err)
+	}
+	if !reflect.DeepEqual(got.Color, m.Color) {
+		t.Fatalf("Color %+v, want %+v", got.Color, m.Color)
+	}
+	var want bytes.Buffer
+	if err := png.Encode(&want, m.Pixels); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(withoutColor(buf.Bytes()), want.Bytes()) {
+		t.Fatal("Encode wrote other chunks than png.Encode and the colour chunks")
+	}
+}
+
+// fuzzColor returns the colour chunks that FuzzEncode makes from its
+// arguments.
+func fuzzColor(flags uint16, cicp uint32, name string, profile []byte, gamma, lum uint32, ri uint8) Color {
+	var c Color
+	if flags&2 != 0 {
+		c.CICP = &CICP{ColorPrimaries: uint8(cicp >> 24), TransferFunction: uint8(cicp >> 16), MatrixCoefficients: uint8(cicp >> 8), FullRange: cicp&1 != 0}
+	}
+	if flags&4 != 0 {
+		c.MasteringDisplay = &MasteringDisplay{Primaries: [3][2]uint16{{uint16(lum), uint16(gamma)}}, WhitePoint: [2]uint16{uint16(lum >> 16), uint16(gamma >> 16)}, MaxLuminance: lum, MinLuminance: gamma}
+	}
+	if flags&8 != 0 {
+		c.ContentLightLevel = &ContentLightLevel{MaxCLL: lum, MaxFALL: gamma}
+	}
+	if flags&16 != 0 || name != "" {
+		c.ICCProfileName, c.ICCProfile = name, profile
+	}
+	if flags&32 != 0 {
+		c.SRGB = intent(RenderingIntent(ri))
+	}
+	if flags&64 != 0 {
+		c.Gamma = gamma
+	}
+	if flags&128 != 0 {
+		ch := srgbChromaticities
+		if flags&256 == 0 {
+			ch.Red, ch.Blue = [2]uint32{lum, gamma}, [2]uint32{gamma, lum}
+		}
+		c.Chromaticities = &ch
+	}
+	return c
+}

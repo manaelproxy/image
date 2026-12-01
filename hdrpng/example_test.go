@@ -125,3 +125,47 @@ func Example_untrustedInput() {
 	// Output:
 	// HLG image (16,8), linear (16,8)
 }
+
+// An HDR image in linear light, here one decoded from a PQ file and
+// brought into the Display P3 primaries, is encoded as HLG by HLGImage,
+// which gives it the cICP chunk that describes it, and written by Encode
+// with the light levels of the source added.
+func ExampleEncode() {
+	file, err := os.ReadFile("testdata/pq-gray16-clli.png")
+	if err != nil {
+		log.Fatal(err)
+	}
+	src, err := hdrpng.Decode(bytes.NewReader(file))
+	if err != nil {
+		log.Fatal(err)
+	}
+	linear, err := src.Linear(hdrpng.ReferenceWhite, hdrpng.DefaultHLGPeak)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := linear.ConvertPrimaries(hdrpng.DisplayP3); err != nil {
+		log.Fatal(err)
+	}
+	m, clipped, err := linear.HLGImage(hdrpng.ReferenceWhite, hdrpng.DefaultHLGPeak)
+	if err != nil {
+		log.Fatal(err)
+	}
+	m.Color.ContentLightLevel = src.Color.ContentLightLevel
+	var buf bytes.Buffer
+	if err := hdrpng.Encode(&buf, m, nil); err != nil {
+		log.Fatal(err)
+	}
+
+	out, err := hdrpng.Decode(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	p, t, err := out.Color.Space()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%T %v, %v primaries, %v transfer, cICP %+v, MaxCLL %d cd/m², highlights clipped: %v\n",
+		out.Pixels, out.Pixels.Bounds().Size(), p, t, *out.Color.CICP, out.Color.ContentLightLevel.MaxCLL/10000, clipped > 0)
+	// Output:
+	// *image.RGBA64 (16,8), Display P3 primaries, HLG transfer, cICP {ColorPrimaries:12 TransferFunction:18 MatrixCoefficients:0 FullRange:true}, MaxCLL 1000 cd/m², highlights clipped: true
+}

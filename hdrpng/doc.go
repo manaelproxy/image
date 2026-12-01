@@ -18,8 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package hdrpng implements a decoder for PNG images with the HDR colour
-// signalling of the PNG Specification, Third Edition.
+// Package hdrpng implements a decoder and an encoder for PNG images with
+// the HDR colour signalling of the PNG Specification, Third Edition.
 //
 // PNG Third Edition, Section 11.3.2, adds three chunks to the colour
 // chunks of earlier editions: cICP, which identifies the colour space by
@@ -51,9 +51,24 @@
 // ITU-R BT.2100, BT.709, Report ITU-R BT.2408, CSS Color Module Level 4
 // and, for the tone curve, Reinhard et al. (2002).
 //
+// LinearImage.PQImage and HLGImage encode linear light as PQ or HLG and
+// return an Image with the cICP chunk that describes it, which Encode
+// writes as an HDR PNG image.
+//
 // The package does not apply the mDCV and cLLI metadata: it returns them,
 // and a caller that tone-maps can take the headroom from them, such as
 // the MaxCLL of cLLI divided by the luminance of SDR white.
+//
+// # Encoding
+//
+// Encode writes an Image with its colour chunks: the image data is that
+// which png.Encoder writes for the Pixels, in the colour type and at the
+// bit depth that png.Encode chooses, and the colour chunks follow the IHDR
+// chunk as they are given, so that an Image that Decode returns is written
+// again with the chunks it was read with. Encode chooses no colour chunk
+// and converts no sample; it checks the chunks against the rules of PNG
+// Third Edition, and returns a FormatError before it writes anything for
+// those that the specification does not allow.
 //
 // # Registration
 //
@@ -109,6 +124,7 @@
 //     takes no context: a reader that returns an error, such as one that
 //     checks a context, stops Decode only while it is still reading.
 //
-// The package keeps no mutable state, so Decode and DecodeConfig may be
-// called from any number of goroutines at once, each with its own reader.
+// The package keeps no mutable state, so Decode, DecodeConfig and Encode
+// may be called from any number of goroutines at once, each with its own
+// reader or writer.
 package hdrpng
