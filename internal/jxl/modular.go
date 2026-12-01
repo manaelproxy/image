@@ -140,9 +140,8 @@ func decodeModular(r *bitReader, m *modularImage, stream int32, groupDim int, gl
 
 // decodeChannel decodes channel i of chans, which follows the channels
 // before it (Section 5.2; DecodeModularChannelMAANS in
-// lib/jxl/modular/encoding/encoding.cc). Each sample is its prediction,
-// by the predictor of the leaf of the tree that its properties reach,
-// plus the offset of the leaf and the residual decoded in its context
+// lib/jxl/modular/encoding/encoding.cc). Each sample is its prediction
+// plus the offset of its leaf and the residual decoded in its context
 // times its multiplier, in 64 bits and then kept in 32, as libjxl keeps
 // it.
 //
@@ -151,8 +150,29 @@ func decodeModular(r *bitReader, m *modularImage, stream int32, groupDim int, gl
 // the general one.
 func (s *modularStream) decodeChannel(r *bitReader, d *symbolDecoder, chans []Channel, i int) {
 	c := &chans[i]
+	c.Pix = make([]int32, c.Width*c.Height)
+	pix := c.Pix
+	s.predictChannel(chans, i, func(leaf *maNode, prediction int64, at int) int32 {
+		residual := int64(unpackSigned(d.readUint(r, int(leaf.context))))
+		v := int32(residual*int64(leaf.multiplier) + int64(leaf.offset) + prediction)
+		pix[at] = v
+		return v
+	}, func() bool { return r.err != nil })
+}
+
+// predictChannel walks channel i of chans, which follows the channels
+// before it, sample by sample in the order they are coded, and computes
+// for each what the decoder and the encoder of a Modular stream compute
+// alike (Section 5.2): the properties of the sample, the leaf of the tree
+// that they reach and the prediction of the leaf's predictor. It calls
+// sample with the leaf, the prediction and the index of the sample in
+// the channel's Pix, and sample returns the value of the sample, which
+// it has stored there: the predictions of the samples after it are made
+// from Pix. After each row, a stop that returns true ends the walk; a
+// nil stop never does.
+func (s *modularStream) predictChannel(chans []Channel, i int, sample func(leaf *maNode, prediction int64, at int) int32, stop func() bool) {
+	c := &chans[i]
 	w, h := c.Width, c.Height
-	c.Pix = make([]int32, w*h)
 	t := filterTree(s.tree, [numStaticProperties]int32{int32(i), s.stream})
 	var wp *wpState
 	if t.usesWP {
@@ -201,14 +221,12 @@ func (s *modularStream) decodeChannel(r *bitReader, d *symbolDecoder, chans []Ch
 			if needProps {
 				leaf = t.lookup(&props)
 			}
-			residual := int64(unpackSigned(d.readUint(r, int(leaf.context))))
-			v := int32(residual*int64(leaf.multiplier) + int64(leaf.offset) + nb.predict(leaf.predictor, wpPred))
-			row[x] = v
+			v := sample(leaf, nb.predict(leaf.predictor, wpPred), y*w+x)
 			if wp != nil {
 				wp.update(v, x, y)
 			}
 		}
-		if r.err != nil {
+		if stop != nil && stop() {
 			return
 		}
 	}

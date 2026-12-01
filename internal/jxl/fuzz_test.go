@@ -441,3 +441,58 @@ func FuzzDecode(f *testing.F) {
 		checkImage(t, img, h)
 	})
 }
+
+// FuzzEncodeModular checks that EncodeModular encodes any image of up to
+// 40 × 40 pixels, greyscale or RGB, of up to 3 extra channels, which may
+// be coded at a lower resolution, and of any bit depth it writes, with
+// samples from data, and that DecodeModular decodes the codestream back
+// to them.
+func FuzzEncodeModular(f *testing.F) {
+	f.Add([]byte{}, uint8(0), uint8(0), uint8(0), uint8(7))
+	f.Add([]byte{0, 255, 3, 7, 128, 64}, uint8(16), uint8(12), uint8(1), uint8(7))
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9}, uint8(39), uint8(2), uint8(0b11111), uint8(15))
+	f.Add([]byte{9, 9, 9, 0, 0, 0, 255}, uint8(5), uint8(30), uint8(0b01010), uint8(0))
+	f.Fuzz(func(t *testing.T, data []byte, w, h, layout, bits uint8) {
+		width, height := uint32(w)%40+1, uint32(h)%40+1
+		depth := uint32(bits)%maxEncodedBits + 1
+		color := srgb
+		numColor := 3
+		if layout&1 != 0 {
+			color, numColor = graySRGB, 1
+		}
+		var extra []ExtraChannelInfo
+		for range layout >> 1 & 3 {
+			e := defaultExtraChannelInfo
+			e.BitDepth.BitsPerSample = depth
+			e.DimShift = uint32(layout>>3) & 3
+			extra = append(extra, e)
+		}
+		hd := encodeHeadersOf(width, height, color, depth, extra...)
+		top := int32(1)<<depth - 1
+		chans := make([]Channel, numColor+len(extra))
+		k := 0
+		for i := range chans {
+			shift := uint32(0)
+			if i >= numColor {
+				shift = extra[i-numColor].DimShift
+			}
+			c := Channel{Width: int(divCeil(uint64(width), 1<<shift)), Height: int(divCeil(uint64(height), 1<<shift))}
+			c.Pix = make([]int32, c.Width*c.Height)
+			for j := range c.Pix {
+				if len(data) != 0 {
+					// Two bytes for each sample, so that a 16-bit
+					// sample can take any value.
+					c.Pix[j] = (int32(data[k%len(data)]) | int32(data[(k+1)%len(data)])<<8) & top
+					k += 2
+				}
+			}
+			chans[i] = c
+		}
+		out, level, err := EncodeModular(hd, chans)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, got := decodeEncoded(t, out, level)
+		checkEncoded(t, got, chans)
+	})
+}
