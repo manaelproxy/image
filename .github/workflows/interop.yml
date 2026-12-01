@@ -29,6 +29,10 @@ jobs:
         with:
           go-version: "1.27"
 
+      # libjxl's prebuilt tools are compressed with lzip.
+      - name: Install lzip
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends lzip
+
       - name: Install reference codecs
         run: |
           scripts/install-reference-codecs.sh

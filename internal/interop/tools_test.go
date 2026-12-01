@@ -45,6 +45,7 @@ import (
 const (
 	libwebpVersion     = "1.6.0"
 	libavifVersion     = "1.4.2"
+	libjxlVersion      = "0.13.0"
 	libultrahdrVersion = "2.0.2"
 	ffmpegVersion      = "9.1"
 )
@@ -53,7 +54,7 @@ const (
 type refTool struct {
 	name    string
 	env     string   // environment variable that overrides the path
-	version string   // the pinned release
+	version string   // the pinned release, or "" for a tool that cannot report it
 	verArgs []string // arguments that print the version
 
 	once sync.Once
@@ -69,6 +70,12 @@ var (
 	animDump = &refTool{name: "anim_dump", env: "ANIM_DUMP", version: libwebpVersion, verArgs: []string{"-version"}}
 	avifenc  = &refTool{name: "avifenc", env: "AVIFENC", version: libavifVersion, verArgs: []string{"--version"}}
 	avifdec  = &refTool{name: "avifdec", env: "AVIFDEC", version: libavifVersion, verArgs: []string{"--version"}}
+	cjxl     = &refTool{name: "cjxl", env: "CJXL", version: libjxlVersion, verArgs: []string{"--version"}}
+	djxl     = &refTool{name: "djxl", env: "DJXL", version: libjxlVersion, verArgs: []string{"--version"}}
+	// jxlinfo has no version option. It comes from the same archive as
+	// cjxl and djxl, whose versions are checked, and is not checked
+	// itself.
+	jxlinfo = &refTool{name: "jxlinfo", env: "JXLINFO"}
 	// ultrahdr_app has no version option; without arguments it prints
 	// its usage, which starts with the library's version.
 	ultrahdrApp = &refTool{name: "ultrahdr_app", env: "ULTRAHDR_APP", version: libultrahdrVersion}
@@ -77,12 +84,15 @@ var (
 
 // avifVersionRE matches libavif's "Version: 1.4.2 (codecs...)" line,
 // uhdrVersionRE ultrahdr_app's "lib version: v2.0.2", ffmpegVersionRE
-// FFmpeg's "ffmpeg version 9.1", whose releases may have two numbers, and
-// semverRE libwebp's bare "1.6.0".
+// FFmpeg's "ffmpeg version 9.1", whose releases may have two numbers,
+// jxlVersionRE libjxl's "cjxl v0.13.0 5a7da83 [...] {Clang 21.1.8}", whose
+// compiler version would otherwise be taken, and semverRE libwebp's bare
+// "1.6.0".
 var (
 	avifVersionRE   = regexp.MustCompile(`Version:\s*v?(\d+\.\d+\.\d+)`)
 	uhdrVersionRE   = regexp.MustCompile(`lib version: v(\d+\.\d+\.\d+)`)
 	ffmpegVersionRE = regexp.MustCompile(`^ffmpeg version n?(\d+\.\d+(?:\.\d+)?)\b`)
+	jxlVersionRE    = regexp.MustCompile(`^[cd]jxl v(\d+\.\d+\.\d+)\b`)
 	semverRE        = regexp.MustCompile(`\b(\d+\.\d+\.\d+)\b`)
 )
 
@@ -95,6 +105,9 @@ func parseVersion(out []byte) string {
 		return string(m[1])
 	}
 	if m := ffmpegVersionRE.FindSubmatch(out); m != nil {
+		return string(m[1])
+	}
+	if m := jxlVersionRE.FindSubmatch(out); m != nil {
 		return string(m[1])
 	}
 	if m := semverRE.FindSubmatch(out); m != nil {
@@ -115,6 +128,9 @@ func (rt *refTool) resolve(tb testing.TB) string {
 				rt.err = fmt.Errorf("%s not found; run scripts/install-reference-codecs.sh and add .tools/bin to PATH, or set %s: %w", rt.name, rt.env, rt.err)
 				return
 			}
+		}
+		if rt.version == "" {
+			return
 		}
 		// The exit status of a version query is not relied on; the
 		// output is.
