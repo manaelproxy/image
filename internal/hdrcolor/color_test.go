@@ -400,3 +400,25 @@ func TestHDRRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// TestStraight checks that the colour that straight takes from each type
+// that image/png returns is the one color.NRGBA64Model gives.
+func TestStraight(t *testing.T) {
+	r := image.Rect(0, 0, 3, 2)
+	rgba64 := image.NewRGBA64(r)
+	gray16 := image.NewGray16(r)
+	for i, c := range []color.RGBA64{{0x1234, 0x5678, 0x9abc, 0xffff}, {0, 0xffff, 0x8000, 0xffff}, {0x1000, 0x2000, 0x3000, 0x8000}, {}, {0xffff, 0xffff, 0xffff, 0xffff}, {1, 2, 3, 4}} {
+		rgba64.SetRGBA64(i%3, i/3, c)
+		gray16.SetGray16(i%3, i/3, color.Gray16{c.G})
+	}
+	for _, m := range []image.Image{rgba64, gray16} {
+		for y := range 2 {
+			for x := range 3 {
+				want := color.NRGBA64Model.Convert(m.At(x, y)).(color.NRGBA64)
+				if got := straight(m, x, y); got != want {
+					t.Errorf("%T at (%d, %d): straight is %v, want %v", m, x, y, got, want)
+				}
+			}
+		}
+	}
+}
