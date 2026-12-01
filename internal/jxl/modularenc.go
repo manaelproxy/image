@@ -24,19 +24,22 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/bits"
 	"reflect"
+	"slices"
 )
 
 // The Modular encoder writes a codestream of a single lossless Modular
 // frame that DecodeModular reads (Sneyers et al. 2025, Section 5): the
-// headers, the header of the frame and its table of contents, and the
-// Modular stream of LfGlobal, which codes every channel of a frame of one
-// group. The stream has the transforms that chooseStream chooses and an
-// MA tree of its own, taken from the trees of fixedTrees, which do not
-// depend on the samples: the encoder writes the stream with each and
-// keeps the smallest. It does not build a tree from the samples, which
-// libjxl's encoder does (lib/jxl/modular/encoding/enc_ma.cc), for the
-// reason PATENTS.md gives.
+// headers, the header of the frame and its table of contents, and its
+// sections. A frame of one group has a single section, LfGlobal, whose
+// Modular stream codes every channel; a larger frame is written in
+// sections as modularframeenc.go describes. A stream has the transforms
+// that chooseStream chooses and an MA tree of its own, taken from the
+// trees of fixedTrees, which do not depend on the samples: the encoder
+// writes the stream with each and keeps the smallest. It does not build
+// a tree from the samples, which libjxl's encoder does
+// (lib/jxl/modular/encoding/enc_ma.cc), for the reason PATENTS.md gives.
 
 // maxEncodedBits is the largest bit depth that the encoder writes:
 // integers of up to 16 bits, those of the images that the image packages
@@ -50,17 +53,22 @@ const maxEncodedBits = 16
 // level 5 must declare it (VerifyLevelSettings there).
 const max16BitBufferBits = 12
 
-// maxEncodedGroupShift is the largest GroupSizeShift, for groups of 1024
-// × 1024, and the encoder writes frames of a single group.
-const maxEncodedGroupShift = 3
+// errBeyondLevel5 is returned for an image beyond the limits of size of
+// level 5.
+var errBeyondLevel5 = UnsupportedError("encoding an image beyond the size that level 5 allows")
 
-// errOneGroup is returned for an image larger than a group of the
-// largest size, which needs a frame of several groups.
-var errOneGroup = UnsupportedError("encoding an image larger than 1024 × 1024")
+// ModularOptions are the options of EncodeModular.
+type ModularOptions struct {
+	// GroupDim is the size of the groups of the frame, 128, 256, 512 or
+	// 1024, or 0 for the size that the encoder chooses: a single group of
+	// 128 for an image that it holds, and groups of 256 otherwise.
+	GroupDim int
+}
 
 // EncodeModular returns a codestream of the headers h and a single
-// lossless Modular frame of the samples chans, and the level, 5 or 10,
-// that the codestream needs. The channels are those that DecodeModular
+// lossless Modular frame of the samples chans, with the options opts,
+// which may be nil for the defaults, and the level, 5 or 10, that the
+// codestream needs. The channels are those that DecodeModular
 // returns for the frame: the colour channels, one for a greyscale image
 // and three otherwise, and then each extra channel, of the size of the
 // image divided by 2^DimShift, rounded up. Their shifts are ignored.
@@ -70,17 +78,47 @@ var errOneGroup = UnsupportedError("encoding an image larger than 1024 × 1024")
 // fewer, which level 5 needs, and to false otherwise. It returns an
 // UnsupportedError for headers that it does not write, XYB, floating-point
 // samples or more than 16 bits, a preview, an animation or extensions,
-// and for an image larger than one group of 1024 × 1024, and another error
-// for headers that do not survive coding, as a field that is out of the
-// range of its coding or not the default that a field which is not coded
-// takes, and for channels that do not match the headers or samples
-// outside the range of the bit depth.
-func EncodeModular(h *Headers, chans []Channel) ([]byte, int, error) {
+// and for an image beyond the size that level 5 allows, and another
+// error for headers that do not survive coding, as a field that is out
+// of the range of its coding or not the default that a field which is
+// not coded takes, and for channels that do not match the headers or
+// samples outside the range of the bit depth or options that it does not
+// take.
+func EncodeModular(h *Headers, chans []Channel, opts *ModularOptions) ([]byte, int, error) {
+	o := encodeOptions{groupShift: -1}
+	if opts != nil && opts.GroupDim != 0 {
+		switch opts.GroupDim {
+		case 128, 256, 512, 1024:
+			o.groupShift = bits.Len(uint(opts.GroupDim)) - 8
+		default:
+			return nil, 0, fmt.Errorf("jxl: groups of %d", opts.GroupDim)
+		}
+	}
+	return encodeModular(h, chans, o)
+}
+
+// encodeOptions are the choices of the encoder that tests make in its
+// place.
+type encodeOptions struct {
+	// groupShift is the GroupSizeShift of the frame, or negative for
+	// that of chooseGroupShift.
+	groupShift int
+	// preferGlobal gives a frame of several groups a global tree whenever
+	// a stream can use it, whether or not its sections are smaller with
+	// it.
+	preferGlobal bool
+}
+
+// encodeModular is EncodeModular with the choices of opts.
+func encodeModular(h *Headers, chans []Channel, opts encodeOptions) ([]byte, int, error) {
 	hh := *h
 	hh.Len = 0
 	m := &hh.Metadata
 	if err := checkEncodable(&hh); err != nil {
 		return nil, 0, err
+	}
+	if w, ht := uint64(hh.Size.Width), uint64(hh.Size.Height); w > level5.maxDimension || ht > level5.maxDimension || w*ht > level5.maxPixels {
+		return nil, 0, errBeyondLevel5
 	}
 	m.Modular16BitBuffers = m.BitDepth.BitsPerSample <= max16BitBufferBits
 	for _, e := range m.ExtraChannels {
@@ -112,31 +150,63 @@ func EncodeModular(h *Headers, chans []Channel) ([]byte, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	shift := uint32(0)
-	for 128<<shift < max(parsed.Size.Width, parsed.Size.Height) {
-		if shift == maxEncodedGroupShift {
-			return nil, 0, errOneGroup
-		}
-		shift++
+	shift := uint32(opts.groupShift)
+	if opts.groupShift < 0 {
+		shift = chooseGroupShift(parsed.Size)
 	}
 	f := losslessFrameHeader(&parsed.Metadata, parsed.Size, shift)
+	d := f.dimensions()
+	numColor, bits := numColorChannels(&parsed.Metadata), encodedBits(&parsed.Metadata)
 
-	// LfGlobal: the default LF dequantisation factors, no global tree,
-	// and the Modular stream that codes every channel.
-	var sec bitWriter
-	sec.bool(true)
-	sec.bool(false)
-	stream, _ := chooseStream(shapes, numColorChannels(&parsed.Metadata), 0, encodedBits(&parsed.Metadata))
-	sec.append(stream)
-	sec.pad()
-	if uint64(len(sec.b)) > maxSectionSize {
-		return nil, 0, fmt.Errorf("jxl: section of %d bytes", len(sec.b))
+	var sections [][]byte
+	if d.NumGroups() == 1 {
+		// LfGlobal: the default LF dequantisation factors, no global
+		// tree, and the Modular stream that codes every channel.
+		var sec bitWriter
+		sec.bool(true)
+		sec.bool(false)
+		stream, _ := chooseStream(shapes, numColor, 0, bits)
+		sec.append(stream)
+		sec.pad()
+		sections = [][]byte{sec.b}
+	} else {
+		e := &groupEncoder{chans: shapes, numColor: numColor, bits: bits, preferGlobal: opts.preferGlobal}
+		sections = e.encode(&d)
+	}
+	sizes := make([]uint32, len(sections))
+	total := 0
+	for i, s := range sections {
+		if uint64(len(s)) > maxSectionSize {
+			return nil, 0, fmt.Errorf("jxl: section of %d bytes", len(s))
+		}
+		sizes[i] = uint32(len(s))
+		total += len(s)
 	}
 	w.frameHeader(&f, &parsed.Metadata, parsed.Size)
-	if err := writeTOC(&w, []uint32{uint32(len(sec.b))}, nil); err != nil {
+	if err := writeTOC(&w, sizes, nil); err != nil {
 		return nil, 0, err
 	}
-	return append(w.b, sec.b...), level, nil
+	out := slices.Grow(w.b, total)
+	for _, s := range sections {
+		out = append(out, s...)
+	}
+	return out, level, nil
+}
+
+// chooseGroupShift returns the GroupSizeShift of the frame of an image
+// of the given size: a single group of 128 × 128 for an image that it
+// holds, and groups of 256 × 256 otherwise. Smaller streams adapt their
+// transforms, trees and entropy codes to the part of the image that they
+// code, and the costs of their headers, trees and codes grow with their
+// number: on the photograph of the corpus, of 750 × 562 pixels, the
+// streams take 1.2% less in groups of 256 than in a single group of 1024,
+// and 0.1% less than in groups of 128 and 0.5% less than in groups of
+// 512.
+func chooseGroupShift(size Dimensions) uint32 {
+	if max(size.Width, size.Height) <= 128 {
+		return 0
+	}
+	return 1
 }
 
 // checkEncodable returns an error for headers that the encoder does not
@@ -244,15 +314,13 @@ func f16Exact(vs ...float32) bool {
 // encodedLevel returns the level that a codestream of headers h needs:
 // 10 for what level 5 does not allow (Sneyers et al. 2025, Section 2.4.6;
 // VerifyLevelSettings in libjxl's lib/jxl/encode.cc), Modular buffers of
-// more than 16 bits, an image beyond its limits, an ICC profile of more
-// than 2^22 bytes, more than 4 extra channels or a black channel, and 5
-// otherwise.
+// more than 16 bits, an ICC profile of more than 2^22 bytes, more than 4
+// extra channels or a black channel, and 5 otherwise. The encoder
+// refuses an image beyond the size that level 5 allows.
 func encodedLevel(h *Headers) int {
 	m := &h.Metadata
-	w, ht := uint64(h.Size.Width), uint64(h.Size.Height)
 	switch {
 	case !m.Modular16BitBuffers,
-		w > level5.maxDimension || ht > level5.maxDimension || w*ht > level5.maxPixels,
 		m.Color.WantICC && len(h.ICC) > 1<<22,
 		len(m.ExtraChannels) > int(level5.maxExtraChannel):
 		return 10
@@ -369,13 +437,26 @@ func writeTreeStream(w *bitWriter, tree []maNode, chans []Channel, stream int32,
 	// The contexts are those of the tree and of its leaves, and the
 	// symbols in them: neither write can fail.
 	_ = writeEntropyStream(w, numTreeContexts, maTreeSymbols(tree), entropyOptions{lz77: true})
+	_ = writeEntropyStream(w, treeLeaves(tree), residualSymbols(tree, chans, stream), entropyOptions{lz77: true, distanceMultiplier: rowWidth})
+}
+
+// treeLeaves returns the number of leaves of tree, the contexts of the
+// residuals coded with it.
+func treeLeaves(tree []maNode) int {
 	leaves := 0
-	total := 0
 	for _, n := range tree {
 		if n.property < 0 {
 			leaves++
 		}
 	}
+	return leaves
+}
+
+// residualSymbols returns the residual of each sample of chans, its
+// value less the prediction of the leaf of tree that it reaches as the
+// stream of the given index codes it, in the context of the leaf.
+func residualSymbols(tree []maNode, chans []Channel, stream int32) []entropySymbol {
+	total := 0
 	for _, c := range chans {
 		total += len(c.Pix)
 	}
@@ -389,7 +470,7 @@ func writeTreeStream(w *bitWriter, tree []maNode, chans []Channel, stream int32,
 			return v
 		}, nil)
 	}
-	_ = writeEntropyStream(w, leaves, syms, entropyOptions{lz77: true, distanceMultiplier: rowWidth})
+	return syms
 }
 
 // maTreeSymbols returns the symbols that code tree, whose nodes are in the

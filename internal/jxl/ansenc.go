@@ -36,12 +36,22 @@ import (
 // cluster, chosen for hists, its histogram of tokens, and the tokens,
 // coded from the last to the first.
 func writeANSStream(configs []hybridUint, hists [][]uint32, tokens []streamToken) *bitWriter {
+	w := new(bitWriter)
+	counts, logAlphaSize := writeANSCodes(w, configs, hists)
+	writeANSTokens(w, counts, logAlphaSize, tokens)
+	return w
+}
+
+// writeANSCodes writes the choice of ANS and the size of its alphabets,
+// the configuration of each cluster and the distribution of each
+// cluster, chosen for hists, its histogram of tokens, and returns the
+// distributions and the size of the alphabets.
+func writeANSCodes(w *bitWriter, configs []hybridUint, hists [][]uint32) ([][]int32, uint32) {
 	size := 0
 	for _, h := range hists {
 		size = max(size, alphabetSize(h))
 	}
 	logAlphaSize := uint32(max(5, bits.Len(uint(max(size, 1)-1))))
-	w := new(bitWriter)
 	w.bool(false)
 	w.u(2, uint64(logAlphaSize-5))
 	for _, c := range configs {
@@ -59,8 +69,7 @@ func writeANSStream(configs []hybridUint, hists [][]uint32, tokens []streamToken
 		counts[i], d = chooseANSDistribution(h)
 		w.append(d)
 	}
-	writeANSTokens(w, counts, logAlphaSize, tokens)
-	return w
+	return counts, logAlphaSize
 }
 
 // writeANSTokens writes tokens with the distributions counts of their

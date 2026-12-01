@@ -266,27 +266,7 @@ func (s *sectionDecoder) decodeGroups() error {
 // stream must decode to the channels of these sizes once its
 // transforms are undone. A section with no channels to code is not read.
 func (s *sectionDecoder) decodeGroup(sec Section, x0, y0, dim, lo, hi int, stream uint64) error {
-	var chans []Channel
-	var tiles []tile
-	for c := s.first; c < len(s.image.chans); c++ {
-		fc := &s.image.chans[c]
-		// A channel that the groups code is shifted by 0 or more, and by
-		// at most maxShift.
-		hs, vs := fc.HShift, fc.VShift
-		if hs < 0 || vs < 0 || hs > maxShift || vs > maxShift {
-			continue
-		}
-		if sh := min(hs, vs); sh < lo || sh > hi {
-			continue
-		}
-		x, y := x0>>hs, y0>>vs
-		w, h := clipped(x, dim>>hs, fc.Width), clipped(y, dim>>vs, fc.Height)
-		if w == 0 || h == 0 {
-			continue
-		}
-		chans = append(chans, Channel{Width: w, Height: h, HShift: hs, VShift: vs})
-		tiles = append(tiles, tile{c: c, x: x, y: y})
-	}
+	chans, tiles := sectionTiles(s.image.chans, s.first, x0, y0, dim, lo, hi)
 	if len(chans) == 0 {
 		return nil
 	}
@@ -320,6 +300,37 @@ func (s *sectionDecoder) decodeGroup(sec Section, x0, y0, dim, lo, hi int, strea
 	}
 	s.tiles = append(s.tiles, tiles...)
 	return nil
+}
+
+// sectionTiles returns the channels that the section of the region of
+// dim × dim samples from column x0 and row y0 of the frame codes, of the
+// channels of the frame chans from first whose smaller shift is at least
+// lo and at most hi, without their samples, and where each lies in the
+// channel of the frame. Each takes the region at its own scale, clipped
+// to the channel, and none if the region leaves it none.
+func sectionTiles(chans []Channel, first, x0, y0, dim, lo, hi int) ([]Channel, []tile) {
+	var out []Channel
+	var tiles []tile
+	for c := first; c < len(chans); c++ {
+		fc := &chans[c]
+		// A channel that the groups code is shifted by 0 or more, and by
+		// at most maxShift.
+		hs, vs := fc.HShift, fc.VShift
+		if hs < 0 || vs < 0 || hs > maxShift || vs > maxShift {
+			continue
+		}
+		if sh := min(hs, vs); sh < lo || sh > hi {
+			continue
+		}
+		x, y := x0>>hs, y0>>vs
+		w, h := clipped(x, dim>>hs, fc.Width), clipped(y, dim>>vs, fc.Height)
+		if w == 0 || h == 0 {
+			continue
+		}
+		out = append(out, Channel{Width: w, Height: h, HShift: hs, VShift: vs})
+		tiles = append(tiles, tile{c: c, x: x, y: y})
+	}
+	return out, tiles
 }
 
 // clipped returns the size of the part from at of a span of size n that

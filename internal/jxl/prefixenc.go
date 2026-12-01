@@ -36,6 +36,15 @@ import (
 // from hists, its histogram of tokens, and then tokens.
 func writePrefixStream(configs []hybridUint, hists [][]uint32, tokens []streamToken) *bitWriter {
 	w := new(bitWriter)
+	codes := writePrefixCodes(w, configs, hists)
+	writePrefixTokens(w, codes, tokens)
+	return w
+}
+
+// writePrefixCodes writes the choice of prefix codes, the configuration
+// of each cluster and the code of each cluster, built from hists, its
+// histogram of tokens, and returns the codes.
+func writePrefixCodes(w *bitWriter, configs []hybridUint, hists [][]uint32) []prefixEncoding {
 	w.bool(true)
 	for _, c := range configs {
 		w.hybridUint(c, maxPrefixBits)
@@ -51,13 +60,18 @@ func writePrefixStream(configs []hybridUint, hists [][]uint32, tokens []streamTo
 			codes[i] = writePrefixCode(w, h[:sizes[i]])
 		}
 	}
+	return codes
+}
+
+// writePrefixTokens writes tokens with the codes of their clusters, each
+// followed by its raw bits.
+func writePrefixTokens(w *bitWriter, codes []prefixEncoding, tokens []streamToken) {
 	for _, t := range tokens {
 		if c := &codes[t.cluster]; c.lengths != nil {
 			w.u(uint(c.lengths[t.token]), uint64(c.codes[t.token]))
 		}
 		w.u(uint(t.nbits), uint64(t.raw))
 	}
-	return w
 }
 
 // prefixEncoding is a prefix code to write symbols with: the length of
