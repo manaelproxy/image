@@ -65,6 +65,10 @@ type frameState struct {
 	// planes take the same sizes, at each 4 × 4 unit of the samples of
 	// the plane, kept only in a frame that the loop filter applies to.
 	lfTxSizes [2][]txSize
+	// cdefIdx is cdef_idx at each 64 × 64 block of luma samples, cdefCols
+	// of them to a row, kept only in a frame where read_cdef() reads it.
+	cdefIdx  []int8
+	cdefCols int
 }
 
 // newFrameState returns the state of the frame hdr before its first
@@ -117,6 +121,10 @@ func newFrameState(seq *SequenceHeader, hdr *FrameHeader) *frameState {
 			f.lfTxSizes[p] = make([]txSize, len(f.cur[p].pix)>>4)
 		}
 	}
+	if readsCDEF(seq, hdr) {
+		f.cdefCols = (f.miCols + cdefSize4 - 1) / cdefSize4
+		f.cdefIdx = make([]int8, f.cdefCols*((f.miRows+cdefSize4-1)/cdefSize4))
+	}
 	return f
 }
 
@@ -133,12 +141,7 @@ func (f *frameState) planeSubsampling(plane int) (subX, subY int) {
 // the decoding direction rejects such a frame before reading it rather
 // than producing incorrect pixels.
 func (f *frameState) checkTileSyntax() error {
-	s, h := f.seq, f.hdr
-	switch {
-	case s.EnableCDEF && !h.CodedLossless && h.CDEF.Bits > 0:
-		// read_cdef() reads cdef_idx in a block that is not skipped.
-		return UnsupportedError("CDEF")
-	case h.LoopRestoration.UsesLr:
+	if f.hdr.LoopRestoration.UsesLr {
 		return UnsupportedError("loop restoration")
 	}
 	return nil
@@ -218,9 +221,13 @@ type block struct {
 	// that read_delta_qindex() and read_delta_lf() code for the block,
 	// reducedDeltaQIndex and each reducedDeltaLfLevel, or 0 where they
 	// code none.
-	segmentID                 int
-	deltaQ                    int
-	deltaLF                   [frameLFCount]int
+	segmentID int
+	deltaQ    int
+	deltaLF   [frameLFCount]int
+	// cdefIdx is the cdef_idx in force for the block, which
+	// read_cdef() codes in the first block of a 64 × 64 block of luma
+	// samples that is not skipped, or 0 where it codes none.
+	cdefIdx                   int
 	yMode, uvMode             predMode
 	angleDeltaY, angleDeltaUV int
 	// cflAlphaU and cflAlphaV are CflAlphaU and CflAlphaV, for a block
@@ -493,6 +500,7 @@ func (t *tileCoder) clearLeftContext() {
 // superblock codes the superblock at r, c, as decode_tile() codes each.
 func (t *tileCoder) superblock(r, c int) {
 	t.readDeltas = t.f.hdr.DeltaQPresent
+	t.clearCDEF(r, c)
 	t.clearBlockDecodedFlags(r, c)
 	t.partition(r, c, t.f.sbSize)
 }
@@ -745,12 +753,11 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 }
 
 // intraFrameModeInfo codes intra_frame_mode_info(), Section 5.11.7: the
-// segment_id, before or after skip, the deltas of the quantizer index
-// and the loop filter, which set the quantizers of the block, and
-// use_intrabc and the motion vector of intra block copy, or the modes,
-// their angle deltas, the alphas of chroma from luma, the palettes and
-// filter intra. read_cdef() reads nothing in a frame whose cdef_bits is
-// 0, which checkTileSyntax requires, or that allows intra block copy.
+// segment_id, before or after skip, cdef_idx, the deltas of the
+// quantizer index and the loop filter, which set the quantizers of the
+// block, and use_intrabc and the motion vector of intra block copy, or
+// the modes, their angle deltas, the alphas of chroma from luma, the
+// palettes and filter intra.
 func (t *tileCoder) intraFrameModeInfo() {
 	b := &t.b
 	if t.enc != nil {
@@ -767,6 +774,7 @@ func (t *tileCoder) intraFrameModeInfo() {
 	if t.err != nil {
 		return
 	}
+	t.readCDEF()
 	t.deltaQIndex()
 	t.deltaLF()
 	t.readDeltas = false
@@ -1192,6 +1200,9 @@ type intraToolUse struct {
 	// those that use intra block copy and split a transform block with
 	// txfm_split.
 	txDepth, txfmSplit int
+	// cdef counts the 64 × 64 blocks of luma samples whose cdef_idx is
+	// coded.
+	cdef int
 }
 
 // decodeTilesWith is decodeTiles, with setup, if it is not nil, called
@@ -1237,8 +1248,8 @@ func decodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup func
 
 // planes returns the samples of the frame f, of width × height luma
 // samples, at the bit depth of the frame, as the output process of
-// Section 7.18 outputs them once wrapUp has filtered them; CDEF and loop
-// restoration are not applied yet. They share CurrFrame's storage, whose
+// Section 7.18 outputs them once wrapUp has filtered them; loop
+// restoration is not applied yet. They share CurrFrame's storage, whose
 // rows are longer than width.
 func (f *frameState) planes(width, height int) *ycbcr.Planes {
 	p := &ycbcr.Planes{

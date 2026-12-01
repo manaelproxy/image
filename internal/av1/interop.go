@@ -130,19 +130,21 @@ func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV
 // with a palette, and those that use intra block copy. It also counts
 // the blocks of a segment other than 0, those that code a delta q or a
 // delta lf that is not 0, the transform blocks dequantized with a
-// quantizer matrix, the blocks whose tx_depth is not 0, and those that
-// use intra block copy and split a transform block with txfm_split.
+// quantizer matrix, the blocks whose tx_depth is not 0, those that use
+// intra block copy and split a transform block with txfm_split, and the
+// 64 × 64 blocks of luma samples whose cdef_idx is coded.
 type IntraToolUse struct {
 	FilterIntra, CFL, EdgeFilter, Palette, IntraBC int
 	Segment, DeltaQ, DeltaLF                       int
 	QMatrix                                        int
 	TxDepth, TxfmSplit                             int
+	CDEF                                           int
 }
 
 // DecodeFrame decodes the tiles of the frame hdr, 8-bit or 10-bit, 4:2:0
 // or monochrome, with the tile syntax of this package, applies the loop
-// filter, and returns the samples of the frame at its bit depth. It
-// returns an UnsupportedError for a frame that uses CDEF, loop
+// filter and CDEF, and returns the samples of the frame at its bit
+// depth. It returns an UnsupportedError for a frame that uses loop
 // restoration or superres, which this package does not apply yet. It is
 // built only with the interop build tag.
 func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Planes, IntraToolUse, error) {
@@ -161,7 +163,7 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Pl
 	return f.planes(hdr.UpscaledWidth, hdr.FrameHeight), IntraToolUse{
 		FilterIntra: u.filterIntra, CFL: u.cfl, EdgeFilter: u.edgeFilter, Palette: u.palette, IntraBC: u.intrabc,
 		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF, QMatrix: u.qmatrix,
-		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit,
+		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit, CDEF: u.cdef,
 	}, nil
 }
 
@@ -228,18 +230,42 @@ func EncodeVariedHighBitDepth(img image.Image, baseQIdx uint8, seed uint64) (*En
 // Reconstruction holds them. It is built only with the interop build
 // tag.
 func EncodeVariedLoopFilter(img image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*Encoded, *ycbcr.Planes, error) {
+	return encodeVariedFilters(img, baseQIdx, bitDepth, seed, false)
+}
+
+// EncodeVariedCDEF is EncodeVariedLoopFilter with enable_cdef set, with
+// the loop filter off where seed % 4 is 3, so that CDEF filters the
+// samples of the tiles themselves, and with CDEF, whose cdef_bits is
+// (seed / 4) % 4 and whose damping and strengths are chosen from seed,
+// and whose cdef_idx is chosen at random in each 64 × 64 block of luma
+// samples that codes one. It returns the samples of the frame after the
+// loop filter and CDEF, at 10 bits, and nil at 8 bits, where the
+// output's Reconstruction holds them. It is built only with the interop
+// build tag.
+func EncodeVariedCDEF(img image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*Encoded, *ycbcr.Planes, error) {
+	return encodeVariedFilters(img, baseQIdx, bitDepth, seed, true)
+}
+
+// encodeVariedFilters is EncodeVariedCDEF if cdef is set, and
+// EncodeVariedLoopFilter if not.
+func encodeVariedFilters(img image.Image, baseQIdx uint8, bitDepth int, seed uint64, cdef bool) (*Encoded, *ycbcr.Planes, error) {
 	r := rand.New(rand.NewPCG(seed, 1))
 	_, mono := img.(*image.Gray)
 	header := func(h *FrameHeader) {
-		l := &h.LoopFilter
-		l.Level[0], l.Level[1] = uint8(1+r.IntN(maxLoopFilter)), uint8(r.IntN(maxLoopFilter+1))
-		if !mono {
-			l.Level[2], l.Level[3] = uint8(r.IntN(maxLoopFilter+1)), uint8(r.IntN(maxLoopFilter+1))
+		if !cdef || seed%4 != 3 {
+			l := &h.LoopFilter
+			l.Level[0], l.Level[1] = uint8(1+r.IntN(maxLoopFilter)), uint8(r.IntN(maxLoopFilter+1))
+			if !mono {
+				l.Level[2], l.Level[3] = uint8(r.IntN(maxLoopFilter+1)), uint8(r.IntN(maxLoopFilter+1))
+			}
+			l.Sharpness = uint8(r.IntN(8))
+			l.DeltaEnabled = r.IntN(4) != 0
+			if l.DeltaEnabled && r.IntN(2) == 0 {
+				l.DeltaUpdate, l.RefDeltas[intraFrame] = true, int8(r.IntN(128)-64)
+			}
 		}
-		l.Sharpness = uint8(r.IntN(8))
-		l.DeltaEnabled = r.IntN(4) != 0
-		if l.DeltaEnabled && r.IntN(2) == 0 {
-			l.DeltaUpdate, l.RefDeltas[intraFrame] = true, int8(r.IntN(128)-64)
+		if cdef {
+			variedCDEF(h, mono, seed)
 		}
 		s := &h.Segmentation
 		s.Enabled, s.UpdateMap, s.UpdateData = true, true, true
@@ -258,7 +284,7 @@ func EncodeVariedLoopFilter(img image.Image, baseQIdx uint8, bitDepth int, seed 
 		}
 	}
 	e, err := encode(img, encodeParams{
-		bitDepth: bitDepth, baseQIdx: baseQIdx, header: header, txModeSelect: true, filterIntra: true, edgeFilter: true,
+		bitDepth: bitDepth, baseQIdx: baseQIdx, header: header, txModeSelect: true, filterIntra: true, edgeFilter: true, cdef: cdef,
 		choose: func(src *source) blockChooser {
 			return &variedChooser{r: rand.New(rand.NewPCG(seed, 0)), quant: &predChooser{src: src}, intraTools: true, segmentation: true, txSizes: true}
 		},
@@ -269,10 +295,30 @@ func EncodeVariedLoopFilter(img image.Image, baseQIdx uint8, bitDepth int, seed 
 	return e, e.samples, nil
 }
 
+// variedCDEF sets in the frame header h, of a monochrome frame if mono
+// is set, the CDEF parameters of EncodeVariedCDEF for seed, unless the
+// frame is coded lossless, where cdef_params() codes none.
+func variedCDEF(h *FrameHeader, mono bool, seed uint64) {
+	if h.CodedLossless {
+		return
+	}
+	r := rand.New(rand.NewPCG(seed, 2))
+	sec := [4]uint8{0, 1, 2, 4}
+	c := &h.CDEF
+	c.Damping, c.Bits = 3+r.IntN(4), int(seed/4%4)
+	for i := range 1 << c.Bits {
+		c.YPriStrength[i], c.YSecStrength[i] = uint8(r.IntN(16)), sec[r.IntN(4)]
+		if !mono {
+			c.UVPriStrength[i], c.UVSecStrength[i] = uint8(r.IntN(16)), sec[r.IntN(4)]
+		}
+	}
+}
+
 // variedChooser makes the choices of EncodeVaried,
 // EncodeVariedIntraTools, EncodeVariedScreenContent,
 // EncodeVariedSegmentation, EncodeVariedTxSize,
-// EncodeVariedHighBitDepth and EncodeVariedLoopFilter.
+// EncodeVariedHighBitDepth, EncodeVariedLoopFilter and
+// EncodeVariedCDEF, cdef_idx among them where the frame codes it.
 type variedChooser struct {
 	r     *rand.Rand
 	quant *predChooser
@@ -311,6 +357,9 @@ func (c *variedChooser) modes(t *tileCoder) {
 	}
 	if c.txSizes {
 		c.txSizeModes(t)
+	}
+	if t.f.cdefIdx != nil {
+		b.cdefIdx = c.r.IntN(1 << t.f.hdr.CDEF.Bits)
 	}
 }
 

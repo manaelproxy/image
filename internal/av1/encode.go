@@ -221,10 +221,14 @@ type encodeParams struct {
 	// only with choose: rdChooser codes neither palettes nor intra block
 	// copy.
 	screenContent, intrabc bool
-	// header, if not nil, changes the segmentation and the delta q and
-	// delta lf parameters of the frame header, for the tests' choosers,
-	// and only with choose: rdChooser codes neither.
+	// header, if not nil, changes the segmentation, the delta q and
+	// delta lf parameters, the loop filter and the CDEF parameters of
+	// the frame header, for the tests' choosers, and only with choose:
+	// rdChooser codes none of them.
 	header func(*FrameHeader)
+	// cdef sets enable_cdef in the sequence header, for the tests'
+	// choosers, and only with choose: rdChooser codes no cdef_idx.
+	cdef bool
 	// txModeSelect sets TX_MODE_SELECT in a frame that is not coded
 	// lossless, for the tests' choosers, and only with choose: rdChooser
 	// codes every block with the largest transform size it allows.
@@ -291,6 +295,7 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 		p.color.apply(&seq.ColorConfig)
 	}
 	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = p.filterIntra, p.edgeFilter
+	seq.EnableCDEF = p.cdef
 	hdr := encoderFrameHeader(seq, p.baseQIdx, p.tileColsLog2, p.tileRowsLog2)
 	hdr.AllowScreenContentTools, hdr.AllowIntraBC = p.screenContent || p.intrabc, p.intrabc
 	if p.header != nil {

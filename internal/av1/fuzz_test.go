@@ -376,7 +376,9 @@ func FuzzEncode(f *testing.F) {
 // 255 bytes its length byte allows. The frame is then filtered as
 // decodeFrame filters it, with the loop filter that fuzzLoopFilter
 // chooses from lf, which leaves the tile syntax as it is, so that each
-// seed takes a different one.
+// seed takes a different one, and with CDEF, which fuzzCDEF chooses from
+// cdef; read_cdef() reads cdef_idx in the tiles, so that the seeds that
+// take it are coded with it.
 func FuzzDecodeTiles(f *testing.F) {
 	type seed struct {
 		flags, seg uint8
@@ -415,6 +417,15 @@ func FuzzDecodeTiles(f *testing.F) {
 				return &randomChooser{r: rand.New(rand.NewPCG(uint64(flags)<<8|uint64(seg), 6))}
 			}
 		}
+		// CDEF in two of every three seeds coded with random choices,
+		// which choose cdef_idx, among those without intra block copy or
+		// segments.
+		var cdef uint8
+		if p.choose != nil && flags&0x08 == 0 && seg == 0 && i%3 != 2 {
+			cdef = uint8(i*0x2b + 0x07)
+			numPlanes := 3 - 2*int(flags&1)
+			p.cdef, p.header = true, headers(p.header, func(h *FrameHeader) { fuzzCDEF(h, numPlanes, cdef) })
+		}
 		e, err := encode(fuzzImage(s.w, s.h, flags&1 != 0, []byte{3, 50, 200}), p)
 		if err != nil {
 			f.Fatal(err)
@@ -428,9 +439,9 @@ func FuzzDecodeTiles(f *testing.F) {
 			tiles = append(tiles, byte(len(tile.Data)))
 			tiles = append(tiles, tile.Data...)
 		}
-		f.Add(uint8(s.w), uint8(s.h), flags, seg, uint8(testBaseQIdx), high, uint8(i*0x35+0x11), tiles)
+		f.Add(uint8(s.w), uint8(s.h), flags, seg, uint8(testBaseQIdx), high, uint8(i*0x35+0x11), cdef, tiles)
 	}
-	f.Fuzz(func(t *testing.T, w, h, flags, seg, q uint8, highBitdepth bool, lf uint8, data []byte) {
+	f.Fuzz(func(t *testing.T, w, h, flags, seg, q uint8, highBitdepth bool, lf, cdef uint8, data []byte) {
 		if w == 0 || h == 0 {
 			return
 		}
@@ -443,6 +454,7 @@ func FuzzDecodeTiles(f *testing.F) {
 			seq.ColorConfig.BitDepth = 10
 		}
 		seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = flags&0x40 != 0, flags&0x80 != 0
+		seq.EnableCDEF = cdef != 0
 		hdr := encoderFrameHeader(seq, q, int(flags>>1&3), int(flags>>4&1))
 		hdr.AllowScreenContentTools, hdr.AllowIntraBC = flags&0x08 != 0, flags&0x08 != 0
 		fuzzSegmentation(seg, hdr.AllowIntraBC)(hdr)
@@ -455,6 +467,7 @@ func FuzzDecodeTiles(f *testing.F) {
 			hdr.TxMode = TxModeSelect
 		}
 		fuzzLoopFilter(hdr, src.numPlanes, lf)
+		fuzzCDEF(hdr, src.numPlanes, cdef)
 		// Each tile is a length byte and that many bytes of data.
 		var tiles []Tile
 		for i := range hdr.TileInfo.NumTiles() {
@@ -508,6 +521,28 @@ func fuzzLoopFilter(h *FrameHeader, numPlanes int, lf uint8) {
 		l.Level[2], l.Level[3] = lf>>2, lf*5&63
 	}
 	l.Sharpness = lf >> 5
+}
+
+// fuzzCDEF sets in the frame header h, of a frame with numPlanes planes
+// in a sequence with enable_cdef where cdef is not 0, the CDEF
+// parameters that cdef chooses, where cdef_params() codes them: the
+// damping 3 + (cdef & 3), cdef_bits (cdef >> 2) & 3, and for each index
+// i the strengths ((cdef >> 4) + 5i) & 15 and Sec[ ((cdef >> 6) + i) & 3
+// ] for luma and (cdef + 3i) & 15 and Sec[ ((cdef >> 5) + i) & 3 ] for
+// chroma, Sec being the secondary strengths 0, 1, 2 and 4.
+func fuzzCDEF(h *FrameHeader, numPlanes int, cdef uint8) {
+	if cdef == 0 || h.CodedLossless || h.AllowIntraBC {
+		return
+	}
+	sec := [4]uint8{0, 1, 2, 4}
+	c := &h.CDEF
+	c.Damping, c.Bits = 3+int(cdef&3), int(cdef>>2&3)
+	for i := range uint8(1) << c.Bits {
+		c.YPriStrength[i], c.YSecStrength[i] = (cdef>>4+5*i)&15, sec[(cdef>>6+i)&3]
+		if numPlanes > 1 {
+			c.UVPriStrength[i], c.UVSecStrength[i] = (cdef+3*i)&15, sec[(cdef>>5+i)&3]
+		}
+	}
 }
 
 // fuzzSegmentation returns a function that sets in a frame header,
