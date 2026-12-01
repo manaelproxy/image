@@ -58,7 +58,7 @@ func toGray(m image.Image) *image.Gray {
 
 // decodeEncoded parses e.Data and decodes its frame with the reading
 // direction of the tile syntax, checking that the headers are the ones
-// that were written.
+// that were written, and filters it as decodeFrame does.
 func decodeEncoded(t *testing.T, e *Encoded, trace *[]int) *frameState {
 	t.Helper()
 	f, _ := decodeEncodedLevels(t, e, trace)
@@ -89,6 +89,7 @@ func decodeEncodedLevels(t *testing.T, e *Encoded, trace *[]int) (*frameState, [
 	if err != nil {
 		t.Fatalf("decodeTiles: %v", err)
 	}
+	f.wrapUp()
 	return f, levels
 }
 
@@ -253,6 +254,9 @@ func (c *randomChooser) modes(t *tileCoder) {
 	}
 	randomScreenContent(c.r, t)
 	randomTxSize(c.r, t)
+	if t.f.cdefIdx != nil {
+		b.cdefIdx = c.r.IntN(1 << t.f.hdr.CDEF.Bits)
+	}
 }
 
 // randomTxSize gives the current block, whose other modes are chosen, in
@@ -511,6 +515,19 @@ func TestEncodeRandomChoices(t *testing.T) {
 		{name: "10-bit-intrabc", w: 320, h: 320, params: encodeParams{bitDepth: 10, baseQIdx: q, txModeSelect: true, intrabc: true}},
 		{name: "10-bit-segmentation", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: q, header: segmentHeader(segmentsLossless, true, 1, true, 0, true)}},
 		{name: "10-bit-qmatrix", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: 0x93, header: fuzzSegmentation(0x85, false)}},
+		// CDEF at each cdef_bits, after the loop filter, with a lossless
+		// segment, whose blocks it filters too, with tiles and at 10
+		// bits; and in a frame coded lossless or that allows intra block
+		// copy, where read_cdef() codes nothing.
+		{name: "cdef", w: 256, h: 192, params: encodeParams{baseQIdx: q, cdef: true, header: cdefHeader(3, 1)}},
+		{name: "cdef-bits0", w: 100, h: 60, params: encodeParams{baseQIdx: q, cdef: true, header: cdefHeader(0, 2)}},
+		{name: "cdef-bits1", w: 100, h: 60, params: encodeParams{baseQIdx: q, cdef: true, header: cdefHeader(1, 3)}},
+		{name: "cdef-loop-filter", w: 256, h: 192, params: encodeParams{baseQIdx: q, cdef: true, header: headers(cdefHeader(2, 4), fuzzLoopHeader(0x93))}},
+		{name: "cdef-segmentation", w: 256, h: 192, params: encodeParams{baseQIdx: q, cdef: true, header: headers(cdefHeader(3, 5), segmentHeader(segmentsLossless, true, 1, true, 0, false))}},
+		{name: "cdef-tiles", w: 640, h: 330, params: encodeParams{baseQIdx: q, cdef: true, tileColsLog2: 1, tileRowsLog2: 1, header: cdefHeader(3, 6)}},
+		{name: "cdef-lossless", w: 100, h: 60, params: encodeParams{cdef: true, header: cdefHeader(3, 7)}},
+		{name: "cdef-intrabc", w: 320, h: 320, params: encodeParams{baseQIdx: q, cdef: true, intrabc: true, header: cdefHeader(3, 8)}},
+		{name: "10-bit-cdef", w: 256, h: 192, params: encodeParams{bitDepth: 10, baseQIdx: q, cdef: true, txModeSelect: true, header: headers(cdefHeader(3, 9), fuzzLoopHeader(0x5c))}},
 	} {
 		for _, mono := range []bool{false, true} {
 			name := tc.name + "/420"
@@ -521,6 +538,9 @@ func TestEncodeRandomChoices(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				for seed := range uint64(8) {
 					p := tc.params
+					if mono && p.header != nil {
+						p.header = headers(p.header, monochromeHeader)
+					}
 					p.choose = func(*source) blockChooser { return &randomChooser{r: rand.New(rand.NewPCG(seed, 1))} }
 					checkRoundTrip(t, img, p)
 				}
@@ -680,7 +700,6 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 		mutate func(*SequenceHeader, *FrameHeader)
 	}{
 		{"loop restoration", func(_ *SequenceHeader, h *FrameHeader) { h.LoopRestoration.UsesLr = true }},
-		{"cdef", func(s *SequenceHeader, h *FrameHeader) { s.EnableCDEF, h.CDEF.Bits = true, 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := encoderSequence(src)

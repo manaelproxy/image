@@ -26,7 +26,7 @@
 // the inverse transforms with forward transforms that match them. On
 // them it builds the tile syntax of an intra frame, the intra
 // prediction process, the dequantization and reconstruction, the loop
-// filter, and a still-image encoder.
+// filter and CDEF, and a still-image encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
@@ -111,9 +111,10 @@
 // segment select, and adds their inverse transform to the prediction.
 // Encode chooses neither chroma from luma nor filter intra, and enables
 // no edge filter, palette, intra block copy, segmentation, delta q,
-// quantizer matrices, TX_MODE_SELECT or loop filter. The tile syntax
-// does not code CDEF indices or loop restoration, and the reading
-// direction returns an UnsupportedError for a frame that uses them.
+// quantizer matrices, TX_MODE_SELECT, loop filter or CDEF. The tile
+// syntax codes the cdef_idx of read_cdef() (Section 5.11.56), but not
+// loop restoration, and the reading direction returns an
+// UnsupportedError for a frame that uses it.
 //
 // The tile syntax decodes frames of 8 and 10 bits, those of the Main
 // profile. The bit depth selects the column of Dc_Qlookup and Ac_Qlookup
@@ -137,14 +138,19 @@
 // process of Section 7.4 filters it in a fixed order: the loop filter,
 // CDEF, the upscaling of superres and loop restoration. decodeFrame
 // runs the tiles and then wrapUp, the step that applies those of them
-// that the package implements, which is the loop filter process of
-// Section 7.14 so far; the tile syntax records LoopfilterTxSizes for it
-// as transform_block() does, in a frame whose loop filter levels are not
-// all 0. The loop filter takes the level of each edge from the segment
-// and the delta lf of its block, filters only the edges of transform
-// blocks, since every block of an intra frame is intra, and filters
-// every vertical edge of a plane before any horizontal one, as the
-// process requires.
+// that the package implements, which are the loop filter process of
+// Section 7.14 and the CDEF process of Section 7.15 so far; the tile
+// syntax records LoopfilterTxSizes for the first as transform_block()
+// does, in a frame whose loop filter levels are not all 0, and cdef_idx
+// for the second. The loop filter takes the level of each edge from the
+// segment and the delta lf of its block, filters only the edges of
+// transform blocks, since every block of an intra frame is intra, and
+// filters every vertical edge of a plane before any horizontal one, as
+// the process requires. CDEF filters each 8 × 8 block of luma samples
+// that is not wholly skipped, and the chroma at the same place, with
+// the strengths that the cdef_idx of its 64 × 64 block selects, reading
+// the samples that the loop filter leaves and writing a new frame, so
+// that no block reads a sample that another has filtered.
 //
 // # Encoding
 //
@@ -246,5 +252,9 @@
 // 6.10.34 allows, beyond which it returns a FormatError. The loop filter
 // walks the edges that the frame size determines, and reads no sample
 // outside CurrFrame: the filter size of an edge is at most the size of
-// the transform blocks on either side of it, which the frame holds.
+// the transform blocks on either side of it, which the frame holds. CDEF
+// walks the 8 × 8 blocks that the frame size determines, keeps cdef_idx
+// in an array of the 64 × 64 blocks of the frame, and takes as available
+// only the samples of the MiRows × MiCols mode info units of the frame,
+// which CurrFrame holds.
 package av1

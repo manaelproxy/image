@@ -39,9 +39,14 @@ import (
 	"manael.org/x/image/internal/ycbcr"
 )
 
-// av1FilteredOpts are the libaom settings, passed through avifenc, that
-// leave out of a frame what internal/av1 does not decode or apply yet:
-// CDEF and loop restoration. The loop filter stays on.
+// av1CDEFOpts are the libaom settings, passed through avifenc, that
+// leave out of a frame what internal/av1 does not apply yet: loop
+// restoration. The loop filter and CDEF stay on.
+var av1CDEFOpts = []string{"-a", "enable-cdef=1", "-a", "enable-restoration=0"}
+
+// av1FilteredOpts are av1CDEFOpts with CDEF off too, for the tests of
+// the loop filter and the tile syntax, which leave CDEF to
+// TestAV1DecodeCDEFAvifenc.
 var av1FilteredOpts = []string{"-a", "enable-cdef=0", "-a", "enable-restoration=0"}
 
 // av1UnfilteredOpts are av1FilteredOpts with the loop filter off too,
@@ -404,6 +409,119 @@ func TestAV1DecodeVariedLoopFilterAvifdec(t *testing.T) {
 	t.Logf("%d blocks of a segment other than 0, %d with a delta lf, %d with tx_depth other than 0", uses.Segment, uses.DeltaLF, uses.TxDepth)
 	if uses.Segment == 0 || uses.DeltaLF == 0 || uses.TxDepth == 0 {
 		t.Errorf("%d blocks of a segment other than 0, %d with a delta lf, %d with tx_depth other than 0; want all three", uses.Segment, uses.DeltaLF, uses.TxDepth)
+	}
+}
+
+// TestAV1DecodeCDEFAvifenc decodes with av1.DecodeFrame, which applies
+// the loop filter and CDEF, the corpus as avifenc (libaom) encodes it
+// with its tools left as they are, loop restoration aside, in each of
+// av1DecodeFormats, at three speeds and three qualities, and compares
+// the planes with those that avifdec (dav1d) decodes, which must match
+// exactly, since the CDEF process defines every filtered sample. The
+// frames must code CDEF strengths that are not 0, for luma and for
+// chroma, cdef_bits that are not 0, and cdef_idx in some blocks.
+func TestAV1DecodeCDEFAvifenc(t *testing.T) {
+	var decoded, filtered, bits, chroma, blocks int
+	for _, c := range imagetest.Corpus() {
+		if c.Kind == imagetest.Alpha {
+			continue
+		}
+		for _, fm := range av1DecodeFormats {
+			yuv, depth := fm.yuv, fm.depth
+			for _, speed := range []string{"2", "6", "9"} {
+				for _, q := range []string{"20", "50", "80"} {
+					t.Run(fmt.Sprintf("%s/%s/s%s/q%s", c.Name, fm.name, speed, q), func(t *testing.T) {
+						data := avifencEncode(t, c.Image, append([]string{"-y", yuv, "-d", depth, "-s", speed, "-q", q}, av1CDEFOpts...)...)
+						got, h, u, err := decodeAV1Frame(t, av1PrimaryItem(t, data))
+						if err != nil {
+							t.Fatalf("DecodeFrame: %v", err)
+						}
+						decoded++
+						blocks += u.CDEF
+						cd := h.CDEF
+						for i := range 1 << cd.Bits {
+							if cd.YPriStrength[i]|cd.YSecStrength[i]|cd.UVPriStrength[i]|cd.UVSecStrength[i] != 0 {
+								filtered++
+								break
+							}
+						}
+						if cd.Bits > 0 {
+							bits++
+						}
+						if cd.UVPriStrength != [8]uint8{} || cd.UVSecStrength != [8]uint8{} {
+							chroma++
+						}
+						if d := compareSamples(got, avifdecPlanes(t, data)); d != "" {
+							t.Errorf("av1.DecodeFrame against avifdec: %s", d)
+						}
+					})
+				}
+			}
+		}
+	}
+	t.Logf("%d frames decoded, %d with CDEF strengths that are not 0, %d with cdef_bits other than 0, %d with chroma strengths; cdef_idx coded in %d blocks",
+		decoded, filtered, bits, chroma, blocks)
+	if filtered == 0 || bits == 0 || chroma == 0 || blocks == 0 {
+		t.Errorf("%d frames with CDEF strengths that are not 0, %d with cdef_bits other than 0, %d with chroma strengths, cdef_idx coded in %d blocks; want all of them",
+			filtered, bits, chroma, blocks)
+	}
+}
+
+// TestAV1DecodeVariedCDEFAvifdec encodes corpus images with
+// av1.EncodeVariedCDEF, at 8 and 10 bits, whose CDEF damping, cdef_bits,
+// strengths and cdef_idx, loop filter, segments, deltas of the quantizer
+// index and the loop filter, transform sizes and intra prediction tools
+// are random, and decodes the output with avifdec. The decoded planes
+// must equal the encoder's reconstruction after the loop filter and CDEF
+// exactly, as must those that av1.DecodeFrame decodes; this reaches
+// every damping, cdef_bits and strength, CDEF without the loop filter,
+// and the blocks of a lossless segment, which CDEF filters too, that
+// libaom's choices may not.
+func TestAV1DecodeVariedCDEFAvifdec(t *testing.T) {
+	var blocks int
+	for _, c := range imagetest.Corpus() {
+		if c.Kind != imagetest.Photo && c.Kind != imagetest.Illustration && c.Kind != imagetest.OddSize {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			for _, depth := range []int{8, 10} {
+				name := fmt.Sprintf("%s/420/%d", c.Name, depth)
+				var img image.Image = toYCbCr420(c.Image)
+				if mono {
+					name, img = fmt.Sprintf("%s/400/%d", c.Name, depth), toGrayImage(c.Image)
+				}
+				for _, q := range []uint8{60, 200} {
+					for seed := range uint64(8) {
+						seed := seed*0x35 + uint64(q) + uint64(depth)
+						t.Run(fmt.Sprintf("%s/q%d/seed%d", name, q, seed), func(t *testing.T) {
+							e, want, err := av1.EncodeVariedCDEF(img, q, depth, seed)
+							if err != nil {
+								t.Fatalf("EncodeVariedCDEF: %v", err)
+							}
+							if want == nil {
+								want = imageSamples(e.Reconstruction)
+							}
+							data := av1AVIF(t, e)
+							if d := compareSamples(avifdecPlanes(t, data), want); d != "" {
+								t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+							}
+							got, u, err := decodeAV1Primary(t, data)
+							if err != nil {
+								t.Fatalf("DecodeFrame: %v", err)
+							}
+							if d := compareSamples(got, want); d != "" {
+								t.Errorf("av1.DecodeFrame against the encoder's reconstruction: %s", d)
+							}
+							blocks += u.CDEF
+						})
+					}
+				}
+			}
+		}
+	}
+	t.Logf("cdef_idx coded in %d blocks", blocks)
+	if blocks == 0 {
+		t.Error("no cdef_idx coded")
 	}
 }
 
