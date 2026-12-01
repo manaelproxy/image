@@ -965,3 +965,66 @@ func BenchmarkDecodeTiles(b *testing.B) {
 		})
 	}
 }
+
+// TestBaseQIdxForQuality checks the quantizer index at the ends of the
+// range of quality, out of it, and at every knot, and that it never
+// grows with quality.
+func TestBaseQIdxForQuality(t *testing.T) {
+	for _, tc := range []struct {
+		quality  int
+		baseQIdx uint8
+	}{{-5, 255}, {0, 255}, {1, 255}, {100, 0}, {101, 0}} {
+		if got := baseQIdxForQuality(tc.quality); got != tc.baseQIdx {
+			t.Errorf("quality %d: base_q_idx %d, want %d", tc.quality, got, tc.baseQIdx)
+		}
+	}
+	for _, k := range qualityKnots {
+		if got := baseQIdxForQuality(k.quality); int(got) != k.baseQIdx {
+			t.Errorf("quality %d: base_q_idx %d, want the knot's %d", k.quality, got, k.baseQIdx)
+		}
+	}
+	for q := MinQuality + 1; q <= MaxQuality; q++ {
+		if a, b := baseQIdxForQuality(q-1), baseQIdxForQuality(q); b > a {
+			t.Errorf("quality %d: base_q_idx %d, above %d at quality %d", q, b, a, q-1)
+		}
+	}
+}
+
+// TestEncodeQualitySetting checks that Encode at a higher quality gives
+// a larger frame closer to the image, and at MaxQuality reproduces it.
+func TestEncodeQualitySetting(t *testing.T) {
+	skipUnderRace(t)
+	var img *image.YCbCr
+	for _, c := range imagetest.Corpus() {
+		if c.Name == "photo-rgba" {
+			img = toYCbCr420(c.Image)
+		}
+	}
+	prevSize, prevPSNR := 0, 0.0
+	for _, q := range []int{1, 25, 50, DefaultQuality, 90} {
+		e, err := Encode(img, &Options{Quality: q})
+		if err != nil {
+			t.Fatal(err)
+		}
+		psnr := planesPSNR(img, e.Reconstruction)
+		t.Logf("quality %d: %d bytes, %.2f dB", q, len(e.Data), psnr)
+		if len(e.Data) <= prevSize || psnr <= prevPSNR {
+			t.Errorf("quality %d: %d bytes and %.2f dB, not above %d bytes and %.2f dB of the lower quality", q, len(e.Data), psnr, prevSize, prevPSNR)
+		}
+		prevSize, prevPSNR = len(e.Data), psnr
+	}
+	e, err := Encode(img, &Options{Quality: MaxQuality})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(e.Reconstruction, img) {
+		t.Error("reconstruction at MaxQuality differs from the image")
+	}
+	def, err := Encode(img, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want, _ := Encode(img, &Options{Quality: DefaultQuality}); string(def.Data) != string(want.Data) {
+		t.Error("nil Options do not encode at DefaultQuality")
+	}
+}

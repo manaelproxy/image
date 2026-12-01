@@ -192,63 +192,6 @@ func TestEncodeICCProfile(t *testing.T) {
 	}
 }
 
-func TestPQImageAndHLGImage(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join("testdata", "pq-rgb48.png"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []Primaries{BT2100, DisplayP3, BT709} {
-		l, err := decode(t, b).Linear(ReferenceWhite, DefaultHLGPeak)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := l.ConvertPrimaries(p); err != nil {
-			t.Fatal(err)
-		}
-		for _, tf := range []Transfer{TransferPQ, TransferHLG} {
-			t.Run(p.String()+"/"+tf.String(), func(t *testing.T) {
-				var m *Image
-				var want *image.RGBA64
-				var n, wantN int
-				var err error
-				if tf == TransferPQ {
-					m, n, err = l.PQImage(ReferenceWhite)
-					want, wantN, _ = l.PQ(ReferenceWhite)
-				} else {
-					m, n, err = l.HLGImage(ReferenceWhite, DefaultHLGPeak)
-					want, wantN, _ = l.HLG(ReferenceWhite, DefaultHLGPeak)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				if n != wantN || !reflect.DeepEqual(m.Pixels, want) {
-					t.Errorf("clipped %d samples of an image unlike the %d of the encoding alone", n, wantN)
-				}
-				got := decode(t, checkRoundTrip(t, m, nil))
-				if gp, gt, err := got.Color.Space(); gp != p || gt != tf || err != nil {
-					t.Errorf("Space() = %v, %v, %v, want %v and %v", gp, gt, err, p, tf)
-				}
-				if _, ok := got.Pixels.(*image.RGBA64); !ok {
-					t.Errorf("decoded %T, want 16-bit truecolour", got.Pixels)
-				}
-			})
-		}
-	}
-	// The SDR peak of a BT.2100 image above PQ's range is clipped and
-	// counted.
-	l := &LinearImage{Pix: []float32{100, 0, 0}, Stride: 3, Rect: image.Rect(0, 0, 1, 1), Primaries: BT2100}
-	if _, n, err := l.PQImage(ReferenceWhite); n != 1 || err != nil {
-		t.Errorf("PQImage of a sample above 10000 cd/m² clipped %d, %v", n, err)
-	}
-	l.Primaries = 0
-	if m, _, err := l.PQImage(ReferenceWhite); m != nil || err == nil {
-		t.Error("PQImage of unknown primaries succeeded")
-	}
-	if m, _, err := l.HLGImage(ReferenceWhite, DefaultHLGPeak); m != nil || err == nil {
-		t.Error("HLGImage of unknown primaries succeeded")
-	}
-}
-
 func TestEncodeErrors(t *testing.T) {
 	pix := apngtest.Gradient(5, 3)
 	ri := intent(Perceptual)

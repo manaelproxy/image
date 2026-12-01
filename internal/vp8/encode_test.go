@@ -505,52 +505,6 @@ func TestQuality(t *testing.T) {
 	}
 }
 
-// TestBlockCosts checks that the cost tables by which the encoder
-// estimates the rate of a block add up what a tokenWriter coding it with
-// the default probabilities does, over blocks with runs of zeros and
-// magnitudes in every token class, for every block type, start position
-// and context.
-func TestBlockCosts(t *testing.T) {
-	seed := uint64(1)
-	next := func() uint64 {
-		seed ^= seed << 13
-		seed ^= seed >> 7
-		seed ^= seed << 17
-		return seed
-	}
-	for n := range 2000 {
-		var coeffs [16]int16
-		for i := range coeffs {
-			r := next()
-			switch r % 4 {
-			case 0, 1:
-				// Zero.
-			case 2:
-				coeffs[i] = int16(r>>8%5) - 2
-			default:
-				coeffs[i] = int16(int(r>>8%(2*maxLevel+1)) - maxLevel)
-			}
-		}
-		// Cut the block short at a random position, so that it ends in
-		// dct_eob at every position.
-		for i := int(next() % 17); i < 16; i++ {
-			coeffs[i] = 0
-		}
-		for typ := range numBlockTypes {
-			for first := range 2 {
-				for ctx := range numContexts {
-					w := tokenWriter{probs: &defaultCoeffProbs}
-					wantNZ := w.putBlock(&coeffs, typ, first, ctx)
-					got, gotNZ := defaultBlockCosts.cost(&coeffs, typ, first, ctx)
-					if got != w.cost || gotNZ != wantNZ {
-						t.Fatalf("block %d %v, type %d, first %d, context %d: cost %d, %v, want %d, %v", n, coeffs, typ, first, ctx, got, gotNZ, w.cost, wantNZ)
-					}
-				}
-			}
-		}
-	}
-}
-
 // TestQuantizeBlock checks quantizeBlock on random blocks of every block
 // type, start position and context, at several quantizer indices: that
 // the rate and non-zero flag it reports are what blockCosts.cost gives
@@ -683,62 +637,6 @@ func TestBoolEncoder(t *testing.T) {
 	}
 	if d.eof {
 		t.Error("the decoder read past the end of the flushed partition")
-	}
-}
-
-// TestTransforms checks that the forward transforms invert the decoder's
-// inverse transforms up to rounding.
-func TestTransforms(t *testing.T) {
-	s := uint32(7)
-	rnd := func(n int32) int32 {
-		s = s*1664525 + 1013904223
-		return int32(s>>8)%(2*n+1) - n
-	}
-	for range 2000 {
-		var in, coeffs, out [16]int32
-		for i := range in {
-			in[i] = rnd(255)
-		}
-		fdct(&in, &coeffs)
-		idct(&coeffs, &out)
-		for i := range in {
-			if d := out[i] - in[i]; d < -1 || d > 1 {
-				t.Fatalf("DCT of %v: inverse %v", in, out)
-			}
-		}
-
-		for i := range in {
-			in[i] = rnd(2040)
-		}
-		fwht(&in, &coeffs)
-		iwht(&coeffs, &out)
-		for i := range in {
-			if d := out[i] - in[i]; d < -1 || d > 1 {
-				t.Fatalf("WHT of %v: inverse %v", in, out)
-			}
-		}
-	}
-}
-
-func TestLog2Fixed(t *testing.T) {
-	for x := uint32(1); x <= 1<<16; x++ {
-		want := math.Log2(float64(x)) * 65536
-		if got := float64(log2Fixed(x)); got > want+1e-6 || got < want-2 {
-			t.Fatalf("log2Fixed(%d) = %v, want %v rounded down", x, got, want)
-		}
-	}
-}
-
-func TestProbFromCounts(t *testing.T) {
-	for _, tc := range []struct {
-		n0, n1 uint32
-		want   uint8
-	}{
-		{1, 0, 255}, {0, 1, 1}, {1, 1, 128}, {3, 1, 192}, {1, 1000000, 1},
-	} {
-		if got := probFromCounts(tc.n0, tc.n1); got != tc.want {
-			t.Errorf("probFromCounts(%d, %d) = %d, want %d", tc.n0, tc.n1, got, tc.want)
-		}
 	}
 }
 

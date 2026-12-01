@@ -380,3 +380,101 @@ func TestCacheHistograms(t *testing.T) {
 		}
 	}
 }
+
+// TestSearchSizes checks the order of the search, where it stops, and how
+// it breaks ties.
+func TestSearchSizes(t *testing.T) {
+	all := sizeRange{minSizeBits, maxSizeBits}
+	for _, c := range []struct {
+		name     string
+		r        sizeRange
+		none     float64
+		bits     map[int]float64
+		want     int
+		wantBits float64
+		tried    []int
+	}{
+		{"smallest", all, 100, map[int]float64{2: 50, 3: 60}, 2, 50, []int{2, 3}},
+		{"middle", all, 100, map[int]float64{2: 50, 3: 40, 4: 30, 5: 35}, 4, 30, []int{2, 3, 4, 5}},
+		{"ties-to-larger", all, 100, map[int]float64{2: 50, 3: 50, 4: 50, 5: 51}, 4, 50, []int{2, 3, 4, 5}},
+		{"ties-then-lower", all, 100, map[int]float64{2: 50, 3: 50, 4: 20, 5: 20, 6: 20, 7: 20, 8: 20, 9: 20}, 9, 20, []int{2, 3, 4, 5, 6, 7, 8, 9}},
+		{"none-wins", all, 10, map[int]float64{2: 50, 3: 40, 4: 30, 5: 20, 6: 15, 7: 12, 8: 11, 9: 10}, 0, 10, []int{2, 3, 4, 5, 6, 7, 8, 9}},
+		{"late-start", all, 30, map[int]float64{2: 50, 3: 40, 4: 25, 5: 26}, 4, 25, []int{2, 3, 4, 5}},
+		{"range", sizeRange{3, 4}, 100, map[int]float64{3: 50, 4: 40}, 4, 40, []int{3, 4}},
+		{"empty", sizeRange{}, 100, nil, 0, 100, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var tried []int
+			got, v, bits := searchSizes(c.r, c.none, func(sb int) (int, float64) {
+				tried = append(tried, sb)
+				return sb * 10, c.bits[sb]
+			})
+			if got != c.want || bits != c.wantBits || got != 0 && v != got*10 || !slices.Equal(tried, c.tried) {
+				t.Errorf("searchSizes = (%d, %d, %v) after trying %v, want (%d, %v) after %v", got, v, bits, tried, c.want, c.wantBits, c.tried)
+			}
+		})
+	}
+}
+
+func TestAllSizes(t *testing.T) {
+	for _, c := range []struct {
+		width, height, hi int
+	}{
+		{1, 1, minSizeBits},
+		{4, 4, 2},
+		{5, 1, 3},
+		{256, 64, 8},
+		{257, 64, 9},
+		{MaxDimension, 3, maxSizeBits},
+	} {
+		if got := allSizes(c.width, c.height); got != (sizeRange{minSizeBits, c.hi}) {
+			t.Errorf("allSizes(%d, %d) = %v, want hi %d", c.width, c.height, got, c.hi)
+		}
+	}
+}
+
+// TestPlanTransforms checks choices that follow from the estimate for
+// images whose best transforms are known.
+func TestPlanTransforms(t *testing.T) {
+	const width, height = 48, 40
+	fill := func(f func(x, y int) uint32) []uint32 {
+		argb := make([]uint32, width*height)
+		for y := range height {
+			for x := range width {
+				argb[y*width+x] = f(x, y)
+			}
+		}
+		return argb
+	}
+	next := lcg(3)
+	for _, c := range []struct {
+		name string
+		argb []uint32
+		want func(transformPlan) bool
+	}{
+		// A single colour takes no bits as it is.
+		{"solid", fill(func(x, y int) uint32 { return 0xff336699 }),
+			func(p transformPlan) bool { return p.predictorBits == 0 && p.colorBits == 0 }},
+		// Every row is the same ramp, which mode 2, T, predicts exactly at
+		// every block size, so the largest size wins the tie.
+		{"rows", fill(func(x, y int) uint32 { return argbOf(0xff, uint8(3*x), uint8(5*x), uint8(7*x)) }),
+			func(p transformPlan) bool {
+				return p.predictorBits == allSizes(width, height).hi && len(p.predictors) == 1 && green(p.predictors[0]) == 2
+			}},
+		// Subtract green leaves nothing in red and blue for the color
+		// transform to remove.
+		{"gray", fill(func(x, y int) uint32 { v := uint8(next() >> 24); return argbOf(0xff, v, v, v) }),
+			func(p transformPlan) bool { return p.subtractGreen && p.colorBits == 0 }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			src := slices.Clone(c.argb)
+			p := planTransforms(c.argb, width, height, true)
+			if !slices.Equal(c.argb, src) {
+				t.Fatal("planTransforms modified its input")
+			}
+			if !c.want(p) {
+				t.Errorf("plan: subtract green %v, predictor size_bits %d, color size_bits %d", p.subtractGreen, p.predictorBits, p.colorBits)
+			}
+		})
+	}
+}
