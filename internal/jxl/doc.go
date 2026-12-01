@@ -1,0 +1,80 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+// Package jxl reads the codestream of JPEG XL. It reads the headers at the
+// start of a codestream: the image dimensions, the image metadata, with
+// the colour encoding, the extra channels, tone mapping and the preview
+// and animation headers, and the custom transform data.
+//
+// ISO/IEC 18181-1, which specifies the codestream, is not used, for the
+// reason CONTRIBUTING.md gives. The package follows the article by Sneyers
+// et al., "The JPEG XL Image Coding System" (arXiv 2506.05987, 2025),
+// cited by section, for what the headers are and the field types they are
+// built from, and libjxl for the coding of each field, its default and the
+// checks that its decoder makes, cited by file and function. Where the
+// package departs from libjxl's decoder, the comment on the check says so.
+//
+// # Headers
+//
+// A codestream starts with the signature 0xff 0x0a and then, as fields of
+// a bit stream read least significant bit first (Sneyers et al. 2025,
+// Section 3.1), the SizeHeader, the ImageMetadata, the
+// CustomTransformData, an ICC profile if the colour encoding wants one,
+// and zero bits up to a byte boundary, where the first frame starts.
+// Fields are fixed-width integers, Bool, U32, U64, F16 and Enum, grouped
+// into bundles, most of which begin with an all_default bit that stands
+// for every field taking its default. ImageMetadata ends with extensions,
+// of which none are defined: they are skipped by the lengths that precede
+// them.
+//
+// ParseHeaders takes untrusted input. A header that is malformed returns
+// a FormatError, one that ends early io.ErrUnexpectedEOF, and a valid one
+// outside the scope of the package an UnsupportedError:
+//
+//   - Enum values outside those defined, an F16 that is an infinity or a
+//     NaN, extension lengths whose sum overflows, and non-zero padding
+//     are malformed.
+//   - Bit depths are those that Section 4.1.4 allows: an integer of at
+//     most 31 bits, or a floating-point number of 2 to 8 exponent bits
+//     and 2 to 23 mantissa bits. An extra channel is subsampled by at most
+//     8. Tone mapping has a positive intensity target, min_nits between 0
+//     and it, and a non-negative linear_below, at most 1 when relative.
+//   - A colour encoding without an ICC profile has a known colour space
+//     and transfer function, a gamma from 1/8192 to 1, and a rendering
+//     intent of perceptual for XYB; a custom white point does not have y
+//     = 0, and for RGB lies in [0, 1]², and custom primaries are not on a
+//     line, since libjxl's decoder cannot make a profile otherwise.
+//   - The image dimensions and the number of extra channels are within
+//     the limits of the level of the codestream (Section 2.4.6): 2^18 on
+//     each side, 2^28 pixels and 4 extra channels for level 5, and 2^30,
+//     2^40 and 256 for level 10. They are checked as soon as they are
+//     read, in 64 bits, before anything is allocated from them. The other
+//     limits of level 5 concern frames and are not checked here.
+//   - An embedded ICC profile is entropy coded, and is unsupported until
+//     the entropy decoder is written. So is a NonOptional extra channel,
+//     whose meaning only its name gives.
+//
+// Nothing is allocated from a size read from the stream that has not
+// been checked: the extra channels are bounded by the level, a name by
+// its coding to 1071 bytes, which are checked to be present before they
+// are allocated, and the upsampling weights are of fixed numbers. The
+// bit reader never reads past the data, and an extension is skipped only
+// when its bits are present.
+package jxl
