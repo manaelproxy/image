@@ -183,14 +183,13 @@ func EncodeVariedTxSize(img image.Image, baseQIdx uint8, seed uint64, tools bool
 }
 
 // EncodeVariedHighBitDepth is EncodeVariedTxSize, with the intra
-// prediction tools, palettes and intra block copy, of a frame of
-// bitDepth bits, 8 or 10, whose samples are those of img multiplied by
-// 1 << (bitDepth - 8), with segmentation, one of whose segments is
-// lossless, with delta q, and with quantizer matrices of levels chosen
-// from seed. It returns the reconstruction as the samples of the frame,
-// and the output's Reconstruction is nil for a frame of more than 8
-// bits. It is built only with the interop build tag.
-func EncodeVariedHighBitDepth(img image.Image, baseQIdx uint8, seed uint64, bitDepth int) (*Encoded, *ycbcr.Planes, error) {
+// prediction tools, palettes and intra block copy, of a 10-bit frame
+// whose samples are those of img multiplied by 4, with segmentation, one
+// of whose segments is lossless, with delta q, and with quantizer
+// matrices of levels chosen from seed. It returns the reconstruction as
+// the samples of the frame, and the output's Reconstruction is nil. It
+// is built only with the interop build tag.
+func EncodeVariedHighBitDepth(img image.Image, baseQIdx uint8, seed uint64) (*Encoded, *ycbcr.Planes, error) {
 	header := func(h *FrameHeader) {
 		s := &h.Segmentation
 		s.Enabled, s.UpdateMap, s.UpdateData = true, true, true
@@ -205,7 +204,7 @@ func EncodeVariedHighBitDepth(img image.Image, baseQIdx uint8, seed uint64, bitD
 		q.QMV = q.QMU
 	}
 	e, err := encode(img, encodeParams{
-		bitDepth: bitDepth, baseQIdx: baseQIdx, header: header, txModeSelect: true, filterIntra: true, edgeFilter: true, intrabc: true,
+		bitDepth: 10, baseQIdx: baseQIdx, header: header, txModeSelect: true, filterIntra: true, edgeFilter: true, intrabc: true,
 		choose: func(src *source) blockChooser {
 			return &variedChooser{r: rand.New(rand.NewPCG(seed, 0)), quant: &predChooser{src: src}, intraTools: true, screenContent: true, segmentation: true, txSizes: true}
 		},

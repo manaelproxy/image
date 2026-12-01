@@ -112,15 +112,20 @@ func checkRoundTrip(t *testing.T, img image.Image, p encodeParams) *Encoded {
 		t.Fatalf("read %d levels that differ from the %d written", len(readLevels), len(wroteLevels))
 	}
 	b := img.Bounds()
+	if f.bitDepth == 8 {
+		if e.samples != nil {
+			t.Fatal("8-bit frame with samples")
+		}
+		if got := f.image(b.Dx(), b.Dy()); !reflect.DeepEqual(got, e.Reconstruction) {
+			t.Fatal("decoded frame differs from the encoder's reconstruction")
+		}
+		return e
+	}
+	if e.Reconstruction != nil || e.samples == nil {
+		t.Fatalf("%d-bit frame with Reconstruction %T and samples %v", f.bitDepth, e.Reconstruction, e.samples != nil)
+	}
 	if d := diffPlanes(f.planes(b.Dx(), b.Dy()), e.samples); d != "" {
 		t.Fatalf("decoded frame differs from the encoder's reconstruction: %s", d)
-	}
-	if e.samples.BitDepth == 8 {
-		if got := f.image(b.Dx(), b.Dy()); !reflect.DeepEqual(got, e.Reconstruction) {
-			t.Fatal("decoded frame differs from the encoder's 8-bit reconstruction")
-		}
-	} else if e.Reconstruction != nil {
-		t.Fatalf("%T reconstruction of a %d-bit frame", e.Reconstruction, e.samples.BitDepth)
 	}
 	return e
 }

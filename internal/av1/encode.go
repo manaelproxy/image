@@ -44,9 +44,11 @@ type Encoded struct {
 	// Data: an *image.YCbCr with 4:2:0 subsampling, or an *image.Gray for
 	// a monochrome image, with bounds at the origin.
 	Reconstruction image.Image
-	// samples is the same frame at its bit depth, which is more than 8
-	// only in the frames that the tests' choosers code, whose
-	// Reconstruction is nil.
+	// samples holds, at its bit depth, the reconstruction of a frame of
+	// more than 8 bits, which only the tests' choosers code and whose
+	// Reconstruction is nil. It is nil for an 8-bit frame, so that the
+	// output of Encode does not keep CurrFrame, a second and larger copy
+	// of Reconstruction.
 	samples *ycbcr.Planes
 }
 
@@ -355,9 +357,11 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	}
 	data := AppendOBU(nil, OBUHeader{Type: OBUSequenceHeader}, seqPayload)
 	data = AppendOBU(data, frameOBU, payload)
-	e := &Encoded{Sequence: seq, Data: data, samples: f.planes(src.width, src.height)}
+	e := &Encoded{Sequence: seq, Data: data}
 	if f.bitDepth == 8 {
 		e.Reconstruction = f.image(src.width, src.height)
+	} else {
+		e.samples = f.planes(src.width, src.height)
 	}
 	return e, nil
 }

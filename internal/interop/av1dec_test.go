@@ -772,7 +772,7 @@ func TestAV1DecodeVariedHighBitDepthAvifdec(t *testing.T) {
 				for seed := range uint64(3) {
 					seed := seed*0x55 + uint64(q)
 					t.Run(fmt.Sprintf("%s/q%d/seed%d", name, q, seed), func(t *testing.T) {
-						e, want, err := av1.EncodeVariedHighBitDepth(img, q, seed, 10)
+						e, want, err := av1.EncodeVariedHighBitDepth(img, q, seed)
 						if err != nil {
 							t.Fatalf("EncodeVariedHighBitDepth: %v", err)
 						}
