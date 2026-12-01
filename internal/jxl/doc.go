@@ -32,7 +32,8 @@
 // its transforms, and decodes a still image of a single Modular frame to
 // its samples. It encodes the channels of an image of any size that
 // level 5 allows as a lossless Modular frame, in groups, with the RCT and
-// palettes that make each smallest.
+// palettes that make each smallest, and writes an image.Image as such a
+// frame in a file.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -436,4 +437,26 @@
 // palette of at most 4,096 colours, and a palette of the values of each
 // channel, and in a frame of several groups the residuals of each fixed
 // tree, and of the global tree once more, for each group.
+//
+// # Image encoding
+//
+// EncodeImage converts an image.Image to the headers and channels that
+// EncodeModular takes, and writes the codestream as a file: bare at level
+// 5, and in a container with a 'jxll' box at level 10, which an image of
+// 16 bits needs, since its Modular buffers do not fit 16 bits. The
+// headers describe sRGB, which image/color assumes, and the bounds of the
+// image are moved to the origin. The encoder reads the pixels once, into
+// four channels of 16 bits, and then chooses from them: greyscale when
+// every pixel is grey, an alpha channel when a pixel is not opaque, and 8
+// bits when every sample is an 8-bit one multiplied by 257, so that a
+// decoder returns the samples of the pixels as they were. Colour that the
+// image does not multiply by alpha, as an *image.NRGBA does, is coded with
+// alpha that is not associated with it, the colour of fully transparent
+// pixels included; colour that it does, as an *image.RGBA does, is coded
+// as it is, with associated alpha (Sneyers et al. 2025, Section 4.3.1),
+// rather than divided by alpha, which would round it or need 16 bits.
+// The conversion allocates 16 bytes for each pixel, the channels that
+// EncodeModular is given, and returns an UnsupportedError for an image
+// beyond the size that level 5 allows or of more bytes than an int
+// counts.
 package jxl
