@@ -162,9 +162,9 @@ func (k *coeffCosts) coeffBits(t *tileCoder, ctxLevels *[(32 + ctxPad) * ctxStri
 				v++
 			}
 			if set == txSetIntra1 {
-				bits += uint64(k.intraTxTypeSet1[txSizeSqr[txSz]][t.b.yMode][v])
+				bits += uint64(k.intraTxTypeSet1[txSizeSqr[txSz]][t.b.intraDir()][v])
 			} else {
-				bits += uint64(k.intraTxTypeSet2[txSizeSqr[txSz]][t.b.yMode][v])
+				bits += uint64(k.intraTxTypeSet2[txSizeSqr[txSz]][t.b.intraDir()][v])
 			}
 		}
 	}

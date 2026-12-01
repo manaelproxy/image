@@ -38,8 +38,13 @@ type frameState struct {
 	cur        [3]plane
 	miSizes    []blockSize // MiSizes
 	yModes     []predMode  // YModes
-	skips      []bool      // Skips
-	txTypes    []txType    // TxTypes
+	// uvModes is UVModes, which only the intra filter type process of
+	// Section 7.11.2.8 reads, so that it is kept only in a frame with
+	// chroma whose sequence header sets enable_intra_edge_filter. The
+	// encoder enables no edge filter, and its search keeps no copy of it.
+	uvModes []predMode
+	skips   []bool   // Skips
+	txTypes []txType // TxTypes
 	// qindex is the quantizer index of every block, base_q_idx, and dcQ
 	// and acQ are get_dc_quant() and get_ac_quant() of Section 7.12.2
 	// for each plane.
@@ -75,6 +80,9 @@ func newFrameState(seq *SequenceHeader, hdr *FrameHeader) *frameState {
 	n := f.miRows * f.miCols
 	f.miSizes = make([]blockSize, n)
 	f.yModes = make([]predMode, n)
+	if seq.EnableIntraEdgeFilter && f.numPlanes > 1 {
+		f.uvModes = make([]predMode, n)
+	}
 	f.skips = make([]bool, n)
 	f.txTypes = make([]txType, n)
 	f.qindex = int(hdr.Quantization.BaseQIdx)
@@ -93,15 +101,10 @@ func (f *frameState) planeSubsampling(plane int) (subX, subY int) {
 // checkTileSyntax returns an UnsupportedError if the frame uses syntax
 // that the tile syntax of this package does not read or write, so that
 // the decoding direction rejects such a frame before reading it rather
-// than producing incorrect pixels. Blocks that use chroma from luma are
-// rejected as they are read.
+// than producing incorrect pixels.
 func (f *frameState) checkTileSyntax() error {
 	s, h := f.seq, f.hdr
 	switch {
-	case s.EnableFilterIntra:
-		return UnsupportedError("filter intra")
-	case s.EnableIntraEdgeFilter:
-		return UnsupportedError("intra edge filter")
 	case h.AllowScreenContentTools:
 		return UnsupportedError("screen content tools")
 	case h.AllowIntraBC:
@@ -186,13 +189,30 @@ type block struct {
 	lossless                   bool
 	yMode, uvMode              predMode
 	angleDeltaY, angleDeltaUV  int
-	txSize                     txSize
+	// cflAlphaU and cflAlphaV are CflAlphaU and CflAlphaV, for a block
+	// whose uvMode is UV_CFL_PRED.
+	cflAlphaU, cflAlphaV int
+	// useFilterIntra and filterIntraMode are use_filter_intra and
+	// filter_intra_mode.
+	useFilterIntra  bool
+	filterIntraMode filterIntraMode
+	txSize          txSize
 	// reconstructed is set while the encoder estimates a block that is
 	// not skipped and whose reconstruction CurrFrame already holds, since
 	// the chooser made it to choose the block's modes and levels: its
 	// transform blocks are neither predicted nor reconstructed again, as
 	// with tileCoder.reconstructed.
 	reconstructed bool
+}
+
+// intraDir is the intraDir of the CDF selection process of Section 8.3.2
+// for intra_tx_type: the mode whose CDFs code the transform type of a
+// luma transform block of b.
+func (b *block) intraDir() predMode {
+	if b.useFilterIntra {
+		return filterIntraModeToIntraDir[b.filterIntraMode]
+	}
+	return b.yMode
 }
 
 // tileCoder codes the syntax of one tile, decode_tile() of Section
@@ -215,6 +235,9 @@ type tileCoder struct {
 	// indices offset by one so that -1 is 0.
 	blockDecoded [3][32 + 2][32 + 2]bool
 	b            block
+	// maxLumaW and maxLumaH are MaxLumaW and MaxLumaH, the extent of the
+	// last luma transform block, which chroma from luma reads.
+	maxLumaW, maxLumaH int
 	// err is the first error the decoding direction finds; the syntax
 	// stops at it.
 	err error
@@ -225,6 +248,9 @@ type tileCoder struct {
 	// whose coefficients are coded, laid out as Quant: those the encoder
 	// chose, or those read, for tests.
 	levels *[]int32
+	// uses, if not nil, counts the blocks that use the intra prediction
+	// tools it counts, for tests.
+	uses *intraToolUse
 
 	// aboveLevel, aboveDc, leftLevel and leftDc are AboveLevelContext,
 	// AboveDcContext, LeftLevelContext and LeftDcContext, by plane, in
@@ -579,6 +605,10 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 	if t.err != nil {
 		return
 	}
+	if t.uses != nil {
+		t.uses.filterIntra += b2i(b.useFilterIntra)
+		t.uses.cfl += b2i(b.hasChroma && b.uvMode == uvCflPred)
+	}
 	if b.skip {
 		t.resetBlockContext()
 	}
@@ -586,6 +616,13 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 	for y := range rows {
 		for x := range cols {
 			f.yModes[t.mi(r+y, c+x)] = b.yMode
+		}
+	}
+	if b.hasChroma && f.uvModes != nil {
+		for y := range rows {
+			for x := range cols {
+				f.uvModes[t.mi(r+y, c+x)] = b.uvMode
+			}
 		}
 	}
 	t.residual(0, 1+2*b2i(b.hasChroma))
@@ -602,10 +639,10 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 }
 
 // intraFrameModeInfo codes intra_frame_mode_info(), Section 5.11.7, for
-// a frame without segmentation, delta q, delta lf, intra block copy,
-// palette or filter intra, so that only skip, the modes and their angle
-// deltas are coded. read_cdef() reads nothing in a frame whose cdef_bits
-// is 0, which checkTileSyntax requires.
+// a frame without segmentation, delta q, delta lf, intra block copy or
+// palette, so that skip, the modes, their angle deltas, the alphas of
+// chroma from luma and filter intra are coded. read_cdef() reads nothing
+// in a frame whose cdef_bits is 0, which checkTileSyntax requires.
 func (t *tileCoder) intraFrameModeInfo() {
 	b := &t.b
 	if t.enc != nil {
@@ -614,15 +651,122 @@ func (t *tileCoder) intraFrameModeInfo() {
 	b.skip = t.symbol(t.skipCDF(), b2i(b.skip)) == 1
 	b.yMode = predMode(t.symbol(t.yModeCDF(), int(b.yMode)))
 	b.angleDeltaY = t.angleInfo(b.yMode, b.angleDeltaY)
-	if !b.hasChroma {
+	if b.hasChroma {
+		b.uvMode = predMode(t.symbol(t.uvModeCDF(), int(b.uvMode)))
+		if b.uvMode == uvCflPred {
+			t.cflAlphas()
+		}
+		b.angleDeltaUV = t.angleInfo(b.uvMode, b.angleDeltaUV)
+	}
+	t.filterIntraModeInfo()
+}
+
+// cflAlphas codes read_cfl_alphas(), Section 5.11.45, and sets CflAlphaU
+// and CflAlphaV: when writing, to b.cflAlphaU and b.cflAlphaV, of which
+// at least one must not be 0.
+func (t *tileCoder) cflAlphas() {
+	b := &t.b
+	signs := 0
+	if t.enc != nil {
+		if b.cflAlphaU == 0 && b.cflAlphaV == 0 {
+			panic("av1: encoder chose chroma from luma with both alphas 0")
+		}
+		// cfl_alpha_signs is signU * 3 + signV - 1, Section 6.10.37.
+		signs = cflSignOf(b.cflAlphaU)*3 + cflSignOf(b.cflAlphaV) - 1
+	}
+	signs = t.symbol(t.cdf.cflSign[:], signs)
+	signU, signV := (signs+1)/3, (signs+1)%3
+	// The contexts of cfl_alpha_u and cfl_alpha_v, Section 8.3.2.
+	b.cflAlphaU = t.cflAlpha(signU, (signU-1)*3+signV, b.cflAlphaU)
+	b.cflAlphaV = t.cflAlpha(signV, (signV-1)*3+signU, b.cflAlphaV)
+}
+
+// cflSignOf returns the sign of alpha, CFL_SIGN_ZERO, CFL_SIGN_NEG or
+// CFL_SIGN_POS.
+func cflSignOf(alpha int) int {
+	switch {
+	case alpha < 0:
+		return cflSignNeg
+	case alpha > 0:
+		return cflSignPos
+	}
+	return cflSignZero
+}
+
+// cflAlpha codes cfl_alpha_u or cfl_alpha_v, with the context ctx, for
+// an alpha of sign sign, and returns CflAlphaU or CflAlphaV: alpha, when
+// writing.
+func (t *tileCoder) cflAlpha(sign, ctx, alpha int) int {
+	if sign == cflSignZero {
+		return 0
+	}
+	a := t.symbol(t.cdf.cflAlpha[ctx][:], max(alpha, -alpha)-1) + 1
+	if sign == cflSignNeg {
+		return -a
+	}
+	return a
+}
+
+// filterIntraModeInfo codes filter_intra_mode_info(), Section 5.11.24,
+// for a block without palette, and sets use_filter_intra and
+// filter_intra_mode: when writing, to b.useFilterIntra and
+// b.filterIntraMode, if the syntax codes them.
+func (t *tileCoder) filterIntraModeInfo() {
+	b := &t.b
+	if !t.f.seq.EnableFilterIntra || b.yMode != dcPred || max(blockWidth(b.miSize), blockHeight(b.miSize)) > 32 {
+		b.useFilterIntra = false
 		return
 	}
-	b.uvMode = predMode(t.symbol(t.uvModeCDF(), int(b.uvMode)))
-	if b.uvMode == uvCflPred {
-		t.err = UnsupportedError("chroma from luma")
-		return
+	b.useFilterIntra = t.symbol(t.cdf.filterIntra[b.miSize][:], b2i(b.useFilterIntra)) == 1
+	if b.useFilterIntra {
+		b.filterIntraMode = filterIntraMode(t.symbol(t.cdf.filterIntraMode[:], int(b.filterIntraMode)))
 	}
-	b.angleDeltaUV = t.angleInfo(b.uvMode, b.angleDeltaUV)
+}
+
+// filterType is the intra filter type process of Section 7.11.2.8 for
+// plane of the current block: 1 if the block above or to the left uses
+// a smooth mode, and 0 otherwise.
+func (t *tileCoder) filterType(plane int) int {
+	f, b := t.f, &t.b
+	modes := f.yModes
+	availU, availL := b.availU, b.availL
+	if plane > 0 {
+		modes = f.uvModes
+		availU, availL = b.availUChroma, b.availLChroma
+	}
+	isSmooth := func(r, c int) bool {
+		m := modes[t.mi(r, c)]
+		return m == smoothPred || m == smoothVPred || m == smoothHPred
+	}
+	if availU {
+		r, c := b.miRow-1, b.miCol
+		if plane > 0 {
+			if f.subX == 1 && b.miCol&1 == 0 {
+				c++
+			}
+			if f.subY == 1 && b.miRow&1 == 1 {
+				r--
+			}
+		}
+		if isSmooth(r, c) {
+			return 1
+		}
+	}
+	if availL {
+		r, c := b.miRow, b.miCol-1
+		if plane > 0 {
+			if f.subX == 1 && b.miCol&1 == 1 {
+				c--
+			}
+			if f.subY == 1 && b.miRow&1 == 0 {
+				r++
+			}
+		}
+		if isSmooth(r, c) {
+			return 1
+		}
+	}
+	return 0
 }
 
 // skipCDF returns the CDF of skip for the current block, with the
@@ -657,12 +801,20 @@ func (t *tileCoder) yModeCDF() []uint16 {
 // YMode is set, with or without chroma from luma as Section 5.11.7
 // allows it.
 func (t *tileCoder) uvModeCDF() []uint16 {
-	f, b := t.f, &t.b
-	if b.lossless && subsampledSize[b.miSize][f.subX][f.subY] == block4x4 ||
-		!b.lossless && max(blockWidth(b.miSize), blockHeight(b.miSize)) <= 32 {
-		return t.cdf.uvModeCflAllowed[b.yMode][:]
+	if t.cflAllowed() {
+		return t.cdf.uvModeCflAllowed[t.b.yMode][:]
 	}
-	return t.cdf.uvModeCflNotAllowed[b.yMode][:]
+	return t.cdf.uvModeCflNotAllowed[t.b.yMode][:]
+}
+
+// cflAllowed reports whether uv_mode can code UV_CFL_PRED for the
+// current block, as Section 5.11.7 sets CflAllowed.
+func (t *tileCoder) cflAllowed() bool {
+	f, b := t.f, &t.b
+	if b.lossless {
+		return subsampledSize[b.miSize][f.subX][f.subY] == block4x4
+	}
+	return max(blockWidth(b.miSize), blockHeight(b.miSize)) <= 32
 }
 
 // angleDeltaCost returns the bits, in 1/costScale bit, of the angle delta
@@ -741,10 +893,8 @@ func (t *tileCoder) txSize(plane int) txSize {
 }
 
 // transformBlock codes transform_block(), Section 5.11.35, for an intra
-// block without palette or chroma from luma: it predicts the transform
-// block and, unless the block is skipped, codes its coefficients and
-// reconstructs it. MaxLumaW and MaxLumaH are left to chroma from luma,
-// which reads them.
+// block without palette: it predicts the transform block and, unless the
+// block is skipped, codes its coefficients and reconstructs it.
 func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 	f, b := t.f, &t.b
 	startX, startY := baseX+4*x, baseY+4*y
@@ -767,13 +917,35 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 		mode:           b.yMode, angleDelta: b.angleDeltaY,
 		log2W: int(txWidthLog2[txSz]), log2H: int(txHeightLog2[txSz]),
 		maxX: maxX - 1, maxY: maxY - 1, bitDepth: f.bitDepth,
+		filterIntra: p == 0 && b.useFilterIntra, filterMode: b.filterIntraMode,
+		edgeFilter: f.seq.EnableIntraEdgeFilter,
 	}
-	if p > 0 {
+	isCfl := p > 0 && b.uvMode == uvCflPred
+	switch {
+	case isCfl:
+		q.mode = dcPred
+	case p > 0:
 		q.mode, q.angleDelta = b.uvMode, b.angleDeltaUV
+	}
+	if q.edgeFilter && isDirectional(q.mode) && !q.filterIntra {
+		q.filterType = t.filterType(p)
+		if t.uses != nil {
+			t.uses.edgeFilter++
+		}
 	}
 	reconstructed := t.reconstructed || b.reconstructed
 	if !reconstructed {
 		predictIntra(&f.cur[p], &q)
+		if isCfl {
+			alpha := b.cflAlphaU
+			if p == 2 {
+				alpha = b.cflAlphaV
+			}
+			predictCFL(&f.cur[p], &f.cur[0], startX, startY, txSz, subX, subY, t.maxLumaW, t.maxLumaH, alpha, f.bitDepth)
+		}
+	}
+	if p == 0 {
+		t.maxLumaW, t.maxLumaH = startX+stepX*4, startY+stepY*4
 	}
 	if !b.skip {
 		x4, y4 := startX>>2, startY>>2
@@ -824,6 +996,19 @@ func decodeTiles(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trace *[]i
 // it is not nil, the levels of every transform block whose coefficients
 // are read.
 func decodeTilesLevels(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trace *[]int, levels *[]int32) (*frameState, error) {
+	return decodeTilesWith(seq, hdr, tiles, func(t *tileCoder) { t.trace, t.levels = trace, levels })
+}
+
+// intraToolUse counts the blocks that use filter intra, those whose
+// chroma uses chroma from luma, and the transform blocks predicted with
+// a directional mode while the intra edge filter is enabled.
+type intraToolUse struct {
+	filterIntra, cfl, edgeFilter int
+}
+
+// decodeTilesWith is decodeTiles, with setup called on the coder of each
+// tile before it reads the tile.
+func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, setup func(*tileCoder)) (*frameState, error) {
 	f := newFrameState(seq, hdr)
 	if err := f.checkTileSyntax(); err != nil {
 		return nil, err
@@ -833,7 +1018,8 @@ func decodeTilesLevels(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, trac
 	}
 	for _, tile := range tiles {
 		t := newTileCoder(f, tile.Row, tile.Col)
-		t.dec, t.trace, t.levels = &symbolDecoder{}, trace, levels
+		t.dec = &symbolDecoder{}
+		setup(t)
 		t.dec.init(tile.Data, hdr.DisableCDFUpdate)
 		t.tile()
 		if t.err != nil {

@@ -192,6 +192,19 @@ func (c *randomChooser) modes(t *tileCoder) {
 	b.uvMode = predMode(c.r.IntN(intraModes))
 	b.angleDeltaY = c.r.IntN(2*maxAngleDelta+1) - maxAngleDelta
 	b.angleDeltaUV = c.r.IntN(2*maxAngleDelta+1) - maxAngleDelta
+	// Filter intra, which the syntax codes only for DC_PRED in a block of
+	// up to 32 × 32 samples with enable_filter_intra, and chroma from
+	// luma, with alphas that are not both 0.
+	if t.f.seq.EnableFilterIntra && c.r.IntN(3) == 0 {
+		b.yMode, b.useFilterIntra = dcPred, true
+		b.filterIntraMode = filterIntraMode(c.r.IntN(intraFilterModes))
+	}
+	if t.cflAllowed() && c.r.IntN(3) == 0 {
+		b.uvMode = uvCflPred
+		for b.cflAlphaU == 0 && b.cflAlphaV == 0 {
+			b.cflAlphaU, b.cflAlphaV = c.r.IntN(2*cflAlphabetSize+1)-cflAlphabetSize, c.r.IntN(2*cflAlphabetSize+1)-cflAlphabetSize
+		}
+	}
 }
 
 // quantize gives the transform block a random type and random levels,
@@ -254,6 +267,14 @@ func TestEncodeRandomChoices(t *testing.T) {
 		{name: "q255", w: 100, h: 60, params: encodeParams{baseQIdx: 255}},
 		{name: "lossless", w: 100, h: 60},
 		{name: "lossless-tiles", w: 200, h: 140, params: encodeParams{tileColsLog2: 1, tileRowsLog2: 1}},
+		// Filter intra and the intra edge filter, each on its own and
+		// together; chroma from luma needs no flag, so every case codes
+		// it.
+		{name: "filter-intra", w: 70, h: 130, params: encodeParams{baseQIdx: q, filterIntra: true}},
+		{name: "edge-filter", w: 70, h: 130, params: encodeParams{baseQIdx: q, edgeFilter: true}},
+		{name: "intra-tools", w: 256, h: 192, params: encodeParams{baseQIdx: q, filterIntra: true, edgeFilter: true}},
+		{name: "intra-tools-tiles", w: 256, h: 192, params: encodeParams{baseQIdx: q, filterIntra: true, edgeFilter: true, tileColsLog2: 2, tileRowsLog2: 1}},
+		{name: "lossless-intra-tools", w: 100, h: 60, params: encodeParams{filterIntra: true, edgeFilter: true}},
 	} {
 		for _, mono := range []bool{false, true} {
 			name := tc.name + "/420"
@@ -422,8 +443,6 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 		name   string
 		mutate func(*SequenceHeader, *FrameHeader)
 	}{
-		{"filter intra", func(s *SequenceHeader, _ *FrameHeader) { s.EnableFilterIntra = true }},
-		{"intra edge filter", func(s *SequenceHeader, _ *FrameHeader) { s.EnableIntraEdgeFilter = true }},
 		{"screen content tools", func(_ *SequenceHeader, h *FrameHeader) { h.AllowScreenContentTools = true }},
 		{"intra block copy", func(_ *SequenceHeader, h *FrameHeader) { h.AllowIntraBC = true }},
 		{"segmentation", func(_ *SequenceHeader, h *FrameHeader) { h.Segmentation.Enabled = true }},
@@ -438,32 +457,6 @@ func TestDecodeTilesUnsupported(t *testing.T) {
 			h := encoderFrameHeader(s, testBaseQIdx, 0, 0)
 			tc.mutate(s, h)
 			_, err := decodeTiles(s, h, []Tile{{Data: []byte{0}}}, nil)
-			var ue UnsupportedError
-			if !errors.As(err, &ue) {
-				t.Errorf("error %v, want an UnsupportedError", err)
-			}
-		})
-	}
-	// A block that uses chroma from luma is rejected as it is read.
-	s := encoderSequence(src)
-	h := encoderFrameHeader(s, testBaseQIdx, 0, 0)
-	for _, tc := range []struct {
-		name  string
-		write func(e *symbolEncoder, c *cdfs)
-	}{
-		{"chroma from luma", func(e *symbolEncoder, c *cdfs) {
-			e.writeSymbol(int(partitionNone), c.partitionW16[0][:])
-			e.writeSymbol(1, c.skip[0][:])
-			e.writeSymbol(int(dcPred), c.intraFrameYMode[0][0][:])
-			e.writeSymbol(int(uvCflPred), c.uvModeCflAllowed[dcPred][:])
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var e symbolEncoder
-			e.init(false)
-			c := defaultCDFs
-			tc.write(&e, &c)
-			_, err := decodeTiles(s, h, []Tile{{Data: e.finish()}}, nil)
 			var ue UnsupportedError
 			if !errors.As(err, &ue) {
 				t.Errorf("error %v, want an UnsupportedError", err)

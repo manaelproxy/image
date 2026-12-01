@@ -53,7 +53,6 @@ func specPredict(cur [][]int, q *intraParams) [][]int {
 		aboveRow[-1] = 1 << (bd - 1)
 	}
 	leftCol[-1] = aboveRow[-1]
-	r2 := func(x, n int) int { return (x + 1<<(n-1)) >> n }
 	clip1 := func(v int) int { return min(max(v, 0), 1<<bd-1) }
 	pred := make([][]int, h)
 	for i := range pred {
@@ -61,8 +60,85 @@ func specPredict(cur [][]int, q *intraParams) [][]int {
 	}
 	mode := q.mode
 	switch {
+	case q.filterIntra:
+		// Section 7.11.2.3.
+		w4, h2 := w>>2, h>>1
+		for i2 := 0; i2 < h2; i2++ {
+			for j4 := 0; j4 < w4; j4++ {
+				var p [7]int
+				for i := 0; i < 7; i++ {
+					if i < 5 {
+						switch {
+						case i2 == 0:
+							p[i] = aboveRow[(j4<<2)+i-1]
+						case j4 == 0 && i == 0:
+							p[i] = leftCol[(i2<<1)-1]
+						default:
+							p[i] = pred[(i2<<1)-1][(j4<<2)+i-1]
+						}
+					} else {
+						if j4 == 0 {
+							p[i] = leftCol[(i2<<1)+i-5]
+						} else {
+							p[i] = pred[(i2<<1)+i-5][(j4<<2)-1]
+						}
+					}
+				}
+				for i1 := 0; i1 <= 1; i1++ {
+					for j1 := 0; j1 <= 3; j1++ {
+						pr := 0
+						for i := 0; i < 7; i++ {
+							pr += int(intraFilterTaps[q.filterMode][(i1<<2)+j1][i]) * p[i]
+						}
+						pred[(i2<<1)+i1][(j4<<2)+j1] = clip1(r2s(pr, 4))
+					}
+				}
+			}
+		}
 	case mode >= vPred && mode <= d67Pred:
 		pAngle := int(modeToAngle[mode]) + q.angleDelta*angleStep
+		upsampleAbove, upsampleLeft := 0, 0
+		if q.edgeFilter {
+			if pAngle != 90 && pAngle != 180 {
+				if pAngle > 90 && pAngle < 180 && w+h >= 24 {
+					// Section 7.11.2.7.
+					c := r2(leftCol[0]*5+aboveRow[-1]*6+aboveRow[0]*5, 4)
+					leftCol[-1], aboveRow[-1] = c, c
+				}
+				if q.haveAbove {
+					strength := specEdgeStrength(w, h, q.filterType, pAngle-90)
+					numPx := min(w, q.maxX-x+1) + 1
+					if pAngle < 90 {
+						numPx += h
+					}
+					specEdgeFilter(aboveRow, numPx, strength)
+				}
+				if q.haveLeft {
+					strength := specEdgeStrength(w, h, q.filterType, pAngle-180)
+					numPx := min(h, q.maxY-y+1) + 1
+					if pAngle > 180 {
+						numPx += w
+					}
+					specEdgeFilter(leftCol, numPx, strength)
+				}
+			}
+			upsampleAbove = specUpsample(w, h, q.filterType, pAngle-90)
+			numPx := w
+			if pAngle < 90 {
+				numPx += h
+			}
+			if upsampleAbove == 1 {
+				specUpsampleEdge(aboveRow, numPx, clip1)
+			}
+			upsampleLeft = specUpsample(w, h, q.filterType, pAngle-180)
+			numPx = h
+			if pAngle > 180 {
+				numPx += w
+			}
+			if upsampleLeft == 1 {
+				specUpsampleEdge(leftCol, numPx, clip1)
+			}
+		}
 		var dx, dy int
 		if pAngle < 90 {
 			dx = int(drIntraDerivative[pAngle])
@@ -79,31 +155,31 @@ func specPredict(cur [][]int, q *intraParams) [][]int {
 				switch {
 				case pAngle < 90:
 					idx := (i + 1) * dx
-					base := idx>>6 + j
-					shift := idx >> 1 & 0x1F
-					maxBaseX := w + h - 1
+					base := (idx >> (6 - upsampleAbove)) + (j << upsampleAbove)
+					shift := ((idx << upsampleAbove) >> 1) & 0x1F
+					maxBaseX := (w + h - 1) << upsampleAbove
 					if base < maxBaseX {
-						pred[i][j] = r2(aboveRow[base]*(32-shift)+aboveRow[base+1]*shift, 5)
+						pred[i][j] = r2(at(aboveRow, base)*(32-shift)+at(aboveRow, base+1)*shift, 5)
 					} else {
-						pred[i][j] = aboveRow[maxBaseX]
+						pred[i][j] = at(aboveRow, maxBaseX)
 					}
 				case pAngle > 90 && pAngle < 180:
 					idx := j<<6 - (i+1)*dx
-					base := idx >> 6
-					if base >= -1 {
-						shift := idx >> 1 & 0x1F
-						pred[i][j] = r2(aboveRow[base]*(32-shift)+aboveRow[base+1]*shift, 5)
+					base := idx >> (6 - upsampleAbove)
+					if base >= -(1 << upsampleAbove) {
+						shift := ((idx << upsampleAbove) >> 1) & 0x1F
+						pred[i][j] = r2(at(aboveRow, base)*(32-shift)+at(aboveRow, base+1)*shift, 5)
 					} else {
 						idx = i<<6 - (j+1)*dy
-						base = idx >> 6
-						shift := idx >> 1 & 0x1F
-						pred[i][j] = r2(leftCol[base]*(32-shift)+leftCol[base+1]*shift, 5)
+						base = idx >> (6 - upsampleLeft)
+						shift := ((idx << upsampleLeft) >> 1) & 0x1F
+						pred[i][j] = r2(at(leftCol, base)*(32-shift)+at(leftCol, base+1)*shift, 5)
 					}
 				case pAngle > 180:
 					idx := (j + 1) * dy
-					base := idx>>6 + i
-					shift := idx >> 1 & 0x1F
-					pred[i][j] = r2(leftCol[base]*(32-shift)+leftCol[base+1]*shift, 5)
+					base := (idx >> (6 - upsampleLeft)) + (i << upsampleLeft)
+					shift := ((idx << upsampleLeft) >> 1) & 0x1F
+					pred[i][j] = r2(at(leftCol, base)*(32-shift)+at(leftCol, base+1)*shift, 5)
 				case pAngle == 90:
 					pred[i][j] = aboveRow[j]
 				default:
@@ -181,6 +257,145 @@ func specPredict(cur [][]int, q *intraParams) [][]int {
 	return pred
 }
 
+// r2 is Round2 and r2s Round2Signed, Section 4.7.
+func r2(x, n int) int { return (x + 1<<(n-1)) >> n }
+
+func r2s(x, n int) int {
+	if x < 0 {
+		return -r2(-x, n)
+	}
+	return r2(x, n)
+}
+
+// at returns m[i], and panics if the specification's arrays do not
+// define it, so that specPredict reads only samples that the
+// specification sets.
+func at(m map[int]int, i int) int {
+	v, ok := m[i]
+	if !ok {
+		panic(fmt.Sprintf("read of undefined index %d", i))
+	}
+	return v
+}
+
+// specEdgeStrength transcribes the intra edge filter strength selection
+// process of Section 7.11.2.9.
+func specEdgeStrength(w, h, filterType, delta int) int {
+	d := abs(delta)
+	blkWh := w + h
+	strength := 0
+	if filterType == 0 {
+		if blkWh <= 8 {
+			if d >= 56 {
+				strength = 1
+			}
+		} else if blkWh <= 12 {
+			if d >= 40 {
+				strength = 1
+			}
+		} else if blkWh <= 16 {
+			if d >= 40 {
+				strength = 1
+			}
+		} else if blkWh <= 24 {
+			if d >= 8 {
+				strength = 1
+			}
+			if d >= 16 {
+				strength = 2
+			}
+			if d >= 32 {
+				strength = 3
+			}
+		} else if blkWh <= 32 {
+			strength = 1
+			if d >= 4 {
+				strength = 2
+			}
+			if d >= 32 {
+				strength = 3
+			}
+		} else {
+			strength = 3
+		}
+	} else {
+		if blkWh <= 8 {
+			if d >= 40 {
+				strength = 1
+			}
+			if d >= 64 {
+				strength = 2
+			}
+		} else if blkWh <= 16 {
+			if d >= 20 {
+				strength = 1
+			}
+			if d >= 48 {
+				strength = 2
+			}
+		} else if blkWh <= 24 {
+			if d >= 4 {
+				strength = 3
+			}
+		} else {
+			strength = 3
+		}
+	}
+	return strength
+}
+
+// specUpsample transcribes the intra edge upsample selection process of
+// Section 7.11.2.10.
+func specUpsample(w, h, filterType, delta int) int {
+	d := abs(delta)
+	blkWh := w + h
+	switch {
+	case d <= 0 || d >= 40:
+		return 0
+	case filterType == 0:
+		return b2i(blkWh <= 16)
+	}
+	return b2i(blkWh <= 8)
+}
+
+// specEdgeFilter transcribes the intra edge filter process of Section
+// 7.11.2.12 for buf, AboveRow or LeftCol.
+func specEdgeFilter(buf map[int]int, sz, strength int) {
+	if strength == 0 {
+		return
+	}
+	edge := make([]int, sz)
+	for i := 0; i < sz; i++ {
+		edge[i] = at(buf, i-1)
+	}
+	for i := 1; i < sz; i++ {
+		s := 0
+		for j := 0; j < 5; j++ {
+			k := min(max(i-2+j, 0), sz-1)
+			s += int(intraEdgeKernel[strength-1][j]) * edge[k]
+		}
+		buf[i-1] = (s + 8) >> 4
+	}
+}
+
+// specUpsampleEdge transcribes the intra edge upsample process of
+// Section 7.11.2.11 for buf, AboveRow or LeftCol.
+func specUpsampleEdge(buf map[int]int, numPx int, clip1 func(int) int) {
+	dup := make([]int, numPx+3)
+	dup[0] = at(buf, -1)
+	for i := -1; i < numPx; i++ {
+		dup[i+2] = at(buf, i)
+	}
+	dup[numPx+2] = at(buf, numPx-1)
+	buf[-2] = dup[0]
+	for i := 0; i < numPx; i++ {
+		s := -dup[i] + (9 * dup[i+1]) + (9 * dup[i+2]) - dup[i+3]
+		s = clip1(r2(s, 4))
+		buf[2*i-1] = s
+		buf[2*i] = dup[i+2]
+	}
+}
+
 func abs(x int) int {
 	if x < 0 {
 		return -x
@@ -191,7 +406,10 @@ func abs(x int) int {
 // TestPredictIntra checks predictIntra against specPredict for every
 // mode and angle delta, every square and rectangular transform size,
 // every combination of available edges, edges cut short by maxX and
-// maxY, and 8-bit and 10-bit samples.
+// maxY, and 8-bit and 10-bit samples: each directional mode without
+// and with the intra edge filter, of either filter type, and DC_PRED
+// also with filter intra, in each of its modes, at every transform size
+// up to 32 × 32.
 func TestPredictIntra(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	const size = 160
@@ -208,31 +426,134 @@ func TestPredictIntra(t *testing.T) {
 		for tx := range txSizes {
 			for m := dcPred; m <= paethPred; m++ {
 				deltas := []int{0}
+				// Each variant sets the tools that q is predicted with.
+				variants := []func(*intraParams){func(*intraParams) {}}
 				if isDirectional(m) {
 					deltas = []int{-3, -2, -1, 0, 1, 2, 3}
+					for ft := range 2 {
+						variants = append(variants, func(q *intraParams) { q.edgeFilter, q.filterType = true, ft })
+					}
+				}
+				if m == dcPred && txWidth[tx] <= 32 && txHeight[tx] <= 32 {
+					for fm := range filterIntraMode(intraFilterModes) {
+						variants = append(variants, func(q *intraParams) { q.filterIntra, q.filterMode = true, fm })
+					}
 				}
 				for _, d := range deltas {
-					for avail := range 16 {
-						q := intraParams{
-							x: 4 * (1 + r.IntN(8)), y: 4 * (1 + r.IntN(8)),
-							haveLeft: avail&1 != 0, haveAbove: avail&2 != 0, haveAboveRight: avail&4 != 0, haveBelowLeft: avail&8 != 0,
-							mode: m, angleDelta: d, log2W: int(txWidthLog2[tx]), log2H: int(txHeightLog2[tx]),
-							maxX: size - 1, maxY: size - 1, bitDepth: bd,
-						}
-						if r.IntN(2) == 0 {
-							// An edge that the frame ends inside.
-							q.maxX = q.x + r.IntN(2<<q.log2W)
-							q.maxY = q.y + r.IntN(2<<q.log2H)
-						}
-						want := specPredict(cur, &q)
-						pp := plane{pix: slices.Clone(p.pix), stride: size}
-						predictIntra(&pp, &q)
-						for i, row := range want {
-							for j, v := range row {
-								if got := int(pp.pix[(q.y+i)*size+q.x+j]); got != v {
-									t.Fatalf("%d-bit, %dx%d, mode %d, delta %d, %+v: pred[%d][%d] = %d, want %d",
-										bd, txWidth[tx], txHeight[tx], m, d, q, i, j, got, v)
+					for _, variant := range variants {
+						for avail := range 16 {
+							q := intraParams{
+								x: 4 * (1 + r.IntN(8)), y: 4 * (1 + r.IntN(8)),
+								haveLeft: avail&1 != 0, haveAbove: avail&2 != 0, haveAboveRight: avail&4 != 0, haveBelowLeft: avail&8 != 0,
+								mode: m, angleDelta: d, log2W: int(txWidthLog2[tx]), log2H: int(txHeightLog2[tx]),
+								maxX: size - 1, maxY: size - 1, bitDepth: bd,
+							}
+							variant(&q)
+							if r.IntN(2) == 0 {
+								// An edge that the frame ends inside.
+								q.maxX = q.x + r.IntN(2<<q.log2W)
+								q.maxY = q.y + r.IntN(2<<q.log2H)
+							}
+							want := specPredict(cur, &q)
+							pp := plane{pix: slices.Clone(p.pix), stride: size}
+							predictIntra(&pp, &q)
+							for i, row := range want {
+								for j, v := range row {
+									if got := int(pp.pix[(q.y+i)*size+q.x+j]); got != v {
+										t.Fatalf("%d-bit, %dx%d, mode %d, delta %d, %+v: pred[%d][%d] = %d, want %d",
+											bd, txWidth[tx], txHeight[tx], m, d, q, i, j, got, v)
+									}
 								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// specCFL is a literal transcription of the predict chroma from luma
+// process of Section 7.11.5, for the chroma plane cur, whose DC
+// prediction it holds, and the luma plane luma.
+func specCFL(cur, luma [][]int, startX, startY int, txSz txSize, subX, subY, maxLumaW, maxLumaH, alpha, bd int) {
+	w, h := int(txWidth[txSz]), int(txHeight[txSz])
+	L := make([][]int, h)
+	lumaAvg := 0
+	for i := 0; i < h; i++ {
+		L[i] = make([]int, w)
+		lumaY := (startY + i) << subY
+		lumaY = min(lumaY, maxLumaH-(1<<subY))
+		for j := 0; j < w; j++ {
+			lumaX := (startX + j) << subX
+			lumaX = min(lumaX, maxLumaW-(1<<subX))
+			t := 0
+			for dy := 0; dy <= subY; dy += 1 {
+				for dx := 0; dx <= subX; dx += 1 {
+					t += luma[lumaY+dy][lumaX+dx]
+				}
+			}
+			v := t << (3 - subX - subY)
+			L[i][j] = v
+			lumaAvg += v
+		}
+	}
+	lumaAvg = r2(lumaAvg, int(txWidthLog2[txSz])+int(txHeightLog2[txSz]))
+	for i := 0; i < h; i++ {
+		for j := 0; j < w; j++ {
+			dc := cur[startY+i][startX+j]
+			scaledLuma := r2s(alpha*(L[i][j]-lumaAvg), 6)
+			cur[startY+i][startX+j] = min(max(dc+scaledLuma, 0), 1<<bd-1)
+		}
+	}
+}
+
+// TestPredictCFL checks predictCFL against specCFL for every transform
+// size that chroma from luma can predict, each subsampling, the extremes
+// of alpha, luma cut short by MaxLumaW and MaxLumaH, and 8-bit and 12-bit
+// samples.
+func TestPredictCFL(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	const size = 96
+	for _, bd := range []int{8, 12} {
+		newPlane := func() ([][]int, *plane) {
+			s := make([][]int, size)
+			p := &plane{pix: make([]uint16, size*size), stride: size}
+			for y := range s {
+				s[y] = make([]int, size)
+				for x := range s[y] {
+					s[y][x] = r.IntN(1 << bd)
+					p.pix[y*size+x] = uint16(s[y][x])
+				}
+			}
+			return s, p
+		}
+		for tx := range txSizes {
+			if txWidth[tx] > 32 || txHeight[tx] > 32 {
+				continue
+			}
+			for _, sub := range [][2]int{{0, 0}, {1, 0}, {1, 1}} {
+				subX, subY := sub[0], sub[1]
+				for _, alpha := range []int{-16, -5, -1, 1, 7, 16} {
+					luma, lp := newPlane()
+					want, cp := newPlane()
+					startX, startY := 4*r.IntN(3), 4*r.IntN(3)
+					// The luma of the block may end 4 samples short of the
+					// chroma, when it is longer than that.
+					maxLumaW, maxLumaH := (startX+int(txWidth[tx]))<<subX, (startY+int(txHeight[tx]))<<subY
+					if int(txWidth[tx])<<subX > 4 {
+						maxLumaW -= 4 * r.IntN(2)
+					}
+					if int(txHeight[tx])<<subY > 4 {
+						maxLumaH -= 4 * r.IntN(2)
+					}
+					specCFL(want, luma, startX, startY, tx, subX, subY, maxLumaW, maxLumaH, alpha, bd)
+					predictCFL(cp, lp, startX, startY, tx, subX, subY, maxLumaW, maxLumaH, alpha, bd)
+					for y := range size {
+						for x := range size {
+							if got := int(cp.pix[y*size+x]); got != want[y][x] {
+								t.Fatalf("%d-bit, %dx%d, subsampling %d,%d, alpha %d: sample %d,%d = %d, want %d",
+									bd, txWidth[tx], txHeight[tx], subX, subY, alpha, x, y, got, want[y][x])
 							}
 						}
 					}
@@ -433,7 +754,14 @@ func TestDefaultCDFs(t *testing.T) {
 			t.Errorf("CDF %d: %v", k, cdf)
 		}
 	}
-	if got := fmt.Sprint(len(all)); got != "82" {
-		t.Errorf("%s CDFs, want 82", got)
+	for i := range c.filterIntra {
+		all = append(all, c.filterIntra[i][:])
+	}
+	all = append(all, c.filterIntraMode[:], c.cflSign[:])
+	for i := range c.cflAlpha {
+		all = append(all, c.cflAlpha[i][:])
+	}
+	if got := fmt.Sprint(len(all)); got != "112" {
+		t.Errorf("%s CDFs, want 112", got)
 	}
 }

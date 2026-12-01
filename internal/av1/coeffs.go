@@ -399,13 +399,12 @@ func (t *tileCoder) transformType(x4, y4 int, txSz txSize) {
 				v++
 			}
 		}
-		// The CDF selection process of Section 8.3.2, with intraDir
-		// YMode, since filter intra is off.
+		// The CDF selection process of Section 8.3.2.
 		var cdf []uint16
 		if set == txSetIntra1 {
-			cdf = t.cdf.intraTxTypeSet1[txSizeSqr[txSz]][t.b.yMode][:]
+			cdf = t.cdf.intraTxTypeSet1[txSizeSqr[txSz]][t.b.intraDir()][:]
 		} else {
-			cdf = t.cdf.intraTxTypeSet2[txSizeSqr[txSz]][t.b.yMode][:]
+			cdf = t.cdf.intraTxTypeSet2[txSizeSqr[txSz]][t.b.intraDir()][:]
 		}
 		typ = inv[t.symbol(cdf, v)]
 	}
