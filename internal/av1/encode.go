@@ -196,6 +196,12 @@ type encodeParams struct {
 	// tileColsLog2 and tileRowsLog2 add to the smallest TileColsLog2 and
 	// TileRowsLog2 that uniform tile spacing allows.
 	tileColsLog2, tileRowsLog2 int
+	// filterIntra and edgeFilter set enable_filter_intra and
+	// enable_intra_edge_filter in the sequence header, for the tests'
+	// choosers, and only with choose: rdChooser neither codes filter
+	// intra nor keeps UVModes, which the edge filter reads, through its
+	// search.
+	filterIntra, edgeFilter bool
 	// trace, if not nil, records every symbol written, and levels the
 	// levels of every transform block whose coefficients are coded.
 	trace  *[]int
@@ -254,6 +260,7 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	if p.color != nil {
 		p.color.apply(&seq.ColorConfig)
 	}
+	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = p.filterIntra, p.edgeFilter
 	hdr := encoderFrameHeader(seq, p.baseQIdx, p.tileColsLog2, p.tileRowsLog2)
 	f := newFrameState(seq, hdr)
 	var codeTile func(row, col int) []byte

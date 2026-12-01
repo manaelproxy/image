@@ -46,17 +46,21 @@ type intraParams struct {
 	// frame, rounded up to whole 8 × 8 luma blocks.
 	maxX, maxY int
 	bitDepth   int
+	// filterIntra is use_filter_intra for a luma transform block, which
+	// predicts it with filterMode by the recursive intra prediction
+	// process of Section 7.11.2.3 rather than with mode.
+	filterIntra bool
+	filterMode  filterIntraMode
+	// edgeFilter is enable_intra_edge_filter, and filterType the output
+	// of the intra filter type process of Section 7.11.2.8, which only a
+	// directional mode reads.
+	edgeFilter bool
+	filterType int
 }
 
 // predictIntra carries out the intra prediction process of Section
-// 7.11.2 for a block that uses neither filter intra nor palette, in a
-// frame whose sequence header leaves enable_intra_edge_filter unset, and
-// writes the prediction into cur.
-//
-// The intra edge filter and upsampling of Sections 7.11.2.7 to 7.11.2.12
-// apply only with enable_intra_edge_filter, and the recursive prediction
-// of Section 7.11.2.3 only with filter intra; the encoder enables
-// neither, and they are left to the decoder (#10).
+// 7.11.2 for a block that does not use palette, and writes the
+// prediction into cur.
 //
 // Each mode writes the rows of the block straight into cur, and works
 // out per row or per column whatever the specification's per-sample
@@ -66,9 +70,11 @@ func predictIntra(cur *plane, q *intraParams) {
 	w, h := 1<<q.log2W, 1<<q.log2H
 	x, y := q.x, q.y
 	stride := cur.stride
-	// aboveRow[i+1] and leftCol[i+1] hold AboveRow[i] and LeftCol[i] for
-	// i from -1 to w + h - 1.
-	var aboveRow, leftCol [2*64 + 1]int32
+	// aboveBuf[i+2] and leftBuf[i+2] hold AboveRow[i] and LeftCol[i] for
+	// i from -2, which only the intra edge upsample process sets, to w +
+	// h - 1; aboveRow and leftCol start at index -1.
+	var aboveBuf, leftBuf [2*64 + 2]int32
+	aboveRow, leftCol := aboveBuf[1:], leftBuf[1:]
 	n := w + h
 	base := int32(1) << (q.bitDepth - 1)
 	switch {
@@ -124,8 +130,19 @@ func predictIntra(cur *plane, q *intraParams) {
 	dst := cur.pix[y*stride+x:]
 	maxV := int32(1)<<q.bitDepth - 1
 	switch {
+	case q.filterIntra:
+		predictRecursive(dst, stride, aboveRow, leftCol, q.filterMode, w, h, maxV)
 	case isDirectional(q.mode):
-		predictDirectional(dst, stride, aboveRow[:n+1], leftCol[:n+1], q, w, h)
+		pAngle := int(modeToAngle[q.mode]) + q.angleDelta*angleStep
+		var upsampleAbove, upsampleLeft bool
+		if q.edgeFilter {
+			upsampleAbove, upsampleLeft = filterEdges(aboveBuf[:], leftBuf[:], q, pAngle, w, h, maxV)
+		}
+		if upsampleAbove || upsampleLeft {
+			predictDirectionalUpsampled(dst, stride, aboveBuf[:], leftBuf[:], pAngle, upsampleAbove, upsampleLeft, w, h)
+		} else {
+			predictDirectional(dst, stride, aboveRow[:n+1], leftCol[:n+1], q, w, h)
+		}
 	case q.mode == smoothPred || q.mode == smoothVPred || q.mode == smoothHPred:
 		predictSmooth(dst, stride, aboveRow[1:n+1], leftCol[1:n+1], q, w, h)
 	case q.mode == dcPred:
@@ -185,9 +202,309 @@ func abs32(x int32) int32 {
 	return x
 }
 
+// predictRecursive is the recursive intra prediction process of Section
+// 7.11.2.3 for filter_intra_mode mode, from aboveRow and leftCol that
+// start at index -1. Each 4 × 2 block is predicted from the samples of
+// those before it, which it reads back from dst, where they have been
+// written already.
+func predictRecursive(dst []uint16, stride int, aboveRow, leftCol []int32, mode filterIntraMode, w, h int, maxV int32) {
+	taps := &intraFilterTaps[mode]
+	for i2 := range h >> 1 {
+		r := i2 << 1
+		for j4 := range w >> 2 {
+			c := j4 << 2
+			var p [7]int32
+			for i := range 5 {
+				switch {
+				case i2 == 0:
+					p[i] = aboveRow[c+i]
+				case j4 == 0 && i == 0:
+					p[i] = leftCol[r]
+				default:
+					p[i] = int32(dst[(r-1)*stride+c+i-1])
+				}
+			}
+			for i := 5; i < 7; i++ {
+				if j4 == 0 {
+					p[i] = leftCol[r+i-4]
+				} else {
+					p[i] = int32(dst[(r+i-5)*stride+c-1])
+				}
+			}
+			for k, tk := range taps {
+				var pr int32
+				for i, v := range p {
+					pr += int32(tk[i]) * v
+				}
+				dst[(r+k>>2)*stride+c+k&3] = uint16(min(max(round2Signed32(pr, intraFilterScaleBits), 0), maxV))
+			}
+		}
+	}
+}
+
+// intraFilterScaleBits is INTRA_FILTER_SCALE_BITS.
+const intraFilterScaleBits = 4
+
+// round2Signed32 is Round2Signed of Section 4.7 for n > 0.
+func round2Signed32(x int32, n int) int32 {
+	if x < 0 {
+		return -round2(-x, n)
+	}
+	return round2(x, n)
+}
+
+// filterEdges carries out the steps of the directional intra prediction
+// process of Section 7.11.2.4 that enable_intra_edge_filter adds for the
+// angle pAngle: it filters the corner and the edges, and upsamples them,
+// in above and left, which hold AboveRow and LeftCol from index -2. It
+// reports whether each edge is upsampled.
+func filterEdges(above, left []int32, q *intraParams, pAngle, w, h int, maxV int32) (upsampleAbove, upsampleLeft bool) {
+	const o = 2 // the index of AboveRow[0] and LeftCol[0]
+	if pAngle != 90 && pAngle != 180 {
+		if pAngle > 90 && pAngle < 180 && w+h >= 24 {
+			// The filter corner process of Section 7.11.2.7.
+			c := round2(left[o]*5+above[o-1]*6+above[o]*5, 4)
+			above[o-1], left[o-1] = c, c
+		}
+		if q.haveAbove {
+			numPx := min(w, q.maxX-q.x+1) + 1
+			if pAngle < 90 {
+				numPx += h
+			}
+			filterEdge(above[o-1:], numPx, edgeFilterStrength(w, h, q.filterType, pAngle-90))
+		}
+		if q.haveLeft {
+			numPx := min(h, q.maxY-q.y+1) + 1
+			if pAngle > 180 {
+				numPx += w
+			}
+			filterEdge(left[o-1:], numPx, edgeFilterStrength(w, h, q.filterType, pAngle-180))
+		}
+	}
+	if upsampleAbove = useUpsample(w, h, q.filterType, pAngle-90); upsampleAbove {
+		numPx := w
+		if pAngle < 90 {
+			numPx += h
+		}
+		upsampleEdge(above, numPx, maxV)
+	}
+	if upsampleLeft = useUpsample(w, h, q.filterType, pAngle-180); upsampleLeft {
+		numPx := h
+		if pAngle > 180 {
+			numPx += w
+		}
+		upsampleEdge(left, numPx, maxV)
+	}
+	return upsampleAbove, upsampleLeft
+}
+
+// edgeFilterStrength is the intra edge filter strength selection process
+// of Section 7.11.2.9.
+func edgeFilterStrength(w, h, filterType, delta int) int {
+	d := max(delta, -delta)
+	blkWh := w + h
+	strength := 0
+	if filterType == 0 {
+		switch {
+		case blkWh <= 8:
+			if d >= 56 {
+				strength = 1
+			}
+		case blkWh <= 16:
+			// The specification gives the same rule for blkWh up to 12
+			// and up to 16.
+			if d >= 40 {
+				strength = 1
+			}
+		case blkWh <= 24:
+			switch {
+			case d >= 32:
+				strength = 3
+			case d >= 16:
+				strength = 2
+			case d >= 8:
+				strength = 1
+			}
+		case blkWh <= 32:
+			switch {
+			case d >= 32:
+				strength = 3
+			case d >= 4:
+				strength = 2
+			default:
+				strength = 1
+			}
+		default:
+			strength = 3
+		}
+		return strength
+	}
+	switch {
+	case blkWh <= 8:
+		switch {
+		case d >= 64:
+			strength = 2
+		case d >= 40:
+			strength = 1
+		}
+	case blkWh <= 16:
+		switch {
+		case d >= 48:
+			strength = 2
+		case d >= 20:
+			strength = 1
+		}
+	case blkWh <= 24:
+		if d >= 4 {
+			strength = 3
+		}
+	default:
+		strength = 3
+	}
+	return strength
+}
+
+// useUpsample is the intra edge upsample selection process of Section
+// 7.11.2.10.
+func useUpsample(w, h, filterType, delta int) bool {
+	d := max(delta, -delta)
+	switch {
+	case d <= 0 || d >= 40:
+		return false
+	case filterType == 0:
+		return w+h <= 16
+	}
+	return w+h <= 8
+}
+
+// filterEdge is the intra edge filter process of Section 7.11.2.12 for
+// the sz samples of buf, which starts at AboveRow[-1] or LeftCol[-1]: it
+// filters the samples from index 1 on, with the samples of the edge
+// before it is filtered.
+func filterEdge(buf []int32, sz, strength int) {
+	if strength == 0 {
+		return
+	}
+	// sz is at most 2 × 64 + 1.
+	var edge [2*64 + 1]int32
+	copy(edge[:sz], buf)
+	kernel := &intraEdgeKernel[strength-1]
+	for i := 1; i < sz; i++ {
+		var s int32
+		for j, k := range kernel {
+			s += k * edge[min(max(i-2+j, 0), sz-1)]
+		}
+		buf[i] = (s + 8) >> 4
+	}
+}
+
+// upsampleEdge is the intra edge upsample process of Section 7.11.2.11
+// for numPx samples of buf, which holds AboveRow or LeftCol from index
+// -2: from the samples from -1 to numPx - 1, it sets those from -2 to 2 ×
+// numPx - 2.
+func upsampleEdge(buf []int32, numPx int, maxV int32) {
+	const o = 2 // the index of AboveRow[0] or LeftCol[0]
+	// numPx is at most 16, since only a block of up to 16 samples' width
+	// and height together is upsampled.
+	var dup [16 + 3]int32
+	dup[0] = buf[o-1]
+	copy(dup[1:numPx+2], buf[o-1:])
+	dup[numPx+2] = buf[o+numPx-1]
+	buf[o-2] = dup[0]
+	for i := range numPx {
+		s := -dup[i] + 9*dup[i+1] + 9*dup[i+2] - dup[i+3]
+		buf[o+2*i-1] = min(max(round2(s, 4), 0), maxV)
+		buf[o+2*i] = dup[i+2]
+	}
+}
+
+// predictDirectionalUpsampled is the directional intra prediction process
+// of Section 7.11.2.4 for a block with an upsampled edge, from above and
+// left, which hold AboveRow and LeftCol from index -2. Only blocks of up
+// to 16 samples' width and height together are upsampled, so each sample
+// is worked out as the specification gives it.
+func predictDirectionalUpsampled(dst []uint16, stride int, above, left []int32, pAngle int, upsampleAbove, upsampleLeft bool, w, h int) {
+	const o = 2 // the index of AboveRow[0] and LeftCol[0]
+	upA, upL := b2i(upsampleAbove), b2i(upsampleLeft)
+	interp := func(edge []int32, base, shift int) uint16 {
+		s := int32(shift)
+		return uint16(round2(edge[o+base]*(32-s)+edge[o+base+1]*s, 5))
+	}
+	for i := range h {
+		row := dst[i*stride:][:w]
+		for j := range row {
+			switch {
+			case pAngle < 90:
+				idx := (i + 1) * int(drIntraDerivative[pAngle])
+				base := idx>>(6-upA) + j<<upA
+				maxBaseX := (w + h - 1) << upA
+				if base < maxBaseX {
+					row[j] = interp(above, base, idx<<upA>>1&0x1f)
+				} else {
+					row[j] = uint16(above[o+maxBaseX])
+				}
+			case pAngle > 90 && pAngle < 180:
+				idx := j<<6 - (i+1)*int(drIntraDerivative[180-pAngle])
+				if base := idx >> (6 - upA); base >= -(1 << upA) {
+					row[j] = interp(above, base, idx<<upA>>1&0x1f)
+				} else {
+					idx = i<<6 - (j+1)*int(drIntraDerivative[pAngle-90])
+					row[j] = interp(left, idx>>(6-upL), idx<<upL>>1&0x1f)
+				}
+			default: // pAngle > 180, since 90 and 180 upsample neither edge
+				idx := (j + 1) * int(drIntraDerivative[270-pAngle])
+				base := idx>>(6-upL) + i<<upL
+				row[j] = interp(left, base, idx<<upL>>1&0x1f)
+			}
+		}
+	}
+}
+
+// predictCFL is the predict chroma from luma process of Section 7.11.5
+// for the transform block of size txSz at startX, startY in chroma, whose
+// DC prediction dst holds, from the reconstructed luma samples of luma.
+// alpha is CflAlphaU or CflAlphaV, and maxLumaW and maxLumaH are
+// MaxLumaW and MaxLumaH.
+func predictCFL(dst, luma *plane, startX, startY int, txSz txSize, subX, subY, maxLumaW, maxLumaH, alpha, bitDepth int) {
+	w, h := int(txWidth[txSz]), int(txHeight[txSz])
+	// l holds L, the subsampled luma samples with 3 fractional bits, of
+	// a transform block of up to 32 × 32 samples, since chroma from luma
+	// is coded only in blocks of up to 32 × 32 luma samples.
+	var l [32 * 32]int32
+	var lumaAvg int32
+	shift := 3 - subX - subY
+	for i := range h {
+		lumaY := min((startY+i)<<subY, maxLumaH-1<<subY)
+		for j := range w {
+			lumaX := min((startX+j)<<subX, maxLumaW-1<<subX)
+			var t int32
+			for dy := 0; dy <= subY; dy++ {
+				row := luma.pix[(lumaY+dy)*luma.stride:]
+				for dx := 0; dx <= subX; dx++ {
+					t += int32(row[lumaX+dx])
+				}
+			}
+			v := t << shift
+			l[i*w+j] = v
+			lumaAvg += v
+		}
+	}
+	lumaAvg = round2(lumaAvg, int(txWidthLog2[txSz]+txHeightLog2[txSz]))
+	maxV := int32(1)<<bitDepth - 1
+	a := int32(alpha)
+	for i := range h {
+		row := dst.pix[(startY+i)*dst.stride+startX:][:w]
+		for j, dc := range row {
+			scaledLuma := round2Signed32(a*(l[i*w+j]-lumaAvg), 6)
+			row[j] = uint16(min(max(int32(dc)+scaledLuma, 0), maxV))
+		}
+	}
+}
+
 // predictDirectional is the directional intra prediction process of
-// Section 7.11.2.4 without the intra edge filter, so that neither edge
-// is upsampled. aboveRow and leftCol start at index -1.
+// Section 7.11.2.4 for edges that are not upsampled, which the intra edge
+// filter may have filtered already. aboveRow and leftCol start at index
+// -1.
 //
 // Along a row, idx of the specification steps by a multiple of 64 for
 // the samples taken from AboveRow, so that shift is the same for the

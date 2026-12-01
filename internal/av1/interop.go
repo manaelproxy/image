@@ -48,10 +48,52 @@ func EncodeVaried(img image.Image, baseQIdx uint8, seed uint64) (*Encoded, error
 	}})
 }
 
-// variedChooser makes the choices of EncodeVaried.
+// EncodeVariedIntraTools is EncodeVaried with enable_filter_intra and
+// enable_intra_edge_filter set, so that every directional prediction is
+// made with the intra edge filter, and with filter intra and chroma from
+// luma chosen at random in the blocks that can code them. It is built
+// only with the interop build tag.
+func EncodeVariedIntraTools(img image.Image, baseQIdx uint8, seed uint64) (*Encoded, error) {
+	return encode(img, encodeParams{baseQIdx: baseQIdx, filterIntra: true, edgeFilter: true, choose: func(src *source) blockChooser {
+		return &variedChooser{r: rand.New(rand.NewPCG(seed, 0)), quant: &predChooser{src: src}, intraTools: true}
+	}})
+}
+
+// IntraToolUse counts what a frame that DecodeFrame decodes uses of the
+// intra prediction tools that libaom enables by default: the blocks that
+// use filter intra, those whose chroma uses chroma from luma, and the
+// transform blocks predicted with a directional mode while the intra edge
+// filter is enabled.
+type IntraToolUse struct {
+	FilterIntra, CFL, EdgeFilter int
+}
+
+// DecodeFrame decodes the tiles of the 8-bit frame hdr, 4:2:0 or
+// monochrome, with the tile syntax of this package, and returns the
+// frame as it stands before the loop filter, CDEF and loop restoration,
+// which this package does not apply yet: an *image.YCbCr or an
+// *image.Gray of the frame's size. It is built only with the interop
+// build tag.
+func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (image.Image, IntraToolUse, error) {
+	cc := &seq.ColorConfig
+	if cc.BitDepth != 8 || !cc.MonoChrome && (!cc.SubsamplingX || !cc.SubsamplingY) {
+		return nil, IntraToolUse{}, UnsupportedError("frame other than 8-bit 4:2:0 or monochrome")
+	}
+	var u intraToolUse
+	f, err := decodeTilesWith(seq, hdr, tiles, func(t *tileCoder) { t.uses = &u })
+	if err != nil {
+		return nil, IntraToolUse{}, err
+	}
+	return f.image(hdr.UpscaledWidth, hdr.FrameHeight), IntraToolUse{FilterIntra: u.filterIntra, CFL: u.cfl, EdgeFilter: u.edgeFilter}, nil
+}
+
+// variedChooser makes the choices of EncodeVaried and
+// EncodeVariedIntraTools.
 type variedChooser struct {
 	r     *rand.Rand
 	quant *predChooser
+	// intraTools chooses filter intra and chroma from luma too.
+	intraTools bool
 }
 
 func (c *variedChooser) partition(_ *tileCoder, _, _ int, bSize blockSize, hasRows, hasCols bool) (partition, bool) {
@@ -71,6 +113,21 @@ func (c *variedChooser) modes(t *tileCoder) {
 	b.uvMode = predMode(c.r.IntN(intraModes))
 	b.angleDeltaY = c.r.IntN(2*maxAngleDelta+1) - maxAngleDelta
 	b.angleDeltaUV = c.r.IntN(2*maxAngleDelta+1) - maxAngleDelta
+	if !c.intraTools {
+		return
+	}
+	// filter_intra_mode_info() codes filter intra only for DC_PRED, and
+	// only in a block of up to 32 × 32 samples, which it checks.
+	if t.f.seq.EnableFilterIntra && c.r.IntN(3) == 0 {
+		b.yMode, b.useFilterIntra = dcPred, true
+		b.filterIntraMode = filterIntraMode(c.r.IntN(intraFilterModes))
+	}
+	if t.cflAllowed() && c.r.IntN(3) == 0 {
+		b.uvMode = uvCflPred
+		for b.cflAlphaU == 0 && b.cflAlphaV == 0 {
+			b.cflAlphaU, b.cflAlphaV = c.r.IntN(2*cflAlphabetSize+1)-cflAlphabetSize, c.r.IntN(2*cflAlphabetSize+1)-cflAlphabetSize
+		}
+	}
 }
 
 func (c *variedChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txType, quant []int32) txType {

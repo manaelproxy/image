@@ -121,6 +121,30 @@ const (
 
 	maxAngleDelta = 3 // MAX_ANGLE_DELTA
 	angleStep     = 3 // ANGLE_STEP
+
+	intraFilterModes = 5  // INTRA_FILTER_MODES
+	cflJointSigns    = 8  // CFL_JOINT_SIGNS
+	cflAlphabetSize  = 16 // CFL_ALPHABET_SIZE
+	cflAlphaContexts = 6  // CFL_ALPHA_CONTEXTS
+)
+
+// filterIntraMode is filter_intra_mode, Section 6.10.24.
+type filterIntraMode uint8
+
+const (
+	filterDCPred filterIntraMode = iota
+	filterVPred
+	filterHPred
+	filterD157Pred
+	filterPaethPred
+)
+
+// The signs of CflAlphaU and CflAlphaV that cfl_alpha_signs packs,
+// Section 6.10.37.
+const (
+	cflSignZero = 0 // CFL_SIGN_ZERO
+	cflSignNeg  = 1 // CFL_SIGN_NEG
+	cflSignPos  = 2 // CFL_SIGN_POS
 )
 
 // isDirectional is is_directional_mode() of Section 5.11.44.
@@ -149,6 +173,10 @@ type cdfs struct {
 	skip                [3][3]uint16
 	intraTxTypeSet1     [2][intraModes][8]uint16
 	intraTxTypeSet2     [3][intraModes][6]uint16
+	filterIntra         [blockSizes][3]uint16
+	filterIntraMode     [intraFilterModes + 1]uint16
+	cflSign             [cflJointSigns + 1]uint16
+	cflAlpha            [cflAlphaContexts][cflAlphabetSize + 1]uint16
 	// coeff holds the CDFs of the coefficients, whose defaults depend
 	// on base_q_idx.
 	coeff coeffCDFs
