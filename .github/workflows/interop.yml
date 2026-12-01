@@ -1,6 +1,6 @@
 name: Interop
 
-# Differential tests against the pinned reference codecs. The job is
+# Differential tests against the pinned reference codecs. The workflow is
 # separate from CI because it runs external executables, which the module's
 # own build and tests never do; it is informative and is not a required
 # check.
@@ -16,9 +16,134 @@ env:
   CGO_ENABLED: 0
 
 jobs:
-  interop:
+  # Builds the reference codecs once, for every shard of this run and of
+  # later runs. The cache key is the install script, which pins each
+  # version and checksum, and the runner image that ultrahdr_app and ffmpeg
+  # are compiled on, so a change to either builds them again.
+  reference-codecs:
     # The pinned libavif release has prebuilt binaries for x86-64 only.
     runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      cache-key: ${{ steps.key.outputs.key }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compute cache key
+        id: key
+        env:
+          SCRIPT_HASH: ${{ hashFiles('scripts/install-reference-codecs.sh') }}
+        run: echo "key=reference-codecs-$ImageOS-$ImageVersion-$(uname -m)-$SCRIPT_HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Look up cached reference codecs
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+      # libjxl's prebuilt tools are compressed with lzip.
+      - name: Install lzip
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends lzip
+
+      - name: Install reference codecs
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/install-reference-codecs.sh
+
+  # The tests run in disjoint shards. Each shard selects top-level tests
+  # with -run and -skip, so that the four shards partition the package by
+  # construction: av1-b takes every AV1 test that av1-a does not name, jxl
+  # every JPEG XL test, and other everything else, so a new test always
+  # lands in one of them. The coverage job checks the partition against go
+  # test -list after the shards have run.
+  #
+  # av1-a names the slowest AV1 tests, chosen by their durations in the
+  # shard logs so that the two AV1 shards take about as long; move a test
+  # between them when one grows much longer than the other.
+  test:
+    name: test (${{ matrix.shard }})
+    needs: reference-codecs
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: av1-a
+            run: &av1-a "^TestAV1Decode(Segmentation|Restoration|TxSize)Avifenc$"
+          - shard: av1-b
+            run: "^TestAV1"
+            skip: *av1-a
+          - shard: jxl
+            run: "^TestJXL"
+          # One iteration of each benchmark, to keep them working; the
+          # figures from a shared runner are not meant for comparison.
+          - shard: other
+            skip: "^Test(AV1|JXL)"
+            bench: true
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+
+      - name: Restore reference codecs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools
+          key: ${{ needs.reference-codecs.outputs.cache-key }}
+          fail-on-cache-miss: true
+      - name: Add reference codecs to PATH
+        run: echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
+
+      # go test -json carries the same output as -v, which is printed as
+      # it arrives, and the name of each test that started, which is kept
+      # for the coverage job. The timeout leaves room for each shard to
+      # double in length.
+      - name: Test
+        shell: bash
+        env:
+          RUN: ${{ matrix.run }}
+          SKIP: ${{ matrix.skip }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/shard"
+          status=0
+          go test -tags interop -timeout 25m -json -run "$RUN" -skip "$SKIP" ./internal/interop/ |
+            tee "$RUNNER_TEMP/test.json" |
+            jq --unbuffered -j 'select(.Output) | .Output' || status=$?
+          jq -r 'select(.Action == "run" and (.Test | contains("/") | not)) | .Test' \
+            "$RUNNER_TEMP/test.json" > "$RUNNER_TEMP/shard/$SHARD.txt"
+          exit "$status"
+
+      - name: Benchmark smoke run
+        if: matrix.bench
+        run: go test -tags interop -timeout 15m -run '^$' -bench . -benchtime 1x ./internal/interop/
+
+      - name: Upload test names
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: interop-tests-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard/${{ matrix.shard }}.txt
+          retention-days: 7
+
+  # Fails when a top-level test ran in no shard, for instance because a
+  # shard stopped early, or in more than one.
+  coverage:
+    needs: test
+    if: ${{ !cancelled() && needs.test.result != 'skipped' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     permissions:
       contents: read
 
@@ -29,21 +154,35 @@ jobs:
         with:
           go-version: "1.27"
 
-      # libjxl's prebuilt tools are compressed with lzip.
-      - name: Install lzip
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends lzip
+      - name: Download test names
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: interop-tests-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
 
-      - name: Install reference codecs
+      # go test -list prints the package's tests, benchmarks, fuzz targets
+      # and examples, then a line "ok <package> <time>". Benchmarks run
+      # with -bench in a single shard and are left out.
+      - name: Check the shards
+        shell: bash
         run: |
-          scripts/install-reference-codecs.sh
-          echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
-
-      # The AV1 decoder's tests take longer than go test's default limit of
-      # ten minutes.
-      - name: Test
-        run: go test -tags interop -timeout 30m -v ./internal/interop/
-
-      # One iteration of each benchmark, to keep them working; the figures
-      # from a shared runner are not meant for comparison.
-      - name: Benchmark smoke run
-        run: go test -tags interop -run '^$' -bench . -benchtime 1x ./internal/interop/
+          go test -tags interop -list . ./internal/interop/ |
+            grep -E '^(Test|Fuzz|Example)' | sort > "$RUNNER_TEMP/all.txt"
+          cat "$RUNNER_TEMP"/shards/*.txt | sort > "$RUNNER_TEMP/ran.txt"
+          echo "$(wc -l < "$RUNNER_TEMP/all.txt") tests in the package, $(wc -l < "$RUNNER_TEMP/ran.txt") run:"
+          wc -l "$RUNNER_TEMP"/shards/*.txt
+          status=0
+          for name in $(comm -23 "$RUNNER_TEMP/all.txt" <(uniq "$RUNNER_TEMP/ran.txt")); do
+            echo "::error::$name ran in no shard"
+            status=1
+          done
+          for name in $(uniq -d "$RUNNER_TEMP/ran.txt"); do
+            echo "::error::$name ran in more than one shard: $(grep -lx "$name" "$RUNNER_TEMP"/shards/*.txt | xargs -n1 basename | tr '\n' ' ')"
+            status=1
+          done
+          for name in $(comm -13 "$RUNNER_TEMP/all.txt" <(uniq "$RUNNER_TEMP/ran.txt")); do
+            echo "::error::$name ran but is not listed by go test -list"
+            status=1
+          done
+          exit "$status"

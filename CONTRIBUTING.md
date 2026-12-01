@@ -56,7 +56,7 @@ $ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -timeout 30m -v ./internal/
 
 The tests take more than ten minutes, `go test`'s default limit, because they decode each libaom case at 8 and 10 bits; `-timeout` raises it.
 
-Prebuilt releases exist for Linux on x86-64, and of libwebp and libjxl on arm64; on another platform, build the pinned versions and point `CWEBP`, `DWEBP`, `IMG2WEBP`, `WEBPMUX`, `ANIM_DUMP`, `AVIFENC`, `AVIFDEC`, `CJXL`, `DJXL`, `JXLINFO`, `ULTRAHDR_APP` and `FFMPEG` at them. The [Interop workflow](.github/workflows/interop.yml) runs the same tests on every pull request, as an informative check.
+Prebuilt releases exist for Linux on x86-64, and of libwebp and libjxl on arm64; on another platform, build the pinned versions and point `CWEBP`, `DWEBP`, `IMG2WEBP`, `WEBPMUX`, `ANIM_DUMP`, `AVIFENC`, `AVIFDEC`, `CJXL`, `DJXL`, `JXLINFO`, `ULTRAHDR_APP` and `FFMPEG` at them. The [Interop workflow](.github/workflows/interop.yml) runs the same tests on every pull request, as an informative check. It splits them by `-run` and `-skip` into shards that run side by side, and fails when a test ran in no shard or in more than one; a shard is run locally by passing the same flags.
 
 The benchmarks report time and allocations, and for encoders the output size (`bytes`, `bits/px`) and the quality of the decoded result (`PSNR-dB`, `SSIM`). Compare encoders by size against SSIM, not by quality setting, and compare runs with [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat):
 
