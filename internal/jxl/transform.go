@@ -247,6 +247,19 @@ func (m *modularImage) undoAll(r *bitReader, ts []transform, wp *wpHeader) {
 	}
 }
 
+// firstGroupChannel returns the index of the first channel that the
+// groups of a frame of groups of groupDim code: the first that is not a
+// meta-channel and is wider or taller than a group, or len(m.chans) if
+// there is none. The global stream codes those before it, and the groups
+// it and every channel after it.
+func (m *modularImage) firstGroupChannel(groupDim int) int {
+	first := m.nbMeta
+	for first < len(m.chans) && m.chans[first].Width <= groupDim && m.chans[first].Height <= groupDim {
+		first++
+	}
+	return first
+}
+
 // checkGroupDimensions records a FormatError if a channel coded in the
 // groups of the frame, those from the first that is larger than a group,
 // is shifted so far that a group of groupDim, or of 8 × groupDim for a
@@ -254,11 +267,7 @@ func (m *modularImage) undoAll(r *bitReader, ts []transform, wp *wpHeader) {
 // groups, covers no column or no row of it (ValidateChannelDimensions in
 // lib/jxl/modular/encoding/encoding.cc).
 func (m *modularImage) checkGroupDimensions(r *bitReader, groupDim int) bool {
-	first := m.nbMeta
-	for first < len(m.chans) && m.chans[first].Width <= groupDim && m.chans[first].Height <= groupDim {
-		first++
-	}
-	for _, c := range m.chans[first:] {
+	for _, c := range m.chans[m.firstGroupChannel(groupDim):] {
 		if c.Width == 0 || c.Height == 0 {
 			continue
 		}

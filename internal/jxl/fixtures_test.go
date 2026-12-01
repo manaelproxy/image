@@ -139,7 +139,7 @@ var fixtures = []struct {
 		encoding:  Modular, upsampling: 1, sections: 1,
 	},
 	// The lossless Modular frames that modularFixtures decode: without
-	// transforms, and with squeeze.
+	// transforms, with squeeze, and of several groups.
 	{
 		name: "modular.jxl", kind: jxlcontainer.Naked, level: 5,
 		size: Dimensions{17, 13}, bits: 8, color: srgb, intensity: 255,
@@ -164,6 +164,19 @@ var fixtures = []struct {
 		name: "modular-squeeze.jxl", kind: jxlcontainer.Naked, level: 5,
 		size: Dimensions{17, 13}, bits: 8, color: srgb, intensity: 255,
 		encoding: Modular, upsampling: 1, sections: 1,
+	},
+	{
+		// Two groups of 128 × 128 in two passes, with squeeze: LfGlobal,
+		// the LF group, HfGlobal and the two groups in each pass.
+		name: "modular-progressive.jxl", kind: jxlcontainer.Naked, level: 5,
+		size: Dimensions{129, 67}, bits: 8, color: srgb, intensity: 255,
+		encoding: Modular, upsampling: 1, sections: 7,
+	},
+	{
+		// Two groups, each with palettes of its own channels.
+		name: "modular-group-palettes.jxl", kind: jxlcontainer.Naked, level: 5,
+		size: Dimensions{129, 67}, bits: 8, color: srgb, intensity: 255,
+		encoding: Modular, upsampling: 1, sections: 5,
 	},
 }
 

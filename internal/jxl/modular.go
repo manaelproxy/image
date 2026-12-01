@@ -80,9 +80,10 @@ func readGroupHeader(r *bitReader) groupHeader {
 // as each channel is decoded, so that a stream that ends early has not
 // taken what its channels would. An empty channel is skipped.
 //
-// libjxl's decoder decodes in this stream only the channels up to the
-// first that is larger than a group, which a frame of one group does not
-// have.
+// The stream codes the meta-channels and then the channels up to the
+// first that is wider or taller than groupDim, which the groups of the
+// frame code (Sneyers et al. 2025, Section 9.1.1); a stream of a group
+// is given a groupDim of ungrouped, and codes every channel.
 func decodeModular(r *bitReader, m *modularImage, stream int32, groupDim int, globalTree []maNode, globalCode *entropyCode) groupHeader {
 	h := readGroupHeader(r)
 	if r.err != nil {
@@ -96,7 +97,7 @@ func decodeModular(r *bitReader, m *modularImage, stream int32, groupDim int, gl
 	if !m.checkGroupDimensions(r, groupDim) {
 		return h
 	}
-	chans := m.chans
+	chans := m.chans[:m.firstGroupChannel(groupDim)]
 	// The width of the widest channel is the row width of the special
 	// distances of LZ77 (Section 8.1.5).
 	var pixels uint64

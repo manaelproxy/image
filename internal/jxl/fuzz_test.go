@@ -350,9 +350,19 @@ func FuzzDecodeModularStream(f *testing.F) {
 // than panicking on the frames of a codestream, and that the channels it
 // returns have the samples of their sizes. It starts from the
 // codestreams of the fixtures, which cjxl wrote.
+// maxFuzzSamples bounds the samples of a frame that FuzzDecodeModular
+// decodes. A frame within the limits of level 5 can take gigabytes, and
+// an entropy code of one symbol codes each sample of every group in no
+// bits, so that a few bytes would make the fuzzer allocate them.
+const maxFuzzSamples = 1 << 20
+
 func FuzzDecodeModular(f *testing.F) {
 	codestreams, _ := fixtureCodestreams(f)
 	for _, cs := range codestreams {
+		f.Add(cs)
+	}
+	for _, g := range groupedFrames(f) {
+		cs, _, _ := g.encode(f)
 		f.Add(cs)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -364,6 +374,10 @@ func FuzzDecodeModular(f *testing.F) {
 		for range 4 {
 			fr, err := ParseFrame(data, offset, h, 5)
 			if err != nil {
+				return
+			}
+			d := &fr.Dimensions
+			if uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight) > maxFuzzSamples {
 				return
 			}
 			chans, err := DecodeModular(data, h, fr)
