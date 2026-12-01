@@ -490,3 +490,136 @@ func moveToFront(m []uint8) []uint8 {
 	}
 	return out
 }
+
+// A sharedCode is an entropy code that several streams share, as the
+// streams of the groups of a Modular frame share the code that follows
+// its global tree in LfGlobal (Sneyers et al. 2025, Section 5): its
+// context map, the configuration of each cluster and the prefix codes or
+// ANS distributions, without LZ77. Each stream that uses it codes its
+// symbols with it on its own, from an ANS state of its own.
+type sharedCode struct {
+	contextMap []uint8
+	configs    []hybridUint
+	// prefix are the codes of the clusters, or nil for ANS, whose
+	// distributions are counts, of alphabets of 2^logAlphaSize tokens.
+	prefix       []prefixEncoding
+	counts       [][]int32
+	logAlphaSize uint32
+	// hists counts the tokens of each cluster that the code was made for,
+	// the only ones it can code.
+	hists [][]uint32
+	// code is the signalling of the code, which the user writes once.
+	code *bitWriter
+	// dataBits estimates the bits that the symbols counted take with it.
+	dataBits float64
+}
+
+// newSharedCode returns the code for the symbols of numContexts contexts
+// whose values bins counts, a nil bins for a context of none. The
+// contexts are grouped as groupContexts groups them, into one group and
+// then twice as many each time, for as long as the code and the symbols
+// take fewer bits, which are counted exactly for the code and for the
+// symbols coded with prefix codes, and estimated for those coded with ANS
+// by the cost of each token in its distribution. It chooses between
+// prefix codes and ANS in the same way. Only the values that bins counts
+// can be coded with it.
+func newSharedCode(numContexts int, bins []*valueBins) *sharedCode {
+	var best *sharedCode
+	maxGroups := min(numContexts, maxClusters)
+	for k := 1; ; k *= 2 {
+		k = min(k, maxGroups)
+		contextMap, numClusters := groupContexts(numContexts, k, false)
+		c := sharedCodeOf(contextMap, numClusters, bins)
+		if best != nil && float64(c.code.n)+c.dataBits >= float64(best.code.n)+best.dataBits {
+			break
+		}
+		best = c
+		if k == maxGroups {
+			break
+		}
+	}
+	return best
+}
+
+// sharedCodeOf returns the code of the context map contextMap of
+// numClusters clusters for the values that bins counts, with prefix codes
+// or ANS, whichever is estimated to take fewer bits.
+func sharedCodeOf(contextMap []uint8, numClusters int, bins []*valueBins) *sharedCode {
+	configs := make([]hybridUint, numClusters)
+	merged := make([]valueBins, numClusters)
+	for ctx, cl := range contextMap {
+		if bins[ctx] != nil {
+			for b, n := range bins[ctx] {
+				merged[cl][b] += n
+			}
+		}
+	}
+	hists := make([][]uint32, numClusters)
+	raw := 0.0
+	for c := range configs {
+		configs[c] = chooseHybridUint(&merged[c], maxTokens)
+		hists[c] = make([]uint32, maxTokens)
+		for b, n := range merged[c] {
+			if n != 0 {
+				t, nbits, _ := configs[c].encode(binValue(b))
+				hists[c][t] += n
+				raw += float64(n) * float64(nbits)
+			}
+		}
+	}
+	head := new(bitWriter)
+	head.bool(false) // LZ77
+	if len(contextMap) > 1 {
+		writeContextMap(head, contextMap, numClusters)
+	}
+
+	prefix := &sharedCode{contextMap: contextMap, configs: configs, hists: hists, code: new(bitWriter), dataBits: raw}
+	prefix.code.append(head)
+	prefix.prefix = writePrefixCodes(prefix.code, configs, hists)
+	for c, h := range hists {
+		if l := prefix.prefix[c].lengths; l != nil {
+			for t, n := range h[:len(l)] {
+				prefix.dataBits += float64(n) * float64(l[t])
+			}
+		}
+	}
+
+	ans := &sharedCode{contextMap: contextMap, configs: configs, hists: hists, code: new(bitWriter), dataBits: raw}
+	ans.code.append(head)
+	ans.counts, ans.logAlphaSize = writeANSCodes(ans.code, configs, hists)
+	for c, h := range hists {
+		for t, n := range h {
+			if n != 0 {
+				ans.dataBits += float64(n) * (ansLogTabSize - math.Log2(float64(ans.counts[c][t])))
+			}
+		}
+	}
+	if float64(ans.code.n)+ans.dataBits < float64(prefix.code.n)+prefix.dataBits {
+		return ans
+	}
+	return prefix
+}
+
+// write writes syms with the code, as a stream that uses it reads them,
+// and returns false, having written nothing, if the code cannot code one
+// of them: a token that the code was not made for.
+func (c *sharedCode) write(w *bitWriter, syms []entropySymbol) bool {
+	tokens := make([]streamToken, len(syms))
+	for i, s := range syms {
+		if int(s.ctx) >= len(c.contextMap) {
+			return false
+		}
+		cl := c.contextMap[s.ctx]
+		t, n, raw := c.configs[cl].encode(s.value)
+		if t >= maxTokens || c.hists[cl][t] == 0 {
+			return false
+		}
+		tokens[i] = streamToken{cl, t, uint8(n), raw}
+	}
+	if c.prefix != nil {
+		writePrefixTokens(w, c.prefix, tokens)
+	} else {
+		writeANSTokens(w, c.counts, c.logAlphaSize, tokens)
+	}
+	return true
+}

@@ -130,7 +130,7 @@ func checkEncoded(t testing.TB, got, want []Channel) {
 // them back, and returns the headers read back.
 func encodeRoundTrip(t testing.TB, h *Headers, chans []Channel, wantLevel int) *Headers {
 	t.Helper()
-	out, level, err := EncodeModular(h, chans)
+	out, level, err := EncodeModular(h, chans, nil)
 	if err != nil {
 		t.Fatalf("EncodeModular: %v", err)
 	}
@@ -145,9 +145,6 @@ func encodeRoundTrip(t testing.TB, h *Headers, chans []Channel, wantLevel int) *
 func TestEncodeModularCorpus(t *testing.T) {
 	for _, c := range imagetest.Corpus() {
 		b := c.Image.Bounds()
-		if b.Dx() > 1024 || b.Dy() > 1024 {
-			continue
-		}
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			for _, bits := range []int{8, 16} {
@@ -373,7 +370,7 @@ func TestEncodeModularDecode(t *testing.T) {
 	h := encodeHeadersOf(19, 7, srgb, 8, defaultExtraChannelInfo)
 	sz := image.Pt(19, 7)
 	chans := rampChannels(rng, 8, sz, sz, sz, sz)
-	out, level, err := EncodeModular(h, chans)
+	out, level, err := EncodeModular(h, chans, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,13 +433,7 @@ func TestEncodeModularErrors(t *testing.T) {
 		}, true},
 		{"animation", func(h *Headers, c []Channel) []Channel { h.Metadata.Animation = &AnimationHeader{}; return c }, true},
 		{"extensions", func(h *Headers, c []Channel) []Channel { h.Metadata.Extensions = 1; return c }, true},
-		{"several-groups", func(h *Headers, c []Channel) []Channel {
-			h.Size.Width = 1025
-			for i := range c {
-				c[i] = Channel{Width: 1025, Height: 3, Pix: make([]int32, 1025*3)}
-			}
-			return c
-		}, true},
+		{"beyond-level-5", func(h *Headers, c []Channel) []Channel { h.Size.Width = 1<<18 + 1; return c }, true},
 		{"opsin", func(h *Headers, c []Channel) []Channel { h.Transform.OpsinInverse = &OpsinInverseMatrix{}; return c }, false},
 		{"empty", func(h *Headers, c []Channel) []Channel { h.Size.Width = 0; return c }, false},
 		{"orientation", func(h *Headers, c []Channel) []Channel { h.Metadata.Orientation = 0; return c }, false},
@@ -492,7 +483,7 @@ func TestEncodeModularErrors(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h, chans := rgb()
 			chans = c.change(h, chans)
-			out, _, err := EncodeModular(h, chans)
+			out, _, err := EncodeModular(h, chans, nil)
 			if err == nil {
 				t.Fatalf("no error, %d bytes", len(out))
 			}
@@ -513,7 +504,7 @@ func TestEncodeModularLeavesArguments(t *testing.T) {
 	chans := rampChannels(rand.New(rand.NewPCG(9, 9)), 8, sz, sz, sz)
 	before := *h
 	pix := append([]int32(nil), chans[0].Pix...)
-	if _, _, err := EncodeModular(h, chans); err != nil {
+	if _, _, err := EncodeModular(h, chans, nil); err != nil {
 		t.Fatal(err)
 	}
 	if h.Len != 99 || h.Metadata.Modular16BitBuffers || !sameHeaders(h, &before) {

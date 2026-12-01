@@ -344,3 +344,103 @@ func TestANSDistributionRoundTrip(t *testing.T) {
 		check(t, exact, w)
 	}
 }
+
+// countBins returns the counts of the values of the symbols of streams
+// in each of numContexts contexts, as newSharedCode takes them.
+func countBins(numContexts int, streams [][]entropySymbol) []*valueBins {
+	bins := make([]*valueBins, numContexts)
+	for _, syms := range streams {
+		for _, s := range syms {
+			if bins[s.ctx] == nil {
+				bins[s.ctx] = new(valueBins)
+			}
+			bins[s.ctx][valueBin(s.value)]++
+		}
+	}
+	return bins
+}
+
+// TestSharedCode checks that streams written with a code that they share
+// decode with the code read once, each from a state of its own, with
+// prefix codes and with ANS.
+func TestSharedCode(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 7))
+	geometric := func(scale float64) uint32 { return uint32(rng.ExpFloat64() * scale) }
+	tests := []struct {
+		name        string
+		numContexts int
+		// coding is the coding that the code must take, "prefix" or
+		// "ans", or "" for either.
+		coding string
+		value  func(ctx int) uint32
+	}{
+		// Uniform values of 4 bits take prefix codes of 4 bits each,
+		// which ANS cannot better, and a skewed source takes ANS, which
+		// codes a token in less than a bit.
+		{"uniform", 1, "prefix", func(int) uint32 { return uint32(rng.IntN(16)) }},
+		{"skewed", 9, "ans", func(ctx int) uint32 {
+			if rng.IntN(50) != 0 {
+				return 0
+			}
+			return geometric(float64(ctx + 1))
+		}},
+		{"large values", 3, "", func(int) uint32 { return rng.Uint32() }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			streams := make([][]entropySymbol, 4)
+			for i := range streams {
+				// One stream empty, and the others of different lengths.
+				streams[i] = make([]entropySymbol, i*700)
+				for j := range streams[i] {
+					ctx := rng.IntN(tt.numContexts)
+					streams[i][j] = entropySymbol{uint32(ctx), tt.value(ctx)}
+				}
+			}
+			code := newSharedCode(tt.numContexts, countBins(tt.numContexts, streams))
+			coding := "prefix"
+			if code.prefix == nil {
+				coding = "ans"
+			}
+			if tt.coding != "" && coding != tt.coding {
+				t.Errorf("coded with %s, want %s", coding, tt.coding)
+			}
+			r := newBitReader(code.code.b)
+			dc := readEntropyCode(r, tt.numContexts, false)
+			if dc == nil {
+				t.Fatalf("entropy code: %v", r.err)
+			}
+			for i, syms := range streams {
+				w := new(bitWriter)
+				if !code.write(w, syms) {
+					t.Fatalf("stream %d not written", i)
+				}
+				r := newBitReader(w.b)
+				d := newSymbolDecoder(r, dc, 0)
+				for j, s := range syms {
+					if v := d.readUint(r, int(s.ctx)); v != s.value {
+						t.Fatalf("stream %d, symbol %d: %d, want %d", i, j, v, s.value)
+					}
+				}
+				d.checkFinalState(r)
+				if r.err != nil {
+					t.Fatalf("stream %d: %v", i, r.err)
+				}
+			}
+		})
+	}
+}
+
+// TestSharedCodeUncounted checks that a code refuses a symbol that it
+// was not made for.
+func TestSharedCodeUncounted(t *testing.T) {
+	syms := []entropySymbol{{0, 0}, {0, 0}, {1, 0}}
+	code := newSharedCode(2, countBins(2, [][]entropySymbol{syms}))
+	// Every configuration codes a value of 2^20 in a token other than
+	// that of 0.
+	for _, s := range []entropySymbol{{0, 1 << 20}, {1, 1 << 20}, {2, 0}} {
+		if code.write(new(bitWriter), []entropySymbol{s}) {
+			t.Errorf("symbol %+v written", s)
+		}
+	}
+}

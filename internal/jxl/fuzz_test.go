@@ -448,19 +448,30 @@ func FuzzDecode(f *testing.F) {
 // be coded at a lower resolution, and of any bit depth it writes, with
 // samples from data, and that DecodeModular decodes the codestream back
 // to them. With colors other than 0, each sample takes one of that many
-// values, so that the encoder has palettes to choose. It then checks that
-// the streams of the transforms that the encoder tries decode to the
-// channels whether it chooses them or not: the RCT of rctTypes that rct
-// selects, and a palette of the colours or, after the RCT, of the values
-// of each channel.
+// values, so that the encoder has palettes to choose. With bit 0 or bit
+// 1 of groups set, the image is 128 pixels wider or taller, and is
+// encoded in groups of 128 × 128, so that it spans several, with a
+// global tree whenever a stream can use it if bit 2 is set too. It
+// then checks that the streams of the transforms that the encoder tries
+// decode to the channels whether it chooses them or not: the RCT of
+// rctTypes that rct selects, and a palette of the colours or, after the
+// RCT, of the values of each channel.
 func FuzzEncodeModular(f *testing.F) {
-	f.Add([]byte{}, uint8(0), uint8(0), uint8(0), uint8(7), uint8(0), uint8(0))
-	f.Add([]byte{0, 255, 3, 7, 128, 64}, uint8(16), uint8(12), uint8(1), uint8(7), uint8(0), uint8(3))
-	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9}, uint8(39), uint8(2), uint8(0b11111), uint8(15), uint8(5), uint8(14))
-	f.Add([]byte{9, 9, 9, 0, 0, 0, 255}, uint8(5), uint8(30), uint8(0b01010), uint8(0), uint8(2), uint8(7))
-	f.Add([]byte{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5}, uint8(30), uint8(20), uint8(0b00010), uint8(7), uint8(9), uint8(2))
-	f.Fuzz(func(t *testing.T, data []byte, w, h, layout, bits, colors, rct uint8) {
+	f.Add([]byte{}, uint8(0), uint8(0), uint8(0), uint8(7), uint8(0), uint8(0), uint8(0))
+	f.Add([]byte{0, 255, 3, 7, 128, 64}, uint8(16), uint8(12), uint8(1), uint8(7), uint8(0), uint8(3), uint8(0))
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9}, uint8(39), uint8(2), uint8(0b11111), uint8(15), uint8(5), uint8(14), uint8(0))
+	f.Add([]byte{9, 9, 9, 0, 0, 0, 255}, uint8(5), uint8(30), uint8(0b01010), uint8(0), uint8(2), uint8(7), uint8(0))
+	f.Add([]byte{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5}, uint8(30), uint8(20), uint8(0b00010), uint8(7), uint8(9), uint8(2), uint8(0))
+	f.Add([]byte{7, 0, 200, 13, 99, 42, 1}, uint8(3), uint8(17), uint8(0b11110), uint8(7), uint8(0), uint8(5), uint8(3))
+	f.Add([]byte{5, 4, 3, 2, 1, 0}, uint8(9), uint8(2), uint8(0b00100), uint8(11), uint8(4), uint8(0), uint8(6))
+	f.Fuzz(func(t *testing.T, data []byte, w, h, layout, bits, colors, rct, groups uint8) {
 		width, height := uint32(w)%40+1, uint32(h)%40+1
+		opts := encodeOptions{groupShift: -1}
+		if groups&3 != 0 {
+			width += 128 * uint32(groups&1)
+			height += 128 * uint32(groups>>1&1)
+			opts = encodeOptions{groupShift: 0, preferGlobal: groups&4 != 0}
+		}
 		depth := uint32(bits)%maxEncodedBits + 1
 		color := srgb
 		numColor := 3
@@ -500,7 +511,7 @@ func FuzzEncodeModular(f *testing.F) {
 			}
 			chans[i] = c
 		}
-		out, level, err := EncodeModular(hd, chans)
+		out, level, err := encodeModular(hd, chans, opts)
 		if err != nil {
 			t.Fatal(err)
 		}
