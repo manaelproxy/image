@@ -22,7 +22,9 @@ package jxl
 
 import (
 	"errors"
+	"fmt"
 	"math/bits"
+	"slices"
 )
 
 // almostZero is the smallest LF dequantisation factor that libjxl's
@@ -91,7 +93,7 @@ func DecodeModular(codestream []byte, h *Headers, fr *Frame) ([]Channel, error) 
 	for c := range numColor {
 		ch := &chans[c]
 		if f.ColorTransform == ColorTransformYCbCr {
-			ch.HShift, ch.VShift = f.ChromaSubsampling.HShift(c), f.ChromaSubsampling.VShift(c)
+			ch.HShift, ch.VShift = int(f.ChromaSubsampling.HShift(c)), int(f.ChromaSubsampling.VShift(c))
 		}
 		ch.Width = int(divCeil(uint64(d.Width), 1<<ch.HShift))
 		ch.Height = int(divCeil(uint64(d.Height), 1<<ch.VShift))
@@ -100,7 +102,7 @@ func DecodeModular(codestream []byte, h *Headers, fr *Frame) ([]Channel, error) 
 		ch := &chans[numColor+i]
 		ch.Width = int(divCeil(uint64(d.UpsampledWidth), uint64(up)))
 		ch.Height = int(divCeil(uint64(d.UpsampledHeight), uint64(up)))
-		ch.HShift = uint(bits.Len32(up) - bits.Len32(f.Upsampling))
+		ch.HShift = bits.Len32(up) - bits.Len32(f.Upsampling)
 		ch.VShift = ch.HShift
 	}
 
@@ -118,9 +120,34 @@ func DecodeModular(codestream []byte, h *Headers, fr *Frame) ([]Channel, error) 
 	if r.err != nil {
 		return nil, r.err
 	}
-	decodeModular(r, chans, 0, tree, code)
+	sizes := slices.Clone(chans)
+	mi := newModularImage(chans, int(m.BitDepth.BitsPerSample))
+	gh := decodeModular(r, mi, 0, int(d.GroupDim), tree, code)
 	if r.err != nil {
 		return nil, r.err
 	}
-	return chans, nil
+	mi.undoAll(r, gh.transforms, &gh.wp)
+	if r.err != nil {
+		return nil, r.err
+	}
+	if err := mi.checkUndone(sizes); err != nil {
+		return nil, err
+	}
+	return mi.chans, nil
+}
+
+// checkUndone returns a FormatError unless the transforms, undone, gave
+// back channels of the sizes of chans, whose shifts they keep.
+func (m *modularImage) checkUndone(chans []Channel) error {
+	if len(m.chans) != len(chans) || m.nbMeta != 0 {
+		return FormatError("Modular transforms do not undo to the channels of the frame")
+	}
+	for i, c := range m.chans {
+		s := chans[i]
+		if c.Width != s.Width || c.Height != s.Height {
+			return FormatError(fmt.Sprintf("Modular channel %d of %d×%d, not %d×%d", i, c.Width, c.Height, s.Width, s.Height))
+		}
+		m.chans[i].HShift, m.chans[i].VShift = s.HShift, s.VShift
+	}
+	return nil
 }

@@ -28,7 +28,8 @@
 // ICC profile and a permuted table of contents are, with the entropy
 // decoder that the decoders of the sections will share, and writes them
 // with the entropy encoder that the image encoders will share. It decodes
-// the channels of a Modular frame of one group without transforms.
+// the channels of a Modular frame of one group, and undoes its
+// transforms.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -203,9 +204,10 @@
 // three otherwise, and each extra channel. They are coded in the
 // Modular stream that LfGlobal ends with, after the LF dequantisation
 // factors, together with a global MA tree if the frame has one: a
-// header with the parameters of the self-correcting predictor, an MA
-// tree of the stream's own if it does not use the global one, and the
-// residuals of each channel in turn, row by row. For each sample the
+// header with the parameters of the self-correcting predictor and the
+// transforms of the stream, an MA tree of the stream's own if it does
+// not use the global one, and the residuals of each channel in turn, row
+// by row. For each sample the
 // properties of Section 5.2.1 are computed from the samples decoded
 // around it, from the errors of the self-correcting predictor and from
 // the same position in earlier channels of its size; the tree takes
@@ -217,11 +219,24 @@
 // weighted::State, which a decoder must follow to decode the samples
 // that libjxl's encoder coded.
 //
-// The package decodes frames of one group whose stream has no
-// transforms; it returns an UnsupportedError for a VarDCT frame, one of
-// several groups, one with patches, splines or noise, and a stream with
-// transforms. The decoder takes untrusted input, and returns a
-// FormatError for a malformed stream:
+// The stream's header lists its transforms (Section 5.1): RCT, which
+// decorrelates three channels by one of 42 reversible colour transforms;
+// Palette, which replaces channels by an index channel into a
+// meta-channel of colours, with the implicit colours and delta entries
+// that negative indices and those past the colours refer to, and delta
+// entries added to a prediction; and Squeeze, which halves channels into
+// averages and residuals, by the steps it gives or by default ones. Each
+// changes the list of channels before they are decoded, a palette adding
+// its meta-channel first and a squeeze its residuals, and once they are
+// decoded the transforms are undone in reverse order, with the integer
+// arithmetic of libjxl's InvRCT, InvPalette and InvSqueeze, including
+// where 32-bit sums wrap and 64-bit ones are kept in 32 bits. Cloudinary's
+// US 11,064,219 B2 claims squeeze, as PATENTS.md records.
+//
+// The package decodes frames of one group; it returns an
+// UnsupportedError for a VarDCT frame, one of several groups and one with
+// patches, splines or noise. The decoder takes untrusted input, and
+// returns a FormatError for a malformed stream:
 //
 //   - An MA tree with a property above 255, a predictor above 13, a
 //     multiplier of 2^31 or more, a decision that a node above it on the
@@ -233,11 +248,25 @@
 //     for a global tree the frame does not have, an LF dequantisation
 //     factor below 10^-8 and a final ANS state other than the initial
 //     one.
+//   - A transform of ID 3, an RCT type above 41 and a palette predictor
+//     above 13 are malformed, as are the transforms that libjxl's decoder
+//     refuses: one of channels that are not there, that mix
+//     meta-channels and channels, or, for RCT and Palette, that differ in
+//     size or shift; a squeeze of an empty channel, of one shifted by more
+//     than 30, or of meta-channels with residuals after every channel; a
+//     shift that leaves a group no column or row of a channel that the
+//     groups code; and residuals or a palette that do not fit the
+//     channels when the transforms are undone, or channels that are not
+//     those of the frame once they are.
 //   - A tree grows a node at a time with the symbols decoded, as do the
 //     context map of its leaves and its entropy code. The samples of a
 //     channel are allocated when its decoding starts, and are bounded by
 //     the group, at most 1024 × 1024, and the channels by the extra
-//     channels that the level allows. A residual, a multiplier and an
-//     offset can make a sample overflow 32 bits, which then wraps, as in
-//     libjxl.
+//     channels that the level allows. The transforms may add at most the
+//     samples of the largest palette that the format codes, 137,727
+//     colours, for each channel of the frame, and leave at most 64
+//     channels for each channel of the frame and one for each transform,
+//     where libjxl's decoder has no bound; the default steps of Squeeze
+//     leave at most 57 for each. A residual, a multiplier and an offset
+//     can make a sample overflow 32 bits, which then wraps, as in libjxl.
 package jxl

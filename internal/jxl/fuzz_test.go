@@ -21,6 +21,7 @@
 package jxl
 
 import (
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"testing"
@@ -269,14 +270,56 @@ func modularSeeds(tb testing.TB) (seeds [][]byte, sizes [][2]uint8) {
 	return seeds, sizes
 }
 
+// transformSeeds are Modular streams with transforms that the tests
+// write, for one channel of 9 × 7 or three of 8 × 6, 4 × 6 and 8 × 6 as
+// FuzzDecodeModularStream gives them: squeezes, the default ones and
+// one of a meta-channel, and palettes with the implicit colours and
+// delta entries predicted by the self-correcting predictor. Each
+// decodes.
+func transformSeeds(tb testing.TB) (seeds [][]byte, n []uint8) {
+	rng := rand.New(rand.NewPCG(9, 10))
+	one := randomChannels(rng, 1, 9, 7, -20, 20)
+	three := append(randomChannels(rng, 1, 8, 6, 0, 8), randomChannels(rng, 1, 4, 6, 0, 8)...)
+	three = append(three, randomChannels(rng, 1, 8, 6, 0, 8)...)
+	add := func(ts []transform, coded []Channel, chans uint8) {
+		seeds = append(seeds, codedStream(tb, ts, coded))
+		n = append(n, chans)
+	}
+	sq := []squeezeParams{{horizontal: true, inPlace: true, numC: 1}, {inPlace: true, numC: 2}}
+	add([]transform{{id: transformSqueeze}}, forwardSqueeze(one, (&modularImage{chans: one}).defaultSqueezes()), 0)
+	add([]transform{{id: transformSqueeze, squeezes: sq}}, forwardSqueeze(one, sq), 0)
+	idx := make([]int32, 9*7)
+	for i := range idx {
+		idx[i] = rng.Int32N(300) - 150
+	}
+	pal := []int32{-3, 4, 50, 60}
+	add([]transform{{id: transformPalette, numC: 1, nbColors: 2, nbDeltas: 2, predictor: predictorWeighted}},
+		forwardPalette(one, 0, 1, pal, idx), 0)
+	p3 := forwardPalette(three, 0, 1, pal, idx[:48])
+	add([]transform{
+		{id: transformPalette, numC: 1, nbColors: 4},
+		{id: transformSqueeze, squeezes: []squeezeParams{{horizontal: true, inPlace: true, numC: 1}}},
+	}, forwardSqueeze(p3, []squeezeParams{{horizontal: true, inPlace: true, numC: 1}}), 2)
+	return seeds, n
+}
+
 // FuzzDecodeModularStream checks that decodeModular returns an error
 // rather than panicking on a Modular stream of up to 3 channels of up to
-// 32 × 32 samples, and that the channels it decodes have their samples.
+// 32 × 32 samples, with transforms, which it then undoes, and that the
+// channels it decodes have their samples.
 func FuzzDecodeModularStream(f *testing.F) {
 	seeds, sizes := modularSeeds(f)
 	for i, s := range seeds {
 		f.Add(s, sizes[i][0], sizes[i][1], uint8(1))
 		f.Add(s, sizes[i][0], sizes[i][1], uint8(2))
+	}
+	tseeds, tn := transformSeeds(f)
+	for i, s := range tseeds {
+		w, h := uint8(9), uint8(7)
+		if tn[i] != 0 {
+			w, h = 8, 6
+		}
+		f.Add(s, w, h, tn[i])
 	}
 	f.Fuzz(func(t *testing.T, data []byte, w, h, n uint8) {
 		chans := make([]Channel, int(n)%3+1)
@@ -287,11 +330,15 @@ func FuzzDecodeModularStream(f *testing.F) {
 			}
 		}
 		r := newBitReader(data)
-		decodeModular(r, chans, 0, nil, nil)
+		m := newModularImage(chans, 8)
+		gh := decodeModular(r, m, 0, 128, nil, nil)
 		if r.err != nil {
 			return
 		}
-		for i, c := range chans {
+		if m.undoAll(r, gh.transforms, &gh.wp); r.err != nil {
+			return
+		}
+		for i, c := range m.chans {
 			if len(c.Pix) != c.Width*c.Height && c.Pix != nil {
 				t.Fatalf("channel %d of %d×%d has %d samples", i, c.Width, c.Height, len(c.Pix))
 			}
