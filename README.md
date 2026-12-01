@@ -5,7 +5,7 @@
 
 Pure Go image codecs for WebP, AVIF, animated PNG, HDR PNG and Ultra HDR JPEG, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, and the `ultrahdr` package decodes and encodes Ultra HDR JPEG images. The `avif` package exports no identifiers yet, and nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, and the `ultrahdr` package decodes and encodes Ultra HDR JPEG images. The `avif` package encodes still AVIF images and does not decode them yet, and nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
@@ -69,21 +69,26 @@ The encoders also run in one goroutine, as `cwebp` runs on one thread without `-
 
 ### AVIF
 
-The decoder is an AV1 Main profile decoder, because the AOMedia Patent License covers only a decoder that conforms to every non-optional part of the AV1 specification; see [PATENTS.md](PATENTS.md). `Decode` is not exposed until it conforms.
+The decoder is an AV1 Main profile decoder, because the AOMedia Patent License covers only a decoder that conforms to every non-optional part of the AV1 specification; see [PATENTS.md](PATENTS.md). `Decode` is not exposed until it conforms, so until then the package exports `Encode` alone and registers no format with `image.RegisterFormat`.
 
-| Feature                                                  | Decode       | Encode       |
-| -------------------------------------------------------- | ------------ | ------------ |
-| AV1 Main profile: 8-bit and 10-bit, 4:2:0 and monochrome | Planned      | 8-bit 4:2:0  |
-| Film grain synthesis                                     | Planned      | Not in scope |
-| Alpha auxiliary image                                    | Planned      | Planned      |
-| AV1 High profile (4:4:4), Professional profile (12-bit)  | Later        | Not in scope |
-| Grid (`grid`) derived images                             | Later        | Not in scope |
-| Image sequences (`avis`)                                 | Not in scope | Not in scope |
-| Metadata (ICC, Exif, XMP)                                | Skipped      | Not written  |
+| Feature                                                  | Decode       | Encode                     |
+| -------------------------------------------------------- | ------------ | -------------------------- |
+| AV1 Main profile: 8-bit and 10-bit, 4:2:0 and monochrome | Planned      | 8-bit 4:2:0 and monochrome |
+| Film grain synthesis                                     | Planned      | Not in scope               |
+| Alpha auxiliary image                                    | Planned      | Supported, lossless        |
+| Colour description (`colr` of type `nclx`)               | Planned      | sRGB, BT.601, full range   |
+| HDR transfer functions (PQ, HLG) and 10-bit encoding     | Later        | Later                      |
+| AV1 High profile (4:4:4), Professional profile (12-bit)  | Later        | Not in scope               |
+| Grid (`grid`) derived images                             | Later        | Not in scope               |
+| Transformative properties (`clap`, `irot`, `imir`)       | Planned      | Not written                |
+| Image sequences (`avis`)                                 | Not in scope | Not in scope               |
+| Metadata (ICC, Exif, XMP)                                | Skipped      | Not written                |
+
+`avif.Encode` converts the image to 8-bit Y′CbCr with 4:2:0 chroma subsampling, by the BT.601 matrix in the full range, with the colour handling of `internal/ycbcr`, or to a monochrome frame when its colour model is greyscale; codes it as an AV1 intra frame with the encoder in `internal/av1`; and writes the container with `internal/heif`, all three written from the specifications. The colour values of an `image.Image` are taken to be sRGB, which the file says with the BT.709 colour primaries, the sRGB transfer characteristics and the BT.601 matrix in the full range (1, 13 and 6 in ITU-T H.273), in both the sequence header and a `colr` property, so that an `*image.YCbCr` with 4:2:0 subsampling is coded as it is. An image that is not opaque gets an alpha auxiliary image, a monochrome frame coded losslessly at every quality, so that its alpha is kept exactly, rounded to 8 bits. `avifdec` reads every file it writes, as [CONTRIBUTING.md](CONTRIBUTING.md) describes. The frame is coded at the maximum parameters level of AV1, so the file declares no AVIF profile brand, such as the `MA1B` of the Baseline profile, which requires level 5.1 or lower.
 
 #### Compression
 
-The AV1 encoder that `avif.Encode` will expose was measured against `avifenc` from libavif 1.4.2 with libaom, the pinned reference, on 29 November 2026, and its encode time again on 30 November 2026, over the 10 opaque images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 9 generated images of at most 256 × 192. Until `avif.Encode` exists, the measured encoder is `av1.Encode`, given the image converted to 4:2:0 and its output wrapped in a file by the tests. `avifenc` runs at its default speed, `-s 6`, and writes 4:2:0 with `-y 420`, since 4:2:0 is all the encoder codes. Each figure is that of `av1.Encode` divided by that of `avifenc`, so 1.10 means 10% larger or slower.
+The AV1 encoder that `avif.Encode` uses was measured against `avifenc` from libavif 1.4.2 with libaom, the pinned reference, on 29 November 2026, and its encode time again on 30 November 2026, over the 10 opaque images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 9 generated images of at most 256 × 192. The measured encoder is `av1.Encode`, given the image converted to 4:2:0 by `image/color` and its output wrapped in a file by the tests, as the benchmarks still do: they were written before `avif.Encode` existed, which converts the image with `internal/ycbcr` instead, whose chroma rounds differently, so its files of the same images differ slightly from those measured. `avifenc` runs at its default speed, `-s 6`, and writes 4:2:0 with `-y 420`, since 4:2:0 is all the encoder codes. Each figure is that of `av1.Encode` divided by that of `avifenc`, so 1.10 means 10% larger or slower.
 
 | Relative to `avifenc`                        | Lossy |
 | -------------------------------------------- | ----- |
@@ -94,7 +99,7 @@ The AV1 encoder that `avif.Encode` will expose was measured against `avifenc` fr
 | Encode time, total of the corpus, 18 threads | 4.0   |
 | Encode time, photograph, 18 threads          | 3.3   |
 
-- **Size** comes from `BenchmarkAVIFSize`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes: the files are compared at equal SSIM, over the range of SSIM that both encoders reach as `Quality` and `-q` run from 5 to 100. On the four photographs, the real one and three generated, the encoder is 2% to 6% smaller; the two illustrations are 11% and 22% larger, and the gradients range from 14% smaller to 18% larger. The images with alpha are left out, since the encoder codes no alpha yet. SSIM is the only measure of quality taken, and it is computed on luma, so the ratio at equal PSNR, or with the chroma weighed, is not known; neither is the ratio against `avifenc`'s slower speeds.
+- **Size** comes from `BenchmarkAVIFSize`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes: the files are compared at equal SSIM, over the range of SSIM that both encoders reach as `Quality` and `-q` run from 5 to 100. On the four photographs, the real one and three generated, the encoder is 2% to 6% smaller; the two illustrations are 11% and 22% larger, and the gradients range from 14% smaller to 18% larger. The images with alpha are left out, since `av1.Encode` codes a single frame and the alpha image that `avif.Encode` adds is lossless. SSIM is the only measure of quality taken, and it is computed on luma, so the ratio at equal PSNR, or with the chroma weighed, is not known; neither is the ratio against `avifenc`'s slower speeds.
 - **Encode time** is the median of six runs of `BenchmarkAVIFEncode` at quality 75 on an Intel Core Ultra 5 125H, which has 14 cores and 18 threads: once with both encoders on one thread, `GOMAXPROCS=1` and `avifenc -j 1`, and once with both on all 18, `av1.Encode` searching in up to 18 goroutines and `avifenc` with `-j 18`. The time of `avifenc` is that of its whole process, including starting it and reading the PNG, so the ratios understate the difference, most for the small generated images. Over the corpus, quality 50 takes 5.5 times as long as `avifenc` on one thread and 4.4 times on 18, and quality 90 4.0 and 3.8 times. The encoder searches the rows of 64 × 64 superblocks in a wavefront, each row two superblocks behind the one above, so it runs in no more goroutines than the image has rows of superblocks, or half as many as it has columns: on 18 threads it encodes the photograph, in six, 2.8 times as fast as on one, and the generated images of 256 × 192, in two, 1.4 times as fast, while the gradients take one, as on one thread. `avifenc` encodes the photograph 2.5 times as fast on 18 threads as on one. The encoder allocates 4.9 MiB per encode of the photograph on one thread and 15 MiB on 18, about 2 MiB for each goroutine more; the allocations of `avifenc`, a separate process, are not measured.
 
 Where the encoder falls behind, and the time it takes, follow from choices the project makes on purpose:
@@ -168,7 +173,7 @@ func Encode(w io.Writer, m image.Image, o *Options) error
 
 ### Registration
 
-Importing `webp` or `avif` registers its format with `image.RegisterFormat`, so a blank import makes `image.Decode` understand it. The `avif` package registers `"avif"` with its `ftyp` brand in its own `init`. The `webp` package registers `"webp"` in its own `init`, so `image.Decode` reads WebP with `webp.Decode`, with the checks and errors below.
+Importing `webp` registers its format with `image.RegisterFormat`, so a blank import makes `image.Decode` understand it. The `avif` package will register `"avif"` with its `ftyp` brand in its own `init` once it decodes, and registers nothing until then. The `webp` package registers `"webp"` in its own `init`, so `image.Decode` reads WebP with `webp.Decode`, with the checks and errors below.
 
 `golang.org/x/image/webp` registers the same name and magic, and `image.Decode` uses the first registered format whose magic matches. A program that links both therefore gets whichever registration comes first, which by the Go specification's initialization order is that of `golang.org/x/image/webp`. Such a program calls `webp.Decode` directly where the checks matter.
 
@@ -201,7 +206,7 @@ No `Options` sets how many goroutines an encoder or a decoder runs in, since the
 
 ### Alpha
 
-Alpha is preserved when present, exactly in lossy WebP as well, whose `ALPH` chunk is coded losslessly. An image whose alpha is fully opaque is encoded without an alpha channel.
+Alpha is preserved when present, exactly in lossy WebP as well, whose `ALPH` chunk is coded losslessly, and in AVIF, whose alpha auxiliary image is coded losslessly at every quality, rounded to 8 bits. An image whose alpha is fully opaque is encoded without an alpha channel.
 
 Lossless WebP also keeps the colour of fully transparent pixels, as `image/png` does, so that decoding returns exactly the pixels that were encoded. Lossy WebP does not keep it: the encoder replaces it, so that it costs nothing to code and does not bleed into the visible pixels at the edge.
 
@@ -344,11 +349,13 @@ In both packages `Canvases` draws each frame in time proportional to its region,
 
 `hdrpng.Decode` reads its input to the end of the `IEND` chunk and checks every chunk before `image/png` decodes the image, keeping in memory only the chunks that `image/png` reads, `IHDR`, `PLTE`, `tRNS`, `IDAT` and `IEND`. It returns an `UnsupportedError` for an image of more than 2<sup>28</sup> pixels, 2<sup>28</sup> − 1 where an `int` is 32 bits, as `apng.DecodeAll` does for its default image, and for an ICC profile that decompresses to more than 16 MiB. `image/png` allocates up to 8 bytes per pixel, and as much again for an interlaced image, and `Image.Linear` 12 more. `hdrpng.DecodeConfig` reads up to the header of the first `IDAT` chunk, where every colour chunk has been read, keeps only `IHDR`, `PLTE`, `tRNS` and the colour chunks, and checks them as `Decode` does, so a caller checks the size it returns against its budget and gives the bytes it read to `Decode`, as the package example shows.
 
+`avif.Encode` takes time and memory in proportion to the pixels of the image it is given, which the caller controls. It rejects a nil image, or one outside 1 × 1 to 65536 × 65536, with a `FormatError` before allocating anything. On one goroutine it allocates about 13 bytes per pixel in all for an opaque image, and about 18 for one with alpha, which it codes as a second frame, besides the 2 MiB of scratch space of each goroutine more that the AV1 encoder searches in. The AV1 encoder lays the frame out in whole superblocks of 16-bit samples, so where an `int` is 32 bits `avif.Encode` returns an `UnsupportedError`, before allocating anything, for an image whose sides, rounded up to multiples of 128, hold 2<sup>30</sup> samples or more; nothing is rejected where an `int` is 64 bits.
+
 ### Concurrency and cancellation
 
 The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, may run in any number of goroutines at once, each with its own reader or writer. `ultrahdr.Image.HDR`, `ultrahdr.GenerateGainMap` and `ultrahdr.EncodeAll` only read the `Image` and `LinearImage` they are given, so several goroutines may call them on the same ones as long as none of them changes them.
 
-The AV1 encoder that `avif.Encode` will expose searches in up to `GOMAXPROCS` goroutines besides the one that calls it, and writes the same bytes whatever their number, so no option sets it. It runs in fewer when the image is small, as the AVIF results under Compression describe, and each goroutine holds about 2 MiB of scratch space while the encode runs. The AV1 decoder that `avif.Decode` will expose decodes the tiles of a frame in up to `GOMAXPROCS` goroutines, and in no more than the frame has tiles, and returns the same image, or the same error, whatever their number. A frame of one tile, which is what the AV1 encoder writes for any image up to 4096 samples wide and 4096 × 2304 samples in area, decodes in the goroutine that calls it. Each goroutine holds about 90 KiB of scratch space, and contexts in proportion to the width and height of the frame, from one tile to the next, so that the memory a decode holds does not grow with the number of tiles. Every other encoder and decoder runs in the goroutine that calls it. A server that encodes many images at once bounds how many encodes run, as it bounds decodes, and the Go scheduler shares the cores among their goroutines; the only way to keep one encode to fewer goroutines is a lower `GOMAXPROCS` for the whole program.
+The AV1 encoder that `avif.Encode` uses searches in up to `GOMAXPROCS` goroutines besides the one that calls it, and writes the same bytes whatever their number, so no option sets it. It runs in fewer when the image is small, as the AVIF results under Compression describe, and each goroutine holds about 2 MiB of scratch space while the encode runs. The AV1 decoder that `avif.Decode` will expose decodes the tiles of a frame in up to `GOMAXPROCS` goroutines, and in no more than the frame has tiles, and returns the same image, or the same error, whatever their number. A frame of one tile, which is what the AV1 encoder writes for any image up to 4096 samples wide and 4096 × 2304 samples in area, decodes in the goroutine that calls it. Each goroutine holds about 90 KiB of scratch space, and contexts in proportion to the width and height of the frame, from one tile to the next, so that the memory a decode holds does not grow with the number of tiles. Every other encoder and decoder runs in the goroutine that calls it. A server that encodes many images at once bounds how many encodes run, as it bounds decodes, and the Go scheduler shares the cores among their goroutines; the only way to keep one encode to fewer goroutines is a lower `GOMAXPROCS` for the whole program.
 
 As in `image/jpeg` and `image/png`, they take no context. A reader that returns an error stops `Decode` or `DecodeAll` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation. `ultrahdr.DecodeAll` reads its input to the end before it decodes either image, so such a reader stops it before it decodes anything, and `ultrahdr.Image.HDR` and `ultrahdr.GenerateGainMap` run to their end once called. `ultrahdr.EncodeAll` compresses both images before it writes the file, so an error from its writer does not stop it early.
 

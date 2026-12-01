@@ -664,6 +664,35 @@ func TestEncodeErrors(t *testing.T) {
 	}
 }
 
+// TestCheckSize checks the sizes that CheckSize accepts: every one from
+// 1 to 65536 where an int is 64 bits, and where it is 32 bits those whose
+// frame of whole 128 × 128 superblocks has fewer than 2³⁰ samples.
+func TestCheckSize(t *testing.T) {
+	for _, tc := range []struct {
+		w, h int
+		ok   bool
+	}{
+		{1, 1, true},
+		{maxEncodeSize, 1, true},
+		{1, maxEncodeSize, true},
+		{maxEncodeSize, maxEncodeSize, math.MaxInt > math.MaxInt32},
+		{32768, 32768, math.MaxInt > math.MaxInt32},
+		{32768, 32640, true},
+		{32768 - 127, 32768, math.MaxInt > math.MaxInt32},
+		{0, 1, false},
+		{1, 0, false},
+		{-1, 5, false},
+		{maxEncodeSize + 1, 1, false},
+		{1, maxEncodeSize + 1, false},
+	} {
+		err := CheckSize(tc.w, tc.h)
+		var ue UnsupportedError
+		if tc.ok && err != nil || !tc.ok && !errors.As(err, &ue) {
+			t.Errorf("CheckSize(%d, %d) = %v, want ok %v", tc.w, tc.h, err, tc.ok)
+		}
+	}
+}
+
 // TestEncodeHeaders checks the headers of the encoder's output against
 // what Encode documents.
 func TestEncodeHeaders(t *testing.T) {
