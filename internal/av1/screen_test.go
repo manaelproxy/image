@@ -107,7 +107,7 @@ func TestPaletteColorOrder(t *testing.T) {
 // the one above at a row that is a multiple of 64 samples.
 func TestPaletteCache(t *testing.T) {
 	seq := encoderSequence(&source{width: 64, height: 128, numPlanes: 3})
-	hdr := encoderFrameHeader(seq, testBaseQIdx, 0, 0)
+	hdr := encoderFrameHeader(seq, testBaseQIdx, 0, 0, superresNum)
 	hdr.AllowScreenContentTools = true
 	tc := newTileCoder(newFrameState(seq, hdr), 0, 0)
 	set := func(ctx []paletteContext, i int, colors ...uint16) {
@@ -155,7 +155,7 @@ func TestLowerMVPrecision(t *testing.T) {
 // w × h samples with 64 × 64 superblocks that allows intra block copy.
 func screenTileCoder(w, h int) *tileCoder {
 	seq := encoderSequence(&source{width: w, height: h, numPlanes: 3})
-	hdr := encoderFrameHeader(seq, testBaseQIdx, 0, 0)
+	hdr := encoderFrameHeader(seq, testBaseQIdx, 0, 0, superresNum)
 	hdr.AllowScreenContentTools, hdr.AllowIntraBC = true, true
 	return newTileCoder(newFrameState(seq, hdr), 0, 0)
 }

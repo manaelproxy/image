@@ -171,7 +171,7 @@ func TestFilterSample(t *testing.T) {
 func TestLoopFilterEdges(t *testing.T) {
 	newFrame := func(header func(*FrameHeader)) *frameState {
 		seq := encoderSequence(&source{width: 28, height: 16, numPlanes: 3})
-		h := encoderFrameHeader(seq, testBaseQIdx, 0, 0)
+		h := encoderFrameHeader(seq, testBaseQIdx, 0, 0, superresNum)
 		h.LoopFilter.Level = [4]uint8{10, 10, 0, 10}
 		if header != nil {
 			header(h)

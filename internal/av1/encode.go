@@ -233,6 +233,14 @@ type encodeParams struct {
 	// lossless, for the tests' choosers, and only with choose: rdChooser
 	// codes every block with the largest transform size it allows.
 	txModeSelect bool
+	// superresDenom, if not 0, sets enable_superres in the sequence
+	// header and codes the frame with use_superres and SuperresDenom
+	// superresDenom, from 9 to 16, for the tests: the frame is coded
+	// FrameWidth samples wide, and only the first FrameWidth columns of
+	// the source are coded, which the upscaling process of Section 7.16
+	// widens back to the width of the source. Encode codes no frame with
+	// superres.
+	superresDenom int
 	// trace, if not nil, records every symbol written, and levels the
 	// levels of every transform block whose coefficients are coded.
 	trace  *[]int
@@ -282,6 +290,15 @@ func newSource(img image.Image) (*source, error) {
 	return &s, nil
 }
 
+// crop narrows the source to its first width columns, and its chroma
+// to as many as cover them.
+func (s *source) crop(width int) {
+	s.width, s.planes[0].width = width, width
+	for p := 1; p < s.numPlanes; p++ {
+		s.planes[p].width = (width + 1) >> 1
+	}
+}
+
 func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	src, err := newSource(img)
 	if err != nil {
@@ -296,7 +313,13 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	}
 	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = p.filterIntra, p.edgeFilter
 	seq.EnableCDEF = p.cdef
-	hdr := encoderFrameHeader(seq, p.baseQIdx, p.tileColsLog2, p.tileRowsLog2)
+	denom := superresNum
+	if p.superresDenom != 0 {
+		seq.EnableSuperres, denom = true, p.superresDenom
+	}
+	hdr := encoderFrameHeader(seq, p.baseQIdx, p.tileColsLog2, p.tileRowsLog2, denom)
+	width := src.width
+	src.crop(hdr.FrameWidth)
 	hdr.AllowScreenContentTools, hdr.AllowIntraBC = p.screenContent || p.intrabc, p.intrabc
 	if p.header != nil {
 		p.header(hdr)
@@ -364,12 +387,12 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	data = AppendOBU(data, frameOBU, payload)
 	e := &Encoded{Sequence: seq, Data: data}
 	// The reconstruction is what the decoder outputs, after the filters
-	// that a test's header may turn on; Encode turns none on.
+	// and the upscaling that a test may turn on; Encode turns none on.
 	f.wrapUp()
 	if f.bitDepth == 8 {
-		e.Reconstruction = f.image(src.width, src.height)
+		e.Reconstruction = f.image(width, src.height)
 	} else {
-		e.samples = f.planes(src.width, src.height)
+		e.samples = f.planes(width, src.height)
 	}
 	return e, nil
 }
@@ -401,17 +424,20 @@ func encoderSequence(src *source) *SequenceHeader {
 
 // encoderFrameHeader returns the header of the shown key frame that
 // Encode writes for seq, with base_q_idx baseQIdx, the loop filter, CDEF
-// and loop restoration off, and TX_MODE_LARGEST. Its tiles are uniformly
+// and loop restoration off, and TX_MODE_LARGEST, coded with superres
+// and SuperresDenom denom unless denom is SUPERRES_NUM, which Encode
+// passes, and seq enables superres for any other. Its tiles are uniformly
 // spaced, as few as MAX_TILE_WIDTH and MAX_TILE_AREA allow, and
 // colsLog2 and rowsLog2 more in each direction, as far as the frame has
 // superblocks for them. TileSizeBytes is left for the caller to set.
-func encoderFrameHeader(seq *SequenceHeader, baseQIdx uint8, colsLog2, rowsLog2 int) *FrameHeader {
+func encoderFrameHeader(seq *SequenceHeader, baseQIdx uint8, colsLog2, rowsLog2, denom int) *FrameHeader {
 	w, h := seq.MaxFrameWidth, seq.MaxFrameHeight
+	fw := (w*superresNum + denom/2) / denom
 	f := &FrameHeader{
 		FrameType: KeyFrame, ShowFrame: true, ErrorResilientMode: true, ForceIntegerMV: true,
 		PrimaryRefFrame: primaryRefNone, RefreshFrameFlags: 0xff,
-		UpscaledWidth: w, FrameWidth: w, FrameHeight: h, SuperresDenom: superresNum, RenderWidth: w, RenderHeight: h,
-		MiCols: 2 * ((w + 7) >> 3), MiRows: 2 * ((h + 7) >> 3),
+		UpscaledWidth: w, FrameWidth: fw, FrameHeight: h, UseSuperres: denom != superresNum, SuperresDenom: denom,
+		RenderWidth: w, RenderHeight: h, MiCols: 2 * ((fw + 7) >> 3), MiRows: 2 * ((h + 7) >> 3),
 		DisableFrameEndUpdateCDF: true,
 		Quantization:             QuantizationParams{BaseQIdx: baseQIdx},
 		LoopFilter:               LoopFilterParams{DeltaEnabled: true, RefDeltas: defaultRefDeltas},

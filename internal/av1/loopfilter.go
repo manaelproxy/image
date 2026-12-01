@@ -23,16 +23,17 @@ package av1
 // wrapUp applies to CurrFrame, once every tile of the frame is decoded,
 // the filters of the decode frame wrapup process of Section 7.4, in its
 // order: the loop filter process of Section 7.14 if loop_filter_level[
-// 0 ] or loop_filter_level[ 1 ] is not 0, and then the CDEF process of
-// Section 7.15, whose CdefFrame takes the place of CurrFrame. The
-// upscaling of superres and loop restoration follow them there, and are
-// not applied yet: checkTileSyntax rejects a frame that uses loop
-// restoration, and the callers one that uses superres.
+// 0 ] or loop_filter_level[ 1 ] is not 0, then the CDEF process of
+// Section 7.15, whose CdefFrame takes the place of CurrFrame, and then
+// the upscaling process of Section 7.16, which widens a frame that uses
+// superres to UpscaledWidth. Loop restoration follows them there, and is
+// not applied yet: checkTileSyntax rejects a frame that uses it.
 func (f *frameState) wrapUp() {
 	if filtersLoop(f.hdr) {
 		f.loopFilter()
 	}
 	f.cdef()
+	f.upscale()
 }
 
 // filtersLoop reports whether the decode frame wrapup process applies

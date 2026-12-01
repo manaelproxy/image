@@ -244,7 +244,7 @@ func TestSegmentIDPastLastActive(t *testing.T) {
 // its tiles are coded.
 func testFrameState(numPlanes int, header func(*FrameHeader)) *frameState {
 	seq := encoderSequence(&source{width: 8, height: 8, numPlanes: numPlanes})
-	h := encoderFrameHeader(seq, testBaseQIdx, 0, 0)
+	h := encoderFrameHeader(seq, testBaseQIdx, 0, 0, superresNum)
 	header(h)
 	h.Segmentation.derive()
 	h.deriveLossless()

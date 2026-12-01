@@ -76,7 +76,7 @@ func monochromeHeader(h *FrameHeader) {
 func cdefTestFrame(w, h, bitDepth int) *frameState {
 	seq := encoderSequence(&source{width: w, height: h, numPlanes: 1})
 	seq.EnableCDEF, seq.ColorConfig.BitDepth = true, bitDepth
-	f := newFrameState(seq, encoderFrameHeader(seq, testBaseQIdx, 0, 0))
+	f := newFrameState(seq, encoderFrameHeader(seq, testBaseQIdx, 0, 0, superresNum))
 	for i := range f.cur[0].pix {
 		f.cur[0].pix[i] = 128 << (bitDepth - 8)
 	}
