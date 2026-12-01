@@ -26,88 +26,7 @@ import (
 	"reflect"
 )
 
-// bitWriter writes fields as the bitReader reads them, to build test
-// input. It is written from the field definitions of Sneyers et al.
-// 2025, Section 3.1, and panics on a value it cannot code, which is a
-// mistake in a test.
-type bitWriter struct {
-	b []byte
-	n uint64 // bits written
-}
-
-// u writes v in n bits, least significant bit first.
-func (w *bitWriter) u(n uint, v uint64) {
-	if n < 64 && v>>n != 0 {
-		panic("value too large for its bits")
-	}
-	for i := uint(0); i < n; i++ {
-		if w.n%8 == 0 {
-			w.b = append(w.b, 0)
-		}
-		w.b[w.n/8] |= byte(v>>i&1) << (w.n % 8)
-		w.n++
-	}
-}
-
-func (w *bitWriter) bool(b bool) {
-	if b {
-		w.u(1, 1)
-	} else {
-		w.u(1, 0)
-	}
-}
-
-// u32 writes v with the first distribution of d that can code it.
-func (w *bitWriter) u32(d [4]dist, v uint32) {
-	for k, x := range d {
-		if x.bits == 0 {
-			if v == x.offset {
-				w.u(2, uint64(k))
-				return
-			}
-			continue
-		}
-		if v >= x.offset && uint64(v-x.offset) < 1<<x.bits {
-			w.u(2, uint64(k))
-			w.u(uint(x.bits), uint64(v-x.offset))
-			return
-		}
-	}
-	panic("no distribution codes the value")
-}
-
 func (w *bitWriter) enum(v uint32) { w.u32(enumDist, v) }
-
-// u64 writes v in the shortest form of U64().
-func (w *bitWriter) u64(v uint64) {
-	switch {
-	case v == 0:
-		w.u(2, 0)
-	case v <= 16:
-		w.u(2, 1)
-		w.u(4, v-1)
-	case v <= 272:
-		w.u(2, 2)
-		w.u(8, v-17)
-	default:
-		w.u(2, 3)
-		w.u(12, v&0xfff)
-		v >>= 12
-		for shift := 12; ; shift += 8 {
-			if v == 0 {
-				w.bool(false)
-				return
-			}
-			w.bool(true)
-			if shift == 60 {
-				w.u(4, v)
-				return
-			}
-			w.u(8, v&0xff)
-			v >>= 8
-		}
-	}
-}
 
 // f16 writes f, which must be a finite binary16 value.
 func (w *bitWriter) f16(f float32) { w.u(16, uint64(f16Bits(f))) }
@@ -133,13 +52,6 @@ func f16Bits(f float32) uint16 {
 		panic("not a binary16 value")
 	}
 	return sign | uint16(exp)<<10 | uint16(b>>13&0x3ff)
-}
-
-// pad writes zero bits up to a byte boundary.
-func (w *bitWriter) pad() {
-	if r := w.n % 8; r != 0 {
-		w.u(uint(8-r), 0)
-	}
 }
 
 // codestream returns the signature followed by what was written.

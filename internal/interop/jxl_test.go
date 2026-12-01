@@ -32,6 +32,7 @@ import (
 	"image/color"
 	"image/draw"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -894,5 +895,115 @@ func checkConformanceFrames(t *testing.T, p *parsedJXL, ref *conformanceTest) {
 	}
 	if !slices.Equal(names, wantNames) || !slices.Equal(durations, wantDurations) {
 		t.Errorf("frames %q of durations %v, want %q of %v", names, durations, wantNames, wantDurations)
+	}
+}
+
+// TestJXLEntropyEncodeDjxl rewrites codestreams that cjxl writes with the
+// entropy encoder of internal/jxl: their ICC profiles, written again by
+// jxl.ReplaceICC, and the tables of contents of their frames, written
+// again by jxl.PermuteSections with the sections in a random order,
+// reversed and in order. jxlinfo must read each as the Go packages read
+// it, and djxl must decode the profile given and the pixels it decodes
+// from cjxl's codestream.
+func TestJXLEntropyEncodeDjxl(t *testing.T) {
+	check := func(t *testing.T, out []byte, want image.Image) {
+		t.Helper()
+		if _, _, err := checkJXLInfo(t, out); err != nil {
+			t.Fatal(err)
+		}
+		got := djxlDecode(t, out)
+		if d, err := imagetest.Compare(got, want, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+			t.Errorf("djxl decodes other pixels than from cjxl's codestream: %v %v", d, err)
+		}
+	}
+
+	t.Run("icc", func(t *testing.T) {
+		var src image.Image
+		for _, c := range imagetest.Corpus() {
+			if c.Name == "odd-129x67" {
+				src = c.Image
+			}
+		}
+		b := src.Bounds()
+		ppm := fmt.Appendf(nil, "P6\n%d %d\n255\n", b.Dx(), b.Dy())
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				c := color.NRGBAModel.Convert(src.At(x, y)).(color.NRGBA)
+				ppm = append(ppm, c.R, c.G, c.B)
+			}
+		}
+		for _, cc := range jxlColorCases {
+			t.Run(cc.name, func(t *testing.T) {
+				var buf bytes.Buffer
+				if err := hdrpng.Encode(&buf, &hdrpng.Image{Pixels: src, Color: cc.color}, nil); err != nil {
+					t.Fatal(err)
+				}
+				dir := t.TempDir()
+				writeFile(t, dir, "enum.jxl", cjxlEncode(t, dir, buf.Bytes(), "-d", "1"))
+				djxl.run(t, dir, "--quiet", "--icc_out=profile.icc", "enum.jxl", "out.png")
+				profile := readFile(t, filepath.Join(dir, "profile.icc"))
+				writeFile(t, dir, "in.ppm", ppm)
+				cjxl.run(t, dir, "--quiet", "-d", "0", "-x", "icc_pathname=profile.icc", "in.ppm", "out.jxl")
+				p, err := parseJXL(readFile(t, filepath.Join(dir, "out.jxl")))
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err := jxl.ReplaceICC(p.codestream, p.level, profile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("%d-byte profile in %d bytes of headers, cjxl's in %d", len(profile), len(out)-len(p.codestream)+p.headers.Len, p.headers.Len)
+				check(t, out, djxlDecode(t, p.codestream))
+			})
+		}
+	})
+
+	cases := []struct {
+		name string
+		opts []string
+	}{
+		{"progressive", []string{"-d", "1", "-p"}},
+		{"modular", []string{"-d", "0", "-g", "0"}},
+		{"centre-first-modular", []string{"-d", "0", "-g", "0", "--group_order=1", "--center_x=0"}},
+	}
+	for _, c := range imagetest.Corpus() {
+		t.Run(c.Name, func(t *testing.T) {
+			in := inputPNG(t, c.Image)
+			for _, cc := range cases {
+				p, err := parseJXL(cjxlEncode(t, t.TempDir(), in, cc.opts...))
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := djxlDecode(t, p.codestream)
+				offset := p.headers.Len
+				for k, fr := range p.frames {
+					n := len(fr.Sections)
+					if n == 1 {
+						offset = fr.End
+						continue
+					}
+					random := make([]uint32, n)
+					for i := range random {
+						random[i] = uint32(i)
+					}
+					rng := rand.New(rand.NewPCG(uint64(n), uint64(k)))
+					rng.Shuffle(n, func(i, j int) { random[i], random[j] = random[j], random[i] })
+					reversed := make([]uint32, n)
+					for i := range reversed {
+						reversed[i] = uint32(n - 1 - i)
+					}
+					for _, perm := range [][]uint32{random, reversed, nil} {
+						t.Run(fmt.Sprintf("%s/frame%d-%d", cc.name, k, len(perm)), func(t *testing.T) {
+							out, err := jxl.PermuteSections(p.codestream, offset, p.headers, p.level, perm)
+							if err != nil {
+								t.Fatal(err)
+							}
+							check(t, out, want)
+						})
+					}
+					offset = fr.End
+				}
+			}
+		})
 	}
 }

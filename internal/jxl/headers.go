@@ -98,18 +98,26 @@ func limitsOf(level int) (levelLimits, error) {
 // this package cannot parse yet: one with an extra channel of a type it
 // does not know.
 func ParseHeaders(codestream []byte, level int) (*Headers, error) {
+	h, _, err := parseHeaders(codestream, level)
+	return h, err
+}
+
+// parseHeaders is ParseHeaders, and also returns the position, in bits
+// after the signature, at which the headers end before the ICC profile
+// and the padding.
+func parseHeaders(codestream []byte, level int) (*Headers, uint64, error) {
 	limits, err := limitsOf(level)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(codestream) < len(signature) {
 		if string(codestream) == string(signature[:len(codestream)]) {
-			return nil, io.ErrUnexpectedEOF
+			return nil, 0, io.ErrUnexpectedEOF
 		}
-		return nil, FormatError("missing codestream signature")
+		return nil, 0, FormatError("missing codestream signature")
 	}
 	if [2]byte(codestream) != signature {
-		return nil, FormatError("missing codestream signature")
+		return nil, 0, FormatError("missing codestream signature")
 	}
 
 	// The order of the headers is that of libjxl's JxlDecoderReadBasicInfo
@@ -123,27 +131,28 @@ func ParseHeaders(codestream []byte, level int) (*Headers, error) {
 		checkLevel(r, h.Size, limits)
 	}
 	if r.err != nil {
-		return nil, r.err
+		return nil, 0, r.err
 	}
 	h.Metadata = readImageMetadata(r, limits)
 	if r.err != nil {
-		return nil, r.err
+		return nil, 0, r.err
 	}
 	h.Transform = readCustomTransformData(r, h.Metadata.XYBEncoded)
 	if r.err != nil {
-		return nil, r.err
+		return nil, 0, r.err
 	}
+	iccPos := r.pos
 	if h.Metadata.Color.WantICC {
 		if h.ICC = readICC(r); r.err != nil {
-			return nil, r.err
+			return nil, 0, r.err
 		}
 	}
 	r.zeroPadToByte()
 	if r.err != nil {
-		return nil, r.err
+		return nil, 0, r.err
 	}
 	h.Len = len(signature) + int(r.pos/8)
-	return h, nil
+	return h, iccPos, nil
 }
 
 // checkLevel checks the image dimensions against the limits of the
