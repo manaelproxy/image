@@ -14,6 +14,8 @@ Code, identifiers, commit messages, and quoted technical terms stay as-is in eit
 
 Every Markdown document this repository owns (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `PATENTS.md`, `THIRD_PARTY.md`, this file) is written in English, and so are Go test names (`t.Run` labels and `Test*` functions). There are no translated copies, because a translation nothing checks drifts from its original.
 
+Each paragraph of those documents holds one topic, as "Documentation" in `CONTRIBUTING.md` describes. A change that adds a topic starts a paragraph or a list item of its own rather than appending sentences to the paragraph before it, because paragraphs grown that way have reached thousands of words that no reader can scan.
+
 What is filed on GitHub is English too: Issue titles and bodies, pull request titles and bodies, and commit messages, whatever language the session is held in. They outlive the session and are read by contributors who never saw it.
 
 ## Issue references in documentation and code comments
