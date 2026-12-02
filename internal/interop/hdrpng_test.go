@@ -29,6 +29,8 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"image/draw"
+	"image/png"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -322,6 +324,87 @@ func TestHDRPNGFromAvifdec(t *testing.T) {
 					t.Errorf("Decode returned a %T whose samples are not those FFmpeg decodes", m.Pixels)
 				}
 				checkSpace(t, m, tt.p, tt.t)
+			})
+		}
+	}
+}
+
+// TestHDRPNGDecodeMetadata checks that hdrpng.Decode reads, byte for
+// byte, the Exif and XMP that independent tools write. avifdec writes,
+// with libpng, a 16-bit PNG file from an AVIF file that avifenc made from
+// each image with the PQ code points and with the Exif and XMP, which it
+// stores in an eXIf and an iTXt chunk as given; Decode must return them,
+// the cICP chunk, and the samples that image/png decodes. FFmpeg's png
+// encoder writes, from a file of each sample format with a PQ cICP chunk,
+// the Exif and the XMP, an eXIf chunk of its own making, which is compared
+// with the data of that chunk, and no XMP; Decode must return the rest as
+// it returns the file that FFmpeg writes without metadata.
+func TestHDRPNGDecodeMetadata(t *testing.T) {
+	pq := &hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}
+	for _, c := range hdrpngImages(t) {
+		t.Run("avifdec/"+c.Name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeInputPNG(t, dir, "in.png", c.Image)
+			writeFile(t, dir, "exif.bin", webpTestExif)
+			writeFile(t, dir, "xmp.xml", webpTestXMP)
+			avifenc.run(t, dir, "-s", "9", "-d", "10", "--cicp", "9/16/9", "-r", "full", "--ignore-icc", "--exif", "exif.bin", "--xmp", "xmp.xml", "in.png", "out.avif")
+			avifdec.run(t, dir, "-d", "16", "out.avif", "out.png")
+			data := readFile(t, filepath.Join(dir, "out.png"))
+			m, err := hdrpng.Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(m.Exif, webpTestExif) || !bytes.Equal(m.XMP, webpTestXMP) {
+				t.Errorf("Decode returned Exif %q and XMP %q, want %q and %q", m.Exif, m.XMP, webpTestExif, webpTestXMP)
+			}
+			if m.Color.CICP == nil || *m.Color.CICP != *pq {
+				t.Errorf("cICP %+v, want %+v", m.Color.CICP, pq)
+			}
+			want, err := png.Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("image/png: %v", err)
+			}
+			if !reflect.DeepEqual(m.Pixels, want) {
+				t.Errorf("Decode returned a %T other than the %T that image/png decodes", m.Pixels, want)
+			}
+		})
+		b := c.Image.Bounds()
+		for name, dst := range map[string]draw.Image{
+			"gray": image.NewGray(b), "gray16": image.NewGray16(b),
+			"nrgba": image.NewNRGBA(b), "nrgba64": image.NewNRGBA64(b),
+		} {
+			draw.Draw(dst, b, c.Image, b.Min, draw.Src)
+			t.Run("FFmpeg/"+c.Name+"/"+name, func(t *testing.T) {
+				reencode := func(m *hdrpng.Image) []byte {
+					var buf bytes.Buffer
+					if err := hdrpng.Encode(&buf, m, nil); err != nil {
+						t.Fatal(err)
+					}
+					dir := t.TempDir()
+					writeFile(t, dir, "in.png", buf.Bytes())
+					ffmpeg.run(t, dir, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "in.png", "-c:v", "png", "-f", "image2", "out.png")
+					return readFile(t, filepath.Join(dir, "out.png"))
+				}
+				data := reencode(&hdrpng.Image{Pixels: dst, Color: hdrpng.Color{CICP: pq}, Exif: webpTestExif, XMP: webpTestXMP})
+				exif, ok := pngChunkData(t, data, "eXIf")
+				if !ok {
+					t.Fatal("FFmpeg wrote no eXIf chunk")
+				}
+				m, err := hdrpng.Decode(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(m.Exif, exif) || m.XMP != nil {
+					t.Errorf("Decode returned Exif %q and XMP %q, want %q and none", m.Exif, m.XMP, exif)
+				}
+				want, err := hdrpng.Decode(bytes.NewReader(reencode(&hdrpng.Image{Pixels: dst, Color: hdrpng.Color{CICP: pq}})))
+				if err != nil {
+					t.Fatalf("the file without metadata: %v", err)
+				}
+				m.Exif = nil
+				if !reflect.DeepEqual(m, want) {
+					t.Error("Decode returned a different image from the file without metadata")
+				}
 			})
 		}
 	}

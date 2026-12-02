@@ -23,6 +23,7 @@ package hdrpng
 import (
 	"bytes"
 	"errors"
+	"image"
 	"image/png"
 	"io"
 	"os"
@@ -43,8 +44,9 @@ const fuzzMaxPixels = 1 << 16
 // FuzzDecode checks that Decode and DecodeConfig return a documented
 // error for arbitrary bytes, or what they document: the pixels that
 // png.Decode returns, the configuration that png.DecodeConfig returns, the
-// same colour chunks from both, and a colour space that Linear converts
-// or rejects with an error.
+// same colour chunks from both, Exif and XMP as checkDecodedMetadata
+// checks them, and a colour space that Linear converts or rejects with an
+// error.
 func FuzzDecode(f *testing.F) {
 	for _, c := range apngtest.FormatCases() {
 		b, _ := testFile(c.Format, c.TRNS, pqChunk, mdcvChunk, clliChunk)
@@ -54,6 +56,11 @@ func FuzzDecode(f *testing.F) {
 	f.Add(b)
 	b, _ = testFile(apngtest.Format{ColorType: 3, Depth: 4}, true, srgbChunk, gamaChunk)
 	f.Add(b)
+	b, _ = testFile(rgb16, false, pqChunk, exifChunk(testExif), xmpChunk(testXMP))
+	f.Add(b)
+	g8 := apngtest.Format{ColorType: 0, Depth: 8}
+	f.Add(apngtest.File(apngtest.IHDR(3, 2, g8), exifChunk([]byte("II*\x00\x08\x00\x00\x00")), apngtest.IDAT(apngtest.ImageData(apngtest.Patterned(image.Rect(0, 0, 3, 2), g8, nil, 0), g8)),
+		itxtChunk("XML:com.adobe.xmp", true, testXMP, "en", "XMP"), apngtest.IEND()))
 	files, _ := filepath.Glob(filepath.Join("testdata", "*.png"))
 	for _, name := range files {
 		b, err := os.ReadFile(name)
@@ -108,6 +115,7 @@ func checkDecode(t *testing.T, data []byte) {
 	if m.Color.MasteringDisplay != nil && m.Color.CICP == nil {
 		t.Fatal("mDCV without cICP")
 	}
+	checkDecodedMetadata(t, data, m)
 	_, tf, serr := m.Color.Space()
 	l, lerr := m.Linear(ReferenceWhite, DefaultHLGPeak)
 	if serr != nil {
@@ -125,16 +133,46 @@ func checkDecode(t *testing.T, data []byte) {
 	}
 }
 
+// checkDecodedMetadata checks the Exif and XMP that Decode returned in m
+// for data: each is nil or not empty and at most 16 MiB, the Exif is
+// bytes of data that start with a byte-order mark, and Encode writes them
+// so that Decode returns them again, or rejects XMP that is not UTF-8 or
+// holds a null byte, which Decode returns as it is.
+func checkDecodedMetadata(t *testing.T, data []byte, m *Image) {
+	for _, item := range [][]byte{m.Exif, m.XMP} {
+		if item != nil && len(item) == 0 || len(item) > 1<<24 {
+			t.Fatalf("Decode returned an item of metadata of %d bytes, nil %v", len(item), item == nil)
+		}
+	}
+	if m.Exif != nil && (!bytes.Contains(data, m.Exif) ||
+		!bytes.HasPrefix(m.Exif, []byte("II*\x00")) && !bytes.HasPrefix(m.Exif, []byte("MM\x00*"))) {
+		t.Fatalf("Decode returned Exif %q, not bytes of the datastream from a byte-order mark", m.Exif)
+	}
+	var buf bytes.Buffer
+	err := Encode(&buf, &Image{Pixels: image.NewGray(image.Rect(0, 0, 1, 1)), Exif: m.Exif, XMP: m.XMP}, nil)
+	if !utf8.Valid(m.XMP) || bytes.IndexByte(m.XMP, 0) >= 0 {
+		var fe FormatError
+		if !errors.As(err, &fe) {
+			t.Fatalf("Encode of XMP %q: error %v, want a FormatError", m.XMP, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("Encode of the metadata that Decode returned: %v", err)
+	}
+	checkMetadata(t, decode(t, buf.Bytes()), m.Exif, m.XMP)
+}
+
 // FuzzEncode checks that Encode either returns a documented error before
 // writing anything, or writes a datastream that Decode reads back with
-// the same colour chunks and the samples that png.Decode returns for what
-// png.Encode writes, with the Exif and XMP in eXIf and iTXt chunks. The
-// image is the one that data decodes to, with its colour chunks, or a
-// gradient with colour chunks made from the other arguments: flags says
-// which chunks it has, and whether they replace those of the decoded
-// image. Exif and XMP are given as exif and xmp, which Encode rejects
-// unless the Exif starts with a byte-order mark and the XMP is UTF-8
-// without a null byte.
+// the same colour chunks, Exif and XMP, and the samples that png.Decode
+// returns for what png.Encode writes, with the Exif and XMP in eXIf and
+// iTXt chunks. The image is the one that data decodes to, with its
+// colour chunks, or a gradient with colour chunks made from the other
+// arguments: flags says which chunks it has, and whether they replace
+// those of the decoded image. Exif and XMP are given as exif and xmp,
+// which Encode rejects unless the Exif starts with a byte-order mark and
+// the XMP is UTF-8 without a null byte.
 func FuzzEncode(f *testing.F) {
 	b, _ := testFile(rgb16, false, hlgChunk, mdcvChunk, clliChunk, iccpChunk("a b", testICC), gamaChunk, chrmChunk)
 	f.Add(b, uint16(0), uint32(0), "", []byte(nil), uint32(0), uint32(0), uint8(0), []byte(nil), []byte(nil))
@@ -194,6 +232,7 @@ func checkEncode(t *testing.T, data []byte, flags uint16, cicp uint32, name stri
 	if !reflect.DeepEqual(got.Color, m.Color) {
 		t.Fatalf("Color %+v, want %+v", got.Color, m.Color)
 	}
+	checkMetadata(t, got, exif, xmp)
 	var want bytes.Buffer
 	if err := png.Encode(&want, m.Pixels); err != nil {
 		t.Fatal(err)

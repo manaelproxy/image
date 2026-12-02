@@ -56,7 +56,17 @@ var (
 	typeSRGB = chunkType{'s', 'R', 'G', 'B'}
 	typeGAMA = chunkType{'g', 'A', 'M', 'A'}
 	typeCHRM = chunkType{'c', 'H', 'R', 'M'}
+	typeEXIF = chunkType(pngmeta.TypeEXIf)
+	typeITXT = chunkType(pngmeta.TypeITXt)
 )
+
+// xmpKeyword is the keyword of an iTXt chunk of XMP with the null
+// separator that ends it, Section 11.3.3.4, as the chunk's data starts.
+const xmpKeyword = pngmeta.XMPKeyword + "\x00"
+
+// exifMarkLength is the length of the byte-order mark that starts the
+// Exif of an eXIf chunk, Section 11.3.4.5.2.
+const exifMarkLength = 4
 
 // colorChunks are the colour chunks that the scanner reads, in the order
 // of the bits that record which of them it has seen. Each may appear
@@ -88,11 +98,13 @@ const (
 )
 
 // scanner reads the chunks of a PNG datastream, checks them against the
-// rules of Sections 5 and 11 that bear on the colour chunks and on the
-// datastream that it gives image/png, and reads the colour chunks. It
-// keeps, in out, a datastream of the chunks that image/png decodes the
-// image from, IHDR, PLTE, tRNS, IDAT and IEND, so that the ancillary
-// chunks that image/png ignores take no memory.
+// rules of Sections 5 and 11 that bear on the colour chunks, the metadata
+// chunks and the datastream that it gives image/png, and reads the colour
+// and metadata chunks. It keeps, in out, a datastream of the chunks that
+// image/png decodes the image from, IHDR, PLTE, tRNS, IDAT and IEND, so
+// that the other ancillary chunks that image/png ignores take no memory,
+// but for the eXIf chunk and the first iTXt chunk of XMP, which Decode
+// keeps.
 type scanner struct {
 	r io.Reader
 	// config stops the scanner at the first IDAT chunk, for DecodeConfig.
@@ -108,10 +120,22 @@ type scanner struct {
 	havePLTE          bool
 	inIDAT, afterIDAT bool
 	color             Color
+
+	// haveEXIF is set once the eXIf chunk has been read, which may occur
+	// once, and haveXMP once the first iTXt chunk of XMP has.
+	haveEXIF, haveXMP bool
+	// exif is the Exif of the eXIf chunk, checked as it is read, and xmp
+	// the data of the first iTXt chunk of XMP, which Decode parses once
+	// every chunk has been checked. DecodeConfig keeps neither.
+	exif, xmp []byte
+	// exifMark holds the start of the eXIf chunk's data, its byte-order
+	// mark, until the chunk's CRC has been checked.
+	exifMark [exifMarkLength]byte
 }
 
 // Decode reads a PNG image from r and returns its samples, as png.Decode
-// returns them, and its colour chunks, as Color describes them.
+// returns them, its colour chunks, as Color describes them, and its Exif
+// and XMP.
 //
 // It reads the datastream to the end of its IEND chunk, and checks every
 // chunk before it decodes the image: the signature, every CRC, the colour
@@ -122,15 +146,34 @@ type scanner struct {
 // datastream is read as a still image: its default image, which a decoder
 // without APNG support displays.
 //
+// The Exif is that of the eXIf chunk, Section 11.3.4.5, and the XMP the
+// text of the first iTXt chunk with the keyword XML:com.adobe.xmp,
+// Section 11.3.3.1, Table 21, decompressed if it is compressed. Other
+// iTXt chunks, the other text chunks and later iTXt chunks of XMP are
+// read past. Section 5.6, Table 7, allows one eXIf chunk, before IDAT; a
+// second one, or one after IDAT, returns a FormatError, as does one that
+// does not start with a byte-order mark, "II*\x00" or "MM\x00*", which
+// Section 11.3.4.5.2 has a decoder check. Once every chunk has been
+// checked, and before the image is decoded, the iTXt chunk of XMP is
+// parsed, and one that Section 11.3.3.4 does not allow returns a
+// FormatError. Exif of more than 16 MiB returns an UnsupportedError
+// before anything is allocated for it, and compressed XMP once 16 MiB and
+// one more byte have been decompressed. The metadata is not parsed or
+// applied, so XMP is returned without a check that it is UTF-8.
+//
 // Decode returns a FormatError for a malformed datastream, including one
 // that image/png reads but that breaks a rule of PNG Third Edition on the
-// colour chunks or on the order of chunks, an UnsupportedError for an
-// unknown critical chunk, an image of more than 2^28 pixels or an ICC
-// profile of more than 16 MiB, and io.ErrUnexpectedEOF for a datastream
-// that ends before its IEND chunk.
+// colour chunks, on the metadata chunks or on the order of chunks, an
+// UnsupportedError for an unknown critical chunk, an image of more than
+// 2^28 pixels or an ICC profile, Exif or XMP of more than 16 MiB, and
+// io.ErrUnexpectedEOF for a datastream that ends before its IEND chunk.
 func Decode(r io.Reader) (*Image, error) {
 	s := &scanner{r: r}
 	if err := s.scan(); err != nil {
+		return nil, err
+	}
+	xmp, err := s.parseXMP()
+	if err != nil {
 		return nil, err
 	}
 	m, err := png.Decode(bytes.NewReader(s.out))
@@ -140,17 +183,21 @@ func Decode(r io.Reader) (*Image, error) {
 	if b := m.Bounds(); b != image.Rect(0, 0, s.width, s.height) {
 		return nil, FormatError(fmt.Sprintf("image/png decoded a %v image for a %dx%d datastream", b, s.width, s.height))
 	}
-	return &Image{Pixels: m, Color: s.color}, nil
+	return &Image{Pixels: m, Color: s.color, Exif: s.exif, XMP: xmp}, nil
 }
 
 // DecodeConfig returns the configuration of a PNG image, as
 // png.DecodeConfig does, with its colour chunks, without decoding its
 // image data. It reads r up to the header of the first IDAT chunk, since
 // every colour chunk comes before it, and checks what it reads as Decode
-// does, returning the same errors for it. It keeps only the IHDR, PLTE
-// and tRNS chunks, of at most 768 bytes, and the colour chunks, so that
-// it allocates a fixed amount whatever the input, but for an ICC profile,
-// which takes up to the size of its iCCP chunk and 16 MiB decompressed.
+// does, returning the same errors for it, but for the iTXt chunk of XMP,
+// which it does not parse, since such a chunk may also follow the image
+// data. It checks the place and number of the eXIf chunk, and the size and
+// byte-order mark of its Exif, but returns neither the Exif nor the XMP.
+// It keeps only the IHDR, PLTE and tRNS chunks, of at most 768 bytes, and
+// the colour chunks, so that it allocates a fixed amount whatever the
+// input, but for an ICC profile, which takes up to the size of its iCCP
+// chunk and 16 MiB decompressed.
 func DecodeConfig(r io.Reader) (Config, error) {
 	s := &scanner{r: r, config: true}
 	if err := s.scan(); err != nil {
@@ -274,6 +321,10 @@ func (s *scanner) scan() error {
 				return err
 			}
 			return s.checkColor()
+		case typeEXIF:
+			err = s.exifChunk(n)
+		case typeITXT:
+			err = s.textChunk(n)
 		default:
 			if i := slices.Index(colorChunks[:], t); i >= 0 {
 				err = s.colorChunk(i, t, n)
@@ -553,6 +604,94 @@ func (s *scanner) iccp(n uint32) error {
 	}
 	s.color.ICCProfileName, s.color.ICCProfile = name, profile
 	return nil
+}
+
+// exifChunk reads an eXIf chunk of n bytes, Section 11.3.4.5, whose data
+// is the Exif, and checks its size and byte-order mark.
+func (s *scanner) exifChunk(n uint32) error {
+	// Section 5.6, Table 7: one eXIf chunk, before IDAT.
+	switch {
+	case s.haveEXIF:
+		return FormatError("more than one eXIf chunk")
+	case s.inIDAT || s.afterIDAT:
+		return FormatError("eXIf chunk after IDAT")
+	case n > pngmeta.MaxSize:
+		return UnsupportedError(fmt.Sprintf("Exif of %d bytes, more than %d", n, pngmeta.MaxSize))
+	}
+	s.haveEXIF = true
+	// The byte-order mark is read apart from the rest of the data, which
+	// DecodeConfig does not keep, and checked after the CRC.
+	mark := s.exifMark[:min(n, exifMarkLength)]
+	if _, err := io.ReadFull(s.r, mark); err != nil {
+		return eof(err)
+	}
+	s.crc = crc32.Update(s.crc, crc32.IEEETable, mark)
+	rest := n - uint32(len(mark))
+	if s.config {
+		if err := s.skip(typeEXIF, rest); err != nil {
+			return err
+		}
+	} else {
+		exif, err := s.appendData(append([]byte(nil), mark...), rest)
+		if err != nil {
+			return err
+		}
+		if _, err := s.checkCRC(typeEXIF); err != nil {
+			return err
+		}
+		s.exif = exif
+	}
+	// Section 11.3.4.5.2: decoders should check the byte-order mark.
+	if _, err := pngmeta.ParseEXIf(mark); err != nil {
+		return metaError(err)
+	}
+	return nil
+}
+
+// textChunk reads an iTXt chunk of n bytes, Section 11.3.3.4. Decode
+// keeps the data of the first one with the keyword of XMP, Section
+// 11.3.3.1, Table 21, for parseXMP; any other is read past, after as much
+// of its keyword as tells it apart, as DecodeConfig reads past them all.
+func (s *scanner) textChunk(n uint32) error {
+	if s.config || s.haveXMP {
+		return s.skip(typeITXT, n)
+	}
+	key := s.buf[:min(n, uint32(len(xmpKeyword)))]
+	if _, err := io.ReadFull(s.r, key); err != nil {
+		return eof(err)
+	}
+	s.crc = crc32.Update(s.crc, crc32.IEEETable, key)
+	rest := n - uint32(len(key))
+	if string(key) != xmpKeyword {
+		return s.skip(typeITXT, rest)
+	}
+	s.haveXMP = true
+	data, err := s.appendData(append([]byte(nil), key...), rest)
+	if err != nil {
+		return err
+	}
+	if _, err := s.checkCRC(typeITXT); err != nil {
+		return err
+	}
+	s.xmp = data
+	return nil
+}
+
+// parseXMP parses the iTXt chunk of XMP that the scanner kept, and returns
+// its text, or nil when the datastream holds none or its text is empty.
+func (s *scanner) parseXMP() ([]byte, error) {
+	if !s.haveXMP {
+		return nil, nil
+	}
+	xmp, _, err := pngmeta.ParseXMP(s.xmp)
+	s.xmp = nil
+	if err != nil {
+		return nil, metaError(err)
+	}
+	if len(xmp) == 0 {
+		return nil, nil
+	}
+	return xmp, nil
 }
 
 // checkColor checks the colour chunks together, once the last of them
