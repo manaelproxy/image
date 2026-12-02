@@ -26,7 +26,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"strconv"
 	"strings"
 
@@ -412,15 +411,23 @@ func real(name, s string) (float64, error) {
 // image has one XMP packet. The element then describes extra.about, the
 // resource that the properties describe, which is the empty string of the
 // specification's example in most packets.
-func primaryXMP(gainMapLength int64, extra *rdfPacket) []byte {
+//
+// primaryXMP returns false instead when the packet would be longer than
+// limit bytes, which appendRDF stops writing the properties at, so that
+// merging them takes memory in proportion to limit rather than to how
+// long the packet would be.
+func primaryXMP(gainMapLength int64, extra *rdfPacket, limit int) ([]byte, bool) {
 	w := newRDFPrefixes(map[string]string{"x": nsX, "rdf": nsRDF, "hdrgm": nsHDRGM, "Container": nsContainer, "Item": nsItem})
 	var about string
 	var attrs, elems []byte
 	if extra != nil {
 		about = extra.about
-		attrs, elems, _ = extra.appendRDF(w, "   ", math.MaxInt)
+		var ok bool
+		if attrs, elems, ok = extra.appendRDF(w, "   ", limit); !ok {
+			return nil, false
+		}
 	}
-	return fmt.Appendf(nil, `<x:xmpmeta xmlns:x="%s">
+	b := fmt.Appendf(nil, `<x:xmpmeta xmlns:x="%s">
  <rdf:RDF xmlns:rdf="%s">
   <rdf:Description rdf:about="%s" xmlns:hdrgm="%s" xmlns:Container="%s" xmlns:Item="%s"%s hdrgm:Version="1.0"%s>
    <Container:Directory>
@@ -437,6 +444,7 @@ func primaryXMP(gainMapLength int64, extra *rdfPacket) []byte {
  </rdf:RDF>
 </x:xmpmeta>`, nsX, nsRDF, attrEscaper.Replace(about), nsHDRGM, nsContainer, nsItem, w.decls, attrs,
 		semanticPrimary, mimeJPEG, semanticGainMap, mimeJPEG, gainMapLength, elems)
+	return b, len(b) <= limit
 }
 
 // gainMapXMP returns the XMP packet of the gain map image with the hdrgm

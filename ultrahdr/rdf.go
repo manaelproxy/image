@@ -106,9 +106,16 @@ type rdfProperty struct {
 // written into another packet.
 //
 // encoding/xml reads no DTD and expands no entities beyond the five
-// predefined ones, so what parseRDF keeps and the work it does are in
-// proportion to the size of the packet.
-func parseRDF(b []byte) (*rdfPacket, error) {
+// predefined ones, so the work parseRDF does is in proportion to the size
+// of the packet. What it keeps is bounded by limit too: it also returns a
+// FormatError once the properties it has read could not be written in
+// limit bytes, counting for each the fewest bytes that appendRDF writes it
+// in, with its names, its values and the xml:lang it is written with, so
+// that a packet whose properties no APP1 segment holds once written is not
+// kept whole, and for a start or end tag longer than limit bytes, which it
+// stops reading there, since encoding/xml reads a start tag whole with
+// several times its length in attributes.
+func parseRDF(b []byte, limit int) (*rdfPacket, error) {
 	p := &rdfPacket{prefixes: map[string]string{}}
 	type role uint8
 	const (
@@ -132,7 +139,29 @@ func parseRDF(b []byte) (*rdfPacket, error) {
 		// The depth of the property element that prop is.
 		propDepth int
 		seen      = map[xml.Name]bool{}
+		// size is the fewest bytes that appendRDF writes the properties
+		// read so far in.
+		size int
 	)
+	// grow adds n bytes to size, failing once it is more than limit.
+	grow := func(n int) error {
+		if n > limit-size {
+			return FormatError(fmt.Sprintf("XMP packet has properties that take more than %d bytes once written", limit))
+		}
+		size += n
+		return nil
+	}
+	// qlen returns the fewest bytes that appendRDF writes the name n in:
+	// its local name, after a prefix of one byte if it has a namespace.
+	qlen := func(n xml.Name) int {
+		if n.Space == "" {
+			return len(n.Local)
+		}
+		return len("p:") + len(n.Local)
+	}
+	// written returns the fewest bytes that appendRDF writes an attribute
+	// in, ` name="value"`.
+	written := func(n xml.Name, value string) int { return len(` =""`) + qlen(n) + len(value) }
 	// bindings holds the namespaces that each prefix is bound to by the
 	// elements of the stack, the innermost last.
 	bindings := map[string][]string{}
@@ -171,9 +200,18 @@ func parseRDF(b []byte) (*rdfPacket, error) {
 		p.props = append(p.props, pr)
 		return nil
 	}
-	d := xml.NewDecoder(bytes.NewReader(bytes.TrimPrefix(b, []byte(utf8BOM))))
+	in := &tagReader{b: bytes.TrimPrefix(b, []byte(utf8BOM))}
+	d := xml.NewDecoder(in)
 	for {
+		// A tag is read no further than limit bytes from its start.
+		in.end = len(in.b)
+		if off := int(d.InputOffset()); off+1 < len(in.b) && in.b[off] == '<' && in.b[off+1] != '!' && in.b[off+1] != '?' && limit < len(in.b)-off {
+			in.end = off + limit
+		}
 		tok, err := d.RawToken()
+		if in.cut {
+			return nil, FormatError(fmt.Sprintf("XMP packet has a tag longer than %d bytes", limit))
+		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -234,12 +272,26 @@ func parseRDF(b []byte) (*rdfPacket, error) {
 			}
 			switch {
 			case parent == roleProperty || parent == roleDescription:
+				// appendTokens writes the element as `<name/>` at the
+				// fewest, with its attributes, and with the xml:lang of
+				// the property on its first element unless it has its
+				// own.
+				n := len("</>") + qlen(name)
 				if parent == roleDescription {
 					if name.Space == "" || (name.Space == nsRDF && name != rdfType) {
 						return nil, FormatError(fmt.Sprintf("rdf:Description has the element {%s}%s, which is not a property", name.Space, name.Local))
 					}
 					prop = &rdfProperty{name: name, lang: stack[len(stack)-2].lang}
 					propDepth = len(stack)
+					if !names[xmlLang] {
+						n += len(prop.lang)
+					}
+				}
+				for _, a := range attrs {
+					n += written(a.Name, a.Value)
+				}
+				if err := grow(n); err != nil {
+					return nil, err
 				}
 				top.role = roleProperty
 				prop.tokens = append(prop.tokens, xml.StartElement{Name: name, Attr: attrs})
@@ -279,6 +331,15 @@ func parseRDF(b []byte) (*rdfPacket, error) {
 				case a.Name.Space == "" || (a.Name.Space == nsRDF && a.Name != rdfType):
 					return nil, FormatError(fmt.Sprintf("rdf:Description has the attribute {%s}%s, which is not a property", a.Name.Space, a.Name.Local))
 				default:
+					// appendRDF writes a property attribute in the scope
+					// of an xml:lang as an element with it.
+					n := written(a.Name, a.Value)
+					if a.Name != rdfType {
+						n += len(top.lang)
+					}
+					if err := grow(n); err != nil {
+						return nil, err
+					}
 					if err := add(rdfProperty{name: a.Name, value: a.Value, lang: top.lang}); err != nil {
 						return nil, err
 					}
@@ -318,6 +379,9 @@ func parseRDF(b []byte) (*rdfPacket, error) {
 			}
 		case xml.CharData:
 			if prop != nil {
+				if err := grow(len(t)); err != nil {
+					return nil, err
+				}
 				prop.tokens = append(prop.tokens, t.Copy())
 			} else if len(bytes.Trim(t, " \t\r\n")) != 0 {
 				return nil, FormatError("XMP packet has text outside its properties")
@@ -331,6 +395,39 @@ func parseRDF(b []byte) (*rdfPacket, error) {
 		return nil, FormatError("XMP packet has no root element")
 	}
 	return p, nil
+}
+
+// tagReader reads b to encoding/xml, which reads a start element whole,
+// with all its attributes, before returning it: it ends at end instead,
+// reporting cut, so that parseRDF can stop a tag that takes longer than
+// its limit. encoding/xml allocates for each attribute several times the
+// bytes it takes, so that a tag of many is what reading a packet takes
+// most memory for. Comments, processing instructions and text, which it
+// keeps as the bytes they are, are read to the end of b.
+type tagReader struct {
+	b   []byte
+	pos int
+	end int
+	cut bool
+}
+
+func (r *tagReader) ReadByte() (byte, error) {
+	if r.pos >= r.end {
+		r.cut = r.end < len(r.b)
+		return 0, io.EOF
+	}
+	r.pos++
+	return r.b[r.pos-1], nil
+}
+
+func (r *tagReader) Read(p []byte) (int, error) {
+	if r.pos >= r.end {
+		r.cut = r.end < len(r.b)
+		return 0, io.EOF
+	}
+	n := copy(p, r.b[r.pos:r.end])
+	r.pos += n
+	return n, nil
 }
 
 // rdfPrefixes assigns the prefixes of the namespaces that appendRDF
@@ -360,8 +457,10 @@ func newRDFPrefixes(fixed map[string]string) *rdfPrefixes {
 // declares it: the one that preferred holds for it if that is free, and
 // otherwise one generated, once every preferred prefix that is free has
 // been given, so that a generated one does not take it. Names without a
-// namespace keep none.
-func (w *rdfPrefixes) assign(uris []string, preferred map[string]string) {
+// namespace keep none. It stops, and reports false, before a declaration
+// would make the declarations longer than limit bytes, judged by the
+// prefix and the namespace unescaped, which escaping only lengthens.
+func (w *rdfPrefixes) assign(uris []string, preferred map[string]string, limit int) bool {
 	var rest []string
 	for _, uri := range uris {
 		if _, ok := w.byURI[uri]; ok || uri == "" {
@@ -377,7 +476,9 @@ func (w *rdfPrefixes) assign(uris []string, preferred map[string]string) {
 			rest = append(rest, uri)
 			continue
 		}
-		w.bind(prefix, uri)
+		if !w.bind(prefix, uri, limit) {
+			return false
+		}
 	}
 	k := 0
 	for _, uri := range rest {
@@ -387,17 +488,25 @@ func (w *rdfPrefixes) assign(uris []string, preferred map[string]string) {
 		for {
 			k++
 			if prefix := "ns" + strconv.Itoa(k); !w.taken[prefix] {
-				w.bind(prefix, uri)
+				if !w.bind(prefix, uri, limit) {
+					return false
+				}
 				break
 			}
 		}
 	}
+	return true
 }
 
-// bind gives the namespace uri the prefix and declares it.
-func (w *rdfPrefixes) bind(prefix, uri string) {
+// bind gives the namespace uri the prefix and declares it, unless the
+// declaration would make w.decls longer than limit bytes.
+func (w *rdfPrefixes) bind(prefix, uri string, limit int) bool {
+	if len(prefix)+len(uri) > limit-len(w.decls)-len(` xmlns:=""`) {
+		return false
+	}
 	w.byURI[uri], w.taken[prefix] = prefix, true
 	w.decls = fmt.Appendf(w.decls, ` xmlns:%s="%s"`, prefix, attrEscaper.Replace(uri))
+	return true
 }
 
 // qname returns the qualified name of n under the prefixes assigned.
@@ -433,13 +542,16 @@ var (
 // and every name with the prefix that its namespace is given, which may be
 // a long one that the packet declares once, a packet can be written much
 // longer than it is. appendRDF therefore stops, and reports false, once
-// attrs and elems hold more than limit bytes, checking it after each name
-// or value that it writes, so that it writes at most limit bytes and one
-// name or value more.
+// the declarations of w, attrs and elems hold more than limit bytes,
+// checking it after each name or value that it writes, so that it writes
+// at most limit bytes and one name or value more. parseRDF, given the
+// same limit, keeps no name or value longer than that.
 func (p *rdfPacket) appendRDF(w *rdfPrefixes, indent string, limit int) (attrs, elems []byte, ok bool) {
-	w.assign(p.namespaces(), p.prefixes)
+	if !w.assign(p.namespaces(), p.prefixes, limit) {
+		return nil, nil, false
+	}
 	for _, pr := range p.props {
-		if len(attrs)+len(elems) > limit {
+		if len(w.decls)+len(attrs)+len(elems) > limit {
 			return nil, nil, false
 		}
 		switch {
@@ -451,13 +563,13 @@ func (p *rdfPacket) appendRDF(w *rdfPrefixes, indent string, limit int) (attrs, 
 				indent, q, attrEscaper.Replace(pr.lang), textEscaper.Replace(pr.value), q)
 		default:
 			elems = append(elems, indent...)
-			if elems, ok = w.appendTokens(elems, pr.tokens, pr.lang, limit-len(attrs)); !ok {
+			if elems, ok = w.appendTokens(elems, pr.tokens, pr.lang, limit-len(w.decls)-len(attrs)); !ok {
 				return nil, nil, false
 			}
 			elems = append(elems, '\n')
 		}
 	}
-	if len(attrs)+len(elems) > limit {
+	if len(w.decls)+len(attrs)+len(elems) > limit {
 		return nil, nil, false
 	}
 	return attrs, elems, true

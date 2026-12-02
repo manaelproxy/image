@@ -208,7 +208,11 @@
 // besides the gain map and its accumulators; EncodeAll keeps the whole
 // file in memory before writing it, and so returns an UnsupportedError,
 // where an int is 32 bits, for a file of 2 GiB or more, which a byte
-// slice cannot hold.
+// slice cannot hold. The metadata can come from untrusted files, as the
+// decoders of other formats return it: EncodeAll merges XMP of up to 16
+// MiB into the packet of the primary image with up to as much again and
+// a few MiB, and returns a FormatError for XMP whose merged packet its
+// segment does not hold without writing the whole packet.
 //
 // The package keeps no mutable state, so DecodeAll and EncodeAll may be
 // called from any number of goroutines at once, each with its own reader

@@ -27,8 +27,11 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"io"
 	"math"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -546,11 +549,11 @@ func TestEncodeAllMetadata(t *testing.T) {
 					case !gainMap && !bytes.Equal(primary.xmp, m.XMP):
 						t.Errorf("XMP %q, want it as given", primary.xmp)
 					case gainMap && xmp != "":
-						p, err := parseRDF(m.XMP)
+						p, err := parseRDF(m.XMP, math.MaxInt)
 						if err != nil {
 							t.Fatal(err)
 						}
-						q, err := parseRDF(primary.xmp)
+						q, err := parseRDF(primary.xmp, math.MaxInt)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -593,7 +596,7 @@ func checkDecodedMetadata(t *testing.T, d, m *Image) {
 		}
 		return
 	}
-	p, err := parseRDF(m.XMP)
+	p, err := parseRDF(m.XMP, math.MaxInt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -603,12 +606,81 @@ func checkDecodedMetadata(t *testing.T, d, m *Image) {
 		}
 		return
 	}
-	q, err := parseRDF(d.XMP)
+	q, err := parseRDF(d.XMP, math.MaxInt)
 	if err != nil {
 		t.Fatalf("DecodeAll returned XMP %q that parseRDF rejects: %v", d.XMP, err)
 	}
 	if got, want := canonicalRDF(q), canonicalRDF(p); !slices.Equal(got, want) || q.about != p.about {
 		t.Errorf("DecodeAll returned XMP about %q holding %q, want about %q %q", q.about, got, p.about, want)
+	}
+}
+
+// TestEncodeAllMetadataMemory checks what EncodeAll allocates for XMP of
+// an image with a gain map at the 16 MiB bound whose merged packet would
+// be far longer than the XMP: property elements that share a long
+// xml:lang, which the merged packet writes with each of them, the
+// elements of one property in a namespace with a long prefix, which it
+// writes with each of their names, and namespaces of quotation marks,
+// which it declares with each escaped; and for a start tag of as many
+// attributes as fit, which encoding/xml would read whole. EncodeAll
+// returns a FormatError for each, and takes at most the XMP and the few
+// MiB that its documentation gives.
+func TestEncodeAllMetadataMemory(t *testing.T) {
+	const slack = 4 << 20
+	// fill returns open, then item repeated as often as fits in an XMP
+	// packet of the largest size with end, then end. item may hold %d,
+	// which is replaced with the number of the item.
+	fill := func(open, item, end string) []byte {
+		b := []byte(open)
+		for k := 0; ; k++ {
+			s := item
+			if strings.Contains(item, "%d") {
+				s = strings.ReplaceAll(item, "%d", strconv.Itoa(k))
+			}
+			if len(b)+len(s)+len(end) > maxMetadata {
+				break
+			}
+			b = append(b, s...)
+		}
+		return append(b, end...)
+	}
+	long := strings.Repeat("a", 30000)
+	for _, tc := range []struct {
+		name string
+		xmp  []byte
+	}{
+		{"property elements in a long xml:lang", fill(
+			`<rdf:RDF xmlns:rdf="`+nsRDF+`"><rdf:Description xmlns:a="u:a" xml:lang="`+long+`">`,
+			`<a:p%d/>`, `</rdf:Description></rdf:RDF>`)},
+		{"property element of a long prefix", fill(
+			`<rdf:RDF xmlns:rdf="`+nsRDF+`" xmlns:`+long+`="u:a"><rdf:Description xmlns:a="u:a"><a:p>`,
+			"<a:x/>", `</a:p></rdf:Description></rdf:RDF>`)},
+		{"namespaces of quotation marks", fill(
+			`<rdf:RDF xmlns:rdf="`+nsRDF+`"><rdf:Description>`,
+			`<a:p xmlns:a='u:%d`+strings.Repeat(`"`, 60000)+`'/>`, `</rdf:Description></rdf:RDF>`)},
+		{"start tag of many attributes", fill(
+			`<rdf:RDF xmlns:rdf="`+nsRDF+`"><rdf:Description xmlns:a="u:a"`,
+			` a:p%d=""`, `/></rdf:RDF>`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.xmp) < maxMetadata-1<<16 {
+				t.Fatalf("XMP of %d bytes, want nearly %d", len(tc.xmp), maxMetadata)
+			}
+			m := &Image{Base: testRGBA(image.Rect(0, 0, 16, 12)), XMP: tc.xmp, GainMap: testGray(4, 3), Metadata: publicMetadata(&testMetadata)}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			err := EncodeAll(io.Discard, m, nil)
+			runtime.ReadMemStats(&after)
+			var fe FormatError
+			if !errors.As(err, &fe) {
+				t.Errorf("EncodeAll: %v (%T), want a FormatError", err, err)
+			}
+			n := after.TotalAlloc - before.TotalAlloc
+			t.Logf("%d-byte XMP, %d bytes allocated: %v", len(tc.xmp), n, err)
+			if limit := uint64(len(tc.xmp) + slack); n > limit {
+				t.Errorf("EncodeAll allocated %d bytes, more than the %d of the XMP and %d", n, len(tc.xmp), slack)
+			}
+		})
 	}
 }
 
@@ -626,11 +698,11 @@ func TestEncodeAllMetadataErrors(t *testing.T) {
 	sized := func(n int) []byte {
 		return fmt.Appendf(nil, `<rdf:RDF xmlns:rdf="%s"><rdf:Description xmlns:a="u:a" a:b="%s"/></rdf:RDF>`, nsRDF, strings.Repeat("v", n))
 	}
-	p, err := parseRDF(sized(0))
+	p, err := parseRDF(sized(0), math.MaxInt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fits := maxXMP - len(primaryXMP(math.MaxUint32, p))
+	fits := maxXMP - len(mergedXMP(math.MaxUint32, p))
 	for _, tc := range []struct {
 		name    string
 		gainMap bool

@@ -21,9 +21,11 @@
 package ultrahdr
 
 import (
+	"bytes"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -136,7 +138,7 @@ func canonicalRDF(p *rdfPacket, skip ...string) []string {
 }
 
 func TestParseRDF(t *testing.T) {
-	p, err := parseRDF([]byte(testXMP))
+	p, err := parseRDF([]byte(testXMP), math.MaxInt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +192,7 @@ func TestParseRDF(t *testing.T) {
 			strings.Repeat("<a:b>", 1<<20) + strings.Repeat("</a:b>", 1<<20) + `</rdf:Description></rdf:RDF>`, 1, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := parseRDF([]byte(tc.xmp))
+			p, err := parseRDF([]byte(tc.xmp), math.MaxInt)
 			if err != nil || len(p.props) != tc.props || p.about != tc.about {
 				t.Errorf("parseRDF = %+v, %v, want %d properties about %q", p, err, tc.props, tc.about)
 			}
@@ -239,12 +241,51 @@ func TestParseRDFErrors(t *testing.T) {
 		{"directive-after-root", `<rdf:RDF xmlns:rdf="` + nsRDF + `"/><!DOCTYPE rdf:RDF>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := parseRDF([]byte(tc.xmp))
+			p, err := parseRDF([]byte(tc.xmp), math.MaxInt)
 			var fe FormatError
 			if !errors.As(err, &fe) {
 				t.Errorf("parseRDF = %+v, %v, want a FormatError", p, err)
 			}
 		})
+	}
+}
+
+// TestParseRDFLimit checks the limit of parseRDF: it reads the
+// properties of a packet when they are written in as many bytes as the
+// limit, since it counts the fewest bytes that they take, in packets
+// whose tags are shorter than that, and returns a FormatError for a limit
+// of a few bytes, and for a tag one byte longer than the limit, but not
+// for one as long.
+func TestParseRDFLimit(t *testing.T) {
+	for _, xmp := range []string{
+		testXMP,
+		`<rdf:RDF xmlns:rdf="` + nsRDF + `"><rdf:Description xml:lang="en" xmlns:a="u:a" rdf:type="u:t" a:b="c&quot;"><a:d>e<a:f a:g="h" j="k"><l/></a:f></a:d><a:i xml:lang="de"/></rdf:Description></rdf:RDF>`,
+		// Elements without a namespace, which are written without a
+		// prefix, as many as make them longer than the tags.
+		`<rdf:RDF xmlns:rdf="` + nsRDF + `"><rdf:Description xmlns:a="u:a"><a:p>` + strings.Repeat("<l/>", 20) + `</a:p></rdf:Description></rdf:RDF>`,
+	} {
+		p, err := parseRDF([]byte(xmp), math.MaxInt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attrs, elems, _ := p.appendRDF(newRDFPrefixes(map[string]string{"x": nsX, "rdf": nsRDF}), "", math.MaxInt)
+		if _, err := parseRDF([]byte(xmp), len(attrs)+len(elems)); err != nil {
+			t.Errorf("parseRDF with a limit of the %d bytes the properties are written in: %v", len(attrs)+len(elems), err)
+		}
+		var fe FormatError
+		if _, err := parseRDF([]byte(xmp), 8); !errors.As(err, &fe) {
+			t.Errorf("parseRDF with a limit of 8 bytes: %v, want a FormatError", err)
+		}
+	}
+	const n = 300
+	open := `<rdf:RDF xmlns:rdf="` + nsRDF + `" xmlns:z="u:`
+	xmp := []byte(open + strings.Repeat("z", n-len(open)-len(`">`)) + `"><rdf:Description xmlns:a="u:a" a:b="c"/></rdf:RDF>`)
+	if _, err := parseRDF(xmp, n); err != nil {
+		t.Errorf("parseRDF of a tag of %d bytes with a limit of as many: %v", n, err)
+	}
+	var fe FormatError
+	if _, err := parseRDF(xmp, n-1); !errors.As(err, &fe) {
+		t.Errorf("parseRDF of a tag of %d bytes with a limit of one byte less: %v, want a FormatError", n, err)
 	}
 }
 
@@ -268,29 +309,43 @@ func TestPrimaryXMPMerge(t *testing.T) {
 		// The namespaces of the wrapper and of RDF as properties.
 		`<rdf:RDF xmlns:rdf="` + nsRDF + `" xmlns:y="adobe:ns:meta/"><rdf:Description rdf:type="u:t"><y:p><rdf:Bag><rdf:li>v</rdf:li></rdf:Bag></y:p></rdf:Description></rdf:RDF>`,
 	} {
-		p, err := parseRDF([]byte(xmp))
+		p, err := parseRDF([]byte(xmp), math.MaxInt)
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkMerged(t, p, 1234)
 	}
 	// The packet without properties is the container's alone.
-	empty, err := parseRDF([]byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`))
+	empty, err := parseRDF([]byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`), math.MaxInt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := string(primaryXMP(99, empty)), string(primaryXMP(99, nil)); got != want {
+	if got, want := string(mergedXMP(99, empty)), string(mergedXMP(99, nil)); got != want {
 		t.Errorf("primaryXMP without properties:\n%s\nwant\n%s", got, want)
 	}
+}
+
+// mergedXMP returns the packet that primaryXMP writes without a limit.
+func mergedXMP(gainMapLength int64, extra *rdfPacket) []byte {
+	b, _ := primaryXMP(gainMapLength, extra, math.MaxInt)
+	return b
 }
 
 // checkMerged checks the packet that primaryXMP writes with the
 // properties of p and a gain map image of gainMapLength bytes: it is read
 // as the container's, hdrgm:Version and the directory, and parseRDF reads
 // from it the properties of p, saying the same, about the same resource.
+// primaryXMP writes the same packet with a limit of its length, and
+// reports false with one byte less.
 func checkMerged(t *testing.T, p *rdfPacket, gainMapLength int) {
 	t.Helper()
-	merged := primaryXMP(int64(gainMapLength), p)
+	merged := mergedXMP(int64(gainMapLength), p)
+	if b, ok := primaryXMP(int64(gainMapLength), p, len(merged)); !ok || !bytes.Equal(b, merged) {
+		t.Errorf("primaryXMP with a limit of its length: %t\n%s", ok, b)
+	}
+	if b, ok := primaryXMP(int64(gainMapLength), p, len(merged)-1); ok {
+		t.Errorf("primaryXMP with a limit of one byte less than its length:\n%s", b)
+	}
 	c, err := parseXMP(merged)
 	if err != nil {
 		t.Fatalf("parseXMP of the merged packet: %v\n%s", err, merged)
@@ -301,7 +356,7 @@ func checkMerged(t *testing.T, p *rdfPacket, gainMapLength int) {
 	if s, ok, err := c.gainMapSpan(100, 100+gainMapLength); err != nil || !ok || s != (span{100, gainMapLength}) {
 		t.Errorf("gainMapSpan = %v, %t, %v", s, ok, err)
 	}
-	q, err := parseRDF(merged)
+	q, err := parseRDF(merged, math.MaxInt)
 	if err != nil {
 		t.Fatalf("parseRDF of the merged packet: %v\n%s", err, merged)
 	}
