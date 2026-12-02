@@ -28,6 +28,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"math"
 	"slices"
 
 	"manael.org/x/image/internal/gainmap"
@@ -144,7 +145,9 @@ func decodedXMP(b []byte, gainMap bool) []byte {
 	if !gainMap {
 		return bytes.Clone(b)
 	}
-	p, err := parseRDF(b)
+	// The packet is no longer than its segment, and parseRDF would count
+	// the properties that are left out, so it is given no limit.
+	p, err := parseRDF(b, math.MaxInt)
 	if err != nil {
 		return nil
 	}

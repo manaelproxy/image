@@ -819,7 +819,7 @@ func TestDecodeAllExifXMP(t *testing.T) {
 	// The properties that DecodeAll returns from a packet of a file with a
 	// gain map, in canonical form.
 	userProps := func(packet string) []string {
-		p, err := parseRDF([]byte(packet))
+		p, err := parseRDF([]byte(packet), math.MaxInt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -877,11 +877,11 @@ func TestDecodeAllExifXMP(t *testing.T) {
 		{
 			name: "gain-map/merged-by-encode-all",
 			file: assemble(xmpFile(t, &testMetadata, false), func(n int) string {
-				p, err := parseRDF([]byte(testXMP))
+				p, err := parseRDF([]byte(testXMP), math.MaxInt)
 				if err != nil {
 					t.Fatal(err)
 				}
-				return string(primaryXMP(int64(n), p))
+				return string(mergedXMP(int64(n), p))
 			}),
 			xmp:     userProps(testXMP),
 			gainMap: true,
@@ -964,7 +964,7 @@ func TestDecodeAllExifXMP(t *testing.T) {
 			if len(m.XMP) > maxXMP {
 				t.Errorf("XMP of %d bytes, more than an APP1 segment holds", len(m.XMP))
 			}
-			p, err := parseRDF(m.XMP)
+			p, err := parseRDF(m.XMP, math.MaxInt)
 			if err != nil {
 				t.Fatalf("parseRDF of XMP %q: %v", m.XMP, err)
 			}

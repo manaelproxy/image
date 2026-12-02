@@ -146,7 +146,9 @@ const maxJPEGSide = 0xffff
 // hdrgm namespace nor the Container and Item ones, whose properties
 // EncodeAll writes itself, and the merged packet must fit, counting ten
 // digits for the length of the gain map image, so that whether it fits
-// does not depend on how image/jpeg compresses that image.
+// does not depend on how image/jpeg compresses that image. Nor may the
+// XMP have a start or end tag longer than 65504 bytes, which encoding/xml
+// would read whole, with its attributes.
 //
 // EncodeAll returns an UnsupportedError for an ICC profile, Exif or XMP
 // of more than 16 MiB, the bound of every codec of the module, and for
@@ -160,7 +162,12 @@ const maxJPEGSide = 0xffff
 // EncodeAll keeps the whole file in memory before writing it, since the
 // primary image records the size of the gain map image and its own size:
 // the two JPEG images and their segments, besides what image/jpeg
-// allocates.
+// allocates. To merge the XMP of an image with a gain map, it takes up to
+// as much again as the XMP and a few MiB, however much longer than its
+// segment holds the merged packet would be: it stops reading the XMP, and
+// writing the merged packet, once they show that the packet does not fit,
+// so that XMP of up to 16 MiB that DecodeAll of another format read from
+// an untrusted file can be given to it.
 func EncodeAll(w io.Writer, m *Image, o *Options) error {
 	b, err := encode(m, o)
 	if err != nil {
@@ -257,7 +264,10 @@ func encode(m *Image, o *Options) ([]byte, error) {
 	var p []byte
 	p = append(p, base[:2]...)
 	p = appendExif(p, m.Exif)
-	p = appendSegment(p, markerAPP1, xmpNamespace, primaryXMP(int64(len(gainMap)), extra))
+	// checkMetadata has checked that the packet fits its segment with the
+	// longest Item:Length.
+	xmp, _ := primaryXMP(int64(len(gainMap)), extra, math.MaxInt)
+	p = appendSegment(p, markerAPP1, xmpNamespace, xmp)
 	p = appendSegment(p, markerAPP2, isoNamespace, []byte{0, 0, 0, 0})
 	p = appendICC(p, m.ICCProfile)
 	// The MP endian field follows the marker, the length and "MPF\0".
@@ -311,7 +321,10 @@ func fileSize(limit uint64, mpf bool, sizes ...int) (uint64, error) {
 // hold no property in the namespaces whose properties primaryXMP writes
 // itself, hdrgm, Container and Item. Its merged packet is measured with
 // an Item:Length of ten digits, the most that a file smaller than 4 GiB
-// takes, since the gain map image is not encoded yet.
+// takes, since the gain map image is not encoded yet. parseRDF and
+// primaryXMP stop once the properties or the packet are longer than the
+// segment holds, so that what XMP of up to 16 MiB takes to merge does not
+// depend on how much longer than that it would be written.
 func checkMetadata(m *Image) (*rdfPacket, error) {
 	for _, item := range []struct {
 		name string
@@ -338,7 +351,7 @@ func checkMetadata(m *Image) (*rdfPacket, error) {
 		}
 		return nil, nil
 	}
-	extra, err := parseRDF(m.XMP)
+	extra, err := parseRDF(m.XMP, maxXMP)
 	if err != nil {
 		return nil, err
 	}
@@ -347,8 +360,8 @@ func checkMetadata(m *Image) (*rdfPacket, error) {
 			return nil, FormatError(fmt.Sprintf("XMP uses the namespace %s, whose properties EncodeAll writes itself", ns))
 		}
 	}
-	if n := len(primaryXMP(math.MaxUint32, extra)); n > maxXMP {
-		return nil, FormatError(fmt.Sprintf("XMP packet of %d bytes once merged with the container's, more than the %d that an APP1 segment holds", n, maxXMP))
+	if _, ok := primaryXMP(math.MaxUint32, extra, maxXMP); !ok {
+		return nil, FormatError(fmt.Sprintf("XMP packet longer, once merged with the container's, than the %d bytes that an APP1 segment holds", maxXMP))
 	}
 	return extra, nil
 }
