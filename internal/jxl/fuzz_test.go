@@ -22,6 +22,8 @@ package jxl
 
 import (
 	"bytes"
+	"image"
+	"image/color"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -546,6 +548,114 @@ func FuzzEncodeModular(f *testing.F) {
 			}
 			checkEncoded(t, got, chans)
 		}
+	})
+}
+
+// FuzzEncodeImage checks that EncodeImage encodes any image of up to 40 ×
+// 40 pixels of one of the types of the image package that kind selects,
+// with bounds that start at x0, y0 and samples from data, and that Decode
+// decodes the file it writes to the samples that it documents: greyscale
+// exactly when every pixel is grey, alpha exactly when a pixel is not
+// opaque, associated with the colour exactly when the type multiplies the
+// colour by it, and 16 bits exactly when a sample needs them. With bit 3
+// of kind set, the image is 128 pixels wider and is encoded in groups of
+// 128 × 128, so that it spans several.
+func FuzzEncodeImage(f *testing.F) {
+	f.Add([]byte{}, uint8(0), uint8(0), uint8(0), int8(0), int8(0))
+	f.Add([]byte{0, 255, 3, 7, 128, 64}, uint8(1), uint8(16), uint8(12), int8(-3), int8(5))
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9}, uint8(2), uint8(39), uint8(2), int8(0), int8(-1))
+	f.Add([]byte{9, 9, 9, 0, 0, 0, 255}, uint8(3), uint8(5), uint8(30), int8(7), int8(7))
+	f.Add([]byte{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5}, uint8(4), uint8(30), uint8(20), int8(1), int8(2))
+	f.Add([]byte{7, 0, 200, 13, 99, 42, 1}, uint8(5), uint8(3), uint8(17), int8(-128), int8(127))
+	f.Add([]byte{5, 4, 3, 2, 1, 0}, uint8(6), uint8(9), uint8(2), int8(0), int8(0))
+	f.Add([]byte{255, 255, 0, 0}, uint8(7), uint8(20), uint8(20), int8(3), int8(0))
+	f.Add([]byte{1, 1, 1, 255, 2, 2, 2, 255}, uint8(8), uint8(7), uint8(1), int8(0), int8(1))
+	f.Add([]byte{17, 34, 51, 68}, uint8(10), uint8(4), uint8(4), int8(-9), int8(4))
+	f.Fuzz(func(t *testing.T, data []byte, kind, w, h uint8, x0, y0 int8) {
+		width, height := int(w)%40+1, int(h)%40+1
+		var opts *ModularOptions
+		if kind&8 != 0 {
+			width += 128
+			opts = &ModularOptions{GroupDim: 128}
+		}
+		r := image.Rect(int(x0), int(y0), int(x0)+width, int(y0)+height)
+		var m image.Image
+		var pix []byte
+		var planes [][]byte
+		switch kind & 7 {
+		case 0:
+			g := image.NewGray(r)
+			m, pix = g, g.Pix
+		case 1:
+			g := image.NewGray16(r)
+			m, pix = g, g.Pix
+		case 2:
+			n := image.NewNRGBA(r)
+			m, pix = n, n.Pix
+		case 3:
+			n := image.NewRGBA(r)
+			m, pix = n, n.Pix
+		case 4:
+			n := image.NewNRGBA64(r)
+			m, pix = n, n.Pix
+		case 5:
+			n := image.NewRGBA64(r)
+			m, pix = n, n.Pix
+		case 6:
+			// A palette of colours of each kind, from the end of data.
+			pal := make(color.Palette, 6)
+			p := image.NewPaletted(r, pal)
+			var k [24]byte
+			for i := range k {
+				if len(data) != 0 {
+					k[i] = data[len(data)-1-i%len(data)]
+				}
+			}
+			pal[0] = color.NRGBA{k[0], k[1], k[2], k[3]}
+			pal[1] = color.RGBA{min(k[4], k[7]), min(k[5], k[7]), min(k[6], k[7]), k[7]}
+			pal[2] = color.NRGBA64{uint16(k[8])<<8 | uint16(k[9]), uint16(k[10]), uint16(k[11]) << 8, uint16(k[12]) * 257}
+			pal[3] = color.Gray{k[13]}
+			pal[4] = color.NYCbCrA{YCbCr: color.YCbCr{Y: k[14], Cb: k[15], Cr: k[16]}, A: k[17]}
+			pal[5] = color.Alpha16{uint16(k[18])<<8 | uint16(k[19])}
+			m, pix = p, p.Pix
+		case 7:
+			n := image.NewNYCbCrA(r, image.YCbCrSubsampleRatio420)
+			m, planes = n, [][]byte{n.Y, n.Cb, n.Cr, n.A}
+		}
+		if pix != nil {
+			planes = [][]byte{pix}
+		}
+		if len(data) != 0 {
+			k := 0
+			for _, p := range planes {
+				for i := range p {
+					p[i] = data[k%len(data)]
+					k++
+				}
+			}
+		}
+		if p, ok := m.(*image.Paletted); ok {
+			for i := range p.Pix {
+				p.Pix[i] %= uint8(len(p.Palette))
+			}
+		}
+
+		straight := straightAlpha(m.ColorModel())
+		want := wantImage(m, straight)
+		gray, alpha, deep := true, false, false
+		for i := range want[0] {
+			gray = gray && want[0][i] == want[1][i] && want[1][i] == want[2][i]
+			alpha = alpha || want[3][i] != 0xffff
+			for _, s := range want {
+				deep = deep || s[i]%257 != 0
+			}
+		}
+		bits, level := uint32(8), 5
+		if deep {
+			bits, level = 16, 10
+		}
+		e := encodeImage(t, m, opts)
+		e.check(t, want, width, height, gray, alpha, alpha && !straight, bits, level)
 	})
 }
 

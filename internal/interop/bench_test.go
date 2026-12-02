@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/color"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -33,6 +34,7 @@ import (
 
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/webp"
 )
 
@@ -175,6 +177,120 @@ func avifBenchEncoders() []benchEncoder {
 	return encs
 }
 
+// jxlBenchEncoders are jxl.EncodeImage and cjxl losslessly, -d 0, at its
+// default effort, 7, and at effort 3, on one thread, --num_threads 0, as
+// jxl.EncodeImage encodes. cjxl is given the samples that jxl.EncodeImage
+// codes, as jxlInputPAM writes them.
+func jxlBenchEncoders() []benchEncoder {
+	decode := func(b *testing.B, data []byte) image.Image { return djxlImage(b, data) }
+	encs := []benchEncoder{
+		{name: "jxl-lossless", prepare: func(b *testing.B, m image.Image) func() []byte {
+			var buf bytes.Buffer
+			return func() []byte {
+				buf.Reset()
+				if err := jxl.EncodeImage(&buf, m, nil); err != nil {
+					b.Fatal(err)
+				}
+				return buf.Bytes()
+			}
+		}, decode: decode},
+	}
+	for _, e := range []string{"7", "3"} {
+		encs = append(encs, benchEncoder{
+			name: "cjxl-lossless-e" + e,
+			prepare: func(b *testing.B, m image.Image) func() []byte {
+				dir := b.TempDir()
+				args := append(jxlInputPAM(b, dir, "in.pam", m), "-d", "0", "-e", e, "--num_threads=0", "in.pam", "out.jxl")
+				return func() []byte {
+					cjxl.run(b, dir, args...)
+					return readFile(b, filepath.Join(dir, "out.jxl"))
+				}
+			},
+			decode: decode,
+		})
+	}
+	return encs
+}
+
+// jxlInputPAM writes to dir/name a PAM file of the samples that
+// jxl.EncodeImage codes for m, as jxlImageWant gives them, in greyscale
+// or RGB, with alpha or not, of 8 or 16 bits, and returns the options
+// that make cjxl code them as they are: --premultiply=1 when the alpha is
+// associated with the colour, and the arguments that keep cjxl quiet.
+func jxlInputPAM(tb testing.TB, dir, name string, m image.Image) []string {
+	tb.Helper()
+	want, bits, associated := jxlImageWant(m)
+	b := m.Bounds()
+	tuple := map[int]string{1: "GRAYSCALE", 2: "GRAYSCALE_ALPHA", 3: "RGB", 4: "RGB_ALPHA"}[len(want)]
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH %d\nMAXVAL %d\nTUPLTYPE %s\nENDHDR\n", b.Dx(), b.Dy(), len(want), 1<<bits-1, tuple)
+	for i := range want[0] {
+		for _, c := range want {
+			if bits == 16 {
+				buf.WriteByte(byte(c[i] >> 8))
+			}
+			buf.WriteByte(byte(c[i]))
+		}
+	}
+	writeFile(tb, dir, name, buf.Bytes())
+	if associated {
+		return []string{"--quiet", "--premultiply=1"}
+	}
+	return []string{"--quiet"}
+}
+
+// djxlImage decodes data with djxl to an *image.Gray16 for an opaque
+// greyscale image, an *image.RGBA64 for one whose alpha is associated
+// with the colour, and an *image.NRGBA64 otherwise, from the NumPy array
+// of its samples.
+func djxlImage(tb testing.TB, data []byte) image.Image {
+	tb.Helper()
+	p, err := parseJXL(data)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	m := &p.headers.Metadata
+	npy := djxlNPY(tb, data)
+	r := image.Rect(0, 0, npy.width, npy.height)
+	n := npy.channels
+	if n < 1 || n > 4 {
+		tb.Fatalf("djxl decodes %d channels", n)
+	}
+	at := func(i, c int) uint16 { return uint16(jxlToInt(npy.pix[i*n+c], 16)) }
+	if n == 1 {
+		g := image.NewGray16(r)
+		for i := range npy.width * npy.height {
+			g.SetGray16(i%npy.width, i/npy.width, color.Gray16{at(i, 0)})
+		}
+		return g
+	}
+	pixel := func(i int) (r, g, b, a uint16) {
+		a = 0xffff
+		if n%2 == 0 {
+			a = at(i, n-1)
+		}
+		if n <= 2 {
+			v := at(i, 0)
+			return v, v, v, a
+		}
+		return at(i, 0), at(i, 1), at(i, 2), a
+	}
+	if len(m.ExtraChannels) != 0 && m.ExtraChannels[0].AlphaAssociated {
+		o := image.NewRGBA64(r)
+		for i := range npy.width * npy.height {
+			cr, cg, cb, ca := pixel(i)
+			o.SetRGBA64(i%npy.width, i/npy.width, color.RGBA64{cr, cg, cb, ca})
+		}
+		return o
+	}
+	o := image.NewNRGBA64(r)
+	for i := range npy.width * npy.height {
+		cr, cg, cb, ca := pixel(i)
+		o.SetNRGBA64(i%npy.width, i/npy.width, color.NRGBA64{cr, cg, cb, ca})
+	}
+	return o
+}
+
 // encodeAV1 encodes img with av1.Encode at quality and wraps the output in
 // an AVIF file.
 func encodeAV1(tb testing.TB, img image.Image, quality int) []byte {
@@ -206,6 +322,8 @@ func runEncodeBenchmarks(b *testing.B, encs []benchEncoder) {
 func BenchmarkWebPEncode(b *testing.B) { runEncodeBenchmarks(b, webpBenchEncoders()) }
 
 func BenchmarkAVIFEncode(b *testing.B) { runEncodeBenchmarks(b, avifBenchEncoders()) }
+
+func BenchmarkJXLEncode(b *testing.B) { runEncodeBenchmarks(b, jxlBenchEncoders()) }
 
 // sizeQualities are the quality settings at which BenchmarkWebPSize and
 // BenchmarkAVIFSize sample each lossy encoder, the same for both encoders
@@ -331,6 +449,40 @@ func BenchmarkAVIFSize(b *testing.B) {
 			b.ReportMetric(ratio, "lossy-size/avifenc")
 			b.ReportMetric(lo, "SSIM-min")
 			b.ReportMetric(hi, "SSIM-max")
+		})
+	}
+}
+
+// BenchmarkJXLSize reports, for each image of the benchmark corpus, the
+// size of the file that jxl.EncodeImage writes relative to that of cjxl
+// -d 0 at its default effort, 7, as "lossless-size/cjxl", and at effort
+// 3, as "lossless-size/cjxl-e3", each given the samples that
+// jxl.EncodeImage codes, as jxlBenchEncoders gives them. Both are
+// lossless, so they are compared at the same quality; BenchmarkJXLEncode
+// reports the time and allocations of encoding. As for
+// BenchmarkWebPSize, one iteration is enough:
+//
+//	go test -tags interop -run '^$' -bench JXLSize -benchtime 1x ./internal/interop/
+func BenchmarkJXLSize(b *testing.B) {
+	for _, c := range benchCorpus() {
+		b.Run(c.Name, func(b *testing.B) {
+			dir := b.TempDir()
+			opts := jxlInputPAM(b, dir, "in.pam", c.Image)
+			var e7, e3 float64
+			for b.Loop() {
+				var buf bytes.Buffer
+				if err := jxl.EncodeImage(&buf, c.Image, nil); err != nil {
+					b.Fatal(err)
+				}
+				ratio := func(effort string) float64 {
+					cjxl.run(b, dir, append(opts, "-d", "0", "-e", effort, "--num_threads=0", "in.pam", "out.jxl")...)
+					return float64(buf.Len()) / float64(len(readFile(b, filepath.Join(dir, "out.jxl"))))
+				}
+				e7, e3 = ratio("7"), ratio("3")
+			}
+			b.ReportMetric(0, "ns/op")
+			b.ReportMetric(e7, "lossless-size/cjxl")
+			b.ReportMetric(e3, "lossless-size/cjxl-e3")
 		})
 	}
 }
