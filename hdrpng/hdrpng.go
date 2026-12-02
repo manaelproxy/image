@@ -44,7 +44,8 @@ type UnsupportedError string
 func (e UnsupportedError) Error() string { return "hdrpng: unsupported feature: " + string(e) }
 
 // Image is a still PNG image as Decode reads it: its samples, as
-// image/png decodes them, and the colour chunks that describe them.
+// image/png decodes them, the colour chunks that describe them, and its
+// Exif and XMP.
 type Image struct {
 	// Pixels is the image that png.Decode returns for the datastream: an
 	// *image.Gray, *image.Gray16, *image.RGBA, *image.RGBA64,
@@ -57,20 +58,24 @@ type Image struct {
 	// Exif is the Exif profile of the eXIf chunk, PNG Third Edition,
 	// Section 11.3.4.5, and XMP the XMP packet of the iTXt chunk with the
 	// keyword XML:com.adobe.xmp, Section 11.3.3.1, Table 21, each nil or
-	// empty for none. They are not parsed or applied, and Encode writes
-	// them as they are given: Exif is the TIFF-structured Exif data
-	// starting with its byte-order mark, "II*\x00" or "MM\x00*", without
-	// the "Exif\x00\x00" identifier that JPEG puts before it, and XMP is
-	// the serialized XMP packet in UTF-8. No Exif or XMP orientation is
-	// applied to the pixels, so a caller that rotates them passes Exif and
-	// XMP whose orientation it has reset, or none. Decode leaves them nil.
+	// empty for none. They are not parsed or applied: Decode returns them
+	// as the datastream holds them, nil for a missing chunk or empty XMP,
+	// and Encode writes them as they are given. Exif is the
+	// TIFF-structured Exif data starting with its byte-order mark,
+	// "II*\x00" or "MM\x00*", without the "Exif\x00\x00" identifier that
+	// JPEG puts before it, and XMP is the serialized XMP packet, which
+	// Encode requires to be UTF-8 and Decode returns without that check.
+	// No Exif or XMP orientation is applied to the pixels, so a caller
+	// that rotates them passes Exif and XMP whose orientation it has
+	// reset, or none.
 	Exif []byte
 	XMP  []byte
 }
 
 // Config is the configuration of a PNG datastream as DecodeConfig reads
 // it: the image.Config that png.DecodeConfig returns, and the colour
-// chunks.
+// chunks. It has no Exif or XMP, since DecodeConfig stops at the image
+// data, which an iTXt chunk of XMP may follow.
 type Config struct {
 	image.Config
 	Color Color

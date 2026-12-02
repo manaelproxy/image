@@ -70,8 +70,14 @@
 // Third Edition, and returns a FormatError before it writes anything for
 // those that the specification does not allow.
 //
-// Encode also writes the Exif and XMP of the Image, as they are given, in
-// eXIf and iTXt chunks after the colour chunks; Decode skips them.
+// # Metadata
+//
+// Decode returns the Exif and XMP of the eXIf chunk and of the first iTXt
+// chunk of XMP in the Image, and Encode writes them, as they are given,
+// in those chunks after the colour chunks, so that a datastream read is
+// written again with its metadata, as it is with its ICC profile, which
+// Color holds. Neither parses or applies them. DecodeConfig returns
+// neither, since an iTXt chunk may follow the image data, where it stops.
 //
 // # Registration
 //
@@ -92,28 +98,32 @@
 // Decode and DecodeConfig read and check every chunk that they read:
 // its CRC, and for the colour chunks, their lengths and values, their
 // place before PLTE and IDAT, that each appears at most once, and that an
-// mDCV chunk has a cICP chunk with it, as Section 11.3.2.7 requires.
-// Section 13.2 suggests that a decoder ignore an ancillary chunk with an
-// unexpected value, but a wrong colour chunk would make the samples be
-// read in the wrong colour space, so Decode returns a FormatError
-// instead, even for a datastream that png.Decode reads. A caller that
-// wants the samples whatever the colour chunks hold calls png.Decode.
+// mDCV chunk has a cICP chunk with it, as Section 11.3.2.7 requires, and
+// for the eXIf chunk, that it appears at most once, before IDAT, and
+// starts with a byte-order mark. Decode also parses the first iTXt chunk
+// of XMP. Section 13.2 suggests that a decoder ignore an ancillary chunk
+// with an unexpected value, but a wrong colour chunk would make the
+// samples be read in the wrong colour space, so Decode returns a
+// FormatError instead, even for a datastream that png.Decode reads. A
+// caller that wants the samples whatever the colour chunks hold calls
+// png.Decode.
 //
 // # Untrusted input
 //
 // Decode and DecodeConfig are written to be fed arbitrary bytes:
 // malformed input returns an error rather than a panic, and no allocation
 // is sized from a field of the stream before the data it describes has
-// been read. Decode keeps the image data in memory until the datastream
-// is complete, and checks every chunk before image/png decodes the image.
-// It returns an UnsupportedError for an image of more than 2^28 pixels,
-// and for an ICC profile that decompresses to more than 16 MiB. A
-// datastream can still ask for much: one of a hundred bytes can declare
-// an image of 2^28 pixels, for which image/png allocates up to 8 bytes per
-// pixel, 2 GiB, and as much again while it decodes an interlaced image,
-// and Image.Linear allocates 12 bytes per pixel more. A program that
-// decodes images from untrusted sources therefore bounds the work itself,
-// as the package example shows:
+// been read. Decode keeps the image data, the Exif and the iTXt chunk of
+// XMP in memory until the datastream is complete, and checks every chunk
+// before image/png decodes the image. It returns an UnsupportedError for
+// an image of more than 2^28 pixels, for an ICC profile or XMP that
+// decompresses to more than 16 MiB, and for Exif or uncompressed XMP of
+// more than 16 MiB. A datastream can still ask for much: one of a hundred
+// bytes can declare an image of 2^28 pixels, for which image/png
+// allocates up to 8 bytes per pixel, 2 GiB, and as much again while it
+// decodes an interlaced image, and Image.Linear allocates 12 bytes per
+// pixel more. A program that decodes images from untrusted sources
+// therefore bounds the work itself, as the package example shows:
 //
 //   - It limits the bytes it reads, for example with io.LimitReader or
 //     http.MaxBytesReader, since Decode keeps the compressed data in

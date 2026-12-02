@@ -32,6 +32,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"manael.org/x/image/apng"
@@ -89,6 +91,50 @@ func iccpChunk(name string, profile []byte) chunk {
 	return chunk{Type: "iCCP", Data: append(append([]byte(name), 0, 0), buf.Bytes()...)}
 }
 
+// deflate returns b as a zlib datastream, Section 10.3, at the best
+// compression, so that a long run of one byte is short.
+func deflate(b []byte) []byte {
+	var buf bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&buf, zlib.BestCompression)
+	if err != nil {
+		panic(err)
+	}
+	// Writing to a bytes.Buffer does not fail.
+	if _, err := zw.Write(b); err != nil {
+		panic(err)
+	}
+	if err := zw.Close(); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+// exifChunk returns an eXIf chunk, Section 11.3.4.5, of the Exif.
+func exifChunk(exif []byte) chunk { return chunk{Type: "eXIf", Data: exif} }
+
+// itxtChunk returns an iTXt chunk, Section 11.3.3.4, of the keyword and
+// the text, compressed with zlib when compressed is set, with the
+// language tag and translated keyword of extra, two strings, or empty
+// ones.
+func itxtChunk(keyword string, compressed bool, text []byte, extra ...string) chunk {
+	lang, translated := "", ""
+	if len(extra) == 2 {
+		lang, translated = extra[0], extra[1]
+	}
+	flag := byte(0)
+	if compressed {
+		flag, text = 1, deflate(text)
+	}
+	return chunk{Type: "iTXt", Data: bytes.Join([][]byte{
+		[]byte(keyword), {0, flag, 0}, []byte(lang), {0}, []byte(translated), {0}, text,
+	}, nil)}
+}
+
+// xmpChunk returns the iTXt chunk of XMP that Section 11.3.3.1, Table 21,
+// recommends: uncompressed, with an empty language tag and translated
+// keyword.
+func xmpChunk(xmp []byte) chunk { return itxtChunk("XML:com.adobe.xmp", false, xmp) }
+
 // testFile returns a datastream of a 5 × 3 image in format f, with the
 // chunks before PLTE and IDAT, and its image.
 func testFile(f apngtest.Format, trns bool, before ...chunk) ([]byte, image.Image) {
@@ -142,6 +188,15 @@ func checkLikePNG(t *testing.T, b []byte, m *Image) {
 	}
 	if !reflect.DeepEqual(c.Config, wc) || !reflect.DeepEqual(c.Color, m.Color) {
 		t.Errorf("DecodeConfig returned %+v, want %+v with %+v", c, wc, m.Color)
+	}
+}
+
+// checkMetadata checks that m holds the Exif and XMP given, each nil when
+// the one given is empty.
+func checkMetadata(t *testing.T, m *Image, exif, xmp []byte) {
+	t.Helper()
+	if !bytes.Equal(m.Exif, exif) || (m.Exif == nil) != (len(exif) == 0) || !bytes.Equal(m.XMP, xmp) || (m.XMP == nil) != (len(xmp) == 0) {
+		t.Errorf("Exif %q and XMP %q, want %q and %q", m.Exif, m.XMP, exif, xmp)
 	}
 }
 
@@ -325,6 +380,106 @@ func TestDecodeAPNG(t *testing.T) {
 	checkLikePNG(t, buf.Bytes(), m)
 }
 
+// TestDecodeMetadata checks that Decode returns the Exif and XMP of
+// datastreams with the chunks wherever Section 5.6, Table 7, allows them,
+// beside colour chunks and in an APNG datastream, and that it decodes the
+// rest as it decodes the datastream without them, as DecodeConfig does.
+func TestDecodeMetadata(t *testing.T) {
+	f := rgb16
+	hdr := apngtest.IHDR(5, 3, f)
+	data := apngtest.IDAT(apngtest.ImageData(apngtest.Patterned(image.Rect(0, 0, 5, 3), f, nil, 1), f))
+	end := apngtest.IEND()
+	indexed := apngtest.Format{ColorType: 3, Depth: 2}
+	pal, p := apngtest.PaletteChunks(4, true)
+	pix := apngtest.IDAT(apngtest.ImageData(apngtest.Patterned(image.Rect(0, 0, 5, 3), indexed, p, 1), indexed))
+	actl := chunk{Type: "acTL", Data: apngtest.BE32(1, 0)}
+	fctl := chunk{Type: "fcTL", Data: append(apngtest.BE32(0, 5, 3, 0, 0), 0, 1, 0, 10, 0, 0)}
+	exifLE := []byte("II*\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	exif, xmp := exifChunk(testExif), xmpChunk(testXMP)
+	other := []byte("<x:xmpmeta>another</x:xmpmeta>")
+
+	tests := []struct {
+		name      string
+		chunks    []chunk
+		exif, xmp []byte
+	}{
+		{"none", []chunk{hdr, data, end}, nil, nil},
+		{"Exif and XMP", []chunk{hdr, exif, xmp, data, end}, testExif, testXMP},
+		{"with colour chunks", []chunk{hdr, pqChunk, exif, mdcvChunk, xmp, clliChunk, data, end}, testExif, testXMP},
+		{"XMP after IDAT", []chunk{hdr, exif, data, xmp, end}, testExif, testXMP},
+		{"little-endian Exif", []chunk{hdr, exifChunk(exifLE), data, end}, exifLE, nil},
+		{"indexed, eXIf after PLTE and tRNS", []chunk{apngtest.IHDR(5, 3, indexed), iccpChunk("p", testICC), pal[0], pal[1], exif, pix, xmp, end}, testExif, testXMP},
+		{"APNG, metadata between fcTL and IDAT", []chunk{hdr, actl, fctl, exif, xmp, data, end}, testExif, testXMP},
+		{"compressed XMP", []chunk{hdr, data, itxtChunk("XML:com.adobe.xmp", true, testXMP), end}, nil, testXMP},
+		{"XMP with a language tag and translated keyword", []chunk{hdr, itxtChunk("XML:com.adobe.xmp", false, testXMP, "en", "XMP"), data, end}, nil, testXMP},
+		{"XMP after other text chunks", []chunk{hdr,
+			itxtChunk("Comment", true, other), itxtChunk("XML:com.adobe.xmpX", false, other), itxtChunk("XML", false, other),
+			{Type: "tEXt", Data: append([]byte("XML:com.adobe.xmp\x00"), other...)}, {Type: "zTXt", Data: append([]byte("XML:com.adobe.xmp\x00\x00"), deflate(other)...)},
+			data, xmp, end}, nil, testXMP},
+		// Only the first iTXt chunk of XMP is read, and those after it
+		// are read past like other text chunks, malformed ones included.
+		{"second XMP", []chunk{hdr, xmp, data, xmpChunk(other), {Type: "iTXt", Data: []byte("XML:com.adobe.xmp\x00\x05")}, end}, nil, testXMP},
+		{"iTXt chunks that are not XMP", []chunk{hdr, {Type: "iTXt"}, {Type: "iTXt", Data: []byte("XML")}, {Type: "iTXt", Data: []byte(" bad keyword\x00\x05")}, data, end}, nil, nil},
+		{"empty XMP", []chunk{hdr, xmpChunk(nil), data, end}, nil, nil},
+		{"XMP not UTF-8", []chunk{hdr, xmpChunk([]byte("\xff\xfe")), data, end}, nil, []byte("\xff\xfe")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := apngtest.File(tt.chunks...)
+			m := decode(t, b)
+			checkLikePNG(t, b, m)
+			checkMetadata(t, m, tt.exif, tt.xmp)
+			var plain []chunk
+			for _, c := range tt.chunks {
+				switch c.Type {
+				case "eXIf", "iTXt", "tEXt", "zTXt":
+				default:
+					plain = append(plain, c)
+				}
+			}
+			m.Exif, m.XMP = nil, nil
+			if want := decode(t, apngtest.File(plain...)); !reflect.DeepEqual(m, want) {
+				t.Error("Decode returned a different image from the datastream without metadata")
+			}
+		})
+	}
+}
+
+// TestDecodeMetadataAllocs checks that the Length of a metadata chunk
+// does not set an allocation: a chunk that claims 16 MiB or 2^31-1 bytes
+// and holds a few returns io.ErrUnexpectedEOF having allocated little,
+// from Decode and DecodeConfig.
+func TestDecodeMetadataAllocs(t *testing.T) {
+	hdr := apngtest.File(apngtest.IHDR(1, 1, rgb16))
+	for _, tc := range []struct {
+		typ    string
+		length uint32
+		data   []byte
+	}{
+		{"eXIf", 1 << 24, testExif},
+		{"iTXt", maxUint31, xmpChunk(testXMP).Data},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			data := bytes.Join([][]byte{hdr, apngtest.BE32(tc.length), []byte(tc.typ), tc.data}, nil)
+			for name, decode := range map[string]func(io.Reader) error{
+				"Decode":       func(r io.Reader) error { _, err := Decode(r); return err },
+				"DecodeConfig": func(r io.Reader) error { _, err := DecodeConfig(r); return err },
+			} {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				err := decode(bytes.NewReader(data))
+				runtime.ReadMemStats(&after)
+				if err != io.ErrUnexpectedEOF {
+					t.Errorf("%s error = %v, want io.ErrUnexpectedEOF", name, err)
+				}
+				if n := after.TotalAlloc - before.TotalAlloc; n > 256<<10 {
+					t.Errorf("%s of a %s chunk of %d bytes cut short allocated %d bytes", name, tc.typ, tc.length, n)
+				}
+			}
+		})
+	}
+}
+
 func TestDecodeErrors(t *testing.T) {
 	f := apngtest.Format{ColorType: 2, Depth: 8}
 	ihdr := apngtest.IHDR(5, 3, f)
@@ -338,6 +493,16 @@ func TestDecodeErrors(t *testing.T) {
 		long = append(long, 'a')
 	}
 	half := len(data.Data) / 2
+	raw := func(b ...[]byte) []byte { return bytes.Join(b, nil) }
+	bad := func(c chunk) chunk { c.BadCRC = true; return c }
+	exif := exifChunk(testExif)
+	// XMP of 16 MiB and one more byte, which zlib codes in some 16 KiB.
+	big := deflate(make([]byte, pngmeta.MaxSize+1))
+	// xmpWith returns an iTXt chunk of the keyword of XMP and the bytes
+	// of b after it.
+	xmpWith := func(b ...[]byte) chunk {
+		return chunk{Type: "iTXt", Data: raw(append([][]byte{[]byte("XML:com.adobe.xmp\x00")}, b...)...)}
+	}
 	tests := []struct {
 		name string
 		b    []byte
@@ -392,12 +557,45 @@ func TestDecodeErrors(t *testing.T) {
 		{"iCCP trailing data", file(ihdr, chunk{Type: "iCCP", Data: append(iccpChunk("a", testICC).Data, 0)}, data, end), FormatError("")},
 		{"iCCP empty profile", file(ihdr, iccpChunk("a", nil), data, end), FormatError("")},
 		{"iCCP profile too large", file(ihdr, iccpChunk("a", make([]byte, pngmeta.MaxSize+1)), data, end), UnsupportedError("")},
+		{"second eXIf", file(ihdr, exif, exif, data, end), FormatError("")},
+		{"eXIf after IDAT", file(ihdr, data, exif, end), FormatError("")},
+		{"eXIf CRC", file(ihdr, bad(exif), data, end), FormatError("")},
+		{"eXIf CRC without a byte-order mark", file(ihdr, bad(exifChunk([]byte("Exif\x00\x00"))), data, end), FormatError("")},
+		{"eXIf without a byte-order mark", file(ihdr, exifChunk([]byte("II\x00*\x00\x00\x00\x08")), data, end), FormatError("")},
+		{"eXIf of JPEG's APP1 segment", file(ihdr, exifChunk(raw([]byte("Exif\x00\x00"), testExif)), data, end), FormatError("")},
+		{"eXIf shorter than a byte-order mark", file(ihdr, exifChunk([]byte("MM\x00")), data, end), FormatError("")},
+		{"empty eXIf", file(ihdr, exifChunk(nil), data, end), FormatError("")},
+		// Exif of more than 16 MiB is rejected before its data is read.
+		{"eXIf over 16 MiB", raw(file(ihdr), apngtest.BE32(pngmeta.MaxSize+1), []byte("eXIf"), testExif), UnsupportedError("")},
+		{"eXIf of 16 MiB cut short", raw(file(ihdr), apngtest.BE32(pngmeta.MaxSize), []byte("eXIf"), testExif), io.ErrUnexpectedEOF},
+		{"iTXt of XMP of 2^31-1 bytes", raw(file(ihdr, data), apngtest.BE32(maxUint31), []byte("iTXt"), xmpChunk(testXMP).Data), io.ErrUnexpectedEOF},
+		{"iTXt of XMP CRC", file(ihdr, bad(xmpChunk(testXMP)), data, end), FormatError("")},
+		{"iTXt of XMP without a compression flag", file(ihdr, xmpWith([]byte{0}), data, end), FormatError("")},
+		{"iTXt of XMP compression flag", file(ihdr, data, xmpWith([]byte{2, 0, 0, 0}, testXMP), end), FormatError("")},
+		{"iTXt of XMP compression method", file(ihdr, data, xmpWith([]byte{1, 1, 0, 0}, deflate(testXMP)), end), FormatError("")},
+		{"iTXt of XMP language tag not terminated", file(ihdr, xmpWith([]byte{0, 0}, []byte("en")), data, end), FormatError("")},
+		{"iTXt of XMP translated keyword not terminated", file(ihdr, data, xmpWith([]byte{0, 0, 0}, []byte("XMP")), end), FormatError("")},
+		{"iTXt of XMP corrupt text", file(ihdr, data, xmpWith([]byte{1, 0, 0, 0, 0x78, 0x9c, 0xff}, deflate(testXMP)[3:]), end), FormatError("")},
+		{"iTXt of XMP data after the text", file(ihdr, data, xmpWith([]byte{1, 0, 0, 0}, deflate(testXMP), []byte{0}), end), FormatError("")},
+		{"iTXt of compressed XMP over 16 MiB", file(ihdr, xmpWith([]byte{1, 0, 0, 0}, big), data, end), UnsupportedError("")},
+		{"iTXt of XMP over 16 MiB", file(ihdr, data, xmpWith([]byte{0, 0, 0, 0}, make([]byte, pngmeta.MaxSize+1)), end), UnsupportedError("")},
+		// The iTXt chunk of XMP is parsed once every chunk has been
+		// checked, so a later chunk error is returned first.
+		{"iTXt of XMP before a CRC error", file(ihdr, xmpWith([]byte{2}), data, bad(end)), FormatError("CRC")},
 		{"truncated", good[:len(good)-1], io.ErrUnexpectedEOF},
 		{"empty", nil, io.ErrUnexpectedEOF},
 	}
 	// configOK holds the cases whose error is after the header of the
 	// first IDAT chunk, which DecodeConfig does not read.
-	configOK := map[string]bool{"IDAT not consecutive": true, "trailing IDAT": true, "image data": true, "cICP after IDAT": true, "truncated": true}
+	// DecodeConfig does not parse the iTXt chunk of XMP either, wherever
+	// it is.
+	configOK := map[string]bool{"IDAT not consecutive": true, "trailing IDAT": true, "image data": true, "cICP after IDAT": true, "truncated": true,
+		"eXIf after IDAT": true}
+	for _, tt := range tests {
+		if strings.HasPrefix(tt.name, "iTXt of ") && !strings.HasSuffix(tt.name, " CRC") {
+			configOK[tt.name] = true
+		}
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Decode(bytes.NewReader(tt.b))
@@ -421,12 +619,17 @@ func TestDecodeErrors(t *testing.T) {
 
 func slicesClone(b []byte) []byte { return append([]byte(nil), b...) }
 
+// checkErr checks that err is want: of the same type for a FormatError or
+// an UnsupportedError, with a message that holds the text of want, which
+// is usually empty, and errors.Is otherwise.
 func checkErr(t *testing.T, what string, err, want error) {
 	t.Helper()
-	switch want.(type) {
+	switch w := want.(type) {
 	case FormatError, UnsupportedError:
 		if reflect.TypeOf(err) != reflect.TypeOf(want) {
 			t.Errorf("%s returned %v (%T), want a %T", what, err, err, want)
+		} else if s := reflect.ValueOf(w).String(); !strings.Contains(err.Error(), s) {
+			t.Errorf("%s returned %v, want an error about %q", what, err, s)
 		}
 	default:
 		if !errors.Is(err, want) {

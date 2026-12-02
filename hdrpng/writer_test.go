@@ -92,7 +92,8 @@ func withoutAdded(b []byte) []byte {
 // that png.Encoder writes of m.Pixels at the same compression level with
 // the colour chunks of m.Color after IHDR, in the order of Encode, then
 // the eXIf and iTXt chunks of m.Exif and m.XMP, and that Decode reads it
-// back as png.Decode reads that datastream, with the same colour chunks.
+// back as png.Decode reads that datastream, with the same colour chunks,
+// Exif and XMP.
 func checkRoundTrip(t *testing.T, m *Image, o *Options) []byte {
 	t.Helper()
 	b := encode(t, m, o)
@@ -141,6 +142,7 @@ func checkRoundTrip(t *testing.T, m *Image, o *Options) []byte {
 	if !reflect.DeepEqual(got.Color, m.Color) {
 		t.Errorf("Color %+v, want %+v", got.Color, m.Color)
 	}
+	checkMetadata(t, got, m.Exif, m.XMP)
 	return b
 }
 
