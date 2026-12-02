@@ -26,6 +26,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sync"
 )
 
 // The entropy encoder writes the streams that entropy.go reads (Sneyers
@@ -50,11 +51,15 @@ import (
 //
 // The encoder chooses by the exact size of what it writes, or estimates
 // it by the Shannon entropy of the tokens, and no choice is revisited
-// once a later one is made. It is written from the description of the
-// format in the article and the reading of it in entropy.go, ans.go and
-// prefix.go; libjxl's encoder, lib/jxl/enc_ans.cc and
-// lib/jxl/enc_cluster.cc, makes choices of the same kind in other ways,
-// and was not followed.
+// once a later one is made. It counts the exact size of each candidate
+// without writing it, from the histograms of its tokens, which the bins
+// of its values give, and from the states that ANS goes through coding
+// them, and writes only the stream it chooses.
+//
+// It is written from the description of the format in the article and
+// the reading of it in entropy.go, ans.go and prefix.go; libjxl's
+// encoder, lib/jxl/enc_ans.cc and lib/jxl/enc_cluster.cc, makes choices
+// of the same kind in other ways, and was not followed.
 
 // entropySymbol is a value of a stream and the context it is coded in.
 type entropySymbol struct {
@@ -87,20 +92,107 @@ func writeEntropyStream(w *bitWriter, numContexts int, syms []entropySymbol, opt
 			return fmt.Errorf("jxl: symbol in context %d of a stream of %d contexts", s.ctx, numContexts)
 		}
 	}
-	items := make([]lz77Item, len(syms))
-	for i, s := range syms {
-		items[i] = lz77Item{ctx: s.ctx, value: s.value}
+	p := planEntropyStream(numContexts, syms, opts)
+	p.write(w)
+	p.release()
+	return nil
+}
+
+// planEntropyStream returns the plan of the stream that
+// writeEntropyStream writes, whose contexts it has checked.
+func planEntropyStream(numContexts int, syms []entropySymbol, opts entropyOptions) *entropyPlan {
+	items := itemBufs.get(len(syms))
+	for _, s := range syms {
+		items = append(items, lz77Item{ctx: s.ctx, value: s.value})
 	}
 	best := encodeStream(numContexts, items, nil)
 	if opts.lz77 {
 		if copies := findCopies(syms, opts.distanceMultiplier); copies != nil {
-			if s := encodeStream(numContexts, copies, &lz77Length); s.n < best.n {
-				best = s
+			s := encodeStream(numContexts, copies, &lz77Length)
+			if s.n < best.n {
+				best, s = s, best
 			}
+			s.release()
 		}
 	}
-	w.append(best)
-	return nil
+	return best
+}
+
+// bufPool keeps buffers of T for reuse. The encoder takes the buffers of
+// the symbols, items and tokens of a stream from pools and puts them
+// back once it has planned or written the stream, so that comparing
+// many candidates allocates them about once rather than for each.
+type bufPool[T any] struct{ p sync.Pool }
+
+// get returns an empty buffer of at least n elements of capacity.
+func (b *bufPool[T]) get(n int) []T {
+	var s []T
+	if v, ok := b.p.Get().(*[]T); ok {
+		s = (*v)[:0]
+	}
+	return slices.Grow(s, n)
+}
+
+// put returns s to the pool; the caller does not use it again.
+func (b *bufPool[T]) put(s []T) {
+	if cap(s) != 0 {
+		b.p.Put(&s)
+	}
+}
+
+var (
+	symbolBufs bufPool[entropySymbol]
+	itemBufs   bufPool[lz77Item]
+	tokenBufs  bufPool[streamToken]
+	int32Bufs  bufPool[int32]
+	uint16Bufs bufPool[uint16]
+	uint32Bufs bufPool[uint32]
+	binBufs    bufPool[valueBins]
+)
+
+// entropyPlan is an entropy-coded stream as the encoder chose to code
+// it: what precedes its tokens, the items whose tokens it codes and how
+// it codes them, the prefix codes or the ANS tables of its clusters, and
+// its size in bits, counted without writing it.
+type entropyPlan struct {
+	head *bitWriter
+	// items are the symbols or copies of the stream, coded in the
+	// clusters that contextMap gives their contexts with the
+	// configurations of the clusters, and with the LZ77 parameters lz.
+	items      []lz77Item
+	contextMap []uint8
+	configs    []hybridUint
+	lz         lz77Params
+	prefix     []prefixEncoding
+	ans        *ansTables
+	n          uint64
+}
+
+// release returns the buffers of the items and of the ANS tables to
+// their pools, once the plan is no longer used.
+func (p *entropyPlan) release() {
+	itemBufs.put(p.items)
+	p.items = nil
+	p.releaseTables()
+}
+
+// releaseTables returns the buffer of the ANS tables to its pool.
+func (p *entropyPlan) releaseTables() {
+	if p.ans != nil {
+		p.ans.release()
+	}
+}
+
+// write writes the stream.
+func (p *entropyPlan) write(w *bitWriter) {
+	w.append(p.head)
+	tokens := p.tokens()
+	if p.ans != nil {
+		p.ans.write(w, tokens)
+	} else {
+		writePrefixTokens(w, p.prefix, tokens)
+	}
+	tokenBufs.put(tokens)
 }
 
 // lz77Item is a symbol of a stream, or with length set an LZ77 copy of
@@ -200,46 +292,121 @@ var hybridUintConfigs = func() []hybridUint {
 	return cs
 }()
 
-// chooseHybridUint returns the configuration of hybridUintConfigs that
-// codes the values of bins in the fewest bits, by the entropy of their
-// tokens and their raw bits, among those whose tokens are below limit.
+// chooseHybridUint returns the index in hybridUintConfigs of the
+// configuration that codes the values of bins in the fewest bits, by the
+// entropy of their tokens and their raw bits, among those whose tokens
+// are below limit, or 0, that of hybridUint{}, for bins of no values.
 // limit is at least 32, so that the configuration of split exponent 0,
 // whose tokens are the positions of the leading bits, always qualifies.
-func chooseHybridUint(bins *valueBins, limit uint32) hybridUint {
+func chooseHybridUint(bins *valueBins, limit uint32) int {
 	var nonZero []int
+	total := uint64(0)
 	for b, n := range bins {
 		if n != 0 {
 			nonZero = append(nonZero, b)
+			total += uint64(n)
 		}
 	}
-	best, bestCost := hybridUint{}, math.Inf(1)
+	best, bestCost := 0, math.Inf(1)
 	if len(nonZero) == 0 {
 		return best
 	}
+
+	// A configuration of split exponent s codes each value below 2^s, a
+	// bin of its own, as itself, in no raw bits, and the others as
+	// tokens from 2^s. The sum of n log2 n over the tokens below 2^s,
+	// added in their order as entropyBits adds them, the number of them
+	// that occur and the largest are the same for every configuration
+	// of the split exponent, and are counted once for each.
+	var lowSum [maxSplitExponent + 1]float64
+	var lowUsed, lowMax, upper [maxSplitExponent + 1]int
+	sum, used, k := 0.0, 0, 0
+	for split := range maxSplitExponent + 1 {
+		for k < len(nonZero) && nonZero[k] < 1<<split {
+			sum += nLog2n(bins[nonZero[k]])
+			used++
+			k++
+		}
+		lowSum[split], lowUsed[split], upper[split] = sum, used, k
+		lowMax[split] = -1
+		if k > 0 {
+			lowMax[split] = nonZero[k-1]
+		}
+	}
+	totalBits := float64(total) * math.Log2(float64(total))
+
 	var hist [maxTokens]uint32
-	for _, c := range hybridUintConfigs {
-		raw, ok := 0.0, true
-		maxToken := uint32(0)
-		for _, b := range nonZero {
-			token, nbits, _ := c.encode(binValue(b))
+	codes := hybridBinCodes()
+	for i, c := range hybridUintConfigs {
+		split := c.splitExponent
+		if lowMax[split] >= int(limit) {
+			continue
+		}
+		raw, ok := uint64(0), true
+		maxToken := uint32(1)<<split - 1
+		for _, b := range nonZero[upper[split]:] {
+			bc := codes[i][b]
+			token := uint32(bc.token)
 			if token >= limit {
 				ok = false
 				break
 			}
 			hist[token] += bins[b]
 			maxToken = max(maxToken, token)
-			raw += float64(bins[b]) * float64(nbits)
+			raw += uint64(bins[b]) * uint64(bc.nbits)
 		}
 		if ok {
-			h := hist[:maxToken+1]
-			if cost := entropyBits(h) + raw + histogramOverhead(h); cost < bestCost {
-				best, bestCost = c, cost
+			// entropyBits and histogramOverhead of the histogram of
+			// the tokens, continued from the tokens below 2^s.
+			sum, used := lowSum[split], lowUsed[split]
+			for _, n := range hist[1<<split : maxToken+1] {
+				if n != 0 {
+					sum += nLog2n(n)
+					used++
+				}
+			}
+			if cost := (totalBits - sum) + float64(raw) + (16 + 5*float64(used)); cost < bestCost {
+				best, bestCost = i, cost
 			}
 		}
-		clear(hist[:])
+		clear(hist[1<<split : maxToken+1])
 	}
 	return best
 }
+
+// addSymbolBins counts the value of each of syms in the bins of its
+// context, which it allocates for a context of none so far.
+func addSymbolBins(bins []*valueBins, syms []entropySymbol) {
+	for _, s := range syms {
+		b := bins[s.ctx]
+		if b == nil {
+			b = new(valueBins)
+			bins[s.ctx] = b
+		}
+		b[valueBin(s.value)]++
+	}
+}
+
+// binCode is the token of the values of a bin in a configuration, and
+// the number of their raw bits.
+type binCode struct {
+	token uint16
+	nbits uint8
+}
+
+// hybridBinCodes returns the code of each bin in each configuration of
+// hybridUintConfigs, by which chooseHybridUint compares them without
+// splitting a value for each.
+var hybridBinCodes = sync.OnceValue(func() [][numValueBins]binCode {
+	codes := make([][numValueBins]binCode, len(hybridUintConfigs))
+	for i, c := range hybridUintConfigs {
+		for b := range numValueBins {
+			token, nbits, _ := c.encode(binValue(b))
+			codes[i][b] = binCode{uint16(token), uint8(nbits)}
+		}
+	}
+	return codes
+})
 
 // entropyBits returns the Shannon entropy of the counts of hist, in bits:
 // what an ideal code of hist takes to code what it counts.
@@ -247,9 +414,8 @@ func entropyBits(hist []uint32) float64 {
 	total, sum := 0.0, 0.0
 	for _, n := range hist {
 		if n != 0 {
-			f := float64(n)
-			total += f
-			sum += f * math.Log2(f)
+			total += float64(n)
+			sum += nLog2n(n)
 		}
 	}
 	if total == 0 {
@@ -257,6 +423,31 @@ func entropyBits(hist []uint32) float64 {
 	}
 	return total*math.Log2(total) - sum
 }
+
+// nLog2n returns n log2 n, looked up in nLog2nTable for a small n. The
+// conversion keeps the product from being fused with the sum it is
+// added to, so that every count adds what the table holds for it.
+func nLog2n(n uint32) float64 {
+	if n < nLog2nSize {
+		return nLog2nTable()[n]
+	}
+	f := float64(n)
+	return float64(f * math.Log2(f))
+}
+
+// nLog2nSize bounds the counts whose n log2 n nLog2nTable holds.
+const nLog2nSize = 1 << 14
+
+// nLog2nTable returns n log2 n for each count n below nLog2nSize, as
+// entropyBits would compute it, which it looks up instead.
+var nLog2nTable = sync.OnceValue(func() *[nLog2nSize]float64 {
+	var t [nLog2nSize]float64
+	for n := 1; n < nLog2nSize; n++ {
+		f := float64(n)
+		t[n] = f * math.Log2(f)
+	}
+	return &t
+})
 
 // histogramOverhead estimates the bits that signalling a code of hist
 // takes, for the clustering and the choice of configurations, which
@@ -272,69 +463,111 @@ func histogramOverhead(hist []uint32) float64 {
 }
 
 // streamToken is a token of a stream and the raw bits that follow it.
+// Tokens are below maxTokens, which a uint16 holds with room to spare,
+// so that a token is 8 bytes.
 type streamToken struct {
 	cluster uint8
-	token   uint32
 	nbits   uint8
+	token   uint16
 	raw     uint32
 }
 
-// encodeStream writes items, the symbols of a stream of numContexts
-// contexts, with its entropy code to a new writer. When length is not
-// nil, items holds LZ77 copies whose lengths length codes, and their
-// distances are coded in a context after the others.
-func encodeStream(numContexts int, items []lz77Item, length *hybridUint) *bitWriter {
+// encodeStream returns the plan of items, the symbols of a stream of
+// numContexts contexts, with its entropy code. When length is not nil,
+// items holds LZ77 copies whose lengths length codes, and their
+// distances are coded in a context after the others. The plan refers to
+// items, which the caller keeps until it no longer uses the plan.
+func encodeStream(numContexts int, items []lz77Item, length *hybridUint) *entropyPlan {
 	nc := numContexts
 	if length != nil {
 		nc++
 	}
 	distCtx := uint32(numContexts)
 
-	// The values of each context, the distances in theirs, and the
-	// largest token of a length.
-	bins := make([]*valueBins, nc)
-	maxLengthToken := uint32(0)
+	// The bin of the value of each item, the values of each context, the
+	// distances in theirs, and the tokens of the lengths of the copies in
+	// the context of each, as length codes them, with their raw bits.
+	// The bins of a context are cleared when it is first seen.
+	s := &streamCounts{items: items, length: length}
+	s.itemBins = uint16Bufs.get(len(items))
+	defer uint16Bufs.put(s.itemBins)
+	slab := binBufs.get(nc)[:nc]
+	defer binBufs.put(slab)
+	s.bins = make([]*valueBins, nc)
 	count := func(ctx, v uint32) {
-		if bins[ctx] == nil {
-			bins[ctx] = new(valueBins)
+		if s.bins[ctx] == nil {
+			s.bins[ctx] = &slab[ctx]
+			clear(s.bins[ctx][:])
 		}
 		b := valueBin(v)
-		bins[ctx][b]++
+		s.bins[ctx][b]++
+		s.itemBins = append(s.itemBins, uint16(b))
 	}
+	maxLengthToken := uint32(0)
 	for _, it := range items {
 		if it.length == 0 {
 			count(it.ctx, it.value)
 			continue
 		}
-		t, _, _ := length.encode(it.length - lz77MinCopy)
+		if s.lengths == nil {
+			s.lengths = make([][lz77LengthTokens]uint32, numContexts)
+		}
+		t, n, _ := length.encode(it.length - lz77MinCopy)
+		s.lengths[it.ctx][t]++
+		s.lengthBits += uint64(n)
 		maxLengthToken = max(maxLengthToken, t)
 		count(distCtx, it.value)
 	}
 
 	// Literal tokens stay below the copies, which stay below maxTokens.
-	limit := uint32(maxTokens)
+	s.limit = uint32(maxTokens)
 	if length != nil {
-		limit -= maxLengthToken + 1
+		s.limit -= maxLengthToken + 1
 	}
 
 	// The contexts are grouped as groupContexts groups them, into one
 	// group and then twice as many each time, up to one for each context,
 	// for as long as the stream gets smaller.
 	maxGroups := min(numContexts, maxClusters-(nc-numContexts))
-	var best *bitWriter
+	// The plans of the groupings not chosen share the items with the one
+	// chosen, and return only their ANS tables.
+	var best *entropyPlan
 	for k := 1; ; k *= 2 {
 		k = min(k, maxGroups)
 		contextMap, numClusters := groupContexts(numContexts, k, length != nil)
-		s := encodeGrouped(items, length, contextMap, numClusters, bins, limit)
-		if best != nil && s.n >= best.n {
+		p := s.encodeGrouped(contextMap, numClusters)
+		if best != nil && p.n >= best.n {
+			p.releaseTables()
 			break
 		}
-		best = s
+		if best != nil {
+			best.releaseTables()
+		}
+		best = p
 		if k == maxGroups {
 			break
 		}
 	}
 	return best
+}
+
+// lz77LengthTokens bounds the tokens of the lengths of copies as
+// lz77Length codes them, up to lz77MaxCopy.
+const lz77LengthTokens = 32
+
+// streamCounts are the items of a stream as encodeStream counts them:
+// the bin of the value of each item, the values of each context, a nil
+// bins for a context of none, and, for a stream with LZ77 copies, which
+// length codes, the tokens of their lengths in the context of each copy
+// and their raw bits; and the bound of the literal tokens.
+type streamCounts struct {
+	items      []lz77Item
+	itemBins   []uint16
+	bins       []*valueBins
+	length     *hybridUint
+	lengths    [][lz77LengthTokens]uint32
+	lengthBits uint64
+	limit      uint32
 }
 
 // groupContexts returns the context map of numContexts contexts in k
@@ -361,63 +594,67 @@ func groupContexts(numContexts, k int, lz77 bool) ([]uint8, int) {
 	return m, k
 }
 
-// encodeGrouped writes items with the context map contextMap of
-// numClusters clusters to a new writer, as encodeStream describes; bins
-// holds the values of each context and limit bounds the literal tokens.
-// Each cluster takes the configuration that codes its values best.
-func encodeGrouped(items []lz77Item, length *hybridUint, contextMap []uint8, numClusters int, bins []*valueBins, limit uint32) *bitWriter {
+// encodeGrouped returns the plan of the items with the context map
+// contextMap of numClusters clusters, as encodeStream describes. Each
+// cluster takes the configuration that codes its values best. The
+// histograms of the tokens of each cluster and their raw bits are
+// counted from the bins of the contexts, which a configuration codes as
+// it codes every value of the bin, and the size of the tokens with ANS
+// from the states that coding them goes through, so that no token is
+// made or written for a grouping that is not chosen.
+func (s *streamCounts) encodeGrouped(contextMap []uint8, numClusters int) *entropyPlan {
 	nc := len(contextMap)
-	distCtx := uint32(nc - 1)
 	configs := make([]hybridUint, numClusters)
+	codes := make([]*[numValueBins]binCode, numClusters)
+	clusterHists := make([][]uint32, numClusters)
+	flat := make([]uint32, numClusters*maxTokens)
+	merged := new(valueBins)
+	rawBits := s.lengthBits
 	for c := range configs {
-		merged := new(valueBins)
+		clusterHists[c] = flat[c*maxTokens : (c+1)*maxTokens]
+		clear(merged[:])
 		for ctx, cl := range contextMap {
-			if int(cl) == c && bins[ctx] != nil {
-				for b, n := range bins[ctx] {
+			if int(cl) == c && s.bins[ctx] != nil {
+				for b, n := range s.bins[ctx] {
 					merged[b] += n
 				}
 			}
 		}
-		configs[c] = chooseHybridUint(merged, limit)
-	}
-
-	// The tokens, and the smallest LZ77 minSymbol above every literal.
-	tokens := make([]streamToken, 0, len(items))
-	var lz lz77Params
-	if length != nil {
-		maxLiteral := uint32(0)
-		for _, it := range items {
-			if it.length == 0 {
-				t, _, _ := configs[contextMap[it.ctx]].encode(it.value)
-				maxLiteral = max(maxLiteral, t)
+		i := chooseHybridUint(merged, s.limit)
+		configs[c], codes[c] = hybridUintConfigs[i], &hybridBinCodes()[i]
+		h := clusterHists[c]
+		for b, n := range merged {
+			if n != 0 {
+				bc := codes[c][b]
+				h[bc.token] += n
+				rawBits += uint64(n) * uint64(bc.nbits)
 			}
 		}
-		lz = lz77Params{enabled: true, minSymbol: max(maxLiteral+1, 8), minLength: lz77MinCopy, length: *length}
 	}
-	for _, it := range items {
-		cl := contextMap[it.ctx]
-		if it.length == 0 {
-			t, n, raw := configs[cl].encode(it.value)
-			tokens = append(tokens, streamToken{cl, t, uint8(n), raw})
-			continue
+
+	// The smallest LZ77 minSymbol above every literal, those of the
+	// clusters other than that of the distances, and the tokens of the
+	// lengths above it.
+	var lz lz77Params
+	if s.length != nil {
+		maxLiteral := uint32(0)
+		for _, h := range clusterHists[:numClusters-1] {
+			maxLiteral = max(maxLiteral, uint32(alphabetSize(h)))
 		}
-		t, n, raw := length.encode(it.length - lz77MinCopy)
-		tokens = append(tokens, streamToken{cl, lz.minSymbol + t, uint8(n), raw})
-		dcl := contextMap[distCtx]
-		t, n, raw = configs[dcl].encode(it.value)
-		tokens = append(tokens, streamToken{dcl, t, uint8(n), raw})
-	}
-	clusterHists := make([][]uint32, numClusters)
-	for i := range clusterHists {
-		clusterHists[i] = make([]uint32, maxTokens)
-	}
-	for _, t := range tokens {
-		clusterHists[t.cluster][t.token]++
+		lz = lz77Params{enabled: true, minSymbol: max(maxLiteral, 8), minLength: lz77MinCopy, length: *s.length}
+		for ctx, ls := range s.lengths {
+			h := clusterHists[contextMap[ctx]]
+			for t, n := range ls {
+				if n != 0 {
+					h[lz.minSymbol+uint32(t)] += n
+				}
+			}
+		}
 	}
 
 	// The entropy code (Section 8.2.2): the LZ77 parameters, the context
 	// map, and then prefix codes or ANS distributions, whichever makes
-	// the stream smaller.
+	// the stream smaller, counted exactly without writing the tokens.
 	w := new(bitWriter)
 	w.bool(lz.enabled)
 	if lz.enabled {
@@ -426,15 +663,84 @@ func encodeGrouped(items []lz77Item, length *hybridUint, contextMap []uint8, num
 		w.hybridUint(lz.length, 8)
 	}
 	if nc > 1 {
-		writeContextMap(w, contextMap, numClusters)
+		// The context of the distances and its cluster follow those
+		// that groupContexts groups.
+		lz77 := 0
+		if s.length != nil {
+			lz77 = 1
+		}
+		w.append(groupedContextMap(nc-lz77, numClusters-lz77, s.length != nil))
 	}
-	prefix := writePrefixStream(configs, clusterHists, tokens)
-	if ans := writeANSStream(configs, clusterHists, tokens); ans.n < prefix.n {
-		prefix = ans
+	p := &entropyPlan{items: s.items, contextMap: contextMap, configs: configs, lz: lz}
+	prefix := new(bitWriter)
+	prefixCodes := writePrefixCodes(prefix, configs, clusterHists)
+	prefixBits := prefix.n + prefixTokenBits(prefixCodes, clusterHists)
+	ans := new(bitWriter)
+	counts, logAlphaSize := writeANSCodes(ans, configs, clusterHists)
+	used := make([]bool, numClusters)
+	for c, h := range clusterHists {
+		used[c] = slices.ContainsFunc(h, func(n uint32) bool { return n != 0 })
 	}
+	tables := newANSTables(counts, logAlphaSize, used)
+	if ansBits := ans.n + tables.itemBits(s, contextMap, codes, lz.minSymbol); ansBits < prefixBits {
+		w.append(ans)
+		p.head, p.ans, p.n = w, tables, w.n+ansBits-ans.n+rawBits
+		return p
+	}
+	tables.release()
 	w.append(prefix)
+	p.head, p.prefix, p.n = w, prefixCodes, w.n+prefixBits-prefix.n+rawBits
+	return p
+}
+
+// tokens returns the tokens of the items of the plan, and their raw
+// bits, in a buffer of tokenBufs.
+func (p *entropyPlan) tokens() []streamToken {
+	tokens := tokenBufs.get(len(p.items))
+	distCtx := len(p.contextMap) - 1
+	for _, it := range p.items {
+		cl := p.contextMap[it.ctx]
+		if it.length == 0 {
+			t, n, raw := p.configs[cl].encode(it.value)
+			tokens = append(tokens, streamToken{cl, uint8(n), uint16(t), raw})
+			continue
+		}
+		t, n, raw := p.lz.length.encode(it.length - lz77MinCopy)
+		tokens = append(tokens, streamToken{cl, uint8(n), uint16(p.lz.minSymbol + t), raw})
+		dcl := p.contextMap[distCtx]
+		t, n, raw = p.configs[dcl].encode(it.value)
+		tokens = append(tokens, streamToken{dcl, uint8(n), uint16(t), raw})
+	}
+	return tokens
+}
+
+// groupedContextMap returns the signalling of the context map that
+// groupContexts returns for numContexts contexts in k groups, as
+// writeContextMap writes it. It depends on nothing else, so the
+// signalling of each is written once and kept.
+func groupedContextMap(numContexts, k int, lz77 bool) *bitWriter {
+	key := groupedContextMapKey{numContexts, k, lz77}
+	if w, ok := groupedContextMaps.Load(key); ok {
+		return w.(*bitWriter)
+	}
+	m, numClusters := groupContexts(numContexts, k, lz77)
+	w := new(bitWriter)
+	writeContextMap(w, m, numClusters)
+	groupedContextMaps.Store(key, w)
 	return w
 }
+
+// groupedContextMapKey is what groupedContextMap is given.
+type groupedContextMapKey struct {
+	numContexts, k int
+	lz77           bool
+}
+
+// groupedContextMaps holds the signalling of each context map that
+// groupedContextMap has written, by its groupedContextMapKey: at most
+// one for each number of contexts and of groups, which maxClusters and
+// the contexts of the streams that the encoder writes bound.
+var groupedContextMaps sync.Map
 
 // writeContextMap writes the context map m of numClusters clusters, as
 // readContextMap reads it: simply, if the clusters are at most 8, or as
@@ -557,7 +863,7 @@ func sharedCodeOf(contextMap []uint8, numClusters int, bins []*valueBins) *share
 	hists := make([][]uint32, numClusters)
 	raw := 0.0
 	for c := range configs {
-		configs[c] = chooseHybridUint(&merged[c], maxTokens)
+		configs[c] = hybridUintConfigs[chooseHybridUint(&merged[c], maxTokens)]
 		hists[c] = make([]uint32, maxTokens)
 		for b, n := range merged[c] {
 			if n != 0 {
@@ -570,7 +876,7 @@ func sharedCodeOf(contextMap []uint8, numClusters int, bins []*valueBins) *share
 	head := new(bitWriter)
 	head.bool(false) // LZ77
 	if len(contextMap) > 1 {
-		writeContextMap(head, contextMap, numClusters)
+		head.append(groupedContextMap(len(contextMap), numClusters, false))
 	}
 
 	prefix := &sharedCode{contextMap: contextMap, configs: configs, hists: hists, code: new(bitWriter), dataBits: raw}
@@ -614,7 +920,7 @@ func (c *sharedCode) write(w *bitWriter, syms []entropySymbol) bool {
 		if t >= maxTokens || c.hists[cl][t] == 0 {
 			return false
 		}
-		tokens[i] = streamToken{cl, t, uint8(n), raw}
+		tokens[i] = streamToken{cl, uint8(n), uint16(t), raw}
 	}
 	if c.prefix != nil {
 		writePrefixTokens(w, c.prefix, tokens)

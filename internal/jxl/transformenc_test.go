@@ -23,6 +23,7 @@ package jxl
 import (
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -59,7 +60,13 @@ func checkTransformed(t *testing.T, p *transformed, want []Channel) {
 	t.Helper()
 	trees := fixedTrees(channelRoles(p.chans, p.index), p.bits)
 	for k, tree := range [][]maNode{trees[0], trees[len(trees)-1]} {
-		got, err := decodeTransformed(p.write(tree).b, want, int(p.bits), ungrouped)
+		w := p.write(tree)
+		// The encoder compares streams by the sizes it counts without
+		// writing them, which must be what it writes.
+		if n := p.plan(tree).n; n != w.n {
+			t.Errorf("tree %d: stream counted as %d bits, written in %d", k, n, w.n)
+		}
+		got, err := decodeTransformed(w.b, want, int(p.bits), ungrouped)
 		if err != nil {
 			t.Fatalf("tree %d: %v", k, err)
 		}
@@ -200,4 +207,40 @@ func TestChooseStreamChannelPalette(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkChannels(t, got, chans)
+}
+
+// TestChooseRCTRepeatedChannels checks that the RCT that chooseRCT
+// chooses, and the size of its stream, are those of planning the stream
+// with every RCT, on images whose RCTs give the channels of others: grey
+// in all three channels, and two channels alike.
+func TestChooseRCTRepeatedChannels(t *testing.T) {
+	rng := rand.New(rand.NewPCG(15, 16))
+	noise := func() Channel {
+		c := Channel{Width: 48, Height: 40, Pix: make([]int32, 48*40)}
+		for i := range c.Pix {
+			c.Pix[i] = int32(i%48*4) + rng.Int32N(9)
+		}
+		return c
+	}
+	grey, other := noise(), noise()
+	for name, chans := range map[string][]Channel{
+		"grey":        {grey, grey, grey},
+		"two alike":   {grey, grey, other},
+		"outer alike": {grey, other, grey},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := &transformed{bits: 8, chans: chans, index: make([]bool, 3)}
+			want, wantPlan := base, base.trialPlan()
+			for _, k := range rctTypes {
+				p := base.withRCT(k)
+				if s := p.trialPlan(); s.n < wantPlan.n {
+					want, wantPlan = p, s
+				}
+			}
+			got, plan := base.chooseRCT()
+			if !reflect.DeepEqual(got.ts, want.ts) || plan.n != wantPlan.n {
+				t.Errorf("transforms %+v of %d bits, want %+v of %d", got.ts, plan.n, want.ts, wantPlan.n)
+			}
+		})
+	}
 }

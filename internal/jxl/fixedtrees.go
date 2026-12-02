@@ -27,8 +27,8 @@ import "slices"
 // on the bit depth of the image and on the channels of the stream, their
 // sizes and which are the indices of palettes, never on the samples, so
 // that no tree is built from the image, as PATENTS.md requires. The
-// encoder writes a stream with each and keeps the smallest, counted
-// exactly.
+// encoder counts the exact size of a stream with each and keeps the
+// smallest.
 //
 // The contexts of the leaves are those of the local gradients, quantised
 // into a few ranges, which LOCO-I and JPEG-LS (ISO/IEC 14495-1, 1999)

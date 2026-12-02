@@ -21,6 +21,7 @@
 package jxl
 
 import (
+	"math/bits"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -57,6 +58,11 @@ func roundTrip(t *testing.T, numContexts int, syms []entropySymbol, opts entropy
 	var w bitWriter
 	if err := writeEntropyStream(&w, numContexts, syms, opts); err != nil {
 		t.Fatal(err)
+	}
+	// The encoder compares streams by the sizes it counts without
+	// writing them, which must be what it writes.
+	if n := planEntropyStream(numContexts, syms, opts).n; n != w.n {
+		t.Errorf("stream counted as %d bits, written in %d", n, w.n)
 	}
 	got := decodeSymbols(t, w.b, numContexts, syms, opts.distanceMultiplier)
 	for i, s := range syms {
@@ -316,6 +322,40 @@ func TestSharedCodeUncounted(t *testing.T) {
 	for _, s := range []entropySymbol{{0, 1 << 20}, {1, 1 << 20}, {2, 0}} {
 		if code.write(new(bitWriter), []entropySymbol{s}) {
 			t.Errorf("symbol %+v written", s)
+		}
+	}
+}
+
+// TestHybridBinCodes checks that each configuration the encoder chooses
+// from codes every value of a bin as hybridBinCodes says it codes the
+// bin, which the encoder counts the tokens of a stream by: the values of
+// each bin up to 2^20, or 2^16 under the race detector, which finds
+// nothing in it, and its least and greatest below 2^32.
+func TestHybridBinCodes(t *testing.T) {
+	codes := hybridBinCodes()
+	exhaustive := uint32(1 << 20)
+	if raceEnabled {
+		exhaustive = 1 << 16
+	}
+	check := func(v uint32) {
+		b := valueBin(v)
+		for i, c := range hybridUintConfigs {
+			token, nbits, _ := c.encode(v)
+			if got := codes[i][b]; uint32(got.token) != token || uint(got.nbits) != nbits {
+				t.Fatalf("%+v codes %d as token %d with %d bits, its bin %d as token %d with %d", c, v, token, nbits, b, got.token, got.nbits)
+			}
+		}
+	}
+	for v := range exhaustive {
+		check(v)
+	}
+	for e := bits.Len32(exhaustive) - 1; e < 32; e++ {
+		for top := range uint32(1 << maxBitsInToken) {
+			for low := range uint32(1 << maxBitsInToken) {
+				base := uint32(1)<<e | top<<(e-maxBitsInToken) | low
+				check(base)
+				check(base | (1<<(e-maxBitsInToken)-1)&^(1<<maxBitsInToken-1))
+			}
 		}
 	}
 }

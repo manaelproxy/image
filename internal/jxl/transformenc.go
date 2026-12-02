@@ -33,16 +33,16 @@ import (
 //
 //   - for an image in colour, each RCT of rctTypes, a fixed set of the
 //     types and permutations of Section 5.1.1, or none, compared by the
-//     size of the stream written with the first of the fixed trees, which
-//     is quick to write;
+//     size of the stream with the first of the fixed trees, which is
+//     quick to count;
 //   - and then, for each channel, a palette of its values, if they leave
 //     a quarter of its range unused;
 //   - for an image of at most maxColorPalette colours, a palette of the
 //     colours of its channels of the size of the first, in place of the
 //     RCT, and then the palettes of the values of each channel left.
 //
-// A palette is compared by the size of the stream written with each of
-// the fixed trees, since one that makes the stream smaller with a tree
+// A palette is compared by the size of the stream with each of the
+// fixed trees, since one that makes the stream smaller with a tree
 // can make it larger with the tree that suits the channels best. It lists
 // only the colours or values that the channels have, in increasing order,
 // of their sums for colours, and has neither delta entries nor a predictor, nor does it refer to the
@@ -80,13 +80,58 @@ type transformed struct {
 	chans  []Channel
 	index  []bool
 	nbMeta int
+	// treeBins, once planBest has planned the stream with each fixed
+	// tree, holds the values of its residuals with each, as streamPlan
+	// does, for the global tree of a frame of several groups.
+	treeBins [][]*valueBins
 }
 
-// write returns the stream of p, as decodeModular reads it, with the
-// given tree: a group header of the default parameters of the
+// streamPlan is the stream of a transformed with a tree, as the encoder
+// plans it: its group header, the plans of its tree and its residuals,
+// and its size in bits, counted without writing it; and the values of
+// the residuals in the context of each leaf, nil for a leaf that codes
+// none.
+type streamPlan struct {
+	head            *bitWriter
+	tree, residuals *entropyPlan
+	n               uint64
+	bins            []*valueBins
+}
+
+// write returns the stream.
+func (s *streamPlan) write() *bitWriter {
+	w := new(bitWriter)
+	w.append(s.head)
+	s.tree.write(w)
+	s.residuals.write(w)
+	return w
+}
+
+// release returns the buffers of the plan to their pools, once it is no
+// longer used.
+func (s *streamPlan) release() {
+	s.tree.release()
+	s.residuals.release()
+}
+
+// plan returns the plan of the stream of p, as decodeModular reads it,
+// with the given tree: a group header of the default parameters of the
 // self-correcting predictor and the transforms of p, the tree, and the
 // residuals of each channel.
-func (p *transformed) write(tree []maNode) *bitWriter {
+func (p *transformed) plan(tree []maNode) *streamPlan {
+	w := p.header()
+	// The width of the widest channel, meta-channels included, is the
+	// row width of the distances of LZ77, as decodeModular takes it.
+	widest := 0
+	for _, c := range p.chans {
+		widest = max(widest, c.Width)
+	}
+	t, r, bins := planTreeStream(tree, p.chans, p.stream, uint32(widest))
+	return &streamPlan{head: w, tree: t, residuals: r, n: w.n + t.n + r.n, bins: bins}
+}
+
+// header returns the group header of the stream of p, as plan writes it.
+func (p *transformed) header() *bitWriter {
 	w := new(bitWriter)
 	w.bool(false) // use_global_tree
 	w.bool(true)  // the default parameters of the self-correcting predictor
@@ -94,32 +139,55 @@ func (p *transformed) write(tree []maNode) *bitWriter {
 	for _, t := range p.ts {
 		w.modularTransform(t)
 	}
-	// The width of the widest channel, meta-channels included, is the
-	// row width of the distances of LZ77, as decodeModular takes it.
-	widest := 0
-	for _, c := range p.chans {
-		widest = max(widest, c.Width)
-	}
-	writeTreeStream(w, tree, p.chans, p.stream, uint32(widest))
 	return w
 }
 
-// trialSize returns the size in bits of the stream of p written with
-// the first of the fixed trees, by which the encoder compares RCTs.
-func (p *transformed) trialSize() uint64 {
-	return p.write(fixedTrees(channelRoles(p.chans, p.index), p.bits)[0]).n
+// write returns the stream of p with the given tree, as plan describes.
+func (p *transformed) write(tree []maNode) *bitWriter {
+	s := p.plan(tree)
+	defer s.release()
+	return s.write()
+}
+
+// trialPlan returns the plan of the stream of p with the first of the
+// fixed trees, by whose size the encoder compares RCTs.
+func (p *transformed) trialPlan() *streamPlan {
+	return p.plan(fixedTrees(channelRoles(p.chans, p.index), p.bits)[0])
+}
+
+// planBest returns the plan of the stream of p with the fixed tree that
+// makes it smallest, and keeps the values of the residuals with each
+// tree in p.treeBins. first, if not nil, is the plan with the first of
+// the trees, which is then not planned again.
+func (p *transformed) planBest(first *streamPlan) *streamPlan {
+	best := first
+	trees := fixedTrees(channelRoles(p.chans, p.index), p.bits)
+	p.treeBins = make([][]*valueBins, len(trees))
+	for i, tree := range trees {
+		if i == 0 && first != nil {
+			p.treeBins[0] = first.bins
+			continue
+		}
+		s := p.plan(tree)
+		p.treeBins[i] = s.bins
+		if best != nil && s.n >= best.n {
+			s.release()
+			continue
+		}
+		if best != nil {
+			best.release()
+		}
+		best = s
+	}
+	return best
 }
 
 // writeBest returns the stream of p written with the fixed tree that
 // makes it smallest.
 func (p *transformed) writeBest() *bitWriter {
-	var best *bitWriter
-	for _, tree := range fixedTrees(channelRoles(p.chans, p.index), p.bits) {
-		if w := p.write(tree); best == nil || w.n < best.n {
-			best = w
-		}
-	}
-	return best
+	s := p.planBest(nil)
+	defer s.release()
+	return s.write()
 }
 
 // chooseStream returns the stream of chans, of which the first numColor
@@ -129,21 +197,53 @@ func (p *transformed) writeBest() *bitWriter {
 func chooseStream(chans []Channel, numColor int, stream int32, bits uint32) (*bitWriter, *transformed) {
 	base := &transformed{stream: stream, bits: bits, chans: chans, index: make([]bool, len(chans))}
 	rct := base
+	var trial *streamPlan
 	if numColor == 3 {
-		size := base.trialSize()
-		for _, k := range rctTypes {
-			p := base.withRCT(k)
-			if s := p.trialSize(); s < size {
-				rct, size = p, s
+		rct, trial = base.chooseRCT()
+	}
+	s := rct.planBest(trial)
+	best, bestS := rct.withChannelPalettes(s, rct, s)
+	if p := base.withColorPalette(); p != nil {
+		best, bestS = p.withChannelPalettes(p.planBest(nil), best, bestS)
+	}
+	w := bestS.write()
+	bestS.release()
+	return w, best
+}
+
+// chooseRCT returns the stream of p, which has no transforms, with the
+// RCT of rctTypes that makes it smallest with the first of the fixed
+// trees, or p itself if none makes it smaller, and its plan with that
+// tree.
+//
+// An RCT that gives the same channels as one tried before codes them as
+// that one does, in a stream that differs only in its header: its size
+// is counted from that one's, and it is planned only if that makes it
+// the smallest.
+func (p *transformed) chooseRCT() (*transformed, *streamPlan) {
+	type tried struct {
+		chans []Channel
+		body  uint64
+	}
+	best, trial := p, p.trialPlan()
+	seen := []tried{{p.chans, trial.n - trial.head.n}}
+	for _, k := range rctTypes {
+		q := p.withRCT(k)
+		if i := slices.IndexFunc(seen, func(t tried) bool { return sameChannels(t.chans, q.chans) }); i >= 0 {
+			if q.header().n+seen[i].body >= trial.n {
+				continue
 			}
 		}
+		s := q.trialPlan()
+		seen = append(seen, tried{q.chans, s.n - s.head.n})
+		if s.n < trial.n {
+			trial.release()
+			best, trial = q, s
+		} else {
+			s.release()
+		}
 	}
-	w := rct.writeBest()
-	best, bestW := rct.withChannelPalettes(w, rct, w)
-	if p := base.withColorPalette(); p != nil {
-		best, bestW = p.withChannelPalettes(p.writeBest(), best, bestW)
-	}
-	return bestW, best
+	return best, trial
 }
 
 // withRCT returns the stream of p, which has no transforms, with the RCT
@@ -160,12 +260,19 @@ func (p *transformed) withRCT(rctType uint32) *transformed {
 
 // withChannelPalettes tries a palette of the values of each channel of p
 // in turn that is neither a meta-channel nor an index channel, keeping
-// each that makes the stream smaller, from pw, the stream of p. It
-// returns the smallest of the streams so kept and best, whose stream is
-// bestW, with their transforms. Each is written with every fixed tree,
+// each that makes the stream smaller, from pw, the plan of the stream of
+// p. It returns the smallest of the streams so kept and best, whose plan
+// is bestW, with their transforms. Each is planned with every fixed tree,
 // since a palette that makes the stream smaller with one tree can make it
 // larger with the tree that suits the channels best.
-func (p *transformed) withChannelPalettes(pw *bitWriter, best *transformed, bestW *bitWriter) (*transformed, *bitWriter) {
+func (p *transformed) withChannelPalettes(pw *streamPlan, best *transformed, bestW *streamPlan) (*transformed, *streamPlan) {
+	// The plans not returned are released, except bestW, which pw may
+	// be.
+	drop := func(s *streamPlan) {
+		if s != bestW {
+			s.release()
+		}
+	}
 	cur := p
 	for j := p.nbMeta; j < len(p.chans); j++ {
 		// Each palette adds a meta-channel before the channels.
@@ -177,13 +284,18 @@ func (p *transformed) withChannelPalettes(pw *bitWriter, best *transformed, best
 		if next == nil {
 			continue
 		}
-		if w := next.writeBest(); w.n < pw.n {
+		if w := next.planBest(nil); w.n < pw.n {
+			drop(pw)
 			cur, pw = next, w
+		} else {
+			w.release()
 		}
 	}
 	if pw.n < bestW.n {
+		bestW.release()
 		return cur, pw
 	}
+	drop(pw)
 	return best, bestW
 }
 
@@ -307,6 +419,14 @@ func (p *transformed) withPalette(at, n int, pal, idx []int32) *transformed {
 		index:  index,
 		nbMeta: p.nbMeta + 1,
 	}
+}
+
+// sameChannels reports whether channels a and b have the same channels,
+// of the same dimensions, shifts and samples.
+func sameChannels(a, b []Channel) bool {
+	return slices.EqualFunc(a, b, func(x, y Channel) bool {
+		return sameSize(&x, &y) && slices.Equal(x.Pix, y.Pix)
+	})
 }
 
 // sameSize reports whether channels a and b have the same dimensions and
