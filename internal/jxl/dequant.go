@@ -57,18 +57,24 @@ type dequantizer struct {
 // it for each below (PassesDecoderState::Init in libjxl's
 // lib/jxl/dec_cache.h).
 func newDequantizer(h *Headers, fr *Frame, lf *LF, hf *HF) *dequantizer {
-	f := &fr.Header
-	dq := &dequantizer{
-		invGlobalScale: float32(float64(globalScaleDenominator) / float64(lf.quant.globalScale)),
-		xMul:           float32(math.Pow(1/1.25, float64(f.XQMScale)-2)),
-		bMul:           float32(math.Pow(1/1.25, float64(f.BQMScale)-2)),
-		biases:         defaultQuantBiases,
-		tables:         &hf.quantTables,
-	}
+	dq := frameDequantizer(&fr.Header, lf.quant, &hf.quantTables)
 	if m := h.Transform.OpsinInverse; m != nil {
 		dq.biases = m.QuantBiases
 	}
 	return dq
+}
+
+// frameDequantizer returns the dequantizer of a VarDCT frame of header f
+// whose quantiser is q and whose quantisation tables are tables, with the
+// default biases, as newDequantizer describes.
+func frameDequantizer(f *FrameHeader, q quantizer, tables *[numQuantTables]quantEncoding) *dequantizer {
+	return &dequantizer{
+		invGlobalScale: float32(float64(globalScaleDenominator) / float64(q.globalScale)),
+		xMul:           float32(math.Pow(1/1.25, float64(f.XQMScale)-2)),
+		bMul:           float32(math.Pow(1/1.25, float64(f.BQMScale)-2)),
+		biases:         defaultQuantBiases,
+		tables:         tables,
+	}
 }
 
 // matrix returns the dequantisation matrix of the transform type t,

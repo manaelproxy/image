@@ -32,7 +32,56 @@ import (
 // quantisation tables, coefficient orders and colour correlation are
 // the defaults, none estimated from the image, and the frame has neither
 // the Gabor-like transform nor the edge-preserving filter. This file
-// writes the frame header and LfGlobal, and lfgroupenc.go the LF groups.
+// writes the frame header, its table of contents and LfGlobal,
+// lfgroupenc.go the LF groups, hfglobalenc.go HfGlobal and hfgroupenc.go
+// the HF coefficients of the groups.
+
+// writeVarDCTFrame writes the only frame of an XYB image of metadata m and
+// the given size, whose X, Y and B are xyb, of size.Width × size.Height
+// samples each: the header of vardctFrameHeader, its table of contents
+// and the sections of encodeLF and encodeHF, quantised with q and with
+// quantisation quant for every varblock. A frame of one section holds
+// them one after another, and each section of a frame of several is
+// padded to a byte boundary. It returns the errors of encodeLF and
+// encodeHF, and an error for a section too large for the table of
+// contents, having written nothing.
+func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]Plane, q quantizer, quant int32) error {
+	f := vardctFrameHeader(m, size)
+	d := f.dimensions()
+	lf, err := encodeLF(xyb, &d, q, quant)
+	if err != nil {
+		return err
+	}
+	hf, err := encodeHF(xyb, &f, &d, q, quant)
+	if err != nil {
+		return err
+	}
+	sections := append(lf, hf...)
+	var body bitWriter
+	var sizes []uint32
+	if tocEntries(&d, 1) == 1 {
+		for _, s := range sections {
+			body.append(s)
+		}
+		body.pad()
+		sizes = []uint32{uint32(min(uint64(len(body.b)), maxSectionSize+1))}
+	} else {
+		for _, s := range sections {
+			s.pad()
+			sizes = append(sizes, uint32(min(uint64(len(s.b)), maxSectionSize+1)))
+			body.append(s)
+		}
+	}
+	// A size past maxSectionSize stays past it, for writeTOC to reject.
+	var head bitWriter
+	head.frameHeader(&f, m, size)
+	if err := writeTOC(&head, sizes, nil); err != nil {
+		return err
+	}
+	w.append(&head)
+	w.append(&body)
+	return nil
+}
 
 // vardctFrameHeader returns the header of the only frame of an XYB image
 // of metadata m and the given size: a VarDCT frame of one pass, groups of
