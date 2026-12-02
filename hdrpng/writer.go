@@ -21,8 +21,6 @@
 package hdrpng
 
 import (
-	"bytes"
-	"compress/zlib"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -33,7 +31,8 @@ import (
 	"io"
 	"math"
 	"strconv"
-	"unicode/utf8"
+
+	"manael.org/x/image/internal/pngmeta"
 )
 
 // Options are the encoding parameters of Encode.
@@ -278,9 +277,9 @@ func (c *Color) chunks(level png.CompressionLevel) ([]byte, error) {
 		out = appendChunk(out, typeCLLI, binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, l.MaxCLL), l.MaxFALL))
 	}
 	if c.ICCProfile != nil {
-		b, err := c.iccp(level)
+		b, err := pngmeta.ICCP(c.ICCProfileName, c.ICCProfile, level)
 		if err != nil {
-			return nil, err
+			return nil, metaError(err)
 		}
 		out = appendChunk(out, typeICCP, b)
 	}
@@ -304,7 +303,7 @@ func (c *Color) chunks(level png.CompressionLevel) ([]byte, error) {
 
 // check checks the colour chunks of c against the rules of PNG Third
 // Edition that Encode documents, but for the length of the iCCP chunk,
-// which iccp checks once it has compressed the profile.
+// which pngmeta.ICCP checks once it has compressed the profile.
 func (c *Color) check() error {
 	if c.CICP != nil && c.CICP.MatrixCoefficients != 0 {
 		// Section 11.3.2.6: RGB is the only colour model of PNG.
@@ -334,8 +333,8 @@ func (c *Color) check() error {
 		return FormatError("iCCP and sRGB chunks together")
 	}
 	if c.ICCProfile != nil {
-		if _, err := latin1Name(c.ICCProfileName); err != nil {
-			return err
+		if _, err := pngmeta.ProfileName(c.ICCProfileName); err != nil {
+			return metaError(err)
 		}
 	}
 	if c.SRGB != nil {
@@ -372,70 +371,6 @@ func checkUint31(t string, vs ...uint32) error {
 		}
 	}
 	return nil
-}
-
-// iccp returns the data of the iCCP chunk of c, Section 11.3.2.3: the
-// profile name, a null separator, the compression method 0 and the
-// profile compressed into a zlib datastream at level, Section 10.3.
-func (c *Color) iccp(level png.CompressionLevel) ([]byte, error) {
-	name, err := latin1Name(c.ICCProfileName)
-	if err != nil {
-		return nil, err
-	}
-	buf := bytes.NewBuffer(append(name, 0, 0))
-	zw, err := zlib.NewWriterLevel(buf, zlibLevel(level))
-	if err != nil {
-		return nil, err
-	}
-	// Writing to a bytes.Buffer does not fail.
-	if _, err := zw.Write(c.ICCProfile); err != nil {
-		return nil, err
-	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	// Section 5.3: the length of a chunk's data is at most 2^31-1 bytes.
-	if buf.Len() > maxUint31 {
-		return nil, FormatError(fmt.Sprintf("iCCP chunk of %d bytes, more than 2^31-1", buf.Len()))
-	}
-	return buf.Bytes(), nil
-}
-
-// zlibLevel returns the zlib compression level for the png compression
-// level l, as png.Encoder chooses it for the image data.
-func zlibLevel(l png.CompressionLevel) int {
-	switch l {
-	case png.NoCompression:
-		return zlib.NoCompression
-	case png.BestSpeed:
-		return zlib.BestSpeed
-	case png.BestCompression:
-		return zlib.BestCompression
-	}
-	return zlib.DefaultCompression
-}
-
-// latin1Name returns the profile name s, whose Latin-1 characters Color
-// holds as a Go string, in the bytes of an iCCP chunk, or a FormatError
-// for a name that Section 11.3.2.3 does not allow, as Decode checks it.
-func latin1Name(s string) ([]byte, error) {
-	if !utf8.ValidString(s) {
-		return nil, FormatError(fmt.Sprintf("iCCP profile name %q is not valid UTF-8", s))
-	}
-	b := make([]byte, 0, len(s))
-	for _, r := range s {
-		if !printableLatin1(r) {
-			return nil, FormatError(fmt.Sprintf("iCCP profile name %q has the character %U, outside printable Latin-1", s, r))
-		}
-		b = append(b, byte(r))
-	}
-	if len(b) == 0 || len(b) > maxProfileName {
-		return nil, FormatError(fmt.Sprintf("iCCP profile name %q of %d characters, not 1 to %d", s, len(b), maxProfileName))
-	}
-	if b[0] == ' ' || b[len(b)-1] == ' ' || bytes.Contains(b, []byte("  ")) {
-		return nil, FormatError(fmt.Sprintf("iCCP profile name %q has leading, trailing or consecutive spaces", s))
-	}
-	return b, nil
 }
 
 // appendChunk appends a chunk of type t and data b to out, Section 5.3:

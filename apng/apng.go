@@ -23,6 +23,8 @@ package apng
 import (
 	"image"
 	"time"
+
+	"manael.org/x/image/internal/pngmeta"
 )
 
 // FormatError reports that the input is not a valid PNG or APNG
@@ -39,6 +41,17 @@ func (e FormatError) Error() string { return "apng: invalid format: " + string(e
 type UnsupportedError string
 
 func (e UnsupportedError) Error() string { return "apng: unsupported feature: " + string(e) }
+
+// metaError returns an error of internal/pngmeta as one of the package.
+func metaError(err error) error {
+	switch e := err.(type) {
+	case pngmeta.FormatError:
+		return FormatError(e)
+	case pngmeta.UnsupportedError:
+		return UnsupportedError(e)
+	}
+	return err
+}
 
 // BlendMethod says how a frame is drawn onto the output buffer, as the
 // blend_op field of its fcTL chunk codes it, PNG Third Edition, Section
@@ -95,6 +108,23 @@ type Animation struct {
 	DefaultIsFrame bool
 	// Frames are the frames in display order.
 	Frames []Frame
+
+	// ICCProfile is the ICC profile of the iCCP chunk, PNG Third Edition,
+	// Section 11.3.2.3, Exif the Exif profile of the eXIf chunk, Section
+	// 11.3.4.5, and XMP the XMP packet of the iTXt chunk with the keyword
+	// XML:com.adobe.xmp, Section 11.3.3.1, Table 21, each nil or empty
+	// when the datastream holds none. They are not parsed or applied, and
+	// EncodeAll writes them as they are given: Exif is the TIFF-structured
+	// Exif data starting with its byte-order mark, "II*\x00" or
+	// "MM\x00*", without the "Exif\x00\x00" identifier that JPEG puts
+	// before it, and XMP is the serialized XMP packet in UTF-8. The pixels
+	// are not converted to or from the ICC profile, and no Exif or XMP
+	// orientation is applied to them, so a caller that rotates the pixels
+	// passes Exif and XMP whose orientation it has reset, or none.
+	// DecodeAll leaves them nil.
+	ICCProfile []byte
+	Exif       []byte
+	XMP        []byte
 }
 
 // Frame is one frame of an Animation.

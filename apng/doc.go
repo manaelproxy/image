@@ -29,7 +29,9 @@
 // from a datastream that carries the chunks image/png reads, so that every
 // frame is decoded exactly as image/png decodes a still image. It writes
 // the chunks itself too, around the image data that image/png compresses
-// for each image. It imports nothing outside the standard library.
+// for each image. It imports nothing outside the standard library but
+// the module's internal package of PNG metadata chunks, which it shares
+// with hdrpng.
 //
 // # Animation
 //
@@ -57,6 +59,10 @@
 // image alone, and converts an image that png.Encode would write
 // otherwise without changing its colours. Each image is then compressed by
 // png.Encoder, at the compression level of Options.
+//
+// EncodeAll also writes the ICC profile, Exif and XMP of the Animation,
+// as they are given, in iCCP, eXIf and iTXt chunks before the image
+// data; DecodeAll skips them.
 //
 // # Registration
 //

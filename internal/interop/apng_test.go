@@ -24,6 +24,8 @@ package interop
 
 import (
 	"bytes"
+	"compress/zlib"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -906,6 +908,116 @@ func TestAPNGDecodeAllMalformed(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// pngChunkData returns the data of the first chunk of type typ in the PNG
+// datastream data, and whether there is one, reading the chunks without
+// the packages of the module.
+func pngChunkData(tb testing.TB, data []byte, typ string) ([]byte, bool) {
+	tb.Helper()
+	const signature = "\x89PNG\r\n\x1a\n"
+	if !bytes.HasPrefix(data, []byte(signature)) {
+		tb.Fatalf("no PNG signature")
+	}
+	for p := data[len(signature):]; len(p) >= 12; {
+		n := int(binary.BigEndian.Uint32(p))
+		if len(p) < 12+n {
+			tb.Fatalf("%q chunk of %d bytes in %d", p[4:8], n, len(p)-12)
+		}
+		if string(p[4:8]) == typ {
+			return p[8 : 8+n], true
+		}
+		p = p[12+n:]
+	}
+	return nil, false
+}
+
+// ffmpegICCProfile returns the ICC profile that FFmpeg reads from the
+// APNG file data, as its png encoder writes it in the iCCP chunk of the
+// first frame, or nil when it reads none.
+func ffmpegICCProfile(tb testing.TB, data []byte) []byte {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeFile(tb, dir, "in.png", data)
+	ffmpeg.run(tb, dir, "-nostdin", "-hide_banner", "-loglevel", "error",
+		"-f", "apng", "-i", "in.png", "-frames:v", "1", "-c:v", "png", "-f", "image2", "-update", "1", "out.png")
+	b, ok := pngChunkData(tb, readFile(tb, filepath.Join(dir, "out.png")), "iCCP")
+	if !ok {
+		return nil
+	}
+	i := bytes.IndexByte(b, 0)
+	if i < 0 || i+2 > len(b) {
+		tb.Fatalf("FFmpeg wrote an iCCP chunk %q without a profile name and compression method", b)
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(b[i+2:]))
+	if err != nil {
+		tb.Fatalf("FFmpeg's iCCP chunk: %v", err)
+	}
+	profile, err := io.ReadAll(zr)
+	if err != nil {
+		tb.Fatalf("FFmpeg's iCCP chunk: %v", err)
+	}
+	return profile
+}
+
+// TestAPNGEncodeAllMetadata encodes the first sequence with EncodeAll,
+// with its frames as greyscale, truecolour with alpha and indexed colour,
+// with the default image as the first frame and apart from the
+// animation, and with each set of metadata of webpMetadataCases. FFmpeg
+// must read the ICC profile byte for byte, and cwebp, which reads the
+// default image with libpng, the Exif and XMP, as webpmux extracts them
+// from the WebP file that it writes; libpng checks the header of an ICC
+// profile, which the test profile does not have, so cwebp is not given
+// it. FFmpeg must decode the file to the output buffers that it decodes
+// from the file without metadata.
+func TestAPNGEncodeAllMetadata(t *testing.T) {
+	s := imagetest.Sequences()[0]
+	for _, k := range apngEncodeKinds() {
+		if k.name != "gray" && k.name != "rgba" && k.name != "paletted8" {
+			continue
+		}
+		for _, hidden := range []bool{false, true} {
+			_, a := kindSequence(s, k, hidden)
+			var buf bytes.Buffer
+			if err := apng.EncodeAll(&buf, a, nil); err != nil {
+				t.Fatal(err)
+			}
+			want, err := ffmpegDecodeAPNG(t, buf.Bytes())
+			if err != nil {
+				t.Fatalf("FFmpeg, the file without metadata: %v", err)
+			}
+			for _, mc := range webpMetadataCases {
+				t.Run(fmt.Sprintf("%s/%s/hidden=%v/%s", s.Name, k.name, hidden, mc.name), func(t *testing.T) {
+					a := *a
+					a.ICCProfile, a.Exif, a.XMP = mc.icc, mc.exif, mc.xmp
+					var buf bytes.Buffer
+					if err := apng.EncodeAll(&buf, &a, nil); err != nil {
+						t.Fatal(err)
+					}
+					data := buf.Bytes()
+					if got := ffmpegICCProfile(t, data); !bytes.Equal(got, mc.icc) {
+						t.Errorf("FFmpeg read the ICC profile %q, want %q", got, mc.icc)
+					}
+					dir := t.TempDir()
+					writeFile(t, dir, "in.png", data)
+					cwebp.run(t, dir, "-quiet", "-lossless", "-metadata", "exif,xmp", "-o", "out.webp", "--", "in.png")
+					checkWebPMuxMetadata(t, readFile(t, filepath.Join(dir, "out.webp")), nil, mc.exif, mc.xmp)
+					got, err := ffmpegDecodeAPNG(t, data)
+					if err != nil {
+						t.Fatalf("FFmpeg: %v", err)
+					}
+					if len(got) != len(want) {
+						t.Fatalf("FFmpeg decoded %d output buffers, want %d", len(got), len(want))
+					}
+					for i := range want {
+						if d, err := imagetest.Compare(got[i], want[i], imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+							t.Errorf("output buffer %d differs from the one without metadata: %v %v", i, d, err)
+						}
+					}
+				})
+			}
 		}
 	}
 }

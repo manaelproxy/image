@@ -38,6 +38,7 @@ import (
 	"manael.org/x/image/internal/apngtest"
 	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/pngmeta"
 )
 
 // Chunks of the tests, as apngtest writes them.
@@ -390,7 +391,7 @@ func TestDecodeErrors(t *testing.T) {
 		{"iCCP truncated zlib", file(ihdr, chunk{Type: "iCCP", Data: iccpChunk("a", testICC).Data[:12]}, data, end), FormatError("")},
 		{"iCCP trailing data", file(ihdr, chunk{Type: "iCCP", Data: append(iccpChunk("a", testICC).Data, 0)}, data, end), FormatError("")},
 		{"iCCP empty profile", file(ihdr, iccpChunk("a", nil), data, end), FormatError("")},
-		{"iCCP profile too large", file(ihdr, iccpChunk("a", make([]byte, maxICCProfile+1)), data, end), UnsupportedError("")},
+		{"iCCP profile too large", file(ihdr, iccpChunk("a", make([]byte, pngmeta.MaxSize+1)), data, end), UnsupportedError("")},
 		{"truncated", good[:len(good)-1], io.ErrUnexpectedEOF},
 		{"empty", nil, io.ErrUnexpectedEOF},
 	}

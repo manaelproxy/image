@@ -22,7 +22,6 @@ package hdrpng
 
 import (
 	"bytes"
-	"compress/zlib"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -31,7 +30,8 @@ import (
 	"io"
 	"math"
 	"slices"
-	"unicode/utf8"
+
+	"manael.org/x/image/internal/pngmeta"
 )
 
 // signature is the PNG signature, PNG Third Edition, Section 5.2.
@@ -76,15 +76,6 @@ const (
 	// one fewer where an int is 32 bits, so that an int counts those
 	// bytes.
 	maxPixels = min(1<<28, math.MaxInt/8)
-
-	// maxICCProfile is the largest ICC profile, decompressed, that the
-	// scanner reads from an iCCP chunk, so that a small chunk cannot
-	// decompress to an unbounded profile.
-	maxICCProfile = 1 << 24
-
-	// maxProfileName is the longest profile name of an iCCP chunk,
-	// Section 11.3.2.3.
-	maxProfileName = 79
 )
 
 // The colour types of Section 11.2.1, Table 12.
@@ -547,9 +538,7 @@ func (s *scanner) colorChunk(i int, t chunkType, n uint32) error {
 	return nil
 }
 
-// iccp reads an iCCP chunk of n bytes, Section 11.3.2.3: a profile name
-// of 1 to 79 bytes, a null separator, the compression method 0 and a zlib
-// datastream, Section 10.3, that decompresses to the profile.
+// iccp reads an iCCP chunk of n bytes, Section 11.3.2.3.
 func (s *scanner) iccp(n uint32) error {
 	data, err := s.appendData(nil, n)
 	if err != nil {
@@ -558,73 +547,12 @@ func (s *scanner) iccp(n uint32) error {
 	if _, err := s.checkCRC(typeICCP); err != nil {
 		return err
 	}
-	sep := bytes.IndexByte(data[:min(len(data), maxProfileName+1)], 0)
-	if sep < 0 {
-		return FormatError("iCCP profile name is not terminated within 79 bytes")
-	}
-	name, err := profileName(data[:sep])
+	name, profile, err := pngmeta.ParseICCP(data)
 	if err != nil {
-		return err
-	}
-	rest := data[sep+1:]
-	if len(rest) == 0 {
-		return FormatError("iCCP chunk without a compression method")
-	}
-	if rest[0] != 0 {
-		return FormatError(fmt.Sprintf("iCCP compression method %d", rest[0]))
-	}
-	br := bytes.NewReader(rest[1:])
-	zr, err := zlib.NewReader(br)
-	if err != nil {
-		return FormatError("iCCP profile: " + err.Error())
-	}
-	profile, err := io.ReadAll(io.LimitReader(zr, maxICCProfile+1))
-	if err != nil {
-		return FormatError("iCCP profile: " + eof(err).Error())
-	}
-	if len(profile) > maxICCProfile {
-		return UnsupportedError(fmt.Sprintf("ICC profile of more than %d bytes", maxICCProfile))
-	}
-	// The zlib datastream ends with its checksum, which zlib.Reader
-	// checks when it reaches it; the chunk ends there too.
-	if err := zr.Close(); err != nil {
-		return FormatError("iCCP profile: " + err.Error())
-	}
-	if br.Len() != 0 {
-		return FormatError("iCCP chunk has data after its zlib datastream")
-	}
-	if len(profile) == 0 {
-		return FormatError("iCCP chunk with an empty profile")
+		return metaError(err)
 	}
 	s.color.ICCProfileName, s.color.ICCProfile = name, profile
 	return nil
-}
-
-// profileName returns the profile name of an iCCP chunk, Section
-// 11.3.2.3, as a Go string: 1 to 79 printable Latin-1 characters, code
-// points 0x20 to 0x7E and 0xA1 to 0xFF, without leading, trailing or
-// consecutive spaces.
-func profileName(b []byte) (string, error) {
-	if len(b) == 0 {
-		return "", FormatError("empty iCCP profile name")
-	}
-	if b[0] == ' ' || b[len(b)-1] == ' ' || bytes.Contains(b, []byte("  ")) {
-		return "", FormatError(fmt.Sprintf("iCCP profile name %q has leading, trailing or consecutive spaces", b))
-	}
-	r := make([]byte, 0, 2*len(b))
-	for _, c := range b {
-		if !printableLatin1(rune(c)) {
-			return "", FormatError(fmt.Sprintf("iCCP profile name %q has a byte 0x%02x", b, c))
-		}
-		r = utf8.AppendRune(r, rune(c))
-	}
-	return string(r), nil
-}
-
-// printableLatin1 reports whether c is a character that a PNG keyword or
-// profile name may hold, Section 11.3.3.1.
-func printableLatin1(c rune) bool {
-	return c >= 0x20 && c <= 0x7e || c >= 0xa1 && c <= 0xff
 }
 
 // checkColor checks the colour chunks together, once the last of them

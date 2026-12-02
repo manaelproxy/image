@@ -140,12 +140,13 @@ Where the encoder falls behind, and the time it takes, follow from choices the p
 
 ### APNG
 
-| Feature                                                                               | Decode    | Encode                                        |
-| ------------------------------------------------------------------------------------- | --------- | --------------------------------------------- |
-| Every colour type and bit depth, with `PLTE`, `tRNS` and Adam7 interlacing            | Supported | Those `image/png` writes, without interlacing |
-| Animation (`acTL`, `fcTL`, `fdAT`), default image in or out of it                     | Supported | Supported                                     |
-| Blending (`SOURCE`, `OVER`) and disposal (`NONE`, `BACKGROUND`, `PREVIOUS`)           | Supported | Supported, as each frame gives them           |
-| Colour space and metadata (`gAMA`, `cHRM`, `sRGB`, `iCCP`, `cICP`, text, `eXIf`, ...) | Skipped   | Not written                                   |
+| Feature                                                                     | Decode    | Encode                                        |
+| --------------------------------------------------------------------------- | --------- | --------------------------------------------- |
+| Every colour type and bit depth, with `PLTE`, `tRNS` and Adam7 interlacing  | Supported | Those `image/png` writes, without interlacing |
+| Animation (`acTL`, `fcTL`, `fdAT`), default image in or out of it           | Supported | Supported                                     |
+| Blending (`SOURCE`, `OVER`) and disposal (`NONE`, `BACKGROUND`, `PREVIOUS`) | Supported | Supported, as each frame gives them           |
+| Metadata (`iCCP`, `eXIf`, `iTXt` with XMP)                                  | Skipped   | Written as given                              |
+| Colour space (`gAMA`, `cHRM`, `sRGB`, `cICP`, ...) and other text chunks    | Skipped   | Not written                                   |
 
 The decoder reads and checks the chunks itself, from the specification, and decodes the default image and each frame with `image/png`, from a datastream that carries the frame's size and the `IHDR`, `PLTE` and `tRNS` chunks that every frame inherits, so the zlib decompression, filtering and interlacing are the standard library's. A PNG file without an `acTL` chunk is read as an animation of one frame.
 
@@ -253,7 +254,7 @@ The conversion inverts the equations of ITU-T H.273, Section 8.3, for BT.709, BT
 
 `Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`, and the metadata fields described under [Metadata](#metadata). `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
 
-APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLevel` of `png.Encoder`, applied to every image, and `ReduceFrames`, described with `apng.EncodeAll` below; a nil `*Options` means `png.DefaultCompression` with frames written as they are given.
+APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLevel` of `png.Encoder`, applied to every image and to the ICC profile, and `ReduceFrames`, described with `apng.EncodeAll` below; a nil `*Options` means `png.DefaultCompression` with frames written as they are given.
 
 `hdrpng.Options` holds only the `CompressionLevel`, applied to the image data and to the ICC profile, and a nil `*Options` means `png.DefaultCompression`.
 
@@ -271,21 +272,25 @@ Lossless WebP also keeps the colour of fully transparent pixels, as `image/png` 
 
 ### Metadata
 
-The `webp` encoders write the ICC profile, Exif and XMP metadata that the caller gives, and `webp.DecodeAll` returns those that a file holds, so that an image converted to WebP keeps its colours and its metadata, and a WebP file read is written again with them. Keeping the metadata is the library's job and dropping it the caller's choice: a caller leaves out what it does not want.
+The `webp` and `apng` encoders write the ICC profile, Exif and XMP metadata that the caller gives, and `webp.DecodeAll` returns those that a file holds, so that an image converted to WebP or APNG keeps its colours and its metadata, and a WebP file read is written again with them. Keeping the metadata is the library's job and dropping it the caller's choice: a caller leaves out what it does not want. The APNG decoder skips the metadata, as the [scope table](#apng) says.
 
-Each item is a `[]byte` field named `ICCProfile`, `Exif` or `XMP`, as `hdrpng` and `ultrahdr` name the ICC profile. `webp.Options` holds them for `Encode`, whose `image.Image` cannot carry them, and `webp.Animation` for `EncodeAll`, which returns a `FormatError` when they are set in its `Options`, so that an animation has one source of metadata.
+Each item is a `[]byte` field named `ICCProfile`, `Exif` or `XMP`, as `hdrpng` and `ultrahdr` name the ICC profile. `webp.Options` holds them for `Encode`, whose `image.Image` cannot carry them, and `webp.Animation` for `EncodeAll`, which returns a `FormatError` when they are set in its `Options`, so that an animation has one source of metadata. `apng.Animation` holds them for `apng.EncodeAll`, and `apng.Options` has no such fields.
 
 `webp.DecodeAll` returns the metadata in the `Animation`, of a still file as of an animated one, and `Decode` and `DecodeConfig` skip it, since an `image.Image` cannot carry it. It reads a still file to its end for the `EXIF` and `XMP ` chunks that follow the image data, so a file cut short after its image data returns `io.ErrUnexpectedEOF` from `DecodeAll` though `Decode` reads it. The chunks are taken as the file holds them, wherever they are and whatever the `VP8X` flags say, as the `ALPH` chunk is. A second chunk of a kind returns a `FormatError`, and a chunk of more than 16 MiB an `UnsupportedError`, before anything is allocated for it.
 
 The metadata is passed through: it is written and returned as it is, and not parsed, applied or rewritten, and the pixels are not converted to or from the ICC profile. `Exif` is the TIFF-structured Exif data starting with its byte-order mark, `II*\0` or `MM\0*`, as PNG's `eXIf` chunk holds it, without the `Exif\0\0` identifier that JPEG puts before it. `XMP` is the serialized XMP packet in UTF-8.
 
-The decoder removes that identifier when an encoder has written it at the start of an `EXIF` chunk, and returns Exif in any other form as it is, which the encoders then reject.
+The WebP decoder removes that identifier when an encoder has written it at the start of an `EXIF` chunk, and returns Exif in any other form as it is, which the encoders then reject.
 
-An empty field means no metadata, and the decoder returns nil for a missing or empty chunk. The encoders return a `FormatError` for Exif that does not start with a byte-order mark, and an `UnsupportedError` for an item of more than 16 MiB, the bound that `hdrpng` applies to ICC profiles, before writing anything.
+An empty field means no metadata, and `webp.DecodeAll` returns nil for a missing or empty chunk. The encoders return a `FormatError` for Exif that does not start with a byte-order mark, and an `UnsupportedError` for an item of more than 16 MiB, the bound that `hdrpng` applies to ICC profiles, before writing anything. `apng.EncodeAll` also returns a `FormatError` for XMP that is not UTF-8 or holds a null byte, which the text of a PNG `iTXt` chunk cannot hold (PNG Third Edition, Section 11.3.3.4).
 
 No package applies an Exif or XMP orientation to the pixels, and the encoders write the metadata as it is given, so a caller that rotates the pixels passes Exif and XMP whose orientation it has reset, or none.
 
 A WebP file that holds metadata is in the extended format of RFC 9649, Section 2.7, even for an opaque still image that `Encode` otherwise writes in a simple format. Its `VP8X` chunk has the flags of the metadata chunks it holds, the `ICCP` chunk comes before the image data or the `ANIM` chunk, and the `EXIF` and `XMP ` chunks come after the image data or the last `ANMF` chunk, in the order that Section 2.7 gives.
+
+An APNG file holds the metadata in the chunks of PNG Third Edition, all before the first image data, as Section 5.6, Table 7, orders them. The ICC profile is in an `iCCP` chunk before `PLTE`, named `ICC profile` and compressed at `Options.CompressionLevel` (Section 11.3.2.3), the Exif in an `eXIf` chunk (Section 11.3.4.5), and the XMP in an `iTXt` chunk with the keyword `XML:com.adobe.xmp`, uncompressed and with an empty language tag and translated keyword, as Section 11.3.3.1, Table 21, recommends.
+
+Section 11.3.2.3 requires the profile of an `iCCP` chunk to be an RGB profile in a colour file and a greyscale one in a greyscale file. `apng.EncodeAll` does not read the profile, so giving one that matches is the caller's part: the file is greyscale exactly when every image has `color.GrayModel` or `color.Gray16Model`, as described for `apng.EncodeAll` under [Animation](#animation).
 
 ### Errors
 
@@ -330,7 +335,7 @@ Each frame is the type that `image/png` returns for the file's colour type and b
 
 `Canvases` assembles a canvas of the bit depth of the file: an `*image.NRGBA`, or an `*image.NRGBA64` for 16 bits, so that nothing is rounded away. It starts transparent black, as Section 4.9.1 requires, and composites `BlendOver` with the OVER operation of Section 13.16 on the coded values, rounded to nearest.
 
-`apng.EncodeAll` writes an `Animation` of the same form with each frame as it is given: its region, delay fraction, blending and disposal. It writes `Default` as the default image unless `DefaultIsFrame` is set, when `Frames[0]` is the default image and must cover the output buffer.
+`apng.EncodeAll` writes an `Animation` of the same form with each frame as it is given: its region, delay fraction, blending and disposal. It writes `Default` as the default image unless `DefaultIsFrame` is set, when `Frames[0]` is the default image and must cover the output buffer. It also writes the metadata of the `Animation`, described under [Metadata](#metadata), which `DecodeAll` leaves nil.
 
 Every frame of an APNG file has the colour type, bit depth and palette of its `IHDR` and `PLTE` chunks (Section 11.3.6.3), whereas `png.Encode` chooses them for each image. `EncodeAll` therefore chooses one format from what `png.Encode` chooses for each image alone:
 
