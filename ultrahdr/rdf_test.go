@@ -78,7 +78,9 @@ const testXMP = "\xef\xbb\xbf" + `<?xpacket begin="` + "\xef\xbb\xbf" + `" id="W
 // says the same: each property as the element that it is or that
 // RDF/XML makes it equal to, with its names in their namespaces, its
 // attributes sorted, and the xml:lang that applies to it, sorted, since
-// the order of the properties of a resource says nothing.
+// the order of the properties of a resource says nothing. An rdf:type
+// attribute is the element with rdf:resource, without a language, that
+// RDF 1.1 XML Syntax, Section 7.2.11, makes it equal to.
 func canonicalRDF(p *rdfPacket, skip ...string) []string {
 	var out []string
 	for _, pr := range p.props {
@@ -86,13 +88,18 @@ func canonicalRDF(p *rdfPacket, skip ...string) []string {
 			continue
 		}
 		tokens := pr.tokens
-		if tokens == nil {
+		lang := pr.lang
+		switch {
+		case tokens == nil && pr.name == rdfType:
+			resource := xml.Attr{Name: xml.Name{Space: nsRDF, Local: "resource"}, Value: pr.value}
+			tokens = []xml.Token{xml.StartElement{Name: pr.name, Attr: []xml.Attr{resource}}, xml.EndElement{Name: pr.name}}
+			lang = ""
+		case tokens == nil:
 			tokens = []xml.Token{xml.StartElement{Name: pr.name}, xml.CharData(pr.value), xml.EndElement{Name: pr.name}}
 		}
 		var b strings.Builder
-		lang := pr.lang
-		for i, tok := range tokens {
-			switch t := tok.(type) {
+		for i := 0; i < len(tokens); i++ {
+			switch t := tokens[i].(type) {
 			case xml.StartElement:
 				var attrs []string
 				for _, a := range t.Attr {
@@ -107,8 +114,18 @@ func canonicalRDF(p *rdfPacket, skip ...string) []string {
 			case xml.EndElement:
 				fmt.Fprintf(&b, "</{%s}%s>", t.Name.Space, t.Name.Local)
 			case xml.CharData:
-				if len(t) != 0 {
-					fmt.Fprintf(&b, "%q", t)
+				// Text that a skipped comment divides is joined.
+				text := string(t)
+				for i+1 < len(tokens) {
+					next, ok := tokens[i+1].(xml.CharData)
+					if !ok {
+						break
+					}
+					text += string(next)
+					i++
+				}
+				if text != "" {
+					fmt.Fprintf(&b, "%q", text)
 				}
 			}
 		}
@@ -218,6 +235,8 @@ func TestParseRDFErrors(t *testing.T) {
 		{"latin-1", `<?xml version="1.0" encoding="ISO-8859-1"?><rdf:RDF xmlns:rdf="` + nsRDF + `"/>`},
 		{"invalid-utf-8", rdf + `<rdf:Description a:b="` + "\xff" + `"/></rdf:RDF>`},
 		{"undefined-entity", rdf + `<rdf:Description a:b="&c;"/></rdf:RDF>`},
+		{"directive-in-property", rdf + `<rdf:Description><a:b>1<!ELEMENT c>2</a:b></rdf:Description></rdf:RDF>`},
+		{"directive-after-root", `<rdf:RDF xmlns:rdf="` + nsRDF + `"/><!DOCTYPE rdf:RDF>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := parseRDF([]byte(tc.xmp))
@@ -241,6 +260,11 @@ func TestPrimaryXMPMerge(t *testing.T) {
 		`<rdf:RDF xmlns:rdf="` + nsRDF + `" xmlns:ns1="u:1" xmlns:xmlfoo="u:2"><rdf:Description xmlns:b="u:3" ns1:a="" xmlfoo:b="" b:c=""/></rdf:RDF>`,
 		// Prefixes of names that are not ASCII, and of two namespaces.
 		`<rdf:RDF xmlns:rdf="` + nsRDF + `"><rdf:Description xmlns:éa="u:a" xmlns:b="u:b" xmlns:c="u:b" éa:日本="1" c:d="2"/></rdf:RDF>`,
+		// Text that a comment divides.
+		`<rdf:RDF xmlns:rdf="` + nsRDF + `"><rdf:Description xmlns:a="u:a"><a:b>1<!-- c -->2</a:b></rdf:Description></rdf:RDF>`,
+		// An rdf:type attribute in the scope of an xml:lang, whose value
+		// is an IRI that the language does not apply to.
+		`<rdf:RDF xmlns:rdf="` + nsRDF + `"><rdf:Description xml:lang="en" xmlns:a="u:a" rdf:type="https://example.com/Photo" a:b="c"/></rdf:RDF>`,
 		// The namespaces of the wrapper and of RDF as properties.
 		`<rdf:RDF xmlns:rdf="` + nsRDF + `" xmlns:y="adobe:ns:meta/"><rdf:Description rdf:type="u:t"><y:p><rdf:Bag><rdf:li>v</rdf:li></rdf:Bag></y:p></rdf:Description></rdf:RDF>`,
 	} {

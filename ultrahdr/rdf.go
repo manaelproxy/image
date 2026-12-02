@@ -91,11 +91,13 @@ type rdfProperty struct {
 // are the properties. A property element is kept whole, as the tokens
 // that encoding/xml reads from it. An x:xmpmeta element
 // without rdf:RDF holds no property. Processing instructions, such as the
-// xpacket wrapper, comments and a document type declaration are skipped.
+// xpacket wrapper, comments and a document type declaration before the
+// root element are skipped.
 //
 // It returns a FormatError for a packet that is not well-formed XML with
 // namespaces, Namespaces in XML 1.0, or not RDF/XML of that form: a root element of another
-// kind, a node element other than rdf:Description, an rdf:Description
+// kind, a markup declaration after it starts, a node element other than
+// rdf:Description, an rdf:Description
 // with rdf:ID or rdf:nodeID, with an rdf:about that differs from another
 // one's or with xml:base, a property without a namespace or in that of
 // RDF, but rdf:type, which RDF/XML keeps for its syntax, and a property
@@ -306,6 +308,13 @@ func parseRDF(b []byte) (*rdfPacket, error) {
 				}
 				prop = nil
 			}
+		case xml.Directive:
+			// XML 1.0, Section 2.8, has the document type declaration
+			// before the root element, and Section 3.1 no markup
+			// declaration in its content, which encoding/xml reads too.
+			if rooted {
+				return nil, FormatError("XMP packet has a markup declaration after its root element starts")
+			}
 		case xml.CharData:
 			if prop != nil {
 				prop.tokens = append(prop.tokens, t.Copy())
@@ -415,12 +424,14 @@ var (
 // after indent. A property that has an xml:lang in scope is written with
 // it, so that it keeps its language in the element it is written into: a
 // property attribute as the property element that RDF 1.1 XML Syntax,
-// Section 7.2.25, makes it equal to, with the xml:lang.
+// Section 7.2.25, makes it equal to, with the xml:lang. An rdf:type
+// attribute stays one, since its value is an IRI, not a literal that a
+// language applies to (Section 7.2.11).
 func (p *rdfPacket) appendRDF(w *rdfPrefixes, indent string) (attrs, elems []byte) {
 	w.assign(p.namespaces(), p.prefixes)
 	for _, pr := range p.props {
 		switch {
-		case pr.tokens == nil && pr.lang == "":
+		case pr.tokens == nil && (pr.lang == "" || pr.name == rdfType):
 			attrs = fmt.Appendf(attrs, ` %s="%s"`, w.qname(pr.name), attrEscaper.Replace(pr.value))
 		case pr.tokens == nil:
 			q := w.qname(pr.name)

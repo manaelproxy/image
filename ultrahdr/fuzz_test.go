@@ -675,7 +675,7 @@ func checkEncodedMetadata(t *testing.T, file []byte, m *Image) {
 func FuzzPrimaryXMP(f *testing.F) {
 	f.Add([]byte(testXMP))
 	f.Add([]byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`))
-	f.Add([]byte(`<rdf:RDF xmlns:rdf="` + nsRDF + `" xml:lang="de"><rdf:Description rdf:about="u:a" xmlns:a="u:a" a:b="c"><a:d><a:e a:f="g"/></a:d></rdf:Description></rdf:RDF>`))
+	f.Add([]byte(`<rdf:RDF xmlns:rdf="` + nsRDF + `" xml:lang="de"><rdf:Description rdf:about="u:a" xmlns:a="u:a" a:b="c" rdf:type="u:t"><a:d><a:e a:f="g"/></a:d></rdf:Description></rdf:RDF>`))
 	f.Add([]byte(imagetest.PrimaryXMP(300)))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		p, err := parseRDF(b)
