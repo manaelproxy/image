@@ -35,6 +35,7 @@ func (e UnsupportedError) Error() string { return "av1: unsupported feature: " +
 // Constants of the AV1 specification, Section 3, that the headers use.
 const (
 	numRefFrames      = 8  // NUM_REF_FRAMES
+	refsPerFrame      = 7  // REFS_PER_FRAME
 	totalRefsPerFrame = 8  // TOTAL_REFS_PER_FRAME
 	maxSegments       = 8  // MAX_SEGMENTS
 	segLvlMax         = 8  // SEG_LVL_MAX
@@ -43,6 +44,13 @@ const (
 	segLvlRefFrame    = 5  // SEG_LVL_REF_FRAME
 	segLvlSkip        = 6  // SEG_LVL_SKIP
 	intraFrame        = 0  // INTRA_FRAME
+	lastFrame         = 1  // LAST_FRAME
+	last2Frame        = 2  // LAST2_FRAME
+	last3Frame        = 3  // LAST3_FRAME
+	goldenFrame       = 4  // GOLDEN_FRAME
+	bwdrefFrame       = 5  // BWDREF_FRAME
+	altref2Frame      = 6  // ALTREF2_FRAME
+	altrefFrame       = 7  // ALTREF_FRAME
 	maxLoopFilter     = 63 // MAX_LOOP_FILTER
 	maxTileWidth      = 4096
 	maxTileArea       = 4096 * 2304
@@ -58,6 +66,14 @@ const (
 
 	selectScreenContentTools = 2 // SELECT_SCREEN_CONTENT_TOOLS
 	selectIntegerMV          = 2 // SELECT_INTEGER_MV
+
+	warpedModelPrecBits = 16 // WARPEDMODEL_PREC_BITS
+	gmAbsTransBits      = 12 // GM_ABS_TRANS_BITS
+	gmAbsTransOnlyBits  = 9  // GM_ABS_TRANS_ONLY_BITS
+	gmAbsAlphaBits      = 12 // GM_ABS_ALPHA_BITS
+	gmAlphaPrecBits     = 15 // GM_ALPHA_PREC_BITS
+	gmTransPrecBits     = 6  // GM_TRANS_PREC_BITS
+	gmTransOnlyPrecBits = 3  // GM_TRANS_ONLY_PREC_BITS
 )
 
 // Colour code points of Section 6.4.2 that change the color_config

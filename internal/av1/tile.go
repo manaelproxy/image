@@ -1297,6 +1297,9 @@ type decodeParams struct {
 // number of goroutines, and so is the error: that of the first tile, in
 // the order of the stream, that is malformed.
 func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, p decodeParams) (*frameState, error) {
+	if !hdr.frameIsIntra() {
+		return nil, UnsupportedError("inter prediction")
+	}
 	ti := &hdr.TileInfo
 	if len(tiles) != ti.NumTiles() {
 		return nil, FormatError("missing tiles")

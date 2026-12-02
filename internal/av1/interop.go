@@ -174,7 +174,9 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Pl
 // shown or not, of up to 1 << 26 luma samples, and frames shown again
 // with show_existing_frame, with the reference frames that the
 // reference frame update and loading processes of Sections 7.20 and
-// 7.21 keep between them. It is built only with the interop build tag.
+// 7.21 keep between them. It parses the headers of inter and switch
+// frames too, but decodes none of their tiles. It is built only with
+// the interop build tag.
 type Decoder struct{ d streamDecoder }
 
 // Decode decodes the next temporal unit, data, whose OBUs are in the low
@@ -182,10 +184,34 @@ type Decoder struct{ d streamDecoder }
 // the output process of Section 7.18 outputs for it, in order, with
 // film grain added where their parameters apply it. The frames may
 // share their samples with the reference frames, and must not be
-// changed. An inter frame returns an UnsupportedError; after an error,
-// what the decoder decodes is unspecified.
+// changed. An inter or a switch frame returns the UnsupportedError
+// "inter prediction" once its header is parsed; after an error, what
+// the decoder decodes is unspecified.
 func (d *Decoder) Decode(data []byte) ([]*ycbcr.Planes, error) {
 	return d.d.decodeTemporalUnit(data)
+}
+
+// HeaderParser parses the temporal units of an AV1 bitstream in order,
+// as Decoder does, with the state of the reference frames that their
+// frame headers read and save, but decodes no tile, so that the headers
+// of the inter and switch frames that Decoder does not decode are parsed
+// too. It is built only with the interop build tag.
+type HeaderParser struct {
+	seq  *SequenceHeader
+	refs refState
+}
+
+// Parse parses the next temporal unit, data, whose OBUs are in the low
+// overhead bitstream format of Section 5.2, as ParseTemporalUnit does,
+// with the frames before it in the stream. After an error, what it
+// parses is unspecified.
+func (p *HeaderParser) Parse(data []byte) (*TemporalUnit, error) {
+	tu, err := parseTemporalUnit(data, p.seq, &p.refs)
+	if err != nil {
+		return nil, err
+	}
+	p.seq = tu.Sequence
+	return tu, nil
 }
 
 // EncodeVariedTxSize is EncodeVaried with TX_MODE_SELECT, where baseQIdx

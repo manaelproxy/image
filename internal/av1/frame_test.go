@@ -51,7 +51,7 @@ func derive(seq *SequenceHeader, f *FrameHeader) {
 func build(t *testing.T, seq *SequenceHeader, h OBUHeader, f *FrameHeader) ([]byte, *FrameHeader) {
 	t.Helper()
 	var w bitWriter
-	f.write(&w, seq, h)
+	f.write(&w, seq, h, nil)
 	w.trailingBits()
 	got, err := ParseFrameHeader(seq, h, w.buf)
 	if err != nil {
@@ -386,7 +386,7 @@ func TestFrameHeader(t *testing.T) {
 				t.Fatalf("AppendFrameHeader for a frame OBU: %v", err)
 			}
 			r := &bitReader{data: inFrame}
-			if f2, err := parseUncompressedHeader(r, c.seq, h); err != nil || !reflect.DeepEqual(f2, got) || !r.byteAlignment() || r.pos != len(inFrame)*8 {
+			if f2, err := parseUncompressedHeader(r, c.seq, h, nil); err != nil || !reflect.DeepEqual(f2, got) || !r.byteAlignment() || r.pos != len(inFrame)*8 {
 				t.Fatalf("frame OBU header reads back %v", err)
 			}
 		})
@@ -417,7 +417,7 @@ func TestFrameHeaderFixtures(t *testing.T) {
 				}
 			case OBUFrame:
 				r := &bitReader{data: o.Payload}
-				f, err := parseUncompressedHeader(r, seq, o.Header)
+				f, err := parseUncompressedHeader(r, seq, o.Header, nil)
 				if err != nil || !r.byteAlignment() {
 					t.Fatalf("%s: %v", img.name, err)
 				}
@@ -460,7 +460,7 @@ func TestParseFrameHeaderErrors(t *testing.T) {
 	written := func(seq *SequenceHeader, f *FrameHeader) []byte {
 		derive(seq, f)
 		var w bitWriter
-		f.write(&w, seq, h)
+		f.write(&w, seq, h, nil)
 		w.trailingBits()
 		return w.buf
 	}
@@ -559,7 +559,7 @@ func TestParseFrameHeaderErrors(t *testing.T) {
 		f := c.f(c.seq)
 		derive(c.seq, f)
 		var w bitWriter
-		f.write(&w, c.seq, hh)
+		f.write(&w, c.seq, hh, nil)
 		w.trailingBits()
 		for n := range len(w.buf) {
 			if _, err := ParseFrameHeader(c.seq, hh, w.buf[:n]); !sameError(err, FormatError("")) {
@@ -598,6 +598,411 @@ func TestAppendFrameHeaderErrors(t *testing.T) {
 			got, err := AppendFrameHeader(dst, seq, h, f, true)
 			if !sameError(err, FormatError("")) || !bytes.Equal(got, dst) {
 				t.Fatalf("AppendFrameHeader = % x, %v; want dst and a FormatError", got, err)
+			}
+		})
+	}
+}
+
+// interRefs returns the state of eight reference frames of seq for the
+// tests of inter frame headers: slot i holds a hidden key frame of 1024
+// × 600, with the order hint hints[i] and the frame id 100 + i, which
+// mutate, if not nil, may change. The frame id of the last frame is 120.
+func interRefs(seq *SequenceHeader, hints [numRefFrames]uint32, mutate func(i int, f *FrameHeader)) *refState {
+	s := &refState{started: true, frameID: 120}
+	for i := range s.slots {
+		f := keyFrame(seq, 60)
+		f.ShowFrame, f.ShowableFrame, f.ErrorResilientMode = false, true, false
+		f.FrameSizeOverride, f.UpscaledWidth, f.FrameHeight = true, 1024, 600
+		f.RenderWidth, f.RenderHeight = 1024, 600
+		f.OrderHint, f.CurrentFrameID = hints[i], uint32(100+i)
+		if mutate != nil {
+			mutate(i, f)
+		}
+		derive(seq, f)
+		s.slots[i] = refSlot{valid: true, frameID: f.CurrentFrameID, orderHint: f.OrderHint, showable: true, seq: seq, hdr: f}
+	}
+	return s
+}
+
+// testHints are order hints of reference frames, some before and some
+// after the order hint 10 of interFrame.
+var testHints = [numRefFrames]uint32{9, 8, 12, 6, 14, 7, 11, 5}
+
+// interFrame returns the syntax elements of a shown inter frame of seq,
+// of 1024 × 600 samples, with the order hint 10 and the frame id 121,
+// predicted from slots 0 to 6 with LAST_FRAME as its primary reference
+// frame; derive completes it.
+func interFrame(seq *SequenceHeader) *FrameHeader {
+	f := keyFrame(seq, 80)
+	f.FrameType, f.ShowableFrame, f.ErrorResilientMode, f.ForceIntegerMV = InterFrame, true, false, false
+	f.FrameSizeOverride, f.UpscaledWidth, f.FrameHeight = true, 1024, 600
+	f.RenderWidth, f.RenderHeight = 1024, 600
+	f.PrimaryRefFrame, f.RefreshFrameFlags = 0, 0x01
+	f.RefFrameIdx = [refsPerFrame]uint8{0, 1, 2, 3, 4, 5, 6}
+	f.OrderHint, f.CurrentFrameID = 10, 121
+	f.InterpolationFilter = Switchable
+	return f
+}
+
+// buildInter writes the inter frame f, which derive has completed,
+// against refs without checks, and returns the bytes and what the parser
+// reads from them against a copy of refs.
+func buildInter(t *testing.T, seq *SequenceHeader, f *FrameHeader, refs *refState) ([]byte, *FrameHeader) {
+	t.Helper()
+	h := OBUHeader{Type: OBUFrameHeader}
+	var w bitWriter
+	f.write(&w, seq, h, refs)
+	w.trailingBits()
+	c := *refs
+	r := &bitReader{data: w.buf}
+	got, err := parseUncompressedHeader(r, seq, h, &c)
+	if err != nil {
+		t.Fatalf("parseUncompressedHeader: %v", err)
+	}
+	if !r.trailingBits() {
+		t.Fatal("no trailing bits after the header")
+	}
+	return w.buf, got
+}
+
+type interCase struct {
+	name string
+	// seq, if not nil, changes the sequence header, fullSequence.
+	seq func(*SequenceHeader)
+	// hints are the order hints of the reference frames, or testHints
+	// if all are 0, and mutate changes their headers.
+	hints  [numRefFrames]uint32
+	mutate func(i int, f *FrameHeader)
+	// f changes interFrame.
+	f func(f *FrameHeader)
+	// check checks what the parser reads.
+	check func(t *testing.T, got *FrameHeader)
+}
+
+// testGm are global motion parameters of each type that
+// read_global_param() can code, indexed by reference frame: TRANSLATION
+// with high precision motion vectors for LAST2_FRAME, ROTZOOM for
+// LAST3_FRAME and AFFINE for GOLDEN_FRAME, at the limits of their ranges
+// for some, and the identity for the rest.
+func testGm() (types [totalRefsPerFrame]GlobalMotionType, params [totalRefsPerFrame][6]int32) {
+	for ref := lastFrame; ref <= altrefFrame; ref++ {
+		params[ref] = identityGm
+	}
+	const one = 1 << warpedModelPrecBits
+	types[2], params[2] = Translation, [6]int32{37 << 13, -200 << 13, one, 0, 0, one}
+	types[3], params[3] = RotZoom, [6]int32{1000 << 10, -5 << 10, one + 2*300, -2 * 123, 2 * 123, one + 2*300}
+	types[4], params[4] = Affine, [6]int32{-4096 << 10, 4096 << 10, one - 2*50, 2 * 77, -2 * 3, one + 2*4096}
+	return types, params
+}
+
+func interCases() []interCase {
+	gmTypes, gmParams := testGm()
+	return []interCase{
+		{name: "explicit references", f: func(f *FrameHeader) {
+			f.RefFrameIdx = [refsPerFrame]uint8{3, 1, 4, 1, 5, 2, 6}
+			f.PrimaryRefFrame = 2
+			f.AllowHighPrecisionMV, f.InterpolationFilter, f.IsMotionModeSwitchable = true, EightTapSharp, true
+			f.UseRefFrameMVs, f.ReferenceSelect, f.SkipModePresent, f.AllowWarpedMotion = true, true, true, true
+		}, check: func(t *testing.T, got *FrameHeader) {
+			wantHints := [totalRefsPerFrame]uint32{0, 6, 8, 14, 8, 7, 12, 11}
+			wantBias := [totalRefsPerFrame]bool{false, false, false, true, false, false, true, true}
+			if got.OrderHints != wantHints || got.RefFrameSignBias != wantBias {
+				t.Errorf("OrderHints %v and RefFrameSignBias %v, want %v and %v", got.OrderHints, got.RefFrameSignBias, wantHints, wantBias)
+			}
+			// The latest frame before 10 is LAST2_FRAME, of order hint
+			// 8, and the earliest after it ALTREF_FRAME, of 11.
+			if !got.SkipModePresent || got.SkipModeFrame != [2]uint8{2, 7} {
+				t.Errorf("skip mode %v with %v, want LAST2_FRAME and ALTREF_FRAME", got.SkipModePresent, got.SkipModeFrame)
+			}
+			if !got.AllowHighPrecisionMV || got.InterpolationFilter != EightTapSharp || !got.IsMotionModeSwitchable ||
+				!got.UseRefFrameMVs || !got.ReferenceSelect || !got.AllowWarpedMotion {
+				t.Errorf("got %+v", got)
+			}
+		}},
+		// The set frame refs process takes ALTREF_FRAME, BWDREF_FRAME
+		// and ALTREF2_FRAME after the frame, latest, earliest and next
+		// earliest, and the rest before it, latest first.
+		{name: "references signalled in short", f: func(f *FrameHeader) {
+			f.FrameRefsShortSignaling, f.LastFrameIdx, f.GoldFrameIdx = true, 0, 3
+			f.RefFrameIdx = [refsPerFrame]uint8{0, 1, 5, 3, 6, 2, 4}
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if want := [refsPerFrame]uint8{0, 1, 5, 3, 6, 2, 4}; got.RefFrameIdx != want {
+				t.Errorf("RefFrameIdx %v, want %v", got.RefFrameIdx, want)
+			}
+		}},
+		// With no frame left before the frame, LAST2_FRAME and LAST3_FRAME
+		// take the earliest frame of all.
+		{name: "references signalled in short, all but two after the frame", hints: [numRefFrames]uint32{9, 10, 11, 6, 12, 13, 14, 15}, f: func(f *FrameHeader) {
+			f.FrameRefsShortSignaling, f.LastFrameIdx, f.GoldFrameIdx = true, 0, 3
+			f.RefFrameIdx = [refsPerFrame]uint8{0, 3, 3, 3, 1, 2, 7}
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if want := [refsPerFrame]uint8{0, 3, 3, 3, 1, 2, 7}; got.RefFrameIdx != want {
+				t.Errorf("RefFrameIdx %v, want %v", got.RefFrameIdx, want)
+			}
+		}},
+		{name: "size of a reference frame, with superres", mutate: func(i int, f *FrameHeader) {
+			if i == 2 {
+				f.UpscaledWidth, f.FrameHeight, f.RenderWidth, f.RenderHeight = 1280, 720, 1000, 700
+			}
+		}, f: func(f *FrameHeader) {
+			f.UpscaledWidth, f.FrameHeight, f.RenderWidth, f.RenderHeight = 1280, 720, 1000, 700
+			f.UseSuperres, f.SuperresDenom = true, 12
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if got.UpscaledWidth != 1280 || got.FrameWidth != 853 || got.FrameHeight != 720 || got.RenderWidth != 1000 || got.RenderHeight != 700 || got.MiCols != 214 {
+				t.Errorf("frame of %d (%d) × %d, rendered at %d × %d, %d mode info columns", got.UpscaledWidth, got.FrameWidth, got.FrameHeight, got.RenderWidth, got.RenderHeight, got.MiCols)
+			}
+		}},
+		{name: "size coded", f: func(f *FrameHeader) {
+			f.UpscaledWidth, f.FrameHeight, f.RenderWidth, f.RenderHeight = 1100, 650, 1100, 650
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if got.UpscaledWidth != 1100 || got.FrameHeight != 650 {
+				t.Errorf("frame of %d × %d", got.UpscaledWidth, got.FrameHeight)
+			}
+		}},
+		{name: "switch frame", f: func(f *FrameHeader) {
+			f.FrameType, f.ErrorResilientMode, f.PrimaryRefFrame, f.RefreshFrameFlags = SwitchFrame, true, primaryRefNone, 0xff
+			f.RefOrderHintPresent, f.RefOrderHint = true, testHints
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if got.FrameType != SwitchFrame || !got.FrameSizeOverride || got.RefreshFrameFlags != 0xff || !got.RefOrderHintPresent {
+				t.Errorf("got %+v", got)
+			}
+		}},
+		{name: "error resilient", f: func(f *FrameHeader) {
+			f.ErrorResilientMode, f.PrimaryRefFrame = true, primaryRefNone
+			f.RefOrderHintPresent, f.RefOrderHint = true, testHints
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if got.PrimaryRefFrame != primaryRefNone || !got.RefOrderHintPresent || got.UseRefFrameMVs {
+				t.Errorf("got %+v", got)
+			}
+		}},
+		{name: "integer motion vectors", seq: func(s *SequenceHeader) { s.SeqForceIntegerMV = selectIntegerMV }, f: func(f *FrameHeader) {
+			f.AllowScreenContentTools, f.ForceIntegerMV = true, true
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if !got.ForceIntegerMV || got.AllowHighPrecisionMV {
+				t.Errorf("force_integer_mv %v, allow_high_precision_mv %v", got.ForceIntegerMV, got.AllowHighPrecisionMV)
+			}
+		}},
+		{name: "no order hints", seq: func(s *SequenceHeader) { s.EnableOrderHint, s.OrderHintBits = false, 0 }, hints: [numRefFrames]uint32{1, 1, 1, 1, 1, 1, 1, 1}, mutate: func(_ int, f *FrameHeader) {
+			f.OrderHint = 0
+		}, f: func(f *FrameHeader) {
+			f.OrderHint, f.ReferenceSelect = 0, true
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if got.OrderHints != [totalRefsPerFrame]uint32{} || got.RefFrameSignBias != [totalRefsPerFrame]bool{} || got.SkipModePresent {
+				t.Errorf("OrderHints %v, RefFrameSignBias %v, skip mode %v", got.OrderHints, got.RefFrameSignBias, got.SkipModePresent)
+			}
+		}},
+		{name: "skip mode with two references before the frame", hints: [numRefFrames]uint32{9, 8, 7, 6, 5, 4, 3, 2}, f: func(f *FrameHeader) {
+			f.ReferenceSelect, f.SkipModePresent = true, true
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if got.SkipModeFrame != [2]uint8{1, 2} {
+				t.Errorf("SkipModeFrame %v, want LAST_FRAME and LAST2_FRAME", got.SkipModeFrame)
+			}
+		}},
+		{name: "global motion", mutate: func(i int, f *FrameHeader) {
+			if i == 0 {
+				// The parameters that the frame codes its own against.
+				f.FrameType = InterFrame
+				for ref := lastFrame; ref <= altrefFrame; ref++ {
+					f.GmParams[ref] = identityGm
+				}
+				f.GmParams[3] = [6]int32{-1 << 10, 4096 << 10, 1<<warpedModelPrecBits + 2*4096, -2 * 4096, 2 * 4096, 0}
+				f.GmParams[4] = [6]int32{511 << 10, 3 << 10, 1<<warpedModelPrecBits - 2*4096, 2 * 99, 0, 1 << warpedModelPrecBits}
+			}
+		}, f: func(f *FrameHeader) {
+			f.AllowHighPrecisionMV, f.GmType, f.GmParams = true, gmTypes, gmParams
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if got.GmType != gmTypes || got.GmParams != gmParams {
+				t.Errorf("GmType %v and GmParams %v, want %v and %v", got.GmType, got.GmParams, gmTypes, gmParams)
+			}
+		}},
+		{name: "translation without high precision motion vectors", f: func(f *FrameHeader) {
+			f.GmType[lastFrame], f.GmParams[lastFrame] = Translation, [6]int32{-256 << 14, 255 << 14, 1 << warpedModelPrecBits, 0, 0, 1 << warpedModelPrecBits}
+		}, check: func(t *testing.T, got *FrameHeader) {
+			if got.GmType[lastFrame] != Translation || got.GmParams[lastFrame][0] != -256<<14 || got.GmParams[lastFrame][1] != 255<<14 {
+				t.Errorf("GmType %v, GmParams %v", got.GmType[lastFrame], got.GmParams[lastFrame])
+			}
+		}},
+		{name: "segmentation features kept", mutate: func(i int, f *FrameHeader) {
+			if i == 0 {
+				s := &f.Segmentation
+				s.Enabled = true
+				s.FeatureEnabled[1][segLvlAltQ], s.FeatureData[1][segLvlAltQ] = true, -20
+				s.FeatureEnabled[3][segLvlRefFrame], s.FeatureData[3][segLvlRefFrame] = true, 2
+				s.derive()
+			}
+		}, f: func(f *FrameHeader) {
+			f.Segmentation = SegmentationParams{Enabled: true, UpdateMap: true, TemporalUpdate: true}
+		}, check: func(t *testing.T, got *FrameHeader) {
+			s := got.Segmentation
+			if !s.UpdateMap || !s.TemporalUpdate || s.UpdateData || !s.FeatureEnabled[1][segLvlAltQ] || s.FeatureData[1][segLvlAltQ] != -20 ||
+				s.FeatureData[3][segLvlRefFrame] != 2 || !s.SegIDPreSkip || s.LastActiveSegID != 3 {
+				t.Errorf("segmentation %+v", s)
+			}
+		}},
+		{name: "segmentation features updated", mutate: func(i int, f *FrameHeader) {
+			if i == 0 {
+				f.Segmentation.Enabled = true
+				f.Segmentation.FeatureEnabled[5][segLvlSkip] = true
+			}
+		}, f: func(f *FrameHeader) {
+			f.Segmentation = SegmentationParams{Enabled: true, UpdateData: true}
+			f.Segmentation.FeatureEnabled[2][segLvlAltLFYV], f.Segmentation.FeatureData[2][segLvlAltLFYV] = true, 9
+		}, check: func(t *testing.T, got *FrameHeader) {
+			s := got.Segmentation
+			if s.UpdateMap || s.FeatureEnabled[5][segLvlSkip] || s.FeatureData[2][segLvlAltLFYV] != 9 || s.SegIDPreSkip || s.LastActiveSegID != 2 {
+				t.Errorf("segmentation %+v", s)
+			}
+		}},
+		{name: "loop filter deltas of the primary reference frame", mutate: func(i int, f *FrameHeader) {
+			if i == 4 {
+				f.LoopFilter.RefDeltas = [totalRefsPerFrame]int8{2, 1, 0, -3, 4, 5, -6, 7}
+				f.LoopFilter.ModeDeltas = [2]int8{5, -2}
+			}
+		}, f: func(f *FrameHeader) {
+			f.PrimaryRefFrame = 4
+			f.LoopFilter.DeltaUpdate = true
+			f.LoopFilter.RefDeltas = [totalRefsPerFrame]int8{2, 1, 0, -3, -63, 5, -6, 7}
+			f.LoopFilter.ModeDeltas = [2]int8{5, 0}
+		}, check: func(t *testing.T, got *FrameHeader) {
+			l := got.LoopFilter
+			if l.RefDeltas != [totalRefsPerFrame]int8{2, 1, 0, -3, -63, 5, -6, 7} || l.ModeDeltas != [2]int8{5, 0} {
+				t.Errorf("loop filter deltas %v and %v", l.RefDeltas, l.ModeDeltas)
+			}
+		}},
+		{name: "film grain loaded", mutate: func(i int, f *FrameHeader) {
+			if i == 4 {
+				f.FilmGrain = testFilmGrain()
+			}
+		}, f: func(f *FrameHeader) {
+			f.FilmGrain = FilmGrainParams{ApplyGrain: true, GrainSeed: 0x4321, RefIdx: 4}
+		}, check: func(t *testing.T, got *FrameHeader) {
+			want := testFilmGrain()
+			want.GrainSeed, want.UpdateGrain, want.RefIdx = 0x4321, false, 4
+			if got.FilmGrain != want {
+				t.Errorf("film grain %+v, want %+v", got.FilmGrain, want)
+			}
+		}},
+	}
+}
+
+// TestInterFrameHeader writes each case of interCases against the
+// reference frames of interRefs, checks what the parser reads back, and
+// that appendFrameHeader writes it to the same bytes, and leaves the
+// reference frames as they are. It also checks that every truncation of
+// each is malformed.
+func TestInterFrameHeader(t *testing.T) {
+	for _, c := range interCases() {
+		t.Run(c.name, func(t *testing.T) {
+			seq := fullSequence()
+			if c.seq != nil {
+				c.seq(seq)
+			}
+			hints := c.hints
+			if hints == ([numRefFrames]uint32{}) {
+				hints = testHints
+			}
+			refs := interRefs(seq, hints, c.mutate)
+			f := interFrame(seq)
+			c.f(f)
+			derive(seq, f)
+			data, got := buildInter(t, seq, f, refs)
+			c.check(t, got)
+			h := OBUHeader{Type: OBUFrameHeader}
+			before := *refs
+			again, err := appendFrameHeader([]byte{0xaa}, seq, h, got, true, refs)
+			if err != nil || again[0] != 0xaa || !bytes.Equal(again[1:], data) {
+				t.Fatalf("appendFrameHeader = % x, %v; want % x", again, err, data)
+			}
+			if *refs != before {
+				t.Error("appendFrameHeader changed the reference frames")
+			}
+			if _, err := AppendFrameHeader(nil, seq, h, got, true); !sameError(err, FormatError("")) {
+				t.Errorf("AppendFrameHeader wrote an inter frame: %v", err)
+			}
+			if _, err := ParseFrameHeader(seq, h, data); !sameError(err, UnsupportedError("")) {
+				t.Errorf("ParseFrameHeader without the reference frames: %v", err)
+			}
+			for n := range len(data) {
+				c := *refs
+				r := &bitReader{data: data[:n]}
+				if _, err := parseUncompressedHeader(r, seq, h, &c); err == nil && r.trailingBits() || err != nil && !sameError(err, FormatError("")) {
+					t.Fatalf("cut to %d of %d bytes: error %v", n, len(data), err)
+				}
+			}
+		})
+	}
+}
+
+// TestInterFrameHeaderErrors checks that the parser rejects inter frame
+// headers that break the requirements of Section 6.8 on the reference
+// frames.
+func TestInterFrameHeaderErrors(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		f    func(f *FrameHeader)
+		// refs changes the reference frames that the frame is read
+		// against, after it is written.
+		refs func(s *refState)
+	}{
+		{"slot that holds no valid frame", nil, func(s *refState) { s.slots[5].valid = false }},
+		{"ref_order_hint that differs", func(f *FrameHeader) {
+			f.ErrorResilientMode, f.PrimaryRefFrame = true, primaryRefNone
+			f.RefOrderHintPresent, f.RefOrderHint = true, testHints
+			f.RefOrderHint[3]++
+		}, nil},
+		{"expectedFrameId that differs", nil, func(s *refState) { s.slots[1].frameID = 99 }},
+		{"current_frame_id of the previous frame", nil, func(s *refState) { s.frameID = 121 }},
+		{"reference frame of another bit depth", nil, func(s *refState) {
+			seq := *s.slots[6].seq
+			seq.ColorConfig.BitDepth = 8
+			s.slots[6].seq = &seq
+		}},
+		{"reference frame of another colour space", nil, func(s *refState) {
+			seq := *s.slots[0].seq
+			seq.ColorConfig.MatrixCoefficients = 1
+			s.slots[0].seq = &seq
+		}},
+		{"reference frame more than twice as wide", func(f *FrameHeader) {
+			f.UpscaledWidth, f.RenderWidth = 500, 500
+		}, nil},
+		{"reference frame more than 16 times as small", func(f *FrameHeader) {
+			f.FrameHeight, f.RenderHeight = 1600, 1600
+		}, func(s *refState) {
+			for i := range s.slots {
+				h := *s.slots[i].hdr
+				h.FrameHeight = 99
+				s.slots[i].hdr = &h
+			}
+		}},
+		{"LAST_FRAME after the frame", func(f *FrameHeader) {
+			f.FrameRefsShortSignaling, f.LastFrameIdx, f.GoldFrameIdx = true, 2, 3
+			f.RefFrameIdx = [refsPerFrame]uint8{2, 1, 5, 3, 6, 0, 4}
+		}, nil},
+		{"GOLDEN_FRAME after the frame", func(f *FrameHeader) {
+			f.FrameRefsShortSignaling, f.LastFrameIdx, f.GoldFrameIdx = true, 0, 4
+			f.RefFrameIdx = [refsPerFrame]uint8{0, 1, 5, 4, 6, 2, 3}
+		}, nil},
+		{"film_grain_params_ref_idx that is none of ref_frame_idx", func(f *FrameHeader) {
+			f.FilmGrain = FilmGrainParams{ApplyGrain: true, GrainSeed: 1, RefIdx: 7}
+		}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			seq := fullSequence()
+			refs := interRefs(seq, testHints, nil)
+			f := interFrame(seq)
+			if c.f != nil {
+				c.f(f)
+			}
+			derive(seq, f)
+			h := OBUHeader{Type: OBUFrameHeader}
+			var w bitWriter
+			f.write(&w, seq, h, refs)
+			w.trailingBits()
+			if c.refs != nil {
+				c.refs(refs)
+			}
+			if _, err := parseUncompressedHeader(&bitReader{data: w.buf}, seq, h, refs); !sameError(err, FormatError("")) {
+				t.Fatalf("error %v, want a FormatError", err)
 			}
 		})
 	}

@@ -1043,11 +1043,23 @@ func TestAV1DecodeSegmentationAvifenc(t *testing.T) {
 // avifenc and opts.
 func avifencEncodeSequence(tb testing.TB, m image.Image, n int, opts ...string) []byte {
 	tb.Helper()
+	frames := make([]image.Image, n)
+	for i := range frames {
+		frames[i] = m
+	}
+	return avifencEncodeFrames(tb, frames, opts...)
+}
+
+// avifencEncodeFrames encodes frames as an image sequence with avifenc
+// and opts.
+func avifencEncodeFrames(tb testing.TB, frames []image.Image, opts ...string) []byte {
+	tb.Helper()
 	dir := tb.TempDir()
-	writeInputPNG(tb, dir, "in.png", m)
 	args := append([]string{}, opts...)
-	for range n {
-		args = append(args, "in.png")
+	for i, m := range frames {
+		name := fmt.Sprintf("in%d.png", i)
+		writeInputPNG(tb, dir, name, m)
+		args = append(args, name)
 	}
 	avifenc.run(tb, dir, append(args, "out.avif")...)
 	return readFile(tb, filepath.Join(dir, "out.avif"))
@@ -1065,11 +1077,20 @@ func av1PrimaryItem(tb testing.TB, data []byte) []byte {
 }
 
 // av1FirstSample returns the first sample of the one track of the AVIF
-// image sequence data, as avifenc writes it: the sample size of 'stsz'
-// and the chunk offset of 'stco', which internal/heif does not read.
+// image sequence data, as avifenc writes it.
 func av1FirstSample(tb testing.TB, data []byte) []byte {
 	tb.Helper()
-	var size, off uint32
+	return av1Samples(tb, data)[0]
+}
+
+// av1Samples returns the samples of the one track of the AVIF image
+// sequence data, as avifenc writes it, each a temporal unit: the sample
+// sizes of 'stsz', the samples of each chunk of 'stsc' and the chunk
+// offsets of 'stco', which internal/heif does not read.
+func av1Samples(tb testing.TB, data []byte) [][]byte {
+	tb.Helper()
+	var sizes, perChunk, firstChunks []uint32
+	var offsets []uint64
 	var walk func(b []byte)
 	walk = func(b []byte) {
 		for len(b) >= 8 {
@@ -1078,32 +1099,81 @@ func av1FirstSample(tb testing.TB, data []byte) []byte {
 				tb.Fatalf("box of %d bytes in %d", n, len(b))
 			}
 			body := b[8:n]
+			// entries returns the count of entries of size bytes after
+			// the version, flags and header bytes of body.
+			entries := func(header, size int) int {
+				if len(body) < 4+header {
+					tb.Fatalf("short '%s'", b[4:8])
+				}
+				count := int(binary.BigEndian.Uint32(body[header:]))
+				if count > (len(body)-4-header)/size {
+					tb.Fatalf("'%s' of %d entries in %d bytes", b[4:8], count, len(body))
+				}
+				return count
+			}
 			switch string(b[4:8]) {
 			case "moov", "trak", "mdia", "minf", "stbl":
 				walk(body)
 			case "stsz":
-				// version and flags, sample_size, sample_count, entry_size.
-				if len(body) < 16 {
+				// version and flags, sample_size, sample_count, and
+				// entry_size unless sample_size is set.
+				if len(body) < 12 {
 					tb.Fatal("short 'stsz'")
 				}
-				if size = binary.BigEndian.Uint32(body[4:]); size == 0 {
-					size = binary.BigEndian.Uint32(body[12:])
+				if size := binary.BigEndian.Uint32(body[4:]); size != 0 {
+					count := binary.BigEndian.Uint32(body[8:])
+					if uint64(count) > uint64(len(data)) {
+						tb.Fatalf("'stsz' of %d samples in %d bytes", count, len(data))
+					}
+					for range count {
+						sizes = append(sizes, size)
+					}
+				} else {
+					for i := range entries(8, 4) {
+						sizes = append(sizes, binary.BigEndian.Uint32(body[12+4*i:]))
+					}
+				}
+			case "stsc":
+				// version and flags, entry_count, and first_chunk,
+				// samples_per_chunk and sample_description_index.
+				for i := range entries(4, 12) {
+					firstChunks = append(firstChunks, binary.BigEndian.Uint32(body[8+12*i:]))
+					perChunk = append(perChunk, binary.BigEndian.Uint32(body[12+12*i:]))
 				}
 			case "stco":
 				// version and flags, entry_count, chunk_offset.
-				if len(body) < 12 {
-					tb.Fatal("short 'stco'")
+				for i := range entries(4, 4) {
+					offsets = append(offsets, uint64(binary.BigEndian.Uint32(body[8+4*i:])))
 				}
-				off = binary.BigEndian.Uint32(body[8:])
 			}
 			b = b[n:]
 		}
 	}
 	walk(data)
-	if size == 0 || uint64(off)+uint64(size) > uint64(len(data)) {
-		tb.Fatalf("first sample of %d bytes at %d in %d", size, off, len(data))
+	var samples [][]byte
+	for chunk, off := range offsets {
+		n := uint32(0)
+		for i, first := range firstChunks {
+			if uint64(first) <= uint64(chunk)+1 {
+				n = perChunk[i]
+			}
+		}
+		for range n {
+			if len(samples) == len(sizes) {
+				tb.Fatalf("more samples in the chunks than the %d of 'stsz'", len(sizes))
+			}
+			size := uint64(sizes[len(samples)])
+			if size == 0 || off+size > uint64(len(data)) {
+				tb.Fatalf("sample %d of %d bytes at %d in %d", len(samples), size, off, len(data))
+			}
+			samples = append(samples, data[off:off+size])
+			off += size
+		}
 	}
-	return data[off : off+size]
+	if len(samples) == 0 || len(samples) != len(sizes) {
+		tb.Fatalf("%d samples in the chunks, %d in 'stsz'", len(samples), len(sizes))
+	}
+	return samples
 }
 
 // decodeAV1Frame decodes the one frame of the temporal unit data with
@@ -1535,15 +1605,18 @@ func imageSamples(m image.Image) *ycbcr.Planes {
 }
 
 // argonInterFrames is why TestAV1DecodeArgon skips a stream that codes
-// inter frames: av1.Decoder decodes none of them yet.
-const argonInterFrames = "inter frames, which av1.Decoder does not decode until #52"
+// inter frames: av1.Decoder parses their headers but decodes none of
+// their tiles yet.
+const argonInterFrames = "inter frames, whose tiles av1.Decoder does not decode until #321"
 
 // TestAV1DecodeArgon decodes every stream of the Argon conformance suite
 // that scripts/install-argon-streams.sh installs, the AV1 Main profile
 // streams, with av1.Decoder, and checks the MD5 of what it outputs,
 // written as the suite's reference decoder writes it, against the
 // stream's reference MD5. The streams that code no inter frames must
-// match; those that do are skipped, until av1.Decoder decodes them.
+// match; those that do are decoded up to their first inter frame, whose
+// tiles must be what stops av1.Decoder, and skipped, until it decodes
+// them.
 func TestAV1DecodeArgon(t *testing.T) {
 	dir := argonDir(t)
 	streams, md5s := argonStreams(t)
@@ -1570,7 +1643,7 @@ func TestAV1DecodeArgon(t *testing.T) {
 			frames := 0
 			for n, tu := range units {
 				out, err := d.Decode(tu)
-				if errors.Is(err, av1.UnsupportedError("inter frames")) {
+				if errors.Is(err, av1.UnsupportedError("inter prediction")) {
 					t.Skip(argonInterFrames)
 				}
 				if err != nil {
