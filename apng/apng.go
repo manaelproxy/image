@@ -121,7 +121,10 @@ type Animation struct {
 	// are not converted to or from the ICC profile, and no Exif or XMP
 	// orientation is applied to them, so a caller that rotates the pixels
 	// passes Exif and XMP whose orientation it has reset, or none.
-	// DecodeAll leaves them nil.
+	// DecodeAll returns them as the datastream holds them, with or
+	// without an acTL chunk, and nil for each it does not hold, so that
+	// EncodeAll writes a datastream read again with its metadata; XMP that
+	// is not UTF-8, which DecodeAll returns as it is, EncodeAll rejects.
 	ICCProfile []byte
 	Exif       []byte
 	XMP        []byte

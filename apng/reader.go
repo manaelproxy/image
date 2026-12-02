@@ -32,6 +32,8 @@ import (
 	"math"
 	"slices"
 	"strconv"
+
+	"manael.org/x/image/internal/pngmeta"
 )
 
 // signature is the PNG signature, Section 5.2.
@@ -52,7 +54,18 @@ var (
 	typeACTL = chunkType{'a', 'c', 'T', 'L'}
 	typeFCTL = chunkType{'f', 'c', 'T', 'L'}
 	typeFDAT = chunkType{'f', 'd', 'A', 'T'}
+	typeICCP = chunkType(pngmeta.TypeICCP)
+	typeEXIF = chunkType(pngmeta.TypeEXIf)
+	typeITXT = chunkType(pngmeta.TypeITXt)
 )
+
+// xmpKeyword is the keyword of an iTXt chunk of XMP with the null
+// separator that ends it, Section 11.3.3.4, as the chunk's data starts.
+const xmpKeyword = pngmeta.XMPKeyword + "\x00"
+
+// exifMarkLength is the length of the byte-order mark that starts the
+// Exif of an eXIf chunk, Section 11.3.4.5.2.
+const exifMarkLength = 4
 
 const (
 	// maxUint31 is the largest PNG four-byte unsigned integer, Section
@@ -158,6 +171,18 @@ type scanner struct {
 	pixels uint64
 	// frames holds the frames when the scanner keeps the image data.
 	frames []codedFrame
+
+	// haveICCP and haveEXIF are set once the iCCP and eXIf chunks have
+	// been read, each of which may occur once, and haveXMP once the first
+	// iTXt chunk of XMP has.
+	haveICCP, haveEXIF, haveXMP bool
+	// iccp, exif and xmp hold the data of those chunks when the scanner
+	// keeps the image data. Those of iCCP and iTXt are parsed once every
+	// chunk has been checked, and exif is the Exif, checked as it is read.
+	iccp, exif, xmp []byte
+	// exifMark holds the start of the eXIf chunk's data, its byte-order
+	// mark, until the chunk's CRC has been checked.
+	exifMark [exifMarkLength]byte
 }
 
 // DecodeAll reads a PNG datastream from r and returns its default image
@@ -173,7 +198,26 @@ type scanner struct {
 // carries the frame's width and height and every chunk that image/png
 // reads from the original: the rest of IHDR, PLTE and tRNS, which Section
 // 11.3.6.3 has every frame inherit. Other chunks do not change the pixels
-// that image/png returns, and are read past.
+// that image/png returns.
+//
+// The ICC profile, Exif and XMP of the datastream are returned in the
+// Animation, with or without an acTL chunk: the profile of the iCCP
+// chunk, Section 11.3.2.3, without its profile name; the Exif of the
+// eXIf chunk, Section 11.3.4.5; and, as XMP, the text of the first iTXt
+// chunk with the keyword XML:com.adobe.xmp, Section 11.3.3.1, Table 21,
+// decompressed if it is compressed. Other iTXt chunks, the other text
+// chunks and the other ancillary chunks are read past. Section 5.6, Table
+// 7, allows one iCCP chunk, before PLTE and IDAT, and one eXIf chunk,
+// before IDAT; a second one, or one out of place, returns a FormatError,
+// as does an eXIf chunk that does not start with a byte-order mark,
+// "II*\x00" or "MM\x00*", which Section 11.3.4.5.2 has a decoder check.
+// Once every chunk has been checked, and before any image is decoded, the
+// iCCP chunk and the iTXt chunk of XMP are parsed, and one that Section
+// 11.3.2.3 or 11.3.3.4 does not allow returns a FormatError. An item of
+// more than 16 MiB returns an UnsupportedError: Exif before anything is
+// allocated for it, and an ICC profile or compressed XMP once 16 MiB and
+// one more byte have been decompressed. The metadata is not parsed or
+// applied, so XMP is returned without a check that it is UTF-8.
 //
 // The default image may be at most 2^28 pixels, and the images that
 // DecodeAll decodes, the default image and the frames from fdAT chunks,
@@ -182,7 +226,8 @@ type scanner struct {
 // 2^28-1 pixels, so that an output buffer of 8 bytes per pixel can be
 // indexed by an int. A larger datastream returns an UnsupportedError
 // before anything is decoded. Memory use is thus bounded by the size of
-// the input and of the images: image/png holds each image in up to 8
+// the input, by 16 MiB for each of a decompressed ICC profile and XMP,
+// and by the size of the images: image/png holds each image in up to 8
 // bytes per pixel, and allocates as much again for an interlaced one while
 // it decodes it, an image for each pass that it merges into the result.
 // DecodeAllConfig reports the number and the pixels of the frames, so that
@@ -198,7 +243,10 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &Animation{Config: s.config(), LoopCount: 1}
+	a := &Animation{Config: s.config(), LoopCount: 1, Exif: s.exif}
+	if a.ICCProfile, a.XMP, err = s.metadata(); err != nil {
+		return nil, err
+	}
 	a.Default, err = s.decodeImage(s.defaultData, image.Rect(0, 0, s.width, s.height))
 	if err != nil {
 		return nil, wrapError("default image", err)
@@ -235,9 +283,11 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 // reads r to the end of the IEND chunk and checks every chunk as DecodeAll
 // does, returning the same errors for them, including the UnsupportedError
 // for a datastream beyond DecodeAll's limits, but keeps none of the image
-// data: it reads as many bytes as DecodeAll and allocates a fixed amount,
-// whatever the input. It does not decompress the image data, whose errors
-// only DecodeAll finds.
+// data or metadata: it reads as many bytes as DecodeAll and allocates a
+// fixed amount, whatever the input. It checks the place and number of the
+// metadata chunks and the size and byte-order mark of the Exif, but does
+// not decompress the image data, nor parse the iCCP chunk and the iTXt
+// chunk of XMP, whose errors only DecodeAll finds.
 func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 	s, err := scan(r, false)
 	if err != nil {
@@ -332,6 +382,12 @@ func (s *scanner) scan() (*scanner, error) {
 			err = s.frameControl(n)
 		case typeFDAT:
 			err = s.frameData(n)
+		case typeICCP:
+			err = s.iccProfile(n)
+		case typeEXIF:
+			err = s.exifProfile(n)
+		case typeITXT:
+			err = s.text(n)
 		case typeIEND:
 			return s, s.end(n)
 		default:
@@ -727,6 +783,101 @@ func (s *scanner) frameData(n uint32) error {
 		dst = &s.frames[len(s.frames)-1].data
 	}
 	return s.data(typeFDAT, dst, n-seqLength)
+}
+
+// iccProfile reads an iCCP chunk of n bytes, Section 11.3.2.3, keeping
+// its data for metadata to parse.
+func (s *scanner) iccProfile(n uint32) error {
+	// Section 5.6, Table 7: one iCCP chunk, before PLTE and IDAT.
+	switch {
+	case s.haveICCP:
+		return FormatError("more than one iCCP chunk")
+	case s.seenIDAT():
+		return FormatError("iCCP chunk after IDAT")
+	case s.havePLTE:
+		return FormatError("iCCP chunk after PLTE")
+	}
+	s.haveICCP = true
+	return s.data(typeICCP, &s.iccp, n)
+}
+
+// exifProfile reads an eXIf chunk of n bytes, Section 11.3.4.5, whose
+// data is the Exif, and checks its size and byte-order mark.
+func (s *scanner) exifProfile(n uint32) error {
+	// Section 5.6, Table 7: one eXIf chunk, before IDAT.
+	switch {
+	case s.haveEXIF:
+		return FormatError("more than one eXIf chunk")
+	case s.seenIDAT():
+		return FormatError("eXIf chunk after IDAT")
+	case n > pngmeta.MaxSize:
+		return UnsupportedError(fmt.Sprintf("Exif of %d bytes, more than %d", n, pngmeta.MaxSize))
+	}
+	s.haveEXIF = true
+	// The byte-order mark is kept apart from the data, which the scanner
+	// does not keep for DecodeAllConfig, and checked after the CRC.
+	mark := s.exifMark[:min(n, exifMarkLength)]
+	if _, err := io.ReadFull(s.r, mark); err != nil {
+		return eof(err)
+	}
+	s.crc = crc32.Update(s.crc, crc32.IEEETable, mark)
+	if s.keep {
+		s.exif = append(s.exif, mark...)
+	}
+	if err := s.data(typeEXIF, &s.exif, n-uint32(len(mark))); err != nil {
+		return err
+	}
+	// Section 11.3.4.5.2: decoders should check the byte-order mark.
+	if _, err := pngmeta.ParseEXIf(mark); err != nil {
+		return metaError(err)
+	}
+	return nil
+}
+
+// text reads an iTXt chunk of n bytes, Section 11.3.3.4. The data of the
+// first one with the keyword of XMP, Section 11.3.3.1, Table 21, is kept
+// for metadata to parse; any other is read past, after as much of its
+// keyword as tells it apart.
+func (s *scanner) text(n uint32) error {
+	if s.haveXMP {
+		return s.skip(typeITXT, n)
+	}
+	key := s.buf[:min(n, uint32(len(xmpKeyword)))]
+	if _, err := io.ReadFull(s.r, key); err != nil {
+		return eof(err)
+	}
+	s.crc = crc32.Update(s.crc, crc32.IEEETable, key)
+	k := uint32(len(key))
+	if string(key) != xmpKeyword {
+		return s.skip(typeITXT, n-k)
+	}
+	s.haveXMP = true
+	if s.keep {
+		s.xmp = append(s.xmp, key...)
+	}
+	return s.data(typeITXT, &s.xmp, n-k)
+}
+
+// metadata parses the iCCP chunk and the iTXt chunk of XMP that the
+// scanner kept, and returns the ICC profile and the XMP, each nil when
+// the datastream holds none.
+func (s *scanner) metadata() (icc, xmp []byte, err error) {
+	if s.haveICCP {
+		if _, icc, err = pngmeta.ParseICCP(s.iccp); err != nil {
+			return nil, nil, metaError(err)
+		}
+		s.iccp = nil
+	}
+	if s.haveXMP {
+		if xmp, _, err = pngmeta.ParseXMP(s.xmp); err != nil {
+			return nil, nil, metaError(err)
+		}
+		s.xmp = nil
+		if len(xmp) == 0 {
+			xmp = nil
+		}
+	}
+	return icc, xmp, nil
 }
 
 // end reads an IEND chunk of n bytes, Section 11.2.4, and checks that the

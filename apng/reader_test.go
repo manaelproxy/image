@@ -185,8 +185,12 @@ func TestMalformed(t *testing.T) {
 		wantFormat kind = iota
 		wantUnsupported
 		// wantBadData is a FormatError from DecodeAll only: the chunks are
-		// valid, and DecodeAllConfig does not decompress the image data.
+		// valid, and DecodeAllConfig does not decompress the image data
+		// or parse the iCCP chunk and the iTXt chunk of XMP.
 		wantBadData
+		// wantBigData is an UnsupportedError from DecodeAll only, for an
+		// ICC profile or XMP that decompresses to more than 16 MiB.
+		wantBigData
 		wantEOF
 	)
 	m := imagetest.Sequences()[0].Frames[1].Image
@@ -202,6 +206,17 @@ func TestMalformed(t *testing.T) {
 	pix1 := imageData(image.NewNRGBA(image.Rect(0, 0, 1, 1)), rgba8)
 	bad := func(c chunk) chunk { c.BadCRC, c.CRC = true, 0x12345678; return c }
 	raw := func(b ...[]byte) []byte { return bytes.Join(b, nil) }
+	plte := chunk{Type: "PLTE", Data: []byte{1, 2, 3}}
+	iccp := iccpChunk("p", testICCProfile)
+	exif := exifChunk(testExif)
+	// A profile and XMP of 16 MiB and one more byte, which zlib codes in
+	// some 16 KiB.
+	big := deflate(make([]byte, 1<<24+1))
+	// xmpWith returns an iTXt chunk of the keyword of XMP and the bytes
+	// of b after it.
+	xmpWith := func(b ...[]byte) chunk {
+		return chunk{Type: "iTXt", Data: raw(append([][]byte{[]byte("XML:com.adobe.xmp\x00")}, b...)...)}
+	}
 
 	tests := []struct {
 		name string
@@ -299,6 +314,46 @@ func TestMalformed(t *testing.T) {
 		{"frame image data", pngFile(hdr, actl(1, 0), idat(data), fctl(0, part), fdat(1, data), iend()), wantBadData},
 		{"frame image data empty", pngFile(hdr, actl(1, 0), idat(data), fctl(0, part), fdat(1, nil), iend()), wantBadData},
 		{"frames over 2^28 pixels", pngFile(ihdr(1<<14, 1<<14-1, rgba8), actl(1, 0), idat(data), fctl(0, control{W: 1 << 14, H: 2}), fdat(1, pix1), iend()), wantUnsupported},
+
+		{"second iCCP", pngFile(hdr, iccp, iccp, idat(data), iend()), wantFormat},
+		{"iCCP after PLTE", pngFile(ihdr(1, 1, indexed), plte, iccp, idat(pix1), iend()), wantFormat},
+		{"iCCP after IDAT", pngFile(hdr, idat(data), iccp, iend()), wantFormat},
+		{"iCCP CRC", pngFile(hdr, bad(iccp), idat(data), iend()), wantFormat},
+		{"iCCP of 2^31-1 bytes", raw(pngFile(hdr), be32(maxUint31), []byte("iCCP"), iccp.Data), wantEOF},
+		{"iCCP without a profile name", pngFile(hdr, chunk{Type: "iCCP", Data: raw([]byte{0, 0}, deflate(testICCProfile))}, idat(data), iend()), wantBadData},
+		{"iCCP profile name of 80 bytes", pngFile(hdr, iccpChunk(string(bytes.Repeat([]byte{'p'}, 80)), testICCProfile), idat(data), iend()), wantBadData},
+		{"iCCP profile name with a leading space", pngFile(hdr, iccpChunk(" p", testICCProfile), idat(data), iend()), wantBadData},
+		{"iCCP without a compression method", pngFile(hdr, chunk{Type: "iCCP", Data: []byte("p\x00")}, idat(data), iend()), wantBadData},
+		{"iCCP compression method", pngFile(hdr, chunk{Type: "iCCP", Data: raw([]byte("p\x00\x01"), deflate(testICCProfile))}, idat(data), iend()), wantBadData},
+		{"iCCP corrupt profile", pngFile(hdr, chunk{Type: "iCCP", Data: raw([]byte("p\x00\x00\x78\x9c\xff"), deflate(testICCProfile)[3:])}, idat(data), iend()), wantBadData},
+		{"iCCP profile cut short", pngFile(hdr, chunk{Type: "iCCP", Data: iccp.Data[:len(iccp.Data)-5]}, idat(data), iend()), wantBadData},
+		{"iCCP data after the profile", pngFile(hdr, chunk{Type: "iCCP", Data: raw(iccp.Data, []byte{0})}, idat(data), iend()), wantBadData},
+		{"iCCP empty profile", pngFile(hdr, iccpChunk("p", nil), idat(data), iend()), wantBadData},
+		{"iCCP profile over 16 MiB", pngFile(hdr, chunk{Type: "iCCP", Data: raw([]byte("p\x00\x00"), big)}, idat(data), iend()), wantBigData},
+
+		{"second eXIf", pngFile(hdr, exif, exif, idat(data), iend()), wantFormat},
+		{"eXIf after IDAT", pngFile(hdr, idat(data), exif, iend()), wantFormat},
+		{"eXIf CRC", pngFile(hdr, bad(exif), idat(data), iend()), wantFormat},
+		{"eXIf CRC without a byte-order mark", pngFile(hdr, bad(exifChunk([]byte("Exif\x00\x00"))), idat(data), iend()), wantFormat},
+		{"eXIf without a byte-order mark", pngFile(hdr, exifChunk([]byte("II\x00*\x00\x00\x00\x08")), idat(data), iend()), wantFormat},
+		{"eXIf of JPEG's APP1 segment", pngFile(hdr, exifChunk(raw([]byte("Exif\x00\x00"), testExif)), idat(data), iend()), wantFormat},
+		{"eXIf shorter than a byte-order mark", pngFile(hdr, exifChunk([]byte("MM\x00")), idat(data), iend()), wantFormat},
+		{"empty eXIf", pngFile(hdr, exifChunk(nil), idat(data), iend()), wantFormat},
+		// Exif of more than 16 MiB is rejected before its data is read.
+		{"eXIf over 16 MiB", raw(pngFile(hdr), be32(1<<24+1), []byte("eXIf"), testExif), wantUnsupported},
+		{"eXIf of 16 MiB cut short", raw(pngFile(hdr), be32(1<<24), []byte("eXIf"), testExif), wantEOF},
+
+		{"iTXt of XMP of 2^31-1 bytes", raw(pngFile(hdr, idat(data)), be32(maxUint31), []byte("iTXt"), xmpChunk(testXMP).Data), wantEOF},
+		{"iTXt of XMP CRC", pngFile(hdr, idat(data), bad(xmpChunk(testXMP)), iend()), wantFormat},
+		{"iTXt of XMP without a compression flag", pngFile(hdr, idat(data), xmpWith([]byte{0}), iend()), wantBadData},
+		{"iTXt of XMP compression flag", pngFile(hdr, idat(data), xmpWith([]byte{2, 0, 0, 0}, testXMP), iend()), wantBadData},
+		{"iTXt of XMP compression method", pngFile(hdr, idat(data), xmpWith([]byte{1, 1, 0, 0}, deflate(testXMP)), iend()), wantBadData},
+		{"iTXt of XMP language tag not terminated", pngFile(hdr, idat(data), xmpWith([]byte{0, 0}, []byte("en")), iend()), wantBadData},
+		{"iTXt of XMP translated keyword not terminated", pngFile(hdr, idat(data), xmpWith([]byte{0, 0, 0}, []byte("XMP")), iend()), wantBadData},
+		{"iTXt of XMP corrupt text", pngFile(hdr, idat(data), xmpWith([]byte{1, 0, 0, 0, 0x78, 0x9c, 0xff}, deflate(testXMP)[3:]), iend()), wantBadData},
+		{"iTXt of XMP data after the text", pngFile(hdr, idat(data), xmpWith([]byte{1, 0, 0, 0}, deflate(testXMP), []byte{0}), iend()), wantBadData},
+		{"iTXt of compressed XMP over 16 MiB", pngFile(hdr, idat(data), xmpWith([]byte{1, 0, 0, 0}, big), iend()), wantBigData},
+		{"iTXt of XMP over 16 MiB", pngFile(hdr, idat(data), xmpWith([]byte{0, 0, 0, 0}, make([]byte, 1<<24+1)), iend()), wantBigData},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -320,9 +375,12 @@ func TestMalformed(t *testing.T) {
 				if !errors.As(err, &ue) {
 					t.Errorf("DecodeAll error = %v, want an UnsupportedError", err)
 				}
-			case wantBadData:
-				if !errors.As(err, &fe) {
+			case wantBadData, wantBigData:
+				if tt.want == wantBadData && !errors.As(err, &fe) {
 					t.Errorf("DecodeAll error = %v, want a FormatError", err)
+				}
+				if tt.want == wantBigData && !errors.As(err, &ue) {
+					t.Errorf("DecodeAll error = %v, want an UnsupportedError", err)
 				}
 				if cerr != nil {
 					t.Errorf("DecodeAllConfig error = %v, want nil", cerr)
@@ -354,14 +412,119 @@ func TestUnknownChunks(t *testing.T) {
 	}
 }
 
+// TestDecodeAllMetadata checks that DecodeAll returns the ICC profile,
+// Exif and XMP of datastreams with and without an acTL chunk, with the
+// chunks wherever Section 5.6, Table 7, allows them, and that it decodes
+// the rest as it decodes the datastream without them.
+func TestDecodeAllMetadata(t *testing.T) {
+	m := imagetest.Sequences()[0].Frames[1].Image
+	b := m.Bounds()
+	w, h := uint32(b.Dx()), uint32(b.Dy())
+	data := imageData(m, rgba8)
+	hdr := ihdr(w, h, rgba8)
+	part := control{W: 2, H: 3, X: 1, Y: 1}
+	small := imageData(apngtest.Patterned(image.Rect(0, 0, 2, 3), rgba8, nil, 1), rgba8)
+	pal, p := apngtest.PaletteChunks(4, true)
+	indexed := format{ColorType: 3, Depth: 2}
+	pix := imageData(apngtest.Patterned(image.Rect(0, 0, 3, 2), indexed, p, 0), indexed)
+	exifLE := []byte("II*\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	iccp, exif, xmp := iccpChunk("ICC profile", testICCProfile), exifChunk(testExif), xmpChunk(testXMP)
+	other := []byte("<x:xmpmeta>another</x:xmpmeta>")
+
+	tests := []struct {
+		name           string
+		chunks         []chunk
+		icc, exif, xmp []byte
+	}{
+		{"none", []chunk{hdr, idat(data), iend()}, nil, nil, nil},
+		{"still", []chunk{hdr, iccp, exif, xmp, idat(data), iend()}, testICCProfile, testExif, testXMP},
+		{"still, XMP after IDAT", []chunk{hdr, exif, idat(data), xmp, iend()}, nil, testExif, testXMP},
+		{"still, little-endian Exif", []chunk{hdr, exifChunk(exifLE), idat(data), iend()}, nil, exifLE, nil},
+		{"indexed, iCCP before PLTE and eXIf after tRNS", []chunk{ihdr(3, 2, indexed), iccp, pal[0], pal[1], exif, idat(pix), xmp, iend()}, testICCProfile, testExif, testXMP},
+		{"default frame", []chunk{hdr, actl(2, 0), iccp, exif, fctl(0, control{W: w, H: h}), idat(data), fctl(1, part), fdat(2, small), xmp, iend()}, testICCProfile, testExif, testXMP},
+		{"default frame, metadata before acTL", []chunk{hdr, iccp, exif, xmp, actl(1, 0), fctl(0, control{W: w, H: h}), idat(data), iend()}, testICCProfile, testExif, testXMP},
+		{"hidden default image", []chunk{hdr, actl(1, 3), iccp, exif, idat(data), fctl(0, part), xmp, fdat(1, small), iend()}, testICCProfile, testExif, testXMP},
+		{"default frame, metadata between fcTL and IDAT", []chunk{hdr, actl(1, 0), fctl(0, control{W: w, H: h}), exif, xmp, iccp, idat(data), iend()}, testICCProfile, testExif, testXMP},
+		{"compressed XMP", []chunk{hdr, idat(data), itxtChunk("XML:com.adobe.xmp", true, testXMP), iend()}, nil, nil, testXMP},
+		{"XMP with a language tag and translated keyword", []chunk{hdr, itxtChunk("XML:com.adobe.xmp", false, testXMP, "en", "XMP"), idat(data), iend()}, nil, nil, testXMP},
+		{"XMP after other text chunks", []chunk{hdr,
+			itxtChunk("Comment", true, other), itxtChunk("XML:com.adobe.xmpX", false, other), itxtChunk("XML", false, other),
+			{Type: "tEXt", Data: append([]byte("XML:com.adobe.xmp\x00"), other...)}, {Type: "zTXt", Data: append([]byte("XML:com.adobe.xmp\x00\x00"), deflate(other)...)},
+			idat(data), xmp, iend()}, nil, nil, testXMP},
+		// Only the first iTXt chunk of XMP is read, and those after it
+		// are read past like other text chunks, malformed ones included.
+		{"second XMP", []chunk{hdr, xmp, idat(data), xmpChunk(other), {Type: "iTXt", Data: []byte("XML:com.adobe.xmp\x00\x05")}, iend()}, nil, nil, testXMP},
+		{"iTXt chunks that are not XMP", []chunk{hdr, {Type: "iTXt"}, {Type: "iTXt", Data: []byte("XML")}, {Type: "iTXt", Data: []byte(" bad keyword\x00\x05")}, idat(data), iend()}, nil, nil, nil},
+		{"empty XMP", []chunk{hdr, xmpChunk(nil), idat(data), iend()}, nil, nil, nil},
+		{"XMP not UTF-8", []chunk{hdr, xmpChunk([]byte("\xff\xfe")), idat(data), iend()}, nil, nil, []byte("\xff\xfe")},
+		{"iCCP with a Latin-1 profile name", []chunk{hdr, iccpChunk("Profil \xe9", testICCProfile), idat(data), iend()}, testICCProfile, nil, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := decode(t, pngFile(tt.chunks...))
+			checkMetadata(t, a, tt.icc, tt.exif, tt.xmp)
+			var plain []chunk
+			for _, c := range tt.chunks {
+				switch c.Type {
+				case "iCCP", "eXIf", "iTXt", "tEXt", "zTXt":
+				default:
+					plain = append(plain, c)
+				}
+			}
+			a.ICCProfile, a.Exif, a.XMP = nil, nil, nil
+			if want := decode(t, pngFile(plain...)); !reflect.DeepEqual(a, want) {
+				t.Errorf("DecodeAll returned a different animation from the datastream without metadata")
+			}
+		})
+	}
+}
+
+// TestDecodeAllMetadataAllocs checks that the Length of a metadata chunk
+// does not set an allocation: a chunk that claims 16 MiB or 2^31-1 bytes
+// and holds a few returns io.ErrUnexpectedEOF having allocated little.
+func TestDecodeAllMetadataAllocs(t *testing.T) {
+	hdr := pngFile(ihdr(1, 1, rgba8))
+	for _, tc := range []struct {
+		typ    string
+		length uint32
+		data   []byte
+	}{
+		{"iCCP", maxUint31, iccpChunk("p", testICCProfile).Data},
+		{"eXIf", 1 << 24, testExif},
+		{"iTXt", maxUint31, xmpChunk(testXMP).Data},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			data := bytes.Join([][]byte{hdr, be32(tc.length), []byte(tc.typ), tc.data}, nil)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := DecodeAll(bytes.NewReader(data))
+			runtime.ReadMemStats(&after)
+			if err != io.ErrUnexpectedEOF {
+				t.Errorf("DecodeAll error = %v, want io.ErrUnexpectedEOF", err)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; n > 256<<10 {
+				t.Errorf("DecodeAll of a %s chunk of %d bytes cut short allocated %d bytes", tc.typ, tc.length, n)
+			}
+		})
+	}
+}
+
 // TestDecodeAllConfigAllocs checks that DecodeAllConfig allocates the
-// same small amount whatever the number and size of the chunks.
+// same small amount whatever the number and size of the chunks, the
+// metadata chunks included.
 func TestDecodeAllConfigAllocs(t *testing.T) {
 	big := &animation{Format: rgba8, Width: 600, Height: 400, Hidden: gradient(600, 400), Split: 40}
 	for i := range 20 {
 		big.Frames = append(big.Frames, frame{Image: apngtest.Patterned(image.Rect(i, i, 600-i, 400-i), rgba8, nil, i)})
 	}
-	for name, data := range map[string][]byte{"small": valid(t), "large": big.File()} {
+	meta := apngtest.SequenceAnimation(&imagetest.Sequences()[0], false, 0)
+	meta.Before = []chunk{
+		iccpChunk("ICC profile", bytes.Repeat(testICCProfile, 10000)),
+		exifChunk(append(bytes.Clone(testExif), make([]byte, 1<<20)...)),
+		xmpChunk(bytes.Repeat(testXMP, 10000)),
+		itxtChunk("Comment", true, bytes.Repeat(testXMP, 10000)),
+	}
+	for name, data := range map[string][]byte{"small": valid(t), "large": big.File(), "metadata": meta.File()} {
 		r := bytes.NewReader(data)
 		run := func() {
 			r.Reset(data)
