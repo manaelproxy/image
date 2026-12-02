@@ -1609,7 +1609,6 @@ func imageSamples(m image.Image) *ycbcr.Planes {
 // tools that av1.Decoder does not decode yet, with the issue that will
 // decode each: TestAV1DecodeArgon skips a stream that uses one.
 var argonUnsupported = map[av1.UnsupportedError]string{
-	"temporal motion vectors":              "#323",
 	"compound prediction":                  "#324",
 	"skip mode":                            "#324",
 	"inter-intra prediction":               "#325",
@@ -1780,10 +1779,11 @@ func hashRawVideo(w hash.Hash, p *ycbcr.Planes) {
 // that leave out of an image sequence the inter prediction tools that
 // av1.Decoder does not decode: the frames that lag-in-frames lets libaom
 // code before those it shows, which predict from later frames, one-sided
-// compound prediction, temporal motion vectors, OBMC, warped and global
-// motion, and inter-intra prediction.
+// compound prediction, OBMC, warped and global motion, and inter-intra
+// prediction. They enable temporal motion vectors, which av1.Decoder
+// decodes.
 var av1InterOptions = []string{
-	"-a", "auto-alt-ref=0", "-a", "enable-onesided-comp=0", "-a", "enable-ref-frame-mvs=0",
+	"-a", "auto-alt-ref=0", "-a", "enable-onesided-comp=0", "-a", "enable-ref-frame-mvs=1",
 	"-a", "enable-obmc=0", "-a", "enable-warped-motion=0", "-a", "enable-global-motion=0",
 	"-a", "enable-interintra-comp=0",
 }
@@ -1828,7 +1828,8 @@ func decodeAV1Sequence(tb testing.TB, units [][]byte) ([]*ycbcr.Planes, av1.Intr
 // 4:2:0 and monochrome at 8 and 10 bits, with av1InterOptions, decodes
 // them with av1.Decoder and with avifdec (dav1d), and checks that every
 // frame is the same. The frames must code inter blocks of NEARESTMV,
-// NEARMV and NEWMV.
+// NEARMV and NEWMV, and blocks whose motion vector candidates include
+// one projected from the motion vectors of the reference frames.
 func TestAV1DecodeInterAvifenc(t *testing.T) {
 	var src image.Image
 	for _, c := range imagetest.Corpus() {
@@ -1841,6 +1842,7 @@ func TestAV1DecodeInterAvifenc(t *testing.T) {
 	}
 	frames := panFrames(src, 8, 3, 2)
 	var modes [4]int
+	temporal := 0
 	stillFrames := slices.Repeat(frames[:1], len(frames))
 	for _, c := range []struct {
 		name  string
@@ -1882,10 +1884,11 @@ func TestAV1DecodeInterAvifenc(t *testing.T) {
 					t.Errorf("frame %d: %s", i, diff)
 				}
 			}
-			t.Logf("%d inter blocks, by mode %v, %d with dual filters", u.Inter, u.InterModes, u.DualFilter)
+			t.Logf("%d inter blocks, by mode %v, %d with dual filters, %d with temporal motion vectors", u.Inter, u.InterModes, u.DualFilter, u.Temporal)
 			for i, n := range u.InterModes {
 				modes[i] += n
 			}
+			temporal += u.Temporal
 		})
 	}
 	// libaom codes no GLOBALMV without global motion, which
@@ -1894,6 +1897,9 @@ func TestAV1DecodeInterAvifenc(t *testing.T) {
 		if n == 0 && 13+i != 15 {
 			t.Errorf("no inter block of YMode %d", 13+i)
 		}
+	}
+	if temporal == 0 {
+		t.Error("no inter block with a motion vector from MotionFieldMvs")
 	}
 }
 
@@ -1984,11 +1990,39 @@ func av1SequenceAVIF(seq *av1.SequenceHeader, width, height int, units [][]byte)
 // interpolation filters, the frame's interpolation filters, every entry
 // of the motion vector stack, the segmentation features of inter
 // frames, segment ids predicted from the frame before, and lossless
-// inter blocks, which libaom does not code.
+// inter blocks, which libaom does not code, and blocks with motion
+// vector candidates projected from the motion vectors of the reference
+// frames.
 func TestAV1DecodeVariedInterAvifdec(t *testing.T) {
-	use, _ := decodeVariedInter(t, av1.EncodeVariedInter)
-	t.Logf("%+v", use)
+	use, hdrs := decodeVariedInter(t, av1.EncodeVariedInter)
+	t.Logf("%+v; %s", use, hdrs.String())
 	checkVariedInterUse(t, &use)
+	if use.Temporal == 0 {
+		t.Error("no block with a motion vector from MotionFieldMvs")
+	}
+}
+
+// TestAV1DecodeVariedLaterInterAvifdec is
+// TestAV1DecodeVariedInterAvifdec with the frames of
+// av1.EncodeVariedLaterInter, which codes a frame that is not shown, with
+// an order hint after those of the next two frames shown, before each
+// frame shown, so that the frames shown predict from reference frames that
+// come after them, as any of their seven reference frames. Every frame
+// must equal the reconstruction that writing it leaves; this reaches
+// frames with use_ref_frame_mvs that project the motion vectors of a
+// reference frame after them, from BWDREF_FRAME to ALTREF_FRAME, which
+// libaom codes only with the compound prediction of its alternate
+// reference frames.
+func TestAV1DecodeVariedLaterInterAvifdec(t *testing.T) {
+	use, hdrs := decodeVariedInter(t, av1.EncodeVariedLaterInter)
+	t.Logf("%+v; %s", use, hdrs.String())
+	checkVariedInterUse(t, &use)
+	if use.Temporal == 0 {
+		t.Error("no block with a motion vector from MotionFieldMvs")
+	}
+	if hdrs.refFrameMVsLater == 0 {
+		t.Error("no frame with use_ref_frame_mvs and a reference frame after it from BWDREF_FRAME to ALTREF_FRAME")
+	}
 }
 
 // TestAV1DecodeVariedScaledInterAvifdec is
@@ -2090,6 +2124,7 @@ func decodeVariedInter(t *testing.T, encode func([]image.Image, uint8, int, uint
 						use.DualFilter += u.DualFilter
 						use.SegPredicted += u.SegPredicted
 						use.Scaled += u.Scaled
+						use.Temporal += u.Temporal
 						use.Palette += u.Palette
 						use.CFL += u.CFL
 						use.FilterIntra += u.FilterIntra

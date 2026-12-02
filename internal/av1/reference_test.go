@@ -304,6 +304,7 @@ func streamCases(tb testing.TB) []streamCase {
 		}, []*ycbcr.Planes{b.want}, FormatError("")},
 		interFrames(tb),
 		scaledInterFrames(tb),
+		temporalInterFrames(tb).streamCase,
 		// The tiles of an intra frame decode to other blocks in an
 		// inter frame, which end before the data.
 		{"intra tiles in an inter frame", []func(*unitBuilder){
@@ -376,6 +377,94 @@ func scaledInterFrames(tb testing.TB) streamCase {
 		c.units = append(c.units, func(u *unitBuilder) { u.data = append(u.data, data...) })
 	}
 	return c
+}
+
+// temporalStream is a stream case of inter frames with
+// use_ref_frame_mvs, and the builder that wrote it.
+type temporalStream struct {
+	streamCase
+	b *interStreamBuilder
+}
+
+// temporalInterFrames returns a stream case of a key frame and frames
+// with use_ref_frame_mvs, whose tiles interChooser writes: an inter frame
+// that is not shown, of order hint 6, in slot 1; an inter frame of order
+// hint 2 in slot 2, which projects the motion vectors of the frame in
+// slot 1 as BWDREF_FRAME and ALTREF2_FRAME, after it, but not as
+// ALTREF_FRAME, past MFMV_STACK_SIZE; an intra-only frame in slot 3,
+// which saves the OrderHints of the frame before it; and an inter frame
+// of order hint 4, whose LAST_FRAME is the intra-only frame, whose
+// motion vectors are not projected, LAST2_FRAME the frame of order hint
+// 2, and BWDREF_FRAME the frame of order hint 6.
+func temporalInterFrames(tb testing.TB) temporalStream {
+	seq := interSequence(64, 48, 8, false, func(s *SequenceHeader) { s.EnableRefFrameMVs = true })
+	b := newInterStreamBuilder(tb, seq, TileInfo{UniformSpacing: true}, 11)
+	h := b.interHeader()
+	h.OrderHint, h.ShowFrame, h.ShowableFrame, h.RefreshFrameFlags = 6, false, false, 0x02
+	h.RefFrameIdx, h.UseRefFrameMVs = [refsPerFrame]uint8{}, true
+	b.inter(h)
+	h = b.interHeader()
+	h.OrderHint, h.RefreshFrameFlags = 2, 0x04
+	h.RefFrameIdx, h.UseRefFrameMVs = [refsPerFrame]uint8{0, 0, 0, 0, 1, 1, 1}, true
+	b.inter(h)
+	h = b.interHeader()
+	h.FrameType, h.OrderHint, h.RefreshFrameFlags = IntraOnlyFrame, 3, 0x08
+	b.inter(h)
+	h = b.interHeader()
+	h.OrderHint, h.RefreshFrameFlags, h.PrimaryRefFrame = 4, 0x10, 1
+	h.RefFrameIdx, h.UseRefFrameMVs = [refsPerFrame]uint8{3, 2, 0, 2, 1, 0, 2}, true
+	b.inter(h)
+	c := streamCase{name: "temporal motion vectors", want: b.want}
+	for _, data := range b.units {
+		c.units = append(c.units, func(u *unitBuilder) { u.data = append(u.data, data...) })
+	}
+	return temporalStream{c, b}
+}
+
+// TestStreamDecoderOrderHints checks the SavedOrderHints that
+// streamDecoder saves with the frames of temporalInterFrames, those of
+// the frame itself for an inter frame, and for an intra-only frame those
+// of the frame before it, which it neither sets nor resets, and that the
+// motion field estimation process projects motion vectors there; and
+// that show_existing_frame of a key frame loads OrderHints from its
+// SavedOrderHints, which the frames saved into every slot keep.
+func TestStreamDecoderOrderHints(t *testing.T) {
+	s := temporalInterFrames(t)
+	d := &s.b.d
+	want := [totalRefsPerFrame]uint32{0, 0, 0, 0, 0, 6, 6, 6}
+	for _, slot := range []int{2, 3} {
+		if got := d.frames[slot].savedOrderHints; got != want {
+			t.Errorf("slot %d saved the order hints %v, want %v", slot, got, want)
+		}
+	}
+	if got, want := d.frames[4].savedOrderHints, [totalRefsPerFrame]uint32{0, 3, 2, 0, 2, 6, 0, 2}; got != want {
+		t.Errorf("slot 4 saved the order hints %v, want %v", got, want)
+	}
+	var u intraToolUse
+	var dec streamDecoder
+	dec.uses = &u
+	for i, data := range s.data(t) {
+		if _, err := dec.decodeTemporalUnit(data); err != nil {
+			t.Fatalf("unit %d: %v", i, err)
+		}
+	}
+	if u.temporal == 0 {
+		t.Error("no block with a motion vector from MotionFieldMvs")
+	}
+
+	hints := [totalRefsPerFrame]uint32{0, 5, 4, 3, 2, 9, 8, 7}
+	key := refFrame{seq: &SequenceHeader{}, hdr: &FrameHeader{FrameType: KeyFrame}, planes: &ycbcr.Planes{}, savedOrderHints: hints}
+	sd := streamDecoder{seq: key.seq}
+	sd.frames[5] = key
+	sd.showExisting(&FrameHeader{ShowExistingFrame: true, FrameToShowMapIdx: 5, FrameType: KeyFrame})
+	if sd.orderHints != hints {
+		t.Errorf("OrderHints %v after show_existing_frame of a key frame, want %v", sd.orderHints, hints)
+	}
+	for i := range sd.frames {
+		if sd.frames[i].savedOrderHints != hints {
+			t.Errorf("slot %d saved the order hints %v, want %v", i, sd.frames[i].savedOrderHints, hints)
+		}
+	}
 }
 
 // TestStreamDecoder checks streamDecoder on the streams of streamCases
@@ -552,8 +641,10 @@ func TestRefStateSave(t *testing.T) {
 // dual filters, motion vectors of each precision, global motion by a
 // translation, the deltas of the loop filter by reference frame and
 // mode, segments that set the reference frame, skip and global motion,
-// lossless segments, segment ids predicted from the previous frame, and
-// several tiles.
+// lossless segments, segment ids predicted from the previous frame,
+// several tiles, and motion vector candidates projected from the motion
+// vectors of the reference frames with use_ref_frame_mvs, at each
+// precision.
 func TestStreamDecoderInter(t *testing.T) {
 	one := int32(1 << warpedModelPrecBits)
 	tiles := TileInfo{UniformSpacing: true, TileColsLog2: 1, TileRowsLog2: 1, ContextUpdateTileID: 2, TileSizeBytes: 4}
@@ -641,6 +732,12 @@ func TestStreamDecoderInter(t *testing.T) {
 		{"10 bits", interSequence(48, 40, 10, false, nil), TileInfo{UniformSpacing: true}, chain(refFeatures, predicted[0])},
 		{"monochrome", interSequence(48, 40, 8, true, nil), TileInfo{UniformSpacing: true}, chain(qFeatures, predicted[0])},
 		{"monochrome 10 bits", interSequence(48, 40, 10, true, nil), TileInfo{UniformSpacing: true}, chain(func(*FrameHeader) {}, func(*FrameHeader) {})},
+		{"temporal motion vectors", interSequence(64, 48, 8, false, func(s *SequenceHeader) { s.EnableRefFrameMVs = true }), TileInfo{UniformSpacing: true}, chain(
+			func(h *FrameHeader) { h.UseRefFrameMVs = true },
+			func(h *FrameHeader) { h.UseRefFrameMVs, h.AllowHighPrecisionMV = true, true },
+			func(h *FrameHeader) { h.UseRefFrameMVs, h.AllowScreenContentTools, h.ForceIntegerMV = true, true, true },
+			func(h *FrameHeader) { h.UseRefFrameMVs = true },
+		)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for seed := range uint64(4) {

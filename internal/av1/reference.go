@@ -167,8 +167,8 @@ type refFrame struct {
 	// configuration the film grain synthesis takes the matrix
 	// coefficients from.
 	seq *SequenceHeader
-	// hdr is the header of the frame, which gives RefMiCols and
-	// RefMiRows.
+	// hdr is the header of the frame, which gives RefMiCols, RefMiRows
+	// and RefFrameType.
 	hdr *FrameHeader
 	// planes is FrameStore, RefUpscaledWidth × RefFrameHeight luma
 	// samples.
@@ -177,6 +177,12 @@ type refFrame struct {
 	cdf *cdfs
 	// segmentIDs is SavedSegmentIds, or nil where it is 0 everywhere.
 	segmentIDs []uint8
+	// mvs is SavedRefFrames and SavedMvs, as savedMotionField returns
+	// them, nil for an intra frame.
+	mvs []savedMV
+	// savedOrderHints is SavedOrderHints, the OrderHints that the frame
+	// was decoded with.
+	savedOrderHints [totalRefsPerFrame]uint32
 }
 
 // streamDecoder is the decoding process of Section 7 over the temporal
@@ -192,6 +198,10 @@ type streamDecoder struct {
 	seq    *SequenceHeader
 	hdrs   refState
 	frames [numRefFrames]refFrame
+	// orderHints is OrderHints as the frames before leave it, which an
+	// intra frame other than a shown key frame neither sets nor resets,
+	// so that it saves those of the frame before it as SavedOrderHints.
+	orderHints [totalRefsPerFrame]uint32
 	// samples, if not 0, is the most luma samples of a frame that the
 	// decoder decodes, rather than maxFrameSamples, so that the fuzz
 	// target can bound what a frame allocates more tightly.
@@ -251,7 +261,8 @@ func (d *streamDecoder) decodeTemporalUnit(data []byte) ([]*ycbcr.Planes, error)
 // the film grain parameters of the frame shown. A key frame is loaded by
 // the reference frame loading process of Section 7.21 and saved into
 // every slot by the reference frame update process of Section 7.20, as
-// its refresh_frame_flags is allFrames.
+// its refresh_frame_flags is allFrames; the loading process loads
+// OrderHints from SavedOrderHints.
 func (d *streamDecoder) showExisting(hdr *FrameHeader) *ycbcr.Planes {
 	ref := d.frames[hdr.FrameToShowMapIdx]
 	out := ref.planes
@@ -259,6 +270,7 @@ func (d *streamDecoder) showExisting(hdr *FrameHeader) *ycbcr.Planes {
 		out = synthesizeGrain(&hdr.FilmGrain, &ref.seq.ColorConfig, ref.planes)
 	}
 	if hdr.FrameType == KeyFrame {
+		d.orderHints = ref.savedOrderHints
 		for i := range d.frames {
 			d.frames[i] = ref
 		}
@@ -285,6 +297,11 @@ func (d *streamDecoder) decode(fr *Frame) (*ycbcr.Planes, error) {
 	if err != nil {
 		return nil, err
 	}
+	// uncompressed_header() sets OrderHints for an inter frame and resets
+	// it for a shown key frame (Section 5.9.2).
+	if !hdr.frameIsIntra() || hdr.FrameType == KeyFrame && hdr.ShowFrame {
+		d.orderHints = hdr.OrderHints
+	}
 	f, err := decodeFrame(seq, hdr, fr.Tiles, decodeParams{in: in, uses: d.uses})
 	if err != nil {
 		return nil, err
@@ -292,6 +309,7 @@ func (d *streamDecoder) decode(fr *Frame) (*ycbcr.Planes, error) {
 	ref := refFrame{
 		seq: seq, hdr: hdr, planes: f.planes(hdr.UpscaledWidth, hdr.FrameHeight),
 		cdf: f.frameCDFs(), segmentIDs: f.savedSegmentIDs(),
+		mvs: f.savedMotionField(), savedOrderHints: d.orderHints,
 	}
 	for i := range d.frames {
 		if hdr.RefreshFrameFlags>>i&1 != 0 {
@@ -307,10 +325,13 @@ func (d *streamDecoder) decode(fr *Frame) (*ycbcr.Planes, error) {
 // inputs returns what the frame hdr reads of the frames that d holds:
 // the CDFs that load_cdfs() loads and the PrevSegmentIds that
 // load_previous_segment_ids() loads from the frame of primary_ref_frame
-// (Section 6.8.2), and the samples of each reference frame of an inter
-// frame. The parser has checked that each slot they come from holds a
-// valid frame of the colour configuration of the frame; one that the
-// decoder has not decoded, after an error, is a FormatError.
+// (Section 6.8.2), the samples of each reference frame of an inter
+// frame, and the MotionFieldMvs that the motion field estimation
+// process of Section 7.9 projects from them for a frame with
+// use_ref_frame_mvs. The parser has checked that each slot they come
+// from holds a valid frame of the colour configuration of the frame;
+// one that the decoder has not decoded, after an error, is a
+// FormatError.
 func (d *streamDecoder) inputs(hdr *FrameHeader) (*frameInputs, error) {
 	in := new(frameInputs)
 	if hdr.frameIsIntra() {
@@ -323,6 +344,13 @@ func (d *streamDecoder) inputs(hdr *FrameHeader) (*frameInputs, error) {
 			return nil, FormatError("reference frame that was not decoded")
 		}
 		in.refPlanes[i] = p
+	}
+	if hdr.UseRefFrameMVs {
+		var refs [refsPerFrame]*refFrame
+		for i, idx := range hdr.RefFrameIdx {
+			refs[i] = &d.frames[idx]
+		}
+		in.motionField = estimateMotionField(d.seq, hdr, &refs)
 	}
 	if hdr.PrimaryRefFrame != primaryRefNone {
 		prev := &d.frames[hdr.RefFrameIdx[hdr.PrimaryRefFrame]]

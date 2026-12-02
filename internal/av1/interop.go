@@ -137,10 +137,12 @@ func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV
 // guided filter. Of the frames that Decoder decodes, it counts the inter
 // blocks too, those of each YMode from NEARESTMV to NEWMV, those whose
 // two interpolation filters differ, the blocks whose seg_id_predicted is
-// set, and the inter blocks that predict from a reference frame of
-// another size, which is_scaled(); it counts a block that uses intra
-// block copy or a transform size tree of an inter frame under IntraBC
-// and TxfmSplit.
+// set, the inter blocks that predict from a reference frame of another
+// size, which is_scaled(), and the inter blocks whose motion vector
+// prediction finds a motion vector in MotionFieldMvs, which a frame with
+// use_ref_frame_mvs projects from its reference frames; it counts a
+// block that uses intra block copy or a transform size tree of an inter
+// frame under IntraBC and TxfmSplit.
 type IntraToolUse struct {
 	FilterIntra, CFL, EdgeFilter, Palette, IntraBC int
 	Segment, DeltaQ, DeltaLF                       int
@@ -151,7 +153,7 @@ type IntraToolUse struct {
 	Inter                                          int
 	InterModes                                     [4]int
 	DualFilter, SegPredicted                       int
-	Scaled                                         int
+	Scaled, Temporal                               int
 }
 
 // exported returns the counts of u as IntraToolUse.
@@ -162,6 +164,7 @@ func (u *intraToolUse) exported() IntraToolUse {
 		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit, CDEF: u.cdef,
 		Wiener: u.wiener, SelfGuided: u.sgrproj,
 		Inter: u.inter, InterModes: u.interModes, DualFilter: u.dualFilter, SegPredicted: u.segPredicted, Scaled: u.scaled,
+		Temporal: u.temporal,
 	}
 }
 
@@ -793,8 +796,9 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 // modes, intra tools, segments and transform sizes of EncodeVaried
 // chosen with seed, and in the inter frames blocks that are intra or
 // predicted from a random reference frame with a random mode, entry of
-// the motion vector stack, motion vector and interpolation filters, dual
-// ones among them, whose residuals approach the frame. The inter frames
+// the motion vector stack, motion vector, up to 1024 units from the one
+// predicted, and interpolation filters, dual ones among them, whose
+// residuals approach the frame. The inter frames
 // take their headers in turn from a fixed list, each predicting with the
 // frame before it as its primary reference frame: switchable and fixed
 // interpolation filters, motion vectors of each precision, palettes,
@@ -802,13 +806,15 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 // loop filter by reference frame and mode, segments that set the
 // reference frame, skip and global motion, lossless segments, and
 // segment ids predicted from the frame before, among them from one that
-// kept those of the frame before it. The frames are split
+// kept those of the frame before it. Three frames in four take
+// candidates for their motion vectors from the motion vectors of their
+// reference frames, with use_ref_frame_mvs. The frames are split
 // into 2 × 2 tiles where they have the superblocks for them. It returns
 // the sequence header, the temporal units, and what the frames decode
 // to, the reconstruction that writing them leaves. It is built only with
 // the interop build tag.
 func EncodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*SequenceHeader, [][]byte, []*ycbcr.Planes, error) {
-	return encodeVariedInter(frames, baseQIdx, bitDepth, seed, false)
+	return encodeVariedInter(frames, baseQIdx, bitDepth, seed, variedPlain)
 }
 
 // EncodeVariedScaledInter is EncodeVariedInter with frames of other
@@ -829,12 +835,38 @@ func EncodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 // that is_scaled() by a translation. It is built only with the interop
 // build tag.
 func EncodeVariedScaledInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*SequenceHeader, [][]byte, []*ycbcr.Planes, error) {
-	return encodeVariedInter(frames, baseQIdx, bitDepth, seed, true)
+	return encodeVariedInter(frames, baseQIdx, bitDepth, seed, variedScaled)
 }
 
-// encodeVariedInter is EncodeVariedInter, and EncodeVariedScaledInter
-// if scaled is set.
-func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed uint64, scaled bool) (*SequenceHeader, [][]byte, []*ycbcr.Planes, error) {
+// EncodeVariedLaterInter is EncodeVariedInter with reference frames that
+// come after the frame in order: each frame after the key frame is
+// coded twice, in one temporal unit, first as a frame that is not shown,
+// with an order hint 6 later than its own, and then shown. Each frame
+// takes its seven reference frames from the seven slots last refreshed
+// in a random order, so that the three frames not shown with order
+// hints after that of a frame shown are among its reference frames, as
+// any of them, and use_ref_frame_mvs projects the motion vectors of
+// BWDREF_FRAME, ALTREF2_FRAME and ALTREF_FRAME where they come after it,
+// up to the limit of MFMV_STACK_SIZE, as well as those of LAST_FRAME and
+// LAST2_FRAME. It is built only with
+// the interop build tag.
+func EncodeVariedLaterInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*SequenceHeader, [][]byte, []*ycbcr.Planes, error) {
+	return encodeVariedInter(frames, baseQIdx, bitDepth, seed, variedLater)
+}
+
+// variedInterMode selects among the streams that encodeVariedInter
+// writes.
+type variedInterMode int
+
+const (
+	variedPlain  variedInterMode = iota // EncodeVariedInter
+	variedScaled                        // EncodeVariedScaledInter
+	variedLater                         // EncodeVariedLaterInter
+)
+
+// encodeVariedInter is EncodeVariedInter, EncodeVariedScaledInter or
+// EncodeVariedLaterInter, as mode selects.
+func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed uint64, mode variedInterMode) (*SequenceHeader, [][]byte, []*ycbcr.Planes, error) {
 	if len(frames) == 0 {
 		return nil, nil, nil, UnsupportedError("no frames")
 	}
@@ -857,7 +889,8 @@ func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 	seq.EnableOrderHint, seq.OrderHintBits = true, 7
 	seq.EnableDualFilter, seq.EnableCDEF, seq.EnableInterintraCompound = true, true, true
 	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = true, true
-	seq.EnableSuperres = scaled
+	seq.EnableRefFrameMVs = true
+	seq.EnableSuperres = mode == variedScaled
 	key := encoderFrameHeader(seq, baseQIdx, 1, 1, superresNum)
 	key.DisableFrameEndUpdateCDF = false
 	if !key.CodedLossless {
@@ -918,32 +951,44 @@ func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 	units, out = append(units, data), append(out, f.output())
 	parsedKey := tu.Frames[0].Header
 	one := int32(1 << warpedModelPrecBits)
-	// Frame k after the key frame codes frames[ k ], or with scaled
-	// frames[ ( k + 1 ) / 2 ] in two frames, the first not shown, whose
-	// OBU hidden holds until the shown one ends their temporal unit.
+	// Frame k after the key frame codes frames[ k ], or with
+	// variedScaled or variedLater frames[ ( k + 1 ) / 2 ] in two frames,
+	// the first not shown, whose OBU hidden holds until the shown one ends
+	// their temporal unit. With variedLater the first has the order hint
+	// k + 6, so that frame k + 1, shown, has the frames k, k - 2 and k - 4
+	// after it among the seven before it.
 	n := len(frames) - 1
-	if scaled {
+	if mode != variedPlain {
 		n *= 2
 	}
 	var hidden []byte
 	for k := 1; k <= n; k++ {
 		i, show := k, true
-		if scaled {
+		if mode != variedPlain {
 			i, show = (k+1)/2, k%2 == 0
 		}
 		h := *parsedKey
 		h.OrderHint = uint32(k)
+		if mode == variedLater && !show {
+			h.OrderHint += 6
+		}
 		h.FrameType, h.ShowFrame, h.ShowableFrame, h.ErrorResilientMode = InterFrame, show, show, false
 		h.ForceIntegerMV, h.AllowScreenContentTools = false, false
 		h.PrimaryRefFrame, h.RefreshFrameFlags = primaryRefNone, uint8(1<<(k%7))
-		if k > 1 {
-			// The frame before is in slot (k - 1) % 7, which ref_frame_idx
-			// names first.
-			h.PrimaryRefFrame = 0
+		// The frame before is in slot (k - 1) % 7, which ref_frame_idx
+		// names first, or with variedLater in a random place, and is the
+		// primary reference frame.
+		order := [refsPerFrame]int{0, 1, 2, 3, 4, 5, 6}
+		if mode == variedLater {
+			r.Shuffle(len(order), func(a, b int) { order[a], order[b] = order[b], order[a] })
 		}
 		for j := range h.RefFrameIdx {
-			h.RefFrameIdx[j] = uint8((k - 1 + j) % 7)
+			h.RefFrameIdx[j] = uint8((k - 1 + order[j]) % 7)
+			if k > 1 && order[j] == 0 {
+				h.PrimaryRefFrame = uint8(j)
+			}
 		}
+		h.UseRefFrameMVs = r.IntN(4) > 0
 		h.InterpolationFilter, h.TxMode = Switchable, TxModeSelect
 		h.Segmentation = SegmentationParams{}
 		switch (k - 1) % 7 {
@@ -985,7 +1030,7 @@ func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 			s.FeatureEnabled[1][segLvlAltQ], s.FeatureData[1][segLvlAltQ] = true, 60
 			s.FeatureEnabled[2][segLvlAltLFYV+1], s.FeatureData[2][segLvlAltLFYV+1] = true, 20
 		}
-		if scaled {
+		if mode == variedScaled {
 			variedFrameSize(seq, &h, &refs, r, show)
 		}
 		// The writer takes what the segments derive as it stands.
@@ -1174,11 +1219,19 @@ func (c *variedInterChooser) modes(t *tileCoder) {
 		case !h.AllowHighPrecisionMV:
 			unit = 2
 		}
+		// One difference in four is of up to 1024 units, so that the
+		// motion vectors that a frame saves move the positions that the
+		// projection process projects them to, and some are too large to
+		// be saved.
+		span := int32(64)
+		if r.IntN(4) == 0 {
+			span = 1024
+		}
 		for {
 			mv := b.mv
 			for i := range mv {
 				if r.IntN(3) > 0 {
-					mv[i] += unit * int32(r.IntN(129)-64)
+					mv[i] += unit * (r.Int32N(2*span+1) - span)
 				}
 			}
 			if max(mv[0], -mv[0]) < 1<<14 && max(mv[1], -mv[1]) < 1<<14 {

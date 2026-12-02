@@ -24,12 +24,11 @@ package av1
 // syntax of Sections 5.11.31 and 5.11.32, for a block predicted from one
 // reference: an inter block of an inter frame, or a block of an intra
 // frame that uses intra block copy, whose RefFrame[ 0 ] is INTRA_FRAME.
-// The decoder decodes no compound block and no frame with
-// use_ref_frame_mvs, so that the find MV stack process runs with
-// isCompound equal to 0 and without the temporal scan of Section
-// 7.10.2.5, and no block that it reads has a second reference frame
-// after INTRA_FRAME: the processes look only at the first list of each
-// candidate, which is the only one whose RefFrames can match.
+// The decoder decodes no compound block, so that the find MV stack
+// process runs with isCompound equal to 0, and no block that it reads
+// has a second reference frame after INTRA_FRAME: the processes look
+// only at the first list of each candidate, which is the only one whose
+// RefFrames can match.
 
 const (
 	maxRefMVStackSize = 8   // MAX_REF_MV_STACK_SIZE
@@ -57,6 +56,9 @@ type miRef struct {
 // for the current block: RefStackMv for the first list, WeightStack and
 // NumMvFound, GlobalMvs[ 0 ], and the contexts that it derives,
 // NewMvContext, RefMvContext, ZeroMvContext and DrlCtxStack.
+//
+// temporal is set once the temporal sample process of Section 7.10.2.6
+// finds a motion vector in MotionFieldMvs.
 type refStack struct {
 	mvs                             [maxRefMVStackSize]motionVector
 	weights                         [maxRefMVStackSize]int
@@ -68,6 +70,7 @@ type refStack struct {
 	newMVCount                      int
 	closeMatches, totalMatches      int
 	foundAboveMatch, foundLeftMatch bool
+	temporal                        bool
 }
 
 // findMVStack is the find MV stack process of Section 7.10.2, with
@@ -93,7 +96,10 @@ func (t *tileCoder) findMVStack() {
 	for i := range numNearest {
 		s.weights[i] += refCatLevel
 	}
-	// ZeroMvContext is 0 without the temporal scan.
+	// ZeroMvContext is 0 unless the temporal scan sets it.
+	if t.f.hdr.UseRefFrameMVs {
+		t.temporalScan()
+	}
 	t.scanPoint(-1, -1)
 	if s.foundMatch {
 		s.foundAboveMatch = true
@@ -225,6 +231,76 @@ func (t *tileCoder) scanPoint(deltaRow, deltaCol int) {
 	mvRow, mvCol := b.miRow+deltaRow, b.miCol+deltaCol
 	if t.isInside(mvRow, mvCol) && t.f.refs[t.mi(mvRow, mvCol)].written {
 		t.addRefMVCandidate(mvRow, mvCol, 4)
+	}
+}
+
+// temporalScan is the temporal scan process of Section 7.10.2.5 with
+// isCompound equal to 0: it looks up MotionFieldMvs at every other 8 ×
+// 8 block of the current block, or every fourth in a direction of 64
+// samples or more, up to 64 samples in, and, for a block from 8 × 8 to
+// smaller than 64 × 64, at three positions below and to the right of it
+// that are in the same 64 × 64 block.
+func (t *tileCoder) temporalScan() {
+	b := &t.b
+	bw4, bh4 := int(numW4[b.miSize]), int(numH4[b.miSize])
+	stepW4, stepH4 := 2, 2
+	if bw4 >= 16 {
+		stepW4 = 4
+	}
+	if bh4 >= 16 {
+		stepH4 = 4
+	}
+	for deltaRow := 0; deltaRow < min(bh4, 16); deltaRow += stepH4 {
+		for deltaCol := 0; deltaCol < min(bw4, 16); deltaCol += stepW4 {
+			t.addTplRefMV(deltaRow, deltaCol)
+		}
+	}
+	if bh4 < int(numH4[block8x8]) || bh4 >= int(numH4[block64x64]) || bw4 < int(numW4[block8x8]) || bw4 >= int(numW4[block64x64]) {
+		return
+	}
+	// tplSamplePos, each checked by check_sb_border().
+	for _, d := range [3][2]int{{bh4, -2}, {bh4, bw4}, {bh4 - 2, bw4}} {
+		row, col := b.miRow&15+d[0], b.miCol&15+d[1]
+		if row >= 0 && row < 16 && col >= 0 && col < 16 {
+			t.addTplRefMV(d[0], d[1])
+		}
+	}
+}
+
+// addTplRefMV is the temporal sample process of Section 7.10.2.6 with
+// isCompound equal to 0: it adds the motion vector of MotionFieldMvs for
+// RefFrame[ 0 ] at the 8 × 8 block deltaRow and deltaCol units of 4 × 4
+// samples from the current block, with a weight of 2, and sets
+// ZeroMvContext from that at the block's own position.
+func (t *tileCoder) addTplRefMV(deltaRow, deltaCol int) {
+	b, s := &t.b, &t.stack
+	mvRow, mvCol := (b.miRow+deltaRow)|1, (b.miCol+deltaCol)|1
+	if !t.isInside(mvRow, mvCol) {
+		return
+	}
+	origin := deltaRow == 0 && deltaCol == 0
+	if origin {
+		s.zeroMVCtx = 1
+	}
+	cand, ok := t.f.motionField.mv(b.refFrame[0], mvRow>>1, mvCol>>1)
+	if !ok {
+		return
+	}
+	cand = t.lowerMVPrecision(cand)
+	if origin {
+		g := s.globalMV
+		s.zeroMVCtx = b2i(max(cand[0]-g[0], g[0]-cand[0]) >= 16 || max(cand[1]-g[1], g[1]-cand[1]) >= 16)
+	}
+	s.temporal = true
+	for idx := range s.n {
+		if s.mvs[idx] == cand {
+			s.weights[idx] += 2
+			return
+		}
+	}
+	if s.n < maxRefMVStackSize {
+		s.mvs[s.n], s.weights[s.n] = cand, 2
+		s.n++
 	}
 }
 

@@ -285,6 +285,7 @@ func (t *tileCoder) interBlockModeInfo() {
 		t.uses.interModes[b.yMode-nearestMV]++
 		t.uses.dualFilter += b2i(b.interpFilter[0] != b.interpFilter[1])
 		t.uses.scaled += b2i(t.isScaled(ref))
+		t.uses.temporal += b2i(t.stack.temporal)
 	}
 }
 

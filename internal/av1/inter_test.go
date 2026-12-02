@@ -11,8 +11,7 @@ import (
 // the UnsupportedError that names it for tiles of random data, whose
 // first blocks use the tool for some of the seeds, and no other
 // UnsupportedError but that of compound prediction, which skip mode
-// requires the frame to allow. A frame with use_ref_frame_mvs returns
-// its error whatever its tiles.
+// requires the frame to allow.
 func TestInterUnsupported(t *testing.T) {
 	one := int32(1 << warpedModelPrecBits)
 	for _, tc := range []struct {
@@ -55,9 +54,6 @@ func TestInterUnsupported(t *testing.T) {
 				h.TileInfo = TileInfo{UniformSpacing: true}
 			},
 		},
-		{want: "temporal motion vectors", seq: func(s *SequenceHeader) { s.EnableRefFrameMVs = true }, frame: func(h *FrameHeader) {
-			h.UseRefFrameMVs = true
-		}},
 	} {
 		name := tc.name
 		if name == "" {
