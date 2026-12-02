@@ -147,6 +147,8 @@ The Modular encoder is checked on the files that `jxl.EncodeModular` writes from
 
 Still images are encoded by `jxl.EncodeImage` from every corpus image, from 16-bit copies of those of at most 128 × 128 pixels with low bits that vary, in greyscale, with colour not multiplied by alpha and with colour multiplied by it, and from the image of 2049 × 1187 above and a part of it at odd bounds, and from an image with alpha of odd bounds in groups of 128 to 1024: `jxlinfo` must read each file as the Go packages read it, and `djxl` must decode the samples that `jxl.EncodeImage` documents, the colour of transparent pixels and colour multiplied by an associated alpha included.
 
+The LF image and the metadata of the blocks of VarDCT frames are checked on the lossy files that `cjxl` writes, without patches, from every corpus image and from an image of 2400 × 64 pixels, three copies of the top of the photograph of the corpus side by side, which spans two LF groups: at distances 0.5, 1, 3 and 6, at efforts 3, 7 and 9, and with the HF coefficients in several passes (`--progressive_ac`). Over the opaque blocks, the LF image that `jxl.DecodeLF` decodes must be the mean of the source image over each 8 × 8 block, converted to XYB, within tolerances that `internal/interop/jxlvardct_test.go` derives, and its varblocks must cover each block once.
+
 Truncated and corrupted copies of files that `cjxl` writes must return the documented errors.
 
 ### Running the tests

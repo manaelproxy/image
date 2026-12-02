@@ -402,6 +402,54 @@ func FuzzDecodeModular(f *testing.F) {
 	})
 }
 
+// FuzzDecodeLF decodes the LF of each VarDCT frame of a codestream, of
+// up to 4 frames, whose LF groups must tile the frame and whose
+// varblocks must cover each block once. It skips frames of more than
+// maxFuzzSamples samples, as FuzzDecodeModular does.
+func FuzzDecodeLF(f *testing.F) {
+	codestreams, _ := fixtureCodestreams(f)
+	for _, cs := range codestreams {
+		f.Add(cs)
+	}
+	h, fh := varDCTHeaders(64, 64)
+	v := &testVarDCT{h: h, f: fh, quant: quantizer{globalScale: 1000, quantLF: 16}, groups: []testLFGroup{dct8Group(8, 8)}}
+	cs, _, _ := v.encode(f)
+	f.Add(cs)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		h, err := ParseHeaders(data, 5)
+		if err != nil {
+			return
+		}
+		offset := h.Len
+		for range 4 {
+			fr, err := ParseFrame(data, offset, h, 5)
+			if err != nil {
+				return
+			}
+			d := &fr.Dimensions
+			if uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight) > maxFuzzSamples {
+				return
+			}
+			if fr.Header.Encoding == VarDCT {
+				lf, err := DecodeLF(data, h, fr)
+				switch k := errorKind(err); k {
+				case "nil":
+					if err := checkLF(lf, fr); err != nil {
+						t.Fatal(err)
+					}
+				case "format", "unsupported", "eof":
+				default:
+					t.Fatalf("returned %v", err)
+				}
+			}
+			if fr.Header.IsLast {
+				return
+			}
+			offset = fr.End
+		}
+	})
+}
+
 // FuzzDecode decodes a codestream to its image, which must have a channel
 // of samples of the size of the image for each channel it has, held as
 // their bit depth says. It skips images and frames of more than
