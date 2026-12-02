@@ -25,9 +25,9 @@ All live in a single module, `manael.org/x/image`, and are versioned together. C
 - **Portable Go.** Production code builds with `CGO_ENABLED=0` on every platform Go supports: no cgo, WASM runtimes, external executables, handwritten assembly, or experimental SIMD packages. Dependencies are limited to the standard library and maintained `golang.org/x` packages.
 - **Untrusted input.** Decoders are written to be fed arbitrary bytes. Malformed input returns an error; it does not panic, loop, or allocate without bound.
 
-## Initial scope
+## Scope
 
-The first releases cover **still images**, animated WebP, animated PNG, the decoding and encoding of PNG images with HDR colour signalling, and the decoding and encoding of Ultra HDR JPEG.
+The module is released as v0.x, so its API may still change between minor versions until v1.0.0. The releases so far cover **still images**, animated WebP, animated PNG, the decoding and encoding of PNG images with HDR colour signalling, and the decoding and encoding of Ultra HDR JPEG; the tables below give what each package supports.
 
 ### WebP
 
