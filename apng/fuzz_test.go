@@ -51,7 +51,8 @@ const fuzzCanvasPixels = 1 << 16
 // start from: the corpus sequences with the default image as the first
 // frame and apart from the animation, an interlaced indexed-colour
 // animation with tRNS and every disposal and blending method, and a 16-bit
-// greyscale one with alpha.
+// greyscale one with alpha, and datastreams with metadata: an animation
+// with every item and a still image with compressed XMP.
 func addDecodeSeeds(f *testing.F) {
 	for _, s := range imagetest.Sequences() {
 		f.Add(apngtest.SequenceAnimation(&s, false, 0).File())
@@ -70,15 +71,57 @@ func addDecodeSeeds(f *testing.F) {
 		{Image: apngtest.Patterned(image.Rect(0, 0, 5, 4), g16, nil, 0)},
 		{Image: apngtest.Patterned(image.Rect(1, 1, 3, 4), g16, nil, 1), Blend: 1},
 	}}).File())
+	s := imagetest.Sequences()[0]
+	fx = apngtest.SequenceAnimation(&s, true, 0)
+	fx.Frames = fx.Frames[:2]
+	fx.Before = []chunk{iccpChunk("ICC profile", testICCProfile), exifChunk(testExif), xmpChunk(testXMP)}
+	f.Add(fx.File())
+	g8 := format{ColorType: 0, Depth: 8}
+	f.Add(pngFile(ihdr(3, 2, g8), iccpChunk("p", testICCProfile), idat(imageData(apngtest.Patterned(image.Rect(0, 0, 3, 2), g8, nil, 0), g8)),
+		itxtChunk("XML:com.adobe.xmp", true, testXMP, "en", "XMP"), iend()))
+}
+
+// checkDecodedMetadata checks the metadata that DecodeAll returned in a
+// for data: each item is nil or not empty and at most 16 MiB, the Exif
+// is bytes of data that start with a byte-order mark, and EncodeAll
+// writes the metadata so that DecodeAll returns it again, or rejects XMP
+// that is not UTF-8 or holds a null byte, which DecodeAll returns as it
+// is.
+func checkDecodedMetadata(t *testing.T, data []byte, a *Animation) {
+	for _, item := range [][]byte{a.ICCProfile, a.Exif, a.XMP} {
+		if item != nil && len(item) == 0 || len(item) > 1<<24 {
+			t.Fatalf("DecodeAll returned an item of metadata of %d bytes, nil %v", len(item), item == nil)
+		}
+	}
+	if a.Exif != nil && (!bytes.Contains(data, a.Exif) ||
+		!bytes.HasPrefix(a.Exif, []byte("II*\x00")) && !bytes.HasPrefix(a.Exif, []byte("MM\x00*"))) {
+		t.Fatalf("DecodeAll returned Exif %q, not bytes of the datastream from a byte-order mark", a.Exif)
+	}
+	m := &Animation{Config: image.Config{Width: 1, Height: 1}, DefaultIsFrame: true,
+		Frames: []Frame{{Image: image.NewGray(image.Rect(0, 0, 1, 1))}}, ICCProfile: a.ICCProfile, Exif: a.Exif, XMP: a.XMP}
+	var buf bytes.Buffer
+	err := EncodeAll(&buf, m, nil)
+	if !utf8.Valid(a.XMP) || bytes.IndexByte(a.XMP, 0) >= 0 {
+		var fe FormatError
+		if !errors.As(err, &fe) {
+			t.Fatalf("EncodeAll of XMP %q: error %v, want a FormatError", a.XMP, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("EncodeAll of the metadata that DecodeAll returned: %v", err)
+	}
+	checkMetadata(t, decode(t, buf.Bytes()), a.ICCProfile, a.Exif, a.XMP)
 }
 
 // checkDecodeAll checks the properties that DecodeAll and DecodeAllConfig
 // document for data, skipping a datastream beyond fuzzMaxPixels: neither
 // panics or returns an undocumented error, DecodeAllConfig returns the
 // error that DecodeAll returns for the chunks and otherwise describes
-// what DecodeAll returns, the default image is the one png.Decode returns,
-// the frames are of its type and inside the output buffer, and Canvases
-// assembles them as checkCanvases does.
+// what DecodeAll returns, the metadata is as checkDecodedMetadata checks
+// it, the default image is the one png.Decode returns, the frames are of
+// its type and inside the output buffer, and Canvases assembles them as
+// checkCanvases does.
 func checkDecodeAll(t *testing.T, data []byte) {
 	c, cerr := DecodeAllConfig(bytes.NewReader(data))
 	if cerr == nil && c.FramePixels+c.Config.Width*c.Config.Height > fuzzMaxPixels {
@@ -99,6 +142,7 @@ func checkDecodeAll(t *testing.T, data []byte) {
 	if want := configOf(a); c != want {
 		t.Fatalf("DecodeAllConfig = %+v, DecodeAll returned %+v", c, want)
 	}
+	checkDecodedMetadata(t, data, a)
 	canvas := image.Rect(0, 0, a.Config.Width, a.Config.Height)
 	if a.Default.Bounds() != canvas || len(a.Frames) == 0 {
 		t.Fatalf("default image %v on the %v canvas, %d frames", a.Default.Bounds(), canvas, len(a.Frames))

@@ -29,9 +29,11 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/png"
 	"io"
 	"math"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"manael.org/x/image/apng"
@@ -1020,4 +1022,90 @@ func TestAPNGEncodeAllMetadata(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestAPNGDecodeAllMetadata checks that DecodeAll reads, byte for byte,
+// the metadata that independent tools write. FFmpeg's apng encoder
+// writes, in an animation of the first sequence as greyscale, truecolour
+// with alpha and indexed colour, the ICC profile of the iCCP chunk of the
+// stills it encodes as it reads it, and their Exif in an eXIf chunk of
+// its own making, which is compared with the data of that chunk. avifdec
+// writes, with libpng, in a PNG file without an acTL chunk, the Exif and
+// XMP that avifenc stored in an AVIF file from a corpus image, each in
+// its chunk as given. DecodeAll must return the frames of FFmpeg's file
+// as it returns those of the file FFmpeg writes without metadata, and the
+// default image of avifdec's file as image/png decodes it.
+func TestAPNGDecodeAllMetadata(t *testing.T) {
+	s := imagetest.Sequences()[0]
+	for _, pf := range apngPixFmts {
+		if pf.name != "gray" && pf.name != "rgba" && pf.name != "pal8" {
+			continue
+		}
+		t.Run("FFmpeg/"+s.Name+"/"+pf.name, func(t *testing.T) {
+			src := sourceCanvases(&s, pf.f)
+			var palette []apngtest.Chunk
+			if pf.f.ColorType == 3 {
+				palette = apngPaletteChunks(apngPalette)
+			}
+			// PNG Third Edition, Section 5.6, Table 7: iCCP before PLTE,
+			// and eXIf before IDAT.
+			var iccp bytes.Buffer
+			iccp.WriteString("ICC profile\x00\x00")
+			zw := zlib.NewWriter(&iccp)
+			if _, err := zw.Write(webpTestICCProfile); err != nil {
+				t.Fatal(err)
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before := append([]apngtest.Chunk{{Type: "iCCP", Data: iccp.Bytes()}}, palette...)
+			before = append(before, apngtest.Chunk{Type: "eXIf", Data: webpTestExif})
+			data := ffmpegEncodeAPNG(t, src, pf.name, pf.f, before)
+			a, err := apng.DecodeAll(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			exif, ok := pngChunkData(t, data, "eXIf")
+			if !ok {
+				t.Fatal("FFmpeg wrote no eXIf chunk")
+			}
+			if !bytes.Equal(a.ICCProfile, webpTestICCProfile) || !bytes.Equal(a.Exif, exif) || a.XMP != nil {
+				t.Errorf("DecodeAll returned the ICC profile %q, Exif %q and XMP %q, want %q, %q and none",
+					a.ICCProfile, a.Exif, a.XMP, webpTestICCProfile, exif)
+			}
+			want, err := apng.DecodeAll(bytes.NewReader(ffmpegEncodeAPNG(t, src, pf.name, pf.f, palette)))
+			if err != nil {
+				t.Fatalf("the file without metadata: %v", err)
+			}
+			a.ICCProfile, a.Exif = nil, nil
+			if !reflect.DeepEqual(a, want) {
+				t.Errorf("DecodeAll returned a different animation from the file without metadata")
+			}
+		})
+	}
+	c := imagetest.Corpus()[0]
+	t.Run("avifdec/"+c.Name, func(t *testing.T) {
+		dir := t.TempDir()
+		writeInputPNG(t, dir, "in.png", c.Image)
+		writeFile(t, dir, "exif.bin", webpTestExif)
+		writeFile(t, dir, "xmp.xml", webpTestXMP)
+		avifenc.run(t, dir, "-s", "8", "--exif", "exif.bin", "--xmp", "xmp.xml", "in.png", "out.avif")
+		avifdec.run(t, dir, "out.avif", "out.png")
+		data := readFile(t, filepath.Join(dir, "out.png"))
+		a, err := apng.DecodeAll(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.ICCProfile != nil || !bytes.Equal(a.Exif, webpTestExif) || !bytes.Equal(a.XMP, webpTestXMP) {
+			t.Errorf("DecodeAll returned the ICC profile %q, Exif %q and XMP %q, want none, %q and %q",
+				a.ICCProfile, a.Exif, a.XMP, webpTestExif, webpTestXMP)
+		}
+		m, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("image/png: %v", err)
+		}
+		if !a.DefaultIsFrame || len(a.Frames) != 1 || !reflect.DeepEqual(a.Default, m) {
+			t.Errorf("DecodeAll returned DefaultIsFrame %v, %d frames, and a default image other than image/png's", a.DefaultIsFrame, len(a.Frames))
+		}
+	})
 }

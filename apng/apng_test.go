@@ -85,6 +85,24 @@ func decode(t *testing.T, data []byte) *Animation {
 	return a
 }
 
+// checkMetadata checks that a holds the ICC profile, Exif and XMP given,
+// and nil for each that is empty.
+func checkMetadata(t *testing.T, a *Animation, icc, exif, xmp []byte) {
+	t.Helper()
+	for _, item := range []struct {
+		name      string
+		got, want []byte
+	}{{"ICC profile", a.ICCProfile, icc}, {"Exif", a.Exif, exif}, {"XMP", a.XMP, xmp}} {
+		if len(item.want) == 0 && item.got == nil || len(item.want) != 0 && bytes.Equal(item.got, item.want) {
+			continue
+		}
+		if len(item.got) > 64 || len(item.want) > 64 {
+			t.Fatalf("%s of %d bytes, want %d bytes", item.name, len(item.got), len(item.want))
+		}
+		t.Fatalf("%s %q, want %q", item.name, item.got, item.want)
+	}
+}
+
 // canvases collects copies of the canvases of a.
 func canvases(a *Animation) []image.Image {
 	var out []image.Image

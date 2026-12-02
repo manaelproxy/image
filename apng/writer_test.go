@@ -269,12 +269,13 @@ func alone(t testing.TB, m image.Image) image.Image {
 	return translated(d, m.Bounds().Min)
 }
 
-// checkRoundTrip checks that DecodeAll returns a's fields and frames for
-// data, each frame with the colours of alone, and that image/png reads
+// checkRoundTrip checks that DecodeAll returns a's fields, metadata and
+// frames for data, each frame with the colours of alone, and that image/png reads
 // the default image.
 func checkRoundTrip(t *testing.T, data []byte, a *Animation) *Animation {
 	t.Helper()
 	got := decode(t, data)
+	checkMetadata(t, got, a.ICCProfile, a.Exif, a.XMP)
 	if got.Config.Width != a.Config.Width || got.Config.Height != a.Config.Height || got.LoopCount != a.LoopCount ||
 		got.DefaultIsFrame != a.DefaultIsFrame || len(got.Frames) != len(a.Frames) {
 		t.Fatalf("DecodeAll returned %dx%d, %d plays, DefaultIsFrame %v and %d frames, want %dx%d, %d, %v and %d",
@@ -589,8 +590,8 @@ var (
 // chunk, greyscale and truecolour, with the default image in and out of
 // the animation, with each item of metadata alone and all of them, and
 // checks that the datastream holds them, in the order that EncodeAll
-// documents, and that DecodeAll and image/png read it as they read the
-// datastream without metadata. Empty fields write the datastream without
+// documents, that DecodeAll returns them, and that DecodeAll and
+// image/png read the rest as they read the datastream without metadata. Empty fields write the datastream without
 // metadata byte for byte.
 func TestEncodeAllMetadata(t *testing.T) {
 	p := testPalette(5, true)
@@ -637,6 +638,7 @@ func TestEncodeAllMetadata(t *testing.T) {
 					a.ICCProfile, a.Exif, a.XMP = c.icc, c.exif, c.xmp
 					data := encode(t, &a, nil)
 					got := checkRoundTrip(t, data, &a)
+					got.ICCProfile, got.Exif, got.XMP = nil, nil, nil
 					want := decode(t, plain)
 					if !reflect.DeepEqual(got, want) {
 						t.Errorf("DecodeAll returned a different animation from the datastream without metadata")
@@ -707,7 +709,7 @@ func TestEncodeAllMetadataErrors(t *testing.T) {
 	t.Run("16 MiB", func(t *testing.T) {
 		a := ok()
 		a.ICCProfile, a.Exif, a.XMP = make([]byte, maxSize), exif(maxSize), xmp(maxSize)
-		encode(t, a, &Options{CompressionLevel: png.BestSpeed})
+		checkRoundTrip(t, encode(t, a, &Options{CompressionLevel: png.BestSpeed}), a)
 	})
 }
 

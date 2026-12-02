@@ -60,9 +60,12 @@
 // otherwise without changing its colours. Each image is then compressed by
 // png.Encoder, at the compression level of Options.
 //
-// EncodeAll also writes the ICC profile, Exif and XMP of the Animation,
-// as they are given, in iCCP, eXIf and iTXt chunks before the image
-// data; DecodeAll skips them.
+// # Metadata
+//
+// DecodeAll returns the ICC profile, Exif and XMP of the iCCP, eXIf and
+// iTXt chunks in the Animation, and EncodeAll writes them, as they are
+// given, in those chunks before the image data, so that a datastream read
+// is written again with its metadata. Neither parses or applies them.
 //
 // # Registration
 //
