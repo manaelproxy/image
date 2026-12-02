@@ -153,6 +153,8 @@ The HF coefficients of VarDCT frames are checked on the same files: `jxl.DecodeH
 
 The HF coefficients are checked against known values on the files that `cjxl` writes when it recompresses, losslessly, the JPEG files that `image/jpeg` writes from the corpus images: 4:2:0 YCbCr or greyscale, with the quantisation tables of the JPEG file coded as RAW tables. Each coefficient of each block but the lowest must be the quantised coefficient of the JPEG file, transposed, as libjxl's decoder reconstructs a JPEG file from them.
 
+The colour channels of VarDCT frames are checked against `djxl` on the same lossy files written with the restoration filters turned off (`--gaborish=0 --epf=0`), which `jxl.ReconstructColor` does not apply: decoded to linear sRGB, no sample may differ from what `djxl` decodes by more than 10^-4. On the recompressed JPEG files, and on the recompressed JPEG files of the libjxl conformance suite (`bench_oriented_brg`, `cafe` and `grayscale_jpeg`), oriented as their headers say, no sample may differ by more than 2 × 10^-5. `internal/interop/jxlvardct_test.go` gives the reasons for these tolerances. Truncated and corrupted copies of the lossy files whose HF decodes must reconstruct to channels of the size of the frame.
+
 Truncated and corrupted copies of files that `cjxl` writes must return the documented errors.
 
 ### Running the tests

@@ -31,10 +31,11 @@
 // the channels of a Modular frame, from all of its sections, and undoes
 // its transforms, and decodes a still image of a single Modular frame to
 // its samples. It decodes the LF image, the metadata of the blocks and
-// the quantised HF coefficients of a VarDCT frame. It encodes the channels of an image of any size that
-// level 5 allows as a lossless Modular frame, in groups, with the RCT and
-// palettes that make each smallest, and writes an image.Image as such a
-// frame in a file.
+// the quantised HF coefficients of a VarDCT frame, and reconstructs its
+// colour channels from them, before the restoration filters. It encodes
+// the channels of an image of any size that level 5 allows as a lossless
+// Modular frame, in groups, with the RCT and palettes that make each
+// smallest, and writes an image.Image as such a frame in a file.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -436,6 +437,58 @@
 // pixels in a frame that does not subsample chroma, as its section of
 // the first pass is decoded. The weights of a RAW quantisation table,
 // at most 196,608 of them, are allocated as its stream is decoded.
+//
+// ReconstructColor turns what DecodeLF and DecodeHF decoded into the
+// colour channels of the frame (Sneyers et al. 2025, Section 6;
+// FinalizeDC in lib/jxl/dec_frame.cc and DecodeGroupImpl in
+// lib/jxl/dec_group.cc). Unless the frame header skips it, it smooths the
+// LF image of a frame that does not subsample chroma: each sample moves
+// towards the weighted mean of the 3 × 3 samples around it, by a factor
+// that falls to 0 as the largest difference of the three channels from
+// their means, in steps of their quantisation, grows from half a step to
+// three quarters (Section 6.2; AdaptiveDCSmoothing in
+// lib/jxl/compressed_dc.cc). It then dequantises the coefficients of
+// each varblock: each, moved towards 0 by the quant biases, is
+// multiplied by the reciprocal of the weight that the quantisation table
+// of its transform type gives it, by the global scale divided by the
+// quantisation of the varblock and, for X and B, by the scale of the
+// frame header, and X and B add Y times the ratios of the colour
+// correlation of their tile (Sections 6.3 and 6.4.1; DequantBlock in
+// lib/jxl/dec_group.cc). The lowest frequencies of a varblock of several
+// blocks are the DCT of its samples of the LF image, scaled so that the
+// mean of each block is its sample (LowestFrequenciesFromDC in
+// lib/jxl/dct-inl.h).
+//
+// The inverse transforms follow libjxl's TransformToPixels in
+// lib/jxl/dec_transforms-inl.h, which the article describes in Section
+// 6.1. The DCTs of 8 to 256 pixels on a side, square or of sides in the
+// ratio 2 or 4, are computed as products of one-dimensional inverse DCTs,
+// each by Lee's recursion, with the coefficients of a varblock wider than
+// tall transposed. The 8 × 8 transforms other than the DCT split the
+// block: DCT2 into three levels of Haar transforms; DCT4 and Identity
+// into four parts of 4 × 4, of which DCT4 codes a DCT and Identity the
+// difference of each pixel from the mean of its part; DCT4x8 and DCT8x4
+// into two halves; and AFV into a 4 × 4 corner coded in a basis of 16 functions
+// that libjxl tabulates, the 4 × 4 beside it and the 4 × 8 half across
+// from it. The lowest frequencies of the parts of a split block are
+// differences of its 2 × 2 lowest coefficients.
+//
+// ReconstructColor converts the channels to RGB as the colour transform
+// of the frame header says (Section 4.2): XYB to linear RGB by the
+// inverse of the opsin transform, the default one or that of the custom
+// transform data, scaled so that 1 is the white of the intensity target;
+// and YCbCr to RGB as JFIF converts it, with the channels that it
+// subsamples upsampled first by three quarters of the nearer sample and
+// a quarter of the farther (Section 4.2.3). It does not apply the
+// restoration filters, which the frame header may ask for, or upsample a
+// frame. It returns an error for a Modular frame, and a FormatError for
+// a quantisation table whose weights are not valid, which DecodeHF
+// rejects first. What it allocates is
+// bounded by the blocks of the frame: about 24 bytes for each pixel of
+// the frame rounded up to whole blocks, the LF image twice, and at most
+// about 3 MB that do not depend on its size, for the dequantisation
+// matrices of the transform types it uses and the coefficients of its
+// largest varblock.
 //
 // # Pixels
 //
