@@ -21,15 +21,14 @@
 // Package av1 implements the bitstream primitives of the AV1 Bitstream
 // & Decoding Process Specification that an AV1 still-image decoder and
 // encoder share: the bit-level descriptors, the OBU framing, the
-// sequence header, the frame header of an intra frame, the tile groups,
+// sequence header, the frame header, the tile groups,
 // the symbol decoder and encoder with the adaptation of their CDFs, and
 // the inverse transforms with forward transforms that match them. On
 // them it builds the tile syntax of an intra frame, the intra
 // prediction process, the dequantization and reconstruction, the loop
 // filter, CDEF, the upscaling of superres and loop restoration, the
 // film grain synthesis of the output process, the reference frames that
-// a stream of intra frames keeps between them, and a still-image
-// encoder.
+// a stream keeps between its frames, and a still-image encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
@@ -51,23 +50,43 @@
 // frame, an intra-only frame or show_existing_frame. Each checks the
 // requirements of bitstream conformance of Section 6 that the header can
 // be checked against on its own, and the trailing bits of Section 5.3.4.
-// The requirements that involve the reference frames, such as RefValid
-// and the frame ids, are left to the decoding process that holds them,
-// which streamDecoder is for intra frames.
-// An inter or switch frame needs that state to be parsed, and returns an
-// UnsupportedError; its syntax is left to the decoder of those frames.
-// The film grain parameters of film_grain_params() (Section 5.9.30) are
-// read into FilmGrainParams, but those that a frame loads from a
-// reference frame with load_grain_params(), without update_grain or with
-// show_existing_frame, are left to the decoding process too.
+//
+// An inter or a switch frame reads the state of the reference frames, so
+// ParseFrameHeader and ParseTemporalUnit, which parse a header on its
+// own, return an UnsupportedError for it. refState is that state, which
+// depends on the frame headers alone: what the reference frame update
+// process of Section 7.20 saves of each frame's header, RefValid, and
+// PrevFrameID. The parser reads the headers of a stream against it, in
+// order, and saves each frame into it, so that the headers of a temporal
+// unit are parsed before any of its tiles is decoded. With it, the
+// parser reads the syntax that only an inter or a switch frame codes:
+// ref_frame_idx, as coded or as the set frame refs process of Section
+// 7.8 computes it, frame_size_with_refs() (Section 5.9.7), the
+// interpolation filter, the order hints of the reference frames,
+// frame_reference_mode(), skip_mode_params(), allow_warped_motion and
+// global_motion_params() (Sections 5.9.22 to 5.9.29), and loads from the
+// frame of primary_ref_frame what load_previous() loads: the global
+// motion parameters that it codes its own against, and the loop filter
+// deltas and segmentation features that it keeps unless it codes them.
+// It loads the film grain parameters of load_grain_params() too, of the
+// frame that show_existing_frame shows and of film_grain_params_ref_idx
+// for a frame without update_grain. It checks the requirements of
+// Section 6.8 that involve the reference frames: RefValid, the frame ids
+// of mark_ref_frames() and expectedFrameId, the frames that
+// show_existing_frame may show, the order of LAST_FRAME and GOLDEN_FRAME
+// that the set frame refs process requires, the format and the size of
+// each reference frame of an inter frame, and film_grain_params_ref_idx.
 //
 // AppendSequenceHeader and AppendFrameHeader write the same headers, and
 // check what they write by reading it back, so that only a header that
 // the parser returns can be written; where the syntax allows several
-// codings of a header, they write the shortest. AppendTileGroup writes
-// tile_group_obu() around the data of the tiles. An encoder needs no
-// more: a still image is one shown key frame, which a reduced still
-// picture header allows.
+// codings of a header, they write the shortest. AppendFrameHeader writes
+// key frames and intra-only frames; the tests write inter and switch
+// frames against a refState with the same writer, which codes their
+// syntax relative to the reference frames as the parser reads it.
+// AppendTileGroup writes tile_group_obu() around the data of the tiles.
+// An encoder needs no more: a still image is one shown key frame, which
+// a reduced still picture header allows.
 //
 // # Symbol coding
 //
@@ -217,25 +236,25 @@
 // streamDecoder is the decoding process of Section 7 over the temporal
 // units of a stream, for its intra frames: key frames and intra-only
 // frames, shown or not, and frames shown again with
-// show_existing_frame. It keeps the eight reference frames that the
-// reference frame update process of Section 7.20 saves, with what an
-// intra frame and show_existing_frame read back of them: the samples,
-// the frame size, the colour configuration, the frame type, the order
-// hint, the frame id and the film grain parameters. An intra frame
-// loads nothing else, since its primary_ref_frame is PRIMARY_REF_NONE,
-// so the CDFs, the motion vectors and the segmentation and loop filter
-// parameters that the process also saves are left to the decoder of
-// inter frames (#52), and an inter frame returns an UnsupportedError.
+// show_existing_frame. It parses the headers of every frame against its
+// refState, and keeps besides the samples of the eight reference frames
+// that the reference frame update process of Section 7.20 saves, with
+// the colour configuration they were decoded with. It decodes the tiles
+// of intra frames only: an inter or a switch frame, whose header it
+// parses, returns an UnsupportedError for inter prediction, and the
+// CDFs, the motion vectors and the segment ids that the process also
+// saves are left to the decoder of inter frames (#321).
 //
 // A frame is saved into every slot that its refresh_frame_flags
-// selects, which share its samples, and free of film grain, which the
-// output process of Section 7.18 adds to a copy each time the frame is
-// shown, with the parameters saved with it. show_existing_frame of a
-// key frame loads it with the reference frame loading process of
-// Section 7.21 and saves it into every slot, as its refresh_frame_flags
-// is allFrames. RefValid is cleared as uncompressed_header() and
-// mark_ref_frames() clear it (Sections 5.9.2 and 5.9.4), so that a frame
-// marked invalid is not shown again.
+// selects, which share its header and its samples, and free of film
+// grain, which the output process of Section 7.18 adds to a copy each
+// time the frame is shown, with the parameters saved with it.
+// show_existing_frame of a key frame loads it with the reference frame
+// loading process of Section 7.21 and saves it into every slot, as its
+// refresh_frame_flags is allFrames. RefValid is cleared as
+// uncompressed_header() and mark_ref_frames() clear it (Sections 5.9.2
+// and 5.9.4), so that a frame marked invalid is neither shown again nor
+// predicted from.
 //
 // The streams that the Argon conformance suite codes start with a key
 // frame that is not shown and a temporal unit that shows it, which the
@@ -243,7 +262,8 @@
 // frame would forbid, so streamDecoder takes any intra frame first: an
 // intra frame reads no reference frame, and a slot shows a frame only
 // once one has been saved into it. Decoder, built only with the interop
-// build tag, is how internal/interop drives it.
+// build tag, is how internal/interop drives it, and HeaderParser parses
+// the headers of a stream as it does without decoding any tile.
 //
 // # Encoding
 //
@@ -366,6 +386,10 @@
 // sequence header allows, and holds at most eight frames besides the
 // one it decodes. show_existing_frame of a slot that holds no valid
 // frame, of a frame that is not showable or of a key frame shown with it
-// before, or with a display_frame_id other than the frame's, and a
-// current_frame_id that Section 6.8.2 forbids, return a FormatError.
+// before, or with a display_frame_id other than the frame's, a
+// current_frame_id that Section 6.8.2 forbids, and an inter frame that
+// breaks a requirement on its reference frames return a FormatError.
+// The syntax of an inter frame reads no count: decode_subexp() reads
+// one more bit for each step that raises mk towards numSyms, and every
+// index it reads, of 3 bits, names one of the eight slots.
 package av1

@@ -56,6 +56,20 @@ func (b *unitBuilder) frame(seq *SequenceHeader, h OBUHeader, f *FrameHeader, ti
 	return b.obu(h, payload)
 }
 
+// interFrame appends a frame OBU of the inter frame f of seq, written
+// against the reference frames refs without checks, with tiles.
+func (b *unitBuilder) interFrame(seq *SequenceHeader, f *FrameHeader, tiles [][]byte, refs *refState) *unitBuilder {
+	h := OBUHeader{Type: OBUFrame}
+	var w bitWriter
+	f.write(&w, seq, h, refs)
+	w.byteAlignment()
+	payload, err := AppendTileGroup(w.buf, f, 0, tiles, true)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	return b.obu(h, payload)
+}
+
 // tiledFrame returns a key frame of seq, which is at least 256 × 128,
 // with 4 × 2 uniform tiles.
 func tiledFrame(seq *SequenceHeader) *FrameHeader {
@@ -320,7 +334,7 @@ func TestParseTemporalUnitErrors(t *testing.T) {
 			g := keyFrame(seq, 80)
 			derive(seq, g)
 			var w bitWriter
-			g.write(&w, seq, OBUHeader{Type: OBUFrame})
+			g.write(&w, seq, OBUHeader{Type: OBUFrame}, nil)
 			if w.nbits%8 == 0 {
 				b.t.Fatal("the test needs a header that does not end on a byte boundary")
 			}

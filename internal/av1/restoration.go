@@ -287,29 +287,6 @@ func (t *tileCoder) subexp(numSyms, k, x int) int {
 	}
 }
 
-// inverseRecenter is inverse_recenter() of Section 5.9.28.
-func inverseRecenter(r, v int) int {
-	switch {
-	case v > 2*r:
-		return v
-	case v&1 != 0:
-		return r - (v+1)>>1
-	}
-	return r + v>>1
-}
-
-// recenter returns the v for which inverseRecenter( r, v ) is x, for
-// x and r of at least 0.
-func recenter(r, x int) int {
-	switch {
-	case x > 2*r:
-		return x
-	case x >= r:
-		return (x - r) << 1
-	}
-	return (r-x)<<1 - 1
-}
-
 // loopRestore is the loop restoration process of Section 7.17, with
 // UpscaledCdefFrame in f.cur and UpscaledCurrFrame in curr: it filters
 // each plane that has restoration units into LrFrame, which then takes

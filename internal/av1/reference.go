@@ -31,28 +31,140 @@ import "manael.org/x/image/internal/ycbcr"
 // the sequence header allows.
 const maxFrameSamples = 1 << 26
 
-// refFrame is one reference frame slot: what the reference frame update
-// process of Section 7.20 saves in it and the decoding of an intra frame
-// or of show_existing_frame reads back. An intra frame reads none of the
-// CDFs, the motion vectors, the segmentation or the loop filter deltas
-// that the process also saves, since its primary_ref_frame is
-// PRIMARY_REF_NONE (Section 5.9.2), so they are not kept.
-type refFrame struct {
-	valid     bool      // RefValid
-	frameID   uint32    // RefFrameId
-	frameType FrameType // RefFrameType
-	orderHint uint32    // RefOrderHint
+// refSlot is one reference frame slot as the frame headers read it:
+// what the reference frame update process of Section 7.20 saves in it
+// from the header of a frame, and RefValid.
+type refSlot struct {
+	valid   bool   // RefValid
+	frameID uint32 // RefFrameId
+	// orderHint is RefOrderHint, which a shown key frame resets to 0
+	// in every slot.
+	orderHint uint32
 	// showable is showable_frame of the frame, which show_existing_frame
 	// requires (Section 6.8.2). It is cleared once a key frame has been
 	// shown with show_existing_frame, which may show it only once.
 	showable bool
 	// seq is the sequence header the frame was decoded with, whose
 	// colour configuration gives RefBitDepth, RefSubsamplingX and
-	// RefSubsamplingY, and the film grain synthesis its matrix
-	// coefficients.
+	// RefSubsamplingY.
 	seq *SequenceHeader
-	// grain is what save_grain_params() saves.
-	grain FilmGrainParams
+	// hdr is the header of the frame, which gives RefFrameType, the
+	// sizes from RefUpscaledWidth to RefMiRows, SavedOrderHints as its
+	// OrderHints, SavedGmParams, and what save_grain_params(),
+	// save_loop_filter_params() and save_segmentation_params() save. The
+	// slots that one frame refreshes share it, and nothing changes it
+	// once saved. It is nil until a frame is saved in the slot, which is
+	// valid only once one is.
+	hdr *FrameHeader
+}
+
+// refState is the state of the reference frames that the frame headers
+// of a stream read and update: the eight slots and PrevFrameID. It
+// depends on the frame headers alone, so the headers of a stream are
+// parsed with it before any tile is decoded.
+type refState struct {
+	slots [numRefFrames]refSlot
+	// started is set once a frame has been saved, from when
+	// current_frame_id is checked against PrevFrameID, and frameID is
+	// current_frame_id of the last frame read or shown as a key frame,
+	// which the next frame header takes as PrevFrameID.
+	started bool
+	frameID uint32
+}
+
+// showExisting checks the frame header f with show_existing_frame
+// against the slot it shows, as Section 6.8.2 requires, and sets the
+// fields of f that the frame shown gives: frame_type, the
+// refresh_frame_flags of a key frame, which the reference frame loading
+// process of Section 7.21 loads and the reference frame update process
+// saves into every slot, and the film grain parameters that
+// load_grain_params() loads.
+func (s *refState) showExisting(seq *SequenceHeader, f *FrameHeader) error {
+	ref := &s.slots[f.FrameToShowMapIdx]
+	switch {
+	case !ref.valid:
+		return FormatError("show_existing_frame of a slot that holds no valid frame")
+	case seq.FrameIDNumbersPresent && f.DisplayFrameID != ref.frameID:
+		return FormatError("display_frame_id that differs from RefFrameId")
+	case !ref.showable:
+		return FormatError("show_existing_frame of a frame that is not showable")
+	}
+	f.FrameType = ref.hdr.FrameType
+	if f.FrameType == KeyFrame {
+		f.RefreshFrameFlags = 0xff
+	}
+	if seq.FilmGrainParamsPresent {
+		f.FilmGrain = ref.hdr.FilmGrain
+	}
+	return nil
+}
+
+// markRefFrames checks current_frame_id of the frame f against
+// PrevFrameID, as Section 6.8.2 requires of a frame other than a shown
+// key frame, and marks the slots too far in the past for the frame id
+// mechanism invalid, as mark_ref_frames() does (Section 5.9.4).
+func (s *refState) markRefFrames(seq *SequenceHeader, f *FrameHeader) error {
+	idLen := seq.AdditionalFrameIDLength + seq.DeltaFrameIDLength
+	id := f.CurrentFrameID
+	if (f.FrameType != KeyFrame || !f.ShowFrame) && s.started {
+		diff := id - s.frameID
+		if id <= s.frameID {
+			diff += 1 << idLen
+		}
+		if id == s.frameID || diff >= 1<<(idLen-1) {
+			return FormatError("current_frame_id too far from that of the previous frame")
+		}
+	}
+	s.frameID = id
+	diffLen := seq.DeltaFrameIDLength
+	for i := range s.slots {
+		r := &s.slots[i]
+		if id > 1<<diffLen {
+			if r.frameID > id || r.frameID < id-1<<diffLen {
+				r.valid = false
+			}
+		} else if r.frameID > id && r.frameID < 1<<idLen+id-1<<diffLen {
+			r.valid = false
+		}
+	}
+	return nil
+}
+
+// save applies to s what the reference frame update process of Section
+// 7.20 saves of the frame f, of the sequence header seq: into the slots
+// that refresh_frame_flags selects, or, for show_existing_frame of a key
+// frame, the slot shown, loaded by the reference frame loading process
+// of Section 7.21, into every slot.
+func (s *refState) save(seq *SequenceHeader, f *FrameHeader) {
+	if f.ShowExistingFrame {
+		if f.FrameType != KeyFrame {
+			return
+		}
+		ref := s.slots[f.FrameToShowMapIdx]
+		ref.showable = false
+		s.frameID = ref.frameID
+		for i := range s.slots {
+			s.slots[i] = ref
+		}
+		return
+	}
+	s.started = true
+	ref := refSlot{valid: true, frameID: f.CurrentFrameID, orderHint: f.OrderHint, showable: f.ShowableFrame, seq: seq, hdr: f}
+	for i := range s.slots {
+		if f.RefreshFrameFlags>>i&1 != 0 {
+			s.slots[i] = ref
+		}
+	}
+}
+
+// refFrame is what streamDecoder keeps of the frame in one slot beyond
+// its header: the samples that the reference frame update process saves
+// and the sequence header they were decoded with.
+type refFrame struct {
+	// seq is the sequence header of the frame, whose colour
+	// configuration the film grain synthesis takes the matrix
+	// coefficients from.
+	seq *SequenceHeader
 	// planes is FrameStore, RefUpscaledWidth × RefFrameHeight luma
 	// samples. The slots that one frame refreshes share them, and
 	// nothing writes to them once saved.
@@ -62,18 +174,15 @@ type refFrame struct {
 // streamDecoder is the decoding process of Section 7 over the temporal
 // units of a coded video sequence, or of several, for the intra frames
 // of the Main profile: key frames and intra-only frames, shown or not,
-// and show_existing_frame. It holds the sequence header in force and the
-// reference frames that the reference frame update process saves and
-// the reference frame loading process reads back.
+// and show_existing_frame. It holds the sequence header in force, the
+// state of the reference frames that the frame headers read, and the
+// frames that the reference frame update process saves and the
+// reference frame loading process reads back. It parses the headers of
+// inter and switch frames, whose tiles return an UnsupportedError.
 type streamDecoder struct {
-	seq  *SequenceHeader
-	refs [numRefFrames]refFrame
-	// started is set once a frame has been decoded, from when
-	// current_frame_id is checked against PrevFrameID, and frameID is
-	// current_frame_id of the last frame decoded or shown as a key
-	// frame, which the next frame header takes as PrevFrameID.
-	started bool
-	frameID uint32
+	seq    *SequenceHeader
+	hdrs   refState
+	frames [numRefFrames]refFrame
 	// samples, if not 0, is the most luma samples of a frame that the
 	// decoder decodes, rather than maxFrameSamples, so that the fuzz
 	// target can bound what a frame allocates more tightly.
@@ -101,7 +210,7 @@ func (d *streamDecoder) maxSamples() uint64 {
 // slot that holds no valid frame, a FormatError. Either leaves the
 // decoder in an unspecified state.
 func (d *streamDecoder) decodeTemporalUnit(data []byte) ([]*ycbcr.Planes, error) {
-	tu, err := ParseTemporalUnit(data, d.seq)
+	tu, err := parseTemporalUnit(data, d.seq, &d.hdrs)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +220,7 @@ func (d *streamDecoder) decodeTemporalUnit(data []byte) ([]*ycbcr.Planes, error)
 		fr := &tu.Frames[i]
 		var p *ycbcr.Planes
 		if fr.Header.ShowExistingFrame {
-			p, err = d.showExisting(fr.Header)
+			p = d.showExisting(fr.Header)
 		} else {
 			p, err = d.decode(fr)
 		}
@@ -125,40 +234,27 @@ func (d *streamDecoder) decodeTemporalUnit(data []byte) ([]*ycbcr.Planes, error)
 	return out, nil
 }
 
-// showExisting decodes the frame header hdr with show_existing_frame
-// (Section 5.9.2): it checks the requirements of Section 6.8.2 on the
-// frame to show, loads its film grain parameters with
-// load_grain_params(), and returns the output of Section 7.18 for it. A
-// key frame is loaded by the reference frame loading process of Section
-// 7.21 and saved into every slot by the reference frame update process
-// of Section 7.20, as its refresh_frame_flags is allFrames.
-func (d *streamDecoder) showExisting(hdr *FrameHeader) (*ycbcr.Planes, error) {
-	ref := d.refs[hdr.FrameToShowMapIdx]
-	if !ref.valid {
-		return nil, FormatError("show_existing_frame of a slot that holds no valid frame")
-	}
-	if d.seq.FrameIDNumbersPresent && hdr.DisplayFrameID != ref.frameID {
-		return nil, FormatError("display_frame_id that differs from RefFrameId")
-	}
-	if !ref.showable {
-		return nil, FormatError("show_existing_frame of a frame that is not showable")
-	}
+// showExisting returns the output of Section 7.18 for the frame header
+// hdr with show_existing_frame, which the parser has checked and given
+// the film grain parameters of the frame shown. A key frame is loaded by
+// the reference frame loading process of Section 7.21 and saved into
+// every slot by the reference frame update process of Section 7.20, as
+// its refresh_frame_flags is allFrames.
+func (d *streamDecoder) showExisting(hdr *FrameHeader) *ycbcr.Planes {
+	ref := d.frames[hdr.FrameToShowMapIdx]
 	out := ref.planes
-	if d.seq.FilmGrainParamsPresent && ref.grain.ApplyGrain {
-		out = synthesizeGrain(&ref.grain, &ref.seq.ColorConfig, ref.planes)
+	if d.seq.FilmGrainParamsPresent && hdr.FilmGrain.ApplyGrain {
+		out = synthesizeGrain(&hdr.FilmGrain, &ref.seq.ColorConfig, ref.planes)
 	}
-	if ref.frameType == KeyFrame {
-		ref.showable = false
-		d.frameID = ref.frameID
-		for i := range d.refs {
-			d.refs[i] = ref
+	if hdr.FrameType == KeyFrame {
+		for i := range d.frames {
+			d.frames[i] = ref
 		}
 	}
-	return out, nil
+	return out
 }
 
 // decode decodes the frame fr, a key frame or an intra-only frame: it
-// updates RefValid as uncompressed_header() does (Section 5.9.2),
 // decodes the tiles and applies the decode frame wrapup process of
 // Section 7.4, saves the frame into the slots that refresh_frame_flags
 // selects with the reference frame update process of Section 7.20, and
@@ -172,74 +268,18 @@ func (d *streamDecoder) decode(fr *Frame) (*ycbcr.Planes, error) {
 	if uint64(hdr.UpscaledWidth)*uint64(hdr.FrameHeight) > d.maxSamples() {
 		return nil, UnsupportedError("frame of more luma samples than the decoder decodes")
 	}
-	keyShown := hdr.FrameType == KeyFrame && hdr.ShowFrame
-	if keyShown {
-		for i := range d.refs {
-			d.refs[i].valid, d.refs[i].orderHint = false, 0
-		}
-	}
-	if seq.FrameIDNumbersPresent {
-		if err := d.markRefFrames(hdr, keyShown); err != nil {
-			return nil, err
-		}
-	}
-	if hdr.RefOrderHintPresent {
-		for i, hint := range hdr.RefOrderHint {
-			if hint != d.refs[i].orderHint {
-				d.refs[i].valid = false
-			}
-		}
-	}
 	f, err := decodeFrame(seq, hdr, fr.Tiles, decodeParams{})
 	if err != nil {
 		return nil, err
 	}
-	d.started = true
-	ref := refFrame{
-		valid: true, frameID: hdr.CurrentFrameID, frameType: hdr.FrameType, orderHint: hdr.OrderHint,
-		showable: hdr.ShowableFrame, seq: seq, planes: f.planes(hdr.UpscaledWidth, hdr.FrameHeight),
-	}
-	if seq.FilmGrainParamsPresent {
-		ref.grain = hdr.FilmGrain
-	}
-	for i := range d.refs {
+	ref := refFrame{seq: seq, planes: f.planes(hdr.UpscaledWidth, hdr.FrameHeight)}
+	for i := range d.frames {
 		if hdr.RefreshFrameFlags>>i&1 != 0 {
-			d.refs[i] = ref
+			d.frames[i] = ref
 		}
 	}
 	if !hdr.ShowFrame {
 		return nil, nil
 	}
 	return f.output(), nil
-}
-
-// markRefFrames checks current_frame_id of the frame hdr against
-// PrevFrameID, as Section 6.8.2 requires of a frame other than a shown
-// key frame, and marks the slots too far in the past for the frame id
-// mechanism invalid, as mark_ref_frames() does (Section 5.9.4).
-func (d *streamDecoder) markRefFrames(hdr *FrameHeader, keyShown bool) error {
-	idLen := d.seq.AdditionalFrameIDLength + d.seq.DeltaFrameIDLength
-	id := hdr.CurrentFrameID
-	if !keyShown && d.started {
-		diff := id - d.frameID
-		if id <= d.frameID {
-			diff += 1 << idLen
-		}
-		if id == d.frameID || diff >= 1<<(idLen-1) {
-			return FormatError("current_frame_id too far from that of the previous frame")
-		}
-	}
-	d.frameID = id
-	diffLen := d.seq.DeltaFrameIDLength
-	for i := range d.refs {
-		r := &d.refs[i]
-		if id > 1<<diffLen {
-			if r.frameID > id || r.frameID < id-1<<diffLen {
-				r.valid = false
-			}
-		} else if r.frameID > id && r.frameID < 1<<idLen+id-1<<diffLen {
-			r.valid = false
-		}
-	}
-	return nil
 }

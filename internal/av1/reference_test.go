@@ -84,10 +84,9 @@ type frameOpts struct {
 	grain         FilmGrainParams
 }
 
-// frame returns a unit builder step that writes the frame c as a frame
-// OBU of seq with the header fields o, after a temporal delimiter and
-// the sequence header if it starts the temporal unit.
-func (c codedFrame) frame(seq *SequenceHeader, o frameOpts) func(*unitBuilder) {
+// header returns the header of the frame c that frame writes for seq
+// with the header fields o.
+func (c codedFrame) header(seq *SequenceHeader, o frameOpts) *FrameHeader {
 	h := *c.hdr
 	h.FrameType, h.ShowFrame, h.ShowableFrame = o.typ, o.show, o.showable
 	if o.show {
@@ -107,11 +106,46 @@ func (c codedFrame) frame(seq *SequenceHeader, o frameOpts) func(*unitBuilder) {
 	if seq.FilmGrainParamsPresent && (h.ShowFrame || h.ShowableFrame) {
 		h.FilmGrain = o.grain
 	}
+	return &h
+}
+
+// frame returns a unit builder step that writes the frame c as a frame
+// OBU of seq with the header fields o, after a temporal delimiter and
+// the sequence header if it starts the temporal unit.
+func (c codedFrame) frame(seq *SequenceHeader, o frameOpts) func(*unitBuilder) {
+	h := c.header(seq, o)
 	return func(b *unitBuilder) {
 		if len(b.data) == 0 {
 			b.obu(OBUHeader{Type: OBUTemporalDelimiter}, nil).seq(seq)
 		}
-		b.frame(seq, OBUHeader{}, &h, c.tiles)
+		b.frame(seq, OBUHeader{}, h, c.tiles)
+	}
+}
+
+// inter returns a unit builder step that writes a shown inter frame of
+// seq, of the size and with the tiles of c, as a frame OBU after a
+// temporal delimiter if it starts the temporal unit. It predicts from
+// slots 0 to 6, with the primary reference frame LAST_FRAME, against the
+// reference frames that saving the headers prior leaves, and mutate, if
+// not nil, changes its header.
+func (c codedFrame) inter(seq *SequenceHeader, mutate func(*FrameHeader), prior ...*FrameHeader) func(*unitBuilder) {
+	return func(b *unitBuilder) {
+		var refs refState
+		for _, p := range prior {
+			refs.save(seq, p)
+		}
+		h := *c.hdr
+		h.FrameType, h.ShowFrame, h.ShowableFrame, h.ErrorResilientMode = InterFrame, true, true, false
+		h.PrimaryRefFrame, h.RefreshFrameFlags, h.DisableFrameEndUpdateCDF = 0, 0, true
+		h.RefFrameIdx = [refsPerFrame]uint8{0, 1, 2, 3, 4, 5, 6}
+		h.InterpolationFilter = Switchable
+		if mutate != nil {
+			mutate(&h)
+		}
+		if len(b.data) == 0 {
+			b.obu(OBUHeader{Type: OBUTemporalDelimiter}, nil)
+		}
+		b.interFrame(seq, &h, c.tiles, &refs)
 	}
 }
 
@@ -268,6 +302,16 @@ func streamCases(tb testing.TB) []streamCase {
 			b.frame(&hintSeq, frameOpts{typ: intra, show: true, refresh: 0x02, orderHint: 3, refOrderHint: [numRefFrames]uint32{1}}),
 			showExisting(&hintSeq, 0, 0),
 		}, []*ycbcr.Planes{b.want}, FormatError("")},
+		// The headers of inter frames are parsed, but their tiles are
+		// not decoded.
+		{"inter frame", []func(*unitBuilder){
+			a.frame(seq, frameOpts{typ: key, show: true}),
+			a.inter(seq, nil, a.header(seq, frameOpts{typ: key, show: true})),
+		}, []*ycbcr.Planes{a.want}, UnsupportedError("")},
+		{"inter frame of a slot that holds no frame", []func(*unitBuilder){
+			b.frame(seq, frameOpts{typ: intra, show: true, refresh: 0x01}),
+			b.inter(seq, nil, b.header(seq, frameOpts{typ: intra, show: true, refresh: 0x01})),
+		}, []*ycbcr.Planes{b.want}, FormatError("")},
 		// The frames are saved free of film grain, and shown again with
 		// the parameters, grain_seed among them, saved with them.
 		{"film grain", []func(*unitBuilder){
@@ -352,5 +396,93 @@ func TestStreamDecoderUnsupported(t *testing.T) {
 	d := streamDecoder{samples: 40 * 24}
 	if _, err := d.decodeTemporalUnit(u.data); err != nil {
 		t.Errorf("frame of as many samples as the limit: %v", err)
+	}
+}
+
+// interStream returns a stream of seq whose headers carry state from
+// one frame to the next: a shown key frame; a hidden inter frame, which
+// saves its loop filter deltas, segmentation features and global motion
+// into slot 2; show_existing_frame of slot 2; and an inter frame whose
+// primary reference frame is slot 2, which keeps them. It also returns
+// the hidden frame's global motion parameters of LAST_FRAME.
+func interStream(tb testing.TB) (seq *SequenceHeader, units [][]byte, gm [6]int32) {
+	seq, fr := codedFrames(tb, 1, func(*SequenceHeader) {})
+	a := fr[0]
+	key := a.header(seq, frameOpts{typ: KeyFrame, show: true})
+	const one = 1 << warpedModelPrecBits
+	gm = [6]int32{3 << 10, -7 << 10, one + 2*20, 2 * 5, -2 * 5, one + 2*20}
+	hidden := func(h *FrameHeader) {
+		h.ShowFrame, h.ShowableFrame, h.RefreshFrameFlags = false, true, 0x04
+		h.LoopFilter.DeltaUpdate = true
+		h.LoopFilter.RefDeltas[goldenFrame], h.LoopFilter.ModeDeltas[1] = 9, -4
+		h.Segmentation = SegmentationParams{Enabled: true, UpdateMap: true, UpdateData: true}
+		h.Segmentation.FeatureEnabled[2][segLvlSkip] = true
+		h.GmType[lastFrame], h.GmParams[lastFrame] = RotZoom, gm
+	}
+	// The parser's state, which the last frame is written against.
+	var refs refState
+	var hiddenHdr *FrameHeader
+	for i, unit := range []func(*unitBuilder){
+		a.frame(seq, frameOpts{typ: KeyFrame, show: true}),
+		a.inter(seq, hidden, key),
+		showExisting(seq, 2, 0),
+		func(b *unitBuilder) {
+			saved := refs
+			b.obu(OBUHeader{Type: OBUTemporalDelimiter}, nil)
+			h := *hiddenHdr
+			h.ShowFrame, h.RefreshFrameFlags = true, 0
+			h.RefFrameIdx = [refsPerFrame]uint8{2, 0, 0, 0, 0, 0, 0}
+			h.Segmentation = SegmentationParams{Enabled: true}
+			h.LoopFilter.DeltaUpdate = false
+			b.interFrame(seq, &h, a.tiles, &saved)
+		},
+	} {
+		u := &unitBuilder{t: tb}
+		unit(u)
+		tu, err := parseTemporalUnit(u.data, seq, &refs)
+		if err != nil {
+			tb.Fatalf("unit %d: %v", i, err)
+		}
+		if i == 1 {
+			hiddenHdr = tu.Frames[0].Header
+		}
+		units = append(units, u.data)
+	}
+	return seq, units, gm
+}
+
+// TestRefStateSave parses the temporal units of interStream with one
+// refState, as streamDecoder does, and checks what the headers of later
+// frames read of the frames that earlier ones save: the hidden inter
+// frame is saved into slot 2 alone, show_existing_frame shows it as an
+// inter frame without saving it again, and the inter frame whose primary
+// reference frame it is loads its loop filter deltas, segmentation
+// features and global motion.
+func TestRefStateSave(t *testing.T) {
+	seq, units, gm := interStream(t)
+	var refs refState
+	var headers []*FrameHeader
+	for i, data := range units {
+		tu, err := parseTemporalUnit(data, seq, &refs)
+		if err != nil {
+			t.Fatalf("unit %d: %v", i, err)
+		}
+		headers = append(headers, tu.Frames[0].Header)
+	}
+	if refs.slots[2].hdr != headers[1] || refs.slots[0].hdr != headers[0] || refs.slots[3].hdr != headers[0] {
+		t.Error("the hidden inter frame is not in slot 2 alone")
+	}
+	if h := headers[2]; h.FrameType != InterFrame || h.RefreshFrameFlags != 0 {
+		t.Errorf("show_existing_frame of an inter frame read as frame_type %d refreshing %#x", h.FrameType, h.RefreshFrameFlags)
+	}
+	got, saved := headers[3], headers[1]
+	if got.Segmentation.UpdateData || got.Segmentation.FeatureEnabled != saved.Segmentation.FeatureEnabled || !got.Segmentation.SegIDPreSkip {
+		t.Errorf("segmentation %+v, want the features of %+v", got.Segmentation, saved.Segmentation)
+	}
+	if got.LoopFilter.DeltaUpdate || got.LoopFilter.RefDeltas != saved.LoopFilter.RefDeltas || got.LoopFilter.ModeDeltas != saved.LoopFilter.ModeDeltas {
+		t.Errorf("loop filter deltas %v and %v, want %v and %v", got.LoopFilter.RefDeltas, got.LoopFilter.ModeDeltas, saved.LoopFilter.RefDeltas, saved.LoopFilter.ModeDeltas)
+	}
+	if got.GmType[lastFrame] != RotZoom || got.GmParams[lastFrame] != gm {
+		t.Errorf("global motion %d %v, want %v", got.GmType[lastFrame], got.GmParams[lastFrame], gm)
 	}
 }

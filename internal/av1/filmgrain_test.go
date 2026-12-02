@@ -56,8 +56,8 @@ func testFilmGrain() FilmGrainParams {
 }
 
 // TestFilmGrainInterFrame checks the syntax that only an inter frame
-// reads, update_grain and film_grain_params_ref_idx, which
-// ParseFrameHeader does not reach yet, and load_grain_params().
+// reads, update_grain and film_grain_params_ref_idx, and
+// load_grain_params().
 func TestFilmGrainInterFrame(t *testing.T) {
 	c := &ColorConfig{BitDepth: 8, SubsamplingX: true, SubsamplingY: true}
 	full := testFilmGrain()
@@ -79,7 +79,7 @@ func TestFilmGrainInterFrame(t *testing.T) {
 	g := FilmGrainParams{ApplyGrain: true, GrainSeed: 0x1234, RefIdx: 5}
 	g.load(&full)
 	want := full
-	want.GrainSeed = 0x1234
+	want.GrainSeed, want.UpdateGrain, want.RefIdx = 0x1234, false, 5
 	if g != want {
 		t.Errorf("load_grain_params() gave %+v, want %+v", g, want)
 	}

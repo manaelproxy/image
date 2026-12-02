@@ -147,7 +147,7 @@ func FuzzParseFrameHeader(f *testing.F) {
 				fh := c.f(seq)
 				derive(seq, fh)
 				var w bitWriter
-				fh.write(&w, seq, c.h)
+				fh.write(&w, seq, c.h, nil)
 				w.trailingBits()
 				f.Add(byte(i), byte(c.h.TemporalID), w.buf)
 			}
@@ -871,11 +871,13 @@ func checkGrain(t *testing.T, g *FilmGrainParams, c *ColorConfig, in *ycbcr.Plan
 // delimiter, and that every frame it outputs has the planes for its
 // size, which is no larger than the limit it decodes up to, set low so
 // that no frame allocates much. The seeds are the streams of
-// streamCases.
+// streamCases and interStream.
 func FuzzDecodeTemporalUnits(f *testing.F) {
 	for _, c := range streamCases(f) {
 		f.Add(bytes.Join(c.data(f), nil))
 	}
+	_, units, _ := interStream(f)
+	f.Add(bytes.Join(units, nil))
 	const samples = 1 << 16
 	f.Fuzz(func(t *testing.T, data []byte) {
 		d := streamDecoder{samples: samples}

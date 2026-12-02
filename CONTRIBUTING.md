@@ -77,7 +77,11 @@ AVIF encoding is checked on the files that `avif.Encode` writes from every corpu
 
 The AV1 Main profile streams of the [Argon conformance suite](https://aomedia.org/av1-video-decoder-verification-tool/), AOMedia's conformance streams for AV1, must each split into OBUs, in the length delimited format of Annex B or the low overhead format of Section 5 as its set says, with sequence headers that `internal/av1` reads as `seq_profile` 0, and come with their reference MD5.
 
-Each Argon stream that codes no inter frames is decoded temporal unit by temporal unit, with the reference frames kept between its frames, and every frame it shows, written as `aomdec --all-layers --rawvideo` writes it, must hash to that MD5; the streams with inter frames are skipped until the AV1 decoder decodes them (#52).
+Every frame header of each Argon stream, those of inter and switch frames included, is parsed in order against the state of the reference frames that the frames before it leave, and must end where its trailing bits or its tile group starts. The headers must reach every part of the syntax of inter and switch frames: switch frames, `show_existing_frame`, the references signalled in short, `frame_size_with_refs()`, frames smaller than the sequence's maximum, superres, `ref_order_hint`, frame ids, a primary reference frame, segmentation features kept from it, skip mode, each type of global motion, and film grain parameters loaded from a reference frame.
+
+Each Argon stream that codes no inter frames is decoded temporal unit by temporal unit, with the reference frames kept between its frames, and every frame it shows, written as `aomdec --all-layers --rawvideo` writes it, must hash to that MD5; the streams with inter frames are decoded up to their first inter frame, whose tiles must be what stops the decoder, and skipped until it decodes them (#321).
+
+The image sequences that `avifenc` writes from eight frames panned across a photograph of the corpus, with libaom's good quality usage at 8 and 10 bits and in monochrome, error resilient, without order hints and with film grain, are parsed and decoded in the same way. libaom writes the frames shown again, `ref_order_hint`, frame ids, primary reference frames, skip mode and global motion of rotation and zoom in them; avifenc passes it only the options that `aom_codec_set_option()` takes, which leave out the resize, superres and switch frame modes, so the Argon streams alone cover those.
 
 ### Gain map checks
 

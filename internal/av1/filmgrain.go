@@ -42,8 +42,8 @@ type FilmGrainParams struct {
 	// UpdateGrain is update_grain, which only an inter frame codes and
 	// every other frame sets. Without it, RefIdx is
 	// film_grain_params_ref_idx, and the parameters after it are those of
-	// that reference frame, which load_grain_params() loads and the
-	// decoding process holds: ParseFrameHeader leaves them zero.
+	// that reference frame, which load_grain_params() loads from the
+	// state of the reference frames.
 	UpdateGrain bool
 	RefIdx      uint8
 
@@ -266,13 +266,15 @@ func (g *FilmGrainParams) write(w *bitWriter, c *ColorConfig, frameType FrameTyp
 // frame that does not update the grain (Section 5.9.30): it sets every
 // syntax element of g to those saved with the reference frame, saved,
 // by save_grain_params() of the reference frame update process (Section
-// 7.20), except grain_seed, which g keeps. The decoding process that
-// holds the reference frames calls it once it has checked that RefIdx is
-// one of ref_frame_idx, as Section 6.8.20 requires.
+// 7.20), except grain_seed, which g keeps. g also keeps update_grain and
+// film_grain_params_ref_idx as coded, which only say where the rest
+// came from, so that the header records how it was coded. The parser
+// calls it once it has checked that RefIdx is one of ref_frame_idx, as
+// Section 6.8.20 requires.
 func (g *FilmGrainParams) load(saved *FilmGrainParams) {
-	seed := g.GrainSeed
+	seed, update, idx := g.GrainSeed, g.UpdateGrain, g.RefIdx
 	*g = *saved
-	g.GrainSeed = seed
+	g.GrainSeed, g.UpdateGrain, g.RefIdx = seed, update, idx
 }
 
 // output is the output process of Section 7.18 for the frame f, which

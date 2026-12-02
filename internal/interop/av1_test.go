@@ -27,11 +27,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"image"
+	"image/draw"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"manael.org/x/image/internal/av1"
@@ -239,54 +242,120 @@ var argonMD5 = regexp.MustCompile(`^[0-9a-f]{32}  \S+\n?$`)
 // headers as seq_profile 0, and that its reference MD5 is there. It
 // checks that the suite is installed in full, for the tests that decode
 // the streams.
+//
+// It also parses every frame header of each stream with
+// av1.HeaderParser, which reads the headers of inter and switch frames
+// against the state of the reference frames that the frames before them
+// leave: each must parse, and end where its trailing bits or its tile
+// group starts. The headers must reach each part of the syntax of inter
+// and switch frames that interHeaderUse counts.
 func TestAV1HeadersArgon(t *testing.T) {
 	dir := argonDir(t)
 	streams, md5s := argonStreams(t)
-	for i, name := range streams {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			md5, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(md5s[i])))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !argonMD5.Match(md5) {
-				t.Errorf("%s: %q is not an MD5 as md5sum prints it", md5s[i], md5)
-			}
-			data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var obus []av1.OBU
-			if argonAnnexB(name) {
-				obus, err = splitAnnexB(data)
-			} else {
-				obus, err = splitOBUs(data)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(obus) == 0 || obus[0].Header.Type != av1.OBUTemporalDelimiter {
-				t.Fatal("the stream does not start with a temporal delimiter")
-			}
-			seqs := 0
-			for _, o := range obus {
-				if o.Header.Type != av1.OBUSequenceHeader {
-					continue
-				}
-				seqs++
-				seq, err := av1.ParseSequenceHeader(o.Payload)
+	var (
+		mu  sync.Mutex
+		use interHeaderUse
+	)
+	t.Run("streams", func(t *testing.T) {
+		for i, name := range streams {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				units, err := argonTemporalUnits(name, readArgonStream(t, dir, name, md5s[i]))
 				if err != nil {
-					t.Fatalf("sequence header %d: %v", seqs, err)
+					t.Fatal(err)
 				}
-				if seq.Profile != 0 {
-					t.Fatalf("sequence header %d: seq_profile %d, want 0", seqs, seq.Profile)
-				}
-			}
-			if seqs == 0 {
-				t.Error("no sequence header")
-			}
-		})
+				var u interHeaderUse
+				parseAV1Stream(t, units, &u)
+				mu.Lock()
+				use.addAll(&u)
+				mu.Unlock()
+			})
+		}
+	})
+	t.Log(use.String())
+	checkInterHeaderUse(t, &use, true)
+}
+
+// checkInterHeaderUse checks that the headers counted in u reach each
+// part of the syntax of inter and switch frames that interHeaderUse
+// counts, those that libaom writes or, with all, every one.
+func checkInterHeaderUse(t *testing.T, u *interHeaderUse, all bool) {
+	t.Helper()
+	counts := []struct {
+		name string
+		n    int
+		all  bool
+	}{
+		{"inter frames", u.inter, false},
+		{"show_existing_frame", u.showExisting, false},
+		{"ref_order_hint", u.refOrderHint, false},
+		{"frame ids", u.frameIDs, false},
+		{"a primary reference frame", u.primaryRef, false},
+		{"skip mode", u.skipMode, false},
+		{"rotation and zoom global motion", u.globalMotion[av1.RotZoom], false},
+		{"translational global motion", u.globalMotion[av1.Translation], true},
+		{"affine global motion", u.globalMotion[av1.Affine], true},
+		{"frame_size_with_refs()", u.sizeWithRefs, true},
+		{"a size smaller than the sequence's maximum", u.otherSize, true},
+		{"superres", u.superres, true},
+		{"switch frames", u.switchFrames, true},
+		{"references signalled in short", u.short, true},
+		{"segmentation features kept", u.segmentationKept, true},
+		{"film grain parameters loaded", u.grainLoaded, true},
 	}
+	for _, c := range counts {
+		if c.n == 0 && (all || !c.all) {
+			t.Errorf("no frame with %s", c.name)
+		}
+	}
+}
+
+// readArgonStream checks that the Argon stream name splits into OBUs
+// with sequence headers of seq_profile 0, and that its reference MD5,
+// in the file md5Name, is there, and returns the stream.
+func readArgonStream(t *testing.T, dir, name, md5Name string) []byte {
+	t.Helper()
+	md5, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(md5Name)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !argonMD5.Match(md5) {
+		t.Errorf("%s: %q is not an MD5 as md5sum prints it", md5Name, md5)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obus []av1.OBU
+	if argonAnnexB(name) {
+		obus, err = splitAnnexB(data)
+	} else {
+		obus, err = splitOBUs(data)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obus) == 0 || obus[0].Header.Type != av1.OBUTemporalDelimiter {
+		t.Fatal("the stream does not start with a temporal delimiter")
+	}
+	seqs := 0
+	for _, o := range obus {
+		if o.Header.Type != av1.OBUSequenceHeader {
+			continue
+		}
+		seqs++
+		seq, err := av1.ParseSequenceHeader(o.Payload)
+		if err != nil {
+			t.Fatalf("sequence header %d: %v", seqs, err)
+		}
+		if seq.Profile != 0 {
+			t.Fatalf("sequence header %d: seq_profile %d, want 0", seqs, seq.Profile)
+		}
+	}
+	if seqs == 0 {
+		t.Error("no sequence header")
+	}
+	return data
 }
 
 // splitOBUs reads data as OBUs in the low overhead bitstream format of
@@ -363,4 +432,178 @@ func annexBUnit(data []byte) ([]byte, int, error) {
 		}
 	}
 	return nil, 0, errors.New("leb128 longer than 8 bytes")
+}
+
+// interHeaderUse counts the frames whose headers use the syntax of
+// inter and switch frames that the tests of the headers check is
+// reached: the frames by type, show_existing_frame, the reference
+// frames signalled in short, frame_size_with_refs(), a frame size other
+// than the sequence's maximum, superres, ref_order_hint,
+// frame ids, a primary reference frame, the inherited segmentation
+// features, skip mode, each type of global motion, and film grain
+// parameters loaded from a reference frame.
+type interHeaderUse struct {
+	inter, switchFrames, showExisting                      int
+	short, sizeWithRefs, otherSize, superres, refOrderHint int
+	frameIDs, primaryRef, segmentationKept, skipMode       int
+	globalMotion                                           [4]int
+	grainLoaded                                            int
+}
+
+// add counts the header h of a frame of the sequence seq.
+func (u *interHeaderUse) add(seq *av1.SequenceHeader, h *av1.FrameHeader) {
+	if h.ShowExistingFrame {
+		u.showExisting++
+		return
+	}
+	if h.FrameType != av1.InterFrame && h.FrameType != av1.SwitchFrame {
+		return
+	}
+	u.inter++
+	u.switchFrames += b2i(h.FrameType == av1.SwitchFrame)
+	u.short += b2i(h.FrameRefsShortSignaling)
+	u.sizeWithRefs += b2i(h.FrameSizeOverride && !h.ErrorResilientMode)
+	u.otherSize += b2i(h.UpscaledWidth != seq.MaxFrameWidth || h.FrameHeight != seq.MaxFrameHeight)
+	u.superres += b2i(h.UseSuperres)
+	u.refOrderHint += b2i(h.RefOrderHintPresent)
+	u.frameIDs += b2i(seq.FrameIDNumbersPresent)
+	u.primaryRef += b2i(h.PrimaryRefFrame != 7)
+	u.segmentationKept += b2i(h.Segmentation.Enabled && !h.Segmentation.UpdateData)
+	u.skipMode += b2i(h.SkipModePresent)
+	for _, typ := range h.GmType[1:] {
+		u.globalMotion[typ]++
+	}
+	u.grainLoaded += b2i(h.FilmGrain.ApplyGrain && !h.FilmGrain.UpdateGrain)
+}
+
+// addAll adds the counts of o to u.
+func (u *interHeaderUse) addAll(o *interHeaderUse) {
+	u.inter += o.inter
+	u.switchFrames += o.switchFrames
+	u.showExisting += o.showExisting
+	u.short += o.short
+	u.sizeWithRefs += o.sizeWithRefs
+	u.otherSize += o.otherSize
+	u.superres += o.superres
+	u.refOrderHint += o.refOrderHint
+	u.frameIDs += o.frameIDs
+	u.primaryRef += o.primaryRef
+	u.segmentationKept += o.segmentationKept
+	u.skipMode += o.skipMode
+	for i := range u.globalMotion {
+		u.globalMotion[i] += o.globalMotion[i]
+	}
+	u.grainLoaded += o.grainLoaded
+}
+
+// String lists the counts of u.
+func (u *interHeaderUse) String() string {
+	return fmt.Sprintf("%d inter frames, %d switch frames, %d with show_existing_frame; "+
+		"%d with the references signalled in short, %d with frame_size_with_refs(), %d smaller than the sequence's maximum, %d with superres, "+
+		"%d with ref_order_hint, %d with frame ids, %d with a primary reference frame, %d keeping the segmentation features, "+
+		"%d with skip mode, global motion of each type %v, %d loading film grain parameters",
+		u.inter, u.switchFrames, u.showExisting, u.short, u.sizeWithRefs, u.otherSize, u.superres,
+		u.refOrderHint, u.frameIDs, u.primaryRef, u.segmentationKept, u.skipMode, u.globalMotion, u.grainLoaded)
+}
+
+// parseAV1Stream parses the frame headers of the temporal units of a
+// stream with av1.HeaderParser, which reads those of inter and switch
+// frames, and counts them in u. It also decodes the units with
+// av1.Decoder up to the first inter frame, whose tiles must be what
+// stops it: an UnsupportedError for inter prediction, and no other
+// error.
+func parseAV1Stream(t *testing.T, units [][]byte, u *interHeaderUse) {
+	t.Helper()
+	var p av1.HeaderParser
+	var d av1.Decoder
+	decoding := true
+	for n, unit := range units {
+		tu, err := p.Parse(unit)
+		if err != nil {
+			t.Fatalf("temporal unit %d of %d: %v", n, len(units), err)
+		}
+		for _, f := range tu.Frames {
+			u.add(tu.Sequence, f.Header)
+		}
+		if !decoding {
+			continue
+		}
+		if _, err := d.Decode(unit); errors.Is(err, av1.UnsupportedError("inter prediction")) {
+			decoding = false
+		} else if err != nil {
+			t.Fatalf("av1.Decoder, temporal unit %d of %d: %v", n, len(units), err)
+		}
+	}
+}
+
+// av1SequenceCases are the avifenc settings that
+// TestAV1InterHeadersAvifenc encodes image sequences with, chosen to
+// reach the syntax of the inter frames that libaom writes: its good
+// quality usage, with hidden frames shown again, compound references
+// and skip mode, at 8 and 10 bits and in monochrome; error resilient
+// frames, which code ref_order_hint and frame ids; frames without order
+// hints; and film grain. avifenc passes libaom only the options that
+// aom_codec_set_option() takes, which leave out its resize, superres and
+// switch frame modes, so the Argon streams alone code the frame sizes,
+// superres and switch frames of inter frames.
+var av1SequenceCases = []struct {
+	name string
+	opts []string
+}{
+	{name: "420", opts: []string{"-q", "50", "-y", "420", "-s", "6"}},
+	{name: "420-10-bit", opts: []string{"-q", "50", "-y", "420", "-d", "10", "-s", "6"}},
+	{name: "400", opts: []string{"-q", "50", "-y", "400", "-s", "6"}},
+	{name: "slow", opts: []string{"-q", "60", "-y", "420", "-s", "3"}},
+	{name: "error-resilient", opts: []string{"-q", "50", "-y", "420", "-a", "error-resilient=1"}},
+	{name: "no-order-hint", opts: []string{"-q", "50", "-y", "420", "-a", "enable-order-hint=0"}},
+	{name: "film-grain", opts: []string{"-q", "50", "-y", "420", "-a", "c:film-grain-test=3"}},
+}
+
+// panFrames returns n frames of m panned by (dx, dy) samples from one
+// to the next, each of the part of m that the last frame leaves inside
+// it.
+func panFrames(m image.Image, n, dx, dy int) []image.Image {
+	b := m.Bounds()
+	r := image.Rect(0, 0, b.Dx()-(n-1)*dx, b.Dy()-(n-1)*dy)
+	frames := make([]image.Image, n)
+	for i := range frames {
+		f := image.NewNRGBA(r)
+		draw.Draw(f, r, m, b.Min.Add(image.Pt(i*dx, i*dy)), draw.Src)
+		frames[i] = f
+	}
+	return frames
+}
+
+// TestAV1InterHeadersAvifenc parses with av1.HeaderParser every frame
+// header of the image sequences that avifenc (libaom) writes with each
+// of av1SequenceCases, of eight frames panned across a photograph of
+// the corpus, and decodes them with av1.Decoder up to the first inter
+// frame, as parseAV1Stream does. The headers must reach each part of
+// the syntax of inter frames that libaom writes, as interHeaderUse
+// counts them.
+func TestAV1InterHeadersAvifenc(t *testing.T) {
+	var src image.Image
+	for _, c := range imagetest.Corpus() {
+		if c.Name == "photo-rgba" {
+			src = c.Image
+		}
+	}
+	if src == nil {
+		t.Fatal("no photo-rgba in the corpus")
+	}
+	frames := panFrames(src, 8, 3, 2)
+	var use interHeaderUse
+	for _, c := range av1SequenceCases {
+		t.Run(c.name, func(t *testing.T) {
+			var u interHeaderUse
+			parseAV1Stream(t, av1Samples(t, avifencEncodeFrames(t, frames, c.opts...)), &u)
+			t.Log(u.String())
+			if u.inter == 0 {
+				t.Error("no inter frame")
+			}
+			use.addAll(&u)
+		})
+	}
+	t.Log(use.String())
+	checkInterHeaderUse(t, &use, false)
 }
