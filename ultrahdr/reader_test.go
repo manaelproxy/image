@@ -663,7 +663,8 @@ func slicesEqual(a, b []float32) bool {
 // most that encoding/xml allocates for one; an MPF segment listing as many
 // images as it holds, each of which DecodeAll scans for gain map metadata;
 // an XMP packet signalling a gain map whose properties share a long
-// xml:lang, which DecodeAll would write with each of them for Image.XMP;
+// xml:lang, which DecodeAll would write with each of them for Image.XMP,
+// and one whose property element names a namespace with a long prefix;
 // and a gain map whose frame header declares 65535 × 65535 pixels, which
 // DecodeAll rejects before decoding it. Each takes at most the ICC profile
 // and the few MiB that the package documentation gives. decode is called
@@ -708,6 +709,17 @@ func TestDecodeAllMetadataMemory(t *testing.T) {
 				xmp += attr
 			}
 			return withSegments(appendSegment(nil, markerAPP1, xmpNamespace, []byte(xmp+end)))
+		}, true},
+		{"XMP property element of a long prefix", func() []byte {
+			// The packet first binds a long prefix to the namespace, which
+			// DecodeAll keeps, and then a short one, which the elements of
+			// the property use.
+			long := strings.Repeat("a", 30000)
+			open := `<rdf:RDF xmlns:rdf="` + nsRDF + `" xmlns:` + long + `="u:a"><rdf:Description xmlns:a="u:a" xmlns:hdrgm="` + nsHDRGM + `" hdrgm:Version="1.0"><a:p>`
+			const end = `</a:p></rdf:Description></rdf:RDF>`
+			n := (maxSegment - len(xmpNamespace) - len(open) - len(end)) / len("<a:x/>")
+			xmp := open + strings.Repeat("<a:x/>", n) + end
+			return withSegments(appendSegment(nil, markerAPP1, xmpNamespace, []byte(xmp)))
 		}, true},
 		{"MPF segment of most images", func() []byte {
 			// The smallest image that scanJPEG reads: SOI, a scan

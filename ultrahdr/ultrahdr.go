@@ -158,8 +158,9 @@ type Image struct {
 	// EncodeAll reads, whose properties then cannot be told from the
 	// container's, or when the packet serialized again would be longer
 	// than the 65504 bytes that an APP1 segment holds, which a long
-	// xml:lang written with each property can make it. The XMP of the
-	// gain map image is returned as Metadata only.
+	// xml:lang written again with each property, or a long prefix that
+	// the packet declares once written with each name, can make it. The
+	// XMP of the gain map image is returned as Metadata only.
 	XMP []byte
 	// GainMap is the gain map image as image/jpeg decodes it, an
 	// *image.Gray for a single-channel gain map or an *image.YCbCr for a

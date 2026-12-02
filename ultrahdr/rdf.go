@@ -429,10 +429,13 @@ var (
 // attribute stays one, since its value is an IRI, not a literal that a
 // language applies to (Section 7.2.11).
 //
-// Since every property in the scope of an xml:lang is written with it, a
-// packet whose properties share a long one is written much longer than
-// it is, so appendRDF stops, and reports false, once attrs and elems
-// hold more than limit bytes.
+// Since every property in the scope of an xml:lang is written with it,
+// and every name with the prefix that its namespace is given, which may be
+// a long one that the packet declares once, a packet can be written much
+// longer than it is. appendRDF therefore stops, and reports false, once
+// attrs and elems hold more than limit bytes, checking it after each name
+// or value that it writes, so that it writes at most limit bytes and one
+// name or value more.
 func (p *rdfPacket) appendRDF(w *rdfPrefixes, indent string, limit int) (attrs, elems []byte, ok bool) {
 	w.assign(p.namespaces(), p.prefixes)
 	for _, pr := range p.props {
@@ -448,7 +451,9 @@ func (p *rdfPacket) appendRDF(w *rdfPrefixes, indent string, limit int) (attrs, 
 				indent, q, attrEscaper.Replace(pr.lang), textEscaper.Replace(pr.value), q)
 		default:
 			elems = append(elems, indent...)
-			elems = w.appendTokens(elems, pr.tokens, pr.lang)
+			if elems, ok = w.appendTokens(elems, pr.tokens, pr.lang, limit-len(attrs)); !ok {
+				return nil, nil, false
+			}
 			elems = append(elems, '\n')
 		}
 	}
@@ -480,15 +485,22 @@ func (p *rdfPacket) packet(limit int) ([]byte, bool) {
 // appendTokens writes the tokens of a property element, adding lang as
 // the xml:lang of the element when it is not empty and the element has
 // none of its own. An element without content is written as an empty
-// element tag.
-func (w *rdfPrefixes) appendTokens(b []byte, tokens []xml.Token, lang string) []byte {
+// element tag. It stops, and reports false, once b holds more than limit
+// bytes.
+func (w *rdfPrefixes) appendTokens(b []byte, tokens []xml.Token, lang string, limit int) ([]byte, bool) {
 	for i := 0; i < len(tokens); i++ {
+		if len(b) > limit {
+			return b, false
+		}
 		switch t := tokens[i].(type) {
 		case xml.StartElement:
 			b = append(b, '<')
 			b = append(b, w.qname(t.Name)...)
 			hasLang := false
 			for _, a := range t.Attr {
+				if len(b) > limit {
+					return b, false
+				}
 				hasLang = hasLang || a.Name == xmlLang
 				b = fmt.Appendf(b, ` %s="%s"`, w.qname(a.Name), attrEscaper.Replace(a.Value))
 			}
@@ -509,7 +521,7 @@ func (w *rdfPrefixes) appendTokens(b []byte, tokens []xml.Token, lang string) []
 			b = append(b, textEscaper.Replace(string(t))...)
 		}
 	}
-	return b
+	return b, len(b) <= limit
 }
 
 // namespaces returns the namespaces of the names of the properties of p,
