@@ -154,6 +154,17 @@ Prefer test images that the tests generate or that were created for this reposit
 
 Any external file, such as a conformance stream, is recorded in [THIRD_PARTY.md](THIRD_PARTY.md) with its origin and licence.
 
+## Documentation
+
+The Markdown documents divide their text into paragraphs of one topic each, so that a reader finds a point by scanning the paragraphs, and a change that adds a topic adds a paragraph rather than lengthening the one before it.
+
+- A paragraph holds one topic, such as one decision and its reason, one check, or one limit.
+- A sentence that moves to another codec, patent family, resource or file starts a new paragraph.
+- Parallel items, such as one per codec, file or tool, are a list, a table or subsections, not a run of clauses in one sentence.
+- A paragraph of over about 150 words is a sign that it holds more than one topic, and is checked for where it divides. The length is a sign, not a limit: a decision and the reasoning that supports it stay together.
+
+A list item follows the same rules. Its first paragraph states the point, as the bold lead sentence of each decision in [PATENTS.md](PATENTS.md) does, and the reasoning continues in paragraphs of the item, indented by two spaces, one for each patent, source or step it discusses.
+
 ## Releases
 
 Releases are made by [release-please](https://github.com/googleapis/release-please) in the [Release workflow](.github/workflows/release.yml). From the Conventional Commits subjects on `main`, it keeps a release pull request open that bumps the version and updates `CHANGELOG.md`; merging that pull request tags the commit `vX.Y.Z` and publishes the GitHub release. The tag is the Go module version, so a release has no assets.

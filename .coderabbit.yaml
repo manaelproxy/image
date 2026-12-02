@@ -85,6 +85,9 @@ reviews:
           not cite it to ask for Japanese prose in a Markdown file.
         - Documentation and code comments state the rule and its reason; they do
           not cite the Issue it came from, except an open Issue used as a TODO.
+        - Each paragraph holds one topic ("Documentation" in CONTRIBUTING.md).
+          Flag a change that appends a new topic to an existing paragraph, and
+          parallel items run together in one sentence rather than listed.
         - PATENTS.md records a patent audit: flag claims about a licence that its
           linked text does not support.
 
