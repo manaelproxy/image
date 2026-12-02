@@ -58,7 +58,7 @@ func (c *interChooser) modes(t *tileCoder) {
 		b.yMode = globalMV
 	}
 	if b.yMode == globalMV && h.GmType[b.refFrame[0]] > Translation && !h.ForceIntegerMV &&
-		blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 {
+		blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 && !t.isScaled(b.refFrame[0]) {
 		// The block warp process would predict the block.
 		b.yMode = nearestMV
 	}

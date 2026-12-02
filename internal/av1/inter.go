@@ -27,9 +27,10 @@ package av1
 // decoder add, compound prediction, skip mode, inter-intra prediction,
 // overlapped block motion compensation and warped motion, is read where
 // it is coded, and a block that uses one of them returns an
-// UnsupportedError, as does a block that predicts from a reference frame
-// of another size than the frame. Of these, the writing direction codes
-// that none is used.
+// UnsupportedError. Of these, the writing direction codes that none is
+// used. The reference frame may be of another size than the frame, as
+// frame_size_with_refs() and superres code it, which the inter
+// prediction scales.
 
 // Constants of Section 3 for the syntax of inter blocks.
 const (
@@ -247,7 +248,7 @@ func (t *tileCoder) intraBlockModeInfo() {
 // syntax codes are those the chooser set; the motion vector of another
 // mode is the one that the prediction gives.
 func (t *tileCoder) interBlockModeInfo() {
-	f, h, b := t.f, t.f.hdr, &t.b
+	h, b := t.f.hdr, &t.b
 	b.paletteSizeY, b.paletteSizeUV = 0, 0
 	b.useFilterIntra = false
 	b.uvMode, b.angleDeltaY, b.angleDeltaUV = dcPred, 0, 0
@@ -256,10 +257,6 @@ func (t *tileCoder) interBlockModeInfo() {
 		return
 	}
 	ref := b.refFrame[0]
-	if p := f.refPlanes[ref-lastFrame]; p.Width != h.FrameWidth || p.Height != h.FrameHeight {
-		t.err = UnsupportedError("references of another size")
-		return
-	}
 	t.findMVStack()
 	t.interMode()
 	t.assignMV()
@@ -267,8 +264,10 @@ func (t *tileCoder) interBlockModeInfo() {
 		return
 	}
 	if b.yMode == globalMV && h.GmType[ref] > Translation && !h.ForceIntegerMV &&
-		blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 {
-		// The block warp process of Section 7.11.3.5 may predict it.
+		blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 && !t.isScaled(ref) {
+		// The block warp process of Section 7.11.3.5 may predict it; a
+		// reference frame that is_scaled() is predicted from by the
+		// motion vector that global motion gives the block.
 		t.err = UnsupportedError("warped motion")
 		return
 	}
@@ -285,6 +284,7 @@ func (t *tileCoder) interBlockModeInfo() {
 		t.uses.inter++
 		t.uses.interModes[b.yMode-nearestMV]++
 		t.uses.dualFilter += b2i(b.interpFilter[0] != b.interpFilter[1])
+		t.uses.scaled += b2i(t.isScaled(ref))
 	}
 }
 
@@ -520,9 +520,10 @@ func (t *tileCoder) motionMode() {
 		!h.ForceIntegerMV && b.yMode == globalMV && h.GmType[b.refFrame[0]] > Translation,
 		!t.hasOverlappableCandidates():
 		return
-	case !h.ForceIntegerMV && h.AllowWarpedMotion:
-		// The reference frame is of the frame's size, so that is_scaled()
-		// is 0, and the syntax reads motion_mode unless NumSamples is 0.
+	case !h.ForceIntegerMV && h.AllowWarpedMotion && !t.isScaled(b.refFrame[0]):
+		// The syntax reads motion_mode unless NumSamples is 0, and
+		// use_obmc for a reference frame that is_scaled(), which local
+		// warped motion does not predict from.
 		t.err = UnsupportedError("warped motion")
 		return
 	}

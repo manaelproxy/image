@@ -499,6 +499,16 @@ func encoderFrameHeader(seq *SequenceHeader, baseQIdx uint8, colsLog2, rowsLog2,
 	if f.CodedLossless {
 		f.TxMode = Only4x4
 	}
+	f.uniformTiles(seq, colsLog2, rowsLog2)
+	return f
+}
+
+// uniformTiles sets the tile info of f, a frame of MiCols × MiRows mode
+// info units, to tiles uniformly spaced, as few as MAX_TILE_WIDTH and
+// MAX_TILE_AREA allow, and colsLog2 and rowsLog2 more in each direction,
+// as far as the frame has superblocks for them. TileSizeBytes is left
+// as it is.
+func (f *FrameHeader) uniformTiles(seq *SequenceHeader, colsLog2, rowsLog2 int) {
 	sbCols, sbRows, sbShift := superblock(seq, f.MiCols, f.MiRows)
 	_, _, minLog2TileCols, maxLog2TileCols, maxLog2TileRows, minLog2Tiles := tileLimits(sbCols, sbRows, sbShift)
 	t := &f.TileInfo
@@ -511,7 +521,6 @@ func encoderFrameHeader(seq *SequenceHeader, baseQIdx uint8, colsLog2, rowsLog2,
 	tileHeightSb := (sbRows + 1<<t.TileRowsLog2 - 1) >> t.TileRowsLog2
 	t.MiRowStarts = uniformStarts(sbRows, tileHeightSb, sbShift, f.MiRows)
 	t.TileRows = len(t.MiRowStarts) - 1
-	return f
 }
 
 // image returns the frame f cropped to width × height, at 8 bits, as

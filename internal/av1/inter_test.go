@@ -42,11 +42,19 @@ func TestInterUnsupported(t *testing.T) {
 				h.GmType[ref], h.GmParams[ref] = RotZoom, [6]int32{3 << 10, -7 << 10, one + 2*20, 2 * 5, -2 * 5, one + 2*20}
 			}
 		}},
-		{want: "references of another size", frame: func(h *FrameHeader) {
-			h.FrameSizeOverride = true
-			h.UpscaledWidth, h.FrameHeight, h.RenderWidth, h.RenderHeight = 56, 40, 56, 40
-			h.TileInfo = TileInfo{UniformSpacing: true}
-		}},
+		{
+			// Every reference frame is of another size, which is_scaled(),
+			// so that the syntax reads use_obmc rather than motion_mode
+			// and never reaches warped motion.
+			name: "overlapped block motion compensation from references of another size", want: "overlapped block motion compensation",
+			seq: func(s *SequenceHeader) { s.EnableWarpedMotion = true },
+			frame: func(h *FrameHeader) {
+				h.IsMotionModeSwitchable, h.AllowWarpedMotion = true, true
+				h.FrameSizeOverride = true
+				h.UpscaledWidth, h.FrameHeight, h.RenderWidth, h.RenderHeight = 56, 40, 56, 40
+				h.TileInfo = TileInfo{UniformSpacing: true}
+			},
+		},
 		{want: "temporal motion vectors", seq: func(s *SequenceHeader) { s.EnableRefFrameMVs = true }, frame: func(h *FrameHeader) {
 			h.UseRefFrameMVs = true
 		}},

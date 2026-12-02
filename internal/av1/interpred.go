@@ -24,9 +24,11 @@ package av1
 // reference frame: compute_prediction() of Section 5.11.33 and the
 // inter prediction process of Section 7.11.3 for a block that predicts
 // from one reference frame by a translation, with neither a mask nor
-// OBMC. The block inter prediction process reads only the reference
-// frames, which nothing writes once they are saved, so that the tiles of
-// a frame, decoded at the same time, read the same samples.
+// OBMC, from a reference frame of the frame's size or of another, which
+// the motion vector scaling process scales. The block inter prediction
+// process reads only the reference frames, which nothing writes once
+// they are saved, so that the tiles of a frame, decoded at the same
+// time, read the same samples.
 
 // predictInterBlock is the inter prediction of compute_prediction(),
 // Section 5.11.33, for the current block, an inter block of an inter
@@ -93,15 +95,15 @@ func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 		refPix, refStride = ref.Cr, ref.CStride
 	}
 
-	// The motion vector scaling process of Section 7.11.3.3.
+	// The motion vector scaling process of Section 7.11.3.3, which
+	// steps through a reference frame of another size than the frame
+	// by more or less than a sample for each sample predicted.
 	const (
-		refScaleShift   = 14 // REF_SCALE_SHIFT
 		subpelBits      = 4  // SUBPEL_BITS
 		scaleSubpelBits = 10 // SCALE_SUBPEL_BITS
 	)
 	subX, subY := f.planeSubsampling(plane)
-	xScale := (ref.Width<<refScaleShift + hdr.FrameWidth/2) / hdr.FrameWidth
-	yScale := (ref.Height<<refScaleShift + hdr.FrameHeight/2) / hdr.FrameHeight
+	xScale, yScale := refScale(hdr, ref.Width, ref.Height)
 	const halfSample = 1 << (subpelBits - 1)
 	origX := x<<subpelBits + int(2*int32(cand.mv[1]))>>subX + halfSample
 	origY := y<<subpelBits + int(2*int32(cand.mv[0]))>>subY + halfSample
@@ -113,7 +115,9 @@ func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 	stepX := int(round2Signed(int64(xScale), refScaleShift-scaleSubpelBits))
 	stepY := int(round2Signed(int64(yScale), refScaleShift-scaleSubpelBits))
 
-	// The block inter prediction process of Section 7.11.3.4.
+	// The block inter prediction process of Section 7.11.3.4, which
+	// clamps every position it reads to the reference frame, of
+	// RefUpscaledWidth × RefFrameHeight luma samples.
 	lastX := (ref.Width+subX)>>subX - 1
 	lastY := (ref.Height+subY)>>subY - 1
 	interH := ((h-1)*stepY+1<<scaleSubpelBits-1)>>scaleSubpelBits + 8
@@ -155,6 +159,36 @@ func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 			dst[c] = uint16(min(max(round2(s, round1), 0), maxV))
 		}
 	}
+}
+
+// refScaleShift is REF_SCALE_SHIFT of Section 3: xScale and yScale of
+// a reference frame of the frame's size are 1 << refScaleShift.
+const refScaleShift = 14
+
+// refScale returns xScale and yScale of the motion vector scaling
+// process of Section 7.11.3.3 for the frame hdr and a reference frame
+// of refUpscaledWidth × refFrameHeight luma samples, RefUpscaledWidth
+// and RefFrameHeight: the size of the reference frame relative to
+// FrameWidth × FrameHeight, the size of the frame before superres
+// upscales it. The frame header parser has checked the requirement of
+// that section that each reference frame is at most twice and at least
+// a sixteenth of that size in each direction.
+func refScale(hdr *FrameHeader, refUpscaledWidth, refFrameHeight int) (xScale, yScale int) {
+	xScale = (refUpscaledWidth<<refScaleShift + hdr.FrameWidth/2) / hdr.FrameWidth
+	yScale = (refFrameHeight<<refScaleShift + hdr.FrameHeight/2) / hdr.FrameHeight
+	return xScale, yScale
+}
+
+// isScaled is is_scaled( refFrame ) of Section 5.11.27: whether the
+// reference frame refFrame, from LAST_FRAME to ALTREF_FRAME, differs in
+// size from the frame enough that the motion vector scaling process of
+// Section 7.11.3.3 scales the motion vector. A reference frame of
+// UpscaledWidth predicts a frame that uses superres, of FrameWidth, with
+// a scale.
+func (t *tileCoder) isScaled(refFrame int8) bool {
+	ref := t.f.refPlanes[refFrame-lastFrame]
+	xScale, yScale := refScale(t.f.hdr, ref.Width, ref.Height)
+	return xScale != 1<<refScaleShift || yScale != 1<<refScaleShift
 }
 
 // smallBlockFilter returns the type of the filter of Subpel_Filters that

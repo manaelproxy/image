@@ -1324,11 +1324,13 @@ type intraToolUse struct {
 	// inter counts the inter blocks of an inter frame, interModes them
 	// by YMode from NEARESTMV to NEWMV, and dualFilter those whose two
 	// interpolation filters differ; segPredicted counts the blocks whose
-	// seg_id_predicted is set.
+	// seg_id_predicted is set. scaled counts the inter blocks that
+	// predict from a reference frame that is_scaled().
 	inter        int
 	interModes   [4]int
 	dualFilter   int
 	segPredicted int
+	scaled       int
 }
 
 // add adds the counts of o to u.
@@ -1353,6 +1355,7 @@ func (u *intraToolUse) add(o *intraToolUse) {
 	}
 	u.dualFilter += o.dualFilter
 	u.segPredicted += o.segPredicted
+	u.scaled += o.scaled
 }
 
 // decodeParams are the parameters of decodeTilesWith that the tests

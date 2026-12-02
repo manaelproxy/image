@@ -303,6 +303,7 @@ func streamCases(tb testing.TB) []streamCase {
 			showExisting(&hintSeq, 0, 0),
 		}, []*ycbcr.Planes{b.want}, FormatError("")},
 		interFrames(tb),
+		scaledInterFrames(tb),
 		// The tiles of an intra frame decode to other blocks in an
 		// inter frame, which end before the data.
 		{"intra tiles in an inter frame", []func(*unitBuilder){
@@ -338,6 +339,39 @@ func interFrames(tb testing.TB) streamCase {
 		b.inter(h)
 	}
 	c := streamCase{name: "inter frames", want: b.want}
+	for _, data := range b.units {
+		c.units = append(c.units, func(u *unitBuilder) { u.data = append(u.data, data...) })
+	}
+	return c
+}
+
+// scaledInterFrames returns a stream case of a key frame of 72 × 56
+// samples and three inter frames of other sizes, whose tiles
+// interChooser writes: one smaller than the key frame, one of its size
+// coded with superres, and one between them coded with superres, so
+// that each predicts from reference frames larger or smaller than
+// itself, or of UpscaledWidth, which the motion vector scaling process
+// scales. The last two code global motion by rotation and zoom, which
+// does not warp the prediction from a reference frame that is_scaled().
+func scaledInterFrames(tb testing.TB) streamCase {
+	const one = 1 << warpedModelPrecBits
+	seq := interSequence(72, 56, 8, false, func(s *SequenceHeader) { s.EnableSuperres = true })
+	b := newInterStreamBuilder(tb, seq, TileInfo{UniformSpacing: true}, 5)
+	for i, size := range []struct{ w, h, denom int }{{56, 40, superresNum}, {72, 56, 12}, {64, 48, 9}} {
+		h := b.interHeader()
+		h.RefreshFrameFlags = 0x02 << i
+		h.FrameSizeOverride = true
+		h.UpscaledWidth, h.FrameHeight, h.RenderWidth, h.RenderHeight = size.w, size.h, size.w, size.h
+		h.UseSuperres, h.SuperresDenom = size.denom != superresNum, size.denom
+		if i > 0 {
+			for ref := lastFrame; ref <= altrefFrame; ref++ {
+				h.GmType[ref], h.GmParams[ref] = RotZoom, [6]int32{3 << 10, -7 << 10, one + 2*20, 2 * 5, -2 * 5, one + 2*20}
+			}
+		}
+		derive(seq, h)
+		b.inter(h)
+	}
+	c := streamCase{name: "inter frames of other sizes", want: b.want}
 	for _, data := range b.units {
 		c.units = append(c.units, func(u *unitBuilder) { u.data = append(u.data, data...) })
 	}
