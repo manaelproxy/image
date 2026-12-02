@@ -959,7 +959,8 @@ func checkChunks(t *testing.T, got, want []chunk) {
 // 'VP8X' with the flags of the chunks it holds and the Alpha flag when
 // the image has alpha, 'ICCP' before the image data, and 'EXIF' and
 // 'XMP ' after it, with the image data that Encode writes without
-// metadata, which Decode reads as before.
+// metadata, which Decode reads as before, and which DecodeAll reads with
+// the metadata.
 func TestEncodeMetadata(t *testing.T) {
 	for _, img := range []struct {
 		name  string
@@ -997,6 +998,11 @@ func TestEncodeMetadata(t *testing.T) {
 				if d, err := imagetest.Compare(got, want, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
 					t.Errorf("decoded image differs from the one without metadata: %v %v", d, err)
 				}
+				a, err := DecodeAll(bytes.NewReader(data))
+				if err != nil {
+					t.Fatalf("DecodeAll: %v", err)
+				}
+				checkDecodedMetadata(t, a, mc.icc, mc.exif, mc.xmp)
 			})
 		}
 	}
@@ -1070,7 +1076,7 @@ func TestEncodeMetadataInvalid(t *testing.T) {
 // Animation in the extended format, RFC 9649, Section 2.7: the flags of
 // the chunks in 'VP8X', 'ICCP' between 'VP8X' and 'ANIM', and 'EXIF' and
 // 'XMP ' after the last 'ANMF', with the frames that EncodeAll writes
-// without metadata, which DecodeAll reads as before.
+// without metadata, which DecodeAll reads as before, with the metadata.
 func TestEncodeAllMetadata(t *testing.T) {
 	s := imagetest.Sequences()[2]
 	for name, o := range map[string]*Options{"lossy": nil, "lossless": {Lossless: true}} {
@@ -1097,6 +1103,7 @@ func TestEncodeAllMetadata(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkFrames(t, got, want, &Options{Lossless: true})
+				checkDecodedMetadata(t, got, mc.icc, mc.exif, mc.xmp)
 			})
 		}
 	}

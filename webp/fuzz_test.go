@@ -75,7 +75,9 @@ func stillSeeds(tb testing.TB) [][]byte {
 
 // FuzzDecode checks that Decode and DecodeConfig neither panic nor return
 // undocumented errors, that they agree whenever Decode succeeds, and that
-// DecodeAll then returns the same image as its one frame.
+// DecodeAll then returns the same image as its one frame, unless it fails
+// with a documented error on the chunks after the image data, which it
+// reads for metadata and Decode does not.
 func FuzzDecode(f *testing.F) {
 	for _, seed := range stillSeeds(f) {
 		f.Add(seed)
@@ -100,7 +102,8 @@ func FuzzDecode(f *testing.F) {
 		}
 		a, err := DecodeAll(bytes.NewReader(data))
 		if err != nil {
-			t.Fatalf("Decode succeeded, DecodeAll failed: %v", err)
+			checkDecodeError(t, err)
+			return
 		}
 		if len(a.Frames) != 1 {
 			t.Fatalf("DecodeAll returned %d frames for a still file", len(a.Frames))
@@ -328,14 +331,20 @@ func FuzzEncode(f *testing.F) {
 // nor return undocumented errors, that DecodeAllConfig returns the error
 // that DecodeAll returns for the headers and otherwise describes what
 // DecodeAll returns, that the frames are of the types that Decode returns
-// and inside the canvas, and that Canvases assembles them. As in
-// FuzzDecode, only files within a pixel budget are decoded, which
-// DecodeAllConfig reports, as a server would check it.
+// and inside the canvas, and that Canvases assembles them. The metadata
+// that DecodeAll returns must be bytes of the file, and Encode must write
+// it so that DecodeAll returns it again, or return a FormatError for Exif
+// without a byte-order mark. As in FuzzDecode, only files within a pixel
+// budget are decoded, which DecodeAllConfig reports, as a server would
+// check it.
 func FuzzDecodeAll(f *testing.F) {
 	for _, s := range imagetest.Sequences() {
 		f.Add(sequenceFile(f, &s, color.NRGBA{1, 2, 3, 4}, 2))
 	}
 	for _, seed := range stillSeeds(f) {
+		f.Add(seed)
+	}
+	for _, seed := range metadataSeeds(f) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -381,7 +390,65 @@ func FuzzDecodeAll(f *testing.F) {
 				t.Fatalf("Canvases yielded %d canvases for %d frames", n, len(a.Frames))
 			}
 		}
+		checkMetadataRoundTrip(t, data, a)
 	})
+}
+
+// metadataSeeds returns still and animated files with metadata chunks:
+// as Encode and EncodeAll write them, with the "Exif\x00\x00" identifier
+// before Exif, out of order and without their 'VP8X' flags, and with a
+// second chunk of a kind.
+func metadataSeeds(tb testing.TB) [][]byte {
+	tb.Helper()
+	md := &Options{ICCProfile: testICCProfile, Exif: testExifBig, XMP: testXMP}
+	lossless := *md
+	lossless.Lossless = true
+	s := imagetest.Sequences()[0]
+	a := sequenceAnimation(&s, color.NRGBA{}, 0)
+	a.ICCProfile, a.Exif, a.XMP = md.ICCProfile, md.Exif, md.XMP
+	var buf bytes.Buffer
+	if err := EncodeAll(&buf, a, nil); err != nil {
+		tb.Fatal(err)
+	}
+	vp8 := chunksOf(tb, encode(tb, gradient(17, 9, 0xff), nil))[0]
+	return [][]byte{
+		encode(tb, gradient(17, 9, 0x80), md),
+		encode(tb, gradient(17, 9, 0xff), &lossless),
+		buf.Bytes(),
+		riffFile(vp8xChunk(0, 17, 9), chunk{"XMP ", testXMP}, vp8, chunk{"EXIF", cat([]byte("Exif\x00\x00"), testExifLittle)}, chunk{"ICCP", nil}),
+		riffFile(vp8xChunk(0, 17, 9), vp8, chunk{"EXIF", testExifBig}, chunk{"EXIF", testExifBig}),
+	}
+}
+
+// checkMetadataRoundTrip checks that each metadata item of a, the
+// Animation that DecodeAll returned for data, is nil or bytes of data,
+// and that Encode writes it so that DecodeAll returns it again, or
+// returns a FormatError for Exif without a byte-order mark.
+func checkMetadataRoundTrip(t *testing.T, data []byte, a *Animation) {
+	t.Helper()
+	for _, item := range [][]byte{a.ICCProfile, a.Exif, a.XMP} {
+		if item != nil && (len(item) == 0 || !bytes.Contains(data, item)) {
+			t.Fatalf("DecodeAll returned metadata of %d bytes that the file does not hold", len(item))
+		}
+	}
+	o := &Options{Lossless: true, ICCProfile: a.ICCProfile, Exif: a.Exif, XMP: a.XMP}
+	var buf bytes.Buffer
+	err := Encode(&buf, gradient(1, 1, 0xff), o)
+	if a.Exif != nil && !bytes.HasPrefix(a.Exif, exifLittleEndian) && !bytes.HasPrefix(a.Exif, exifBigEndian) {
+		var fe FormatError
+		if !errors.As(err, &fe) {
+			t.Fatalf("Encode of Exif %q: error = %v, want a FormatError", a.Exif, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("Encode of the metadata: %v", err)
+	}
+	got, err := DecodeAll(&buf)
+	if err != nil {
+		t.Fatalf("DecodeAll of the metadata Encode wrote: %v", err)
+	}
+	checkDecodedMetadata(t, got, a.ICCProfile, a.Exif, a.XMP)
 }
 
 // fuzzAnimation returns an animation on a canvas of cw × ch pixels with up

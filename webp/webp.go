@@ -56,8 +56,8 @@ const (
 	maxRIFFSize = 1<<32 - 10
 
 	// maxMetadataSize is the largest ICC profile, Exif or XMP that the
-	// package writes, 16 MiB, the bound that hdrpng applies to ICC
-	// profiles.
+	// package writes, and the largest metadata chunk that DecodeAll reads,
+	// 16 MiB, the bound that hdrpng applies to ICC profiles.
 	maxMetadataSize = 1 << 24
 
 	vp8xPayloadSize = 10 // RFC 9649, Section 2.7, Figure 7.
@@ -152,7 +152,10 @@ type Animation struct {
 	// the XMP packet of the 'XMP ' chunk, Section 2.7.1.5, each nil or
 	// empty when the file holds none. They are not parsed or applied, and
 	// EncodeAll writes them as they are given, in the forms that Options
-	// describes. DecodeAll leaves them nil.
+	// describes. DecodeAll returns them as the file holds them, still or
+	// animated, nil for a missing or empty chunk, except that it removes
+	// the "Exif\x00\x00" identifier that some encoders write before the
+	// byte-order mark of Exif.
 	ICCProfile []byte
 	Exif       []byte
 	XMP        []byte
