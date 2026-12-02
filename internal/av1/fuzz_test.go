@@ -865,3 +865,52 @@ func checkGrain(t *testing.T, g *FilmGrainParams, c *ColorConfig, in *ycbcr.Plan
 		t.Fatalf("chroma differs from the specification's process")
 	}
 }
+
+// FuzzDecodeTemporalUnits checks that streamDecoder returns only the
+// documented errors for any temporal units, split before each temporal
+// delimiter, and that every frame it outputs has the planes for its
+// size, which is no larger than the limit it decodes up to, set low so
+// that no frame allocates much. The seeds are the streams of
+// streamCases.
+func FuzzDecodeTemporalUnits(f *testing.F) {
+	for _, c := range streamCases(f) {
+		f.Add(bytes.Join(c.data(f), nil))
+	}
+	const samples = 1 << 16
+	f.Fuzz(func(t *testing.T, data []byte) {
+		d := streamDecoder{samples: samples}
+		for len(data) > 0 {
+			// The unit ends before the next temporal delimiter, or with
+			// the data where an OBU does not fit in it.
+			n := 0
+			for n < len(data) {
+				o, m, err := ReadOBU(data[n:])
+				if err != nil {
+					n = len(data)
+				} else if n > 0 && o.Header.Type == OBUTemporalDelimiter {
+					break
+				} else {
+					n += m
+				}
+			}
+			out, err := d.decodeTemporalUnit(data[:n])
+			if err != nil {
+				checkError(t, err)
+				return
+			}
+			data = data[n:]
+			for _, p := range out {
+				if p.Width < 1 || p.Height < 1 || p.Width*p.Height > samples || !planeHolds(p.Y, p.YStride, p.Width, p.Height) ||
+					!p.Monochrome && (!planeHolds(p.Cb, p.CStride, (p.Width+1)>>1, (p.Height+1)>>1) || !planeHolds(p.Cr, p.CStride, (p.Width+1)>>1, (p.Height+1)>>1)) {
+					t.Fatalf("frame of %d × %d samples output in planes of %d, %d and %d", p.Width, p.Height, len(p.Y), len(p.Cb), len(p.Cr))
+				}
+			}
+		}
+	})
+}
+
+// planeHolds reports whether a plane of pix with rows of stride holds
+// width × height samples.
+func planeHolds(pix []uint16, stride, width, height int) bool {
+	return stride >= width && len(pix) >= (height-1)*stride+width
+}
