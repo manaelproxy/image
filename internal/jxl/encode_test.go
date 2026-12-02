@@ -27,23 +27,48 @@ import (
 	"image"
 	"image/color"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
 )
 
+// encoderCorpus returns the corpus images that the encoder's corpus tests
+// encode: all of them, or under the race detector, the first of each kind
+// cut to at most 64 × 64. The encoder starts no goroutines, so the race
+// detector can find only data shared between tests running in parallel,
+// which a few small images reach as well as the whole corpus, and it
+// makes the encoder ten times as slow.
+func encoderCorpus() []imagetest.Case {
+	corpus := imagetest.Corpus()
+	if !raceEnabled {
+		return corpus
+	}
+	var cs []imagetest.Case
+	for _, c := range corpus {
+		if slices.ContainsFunc(cs, func(d imagetest.Case) bool { return d.Kind == c.Kind }) {
+			continue
+		}
+		b := c.Image.Bounds()
+		r := image.Rectangle{b.Min, b.Min.Add(image.Pt(64, 64))}.Intersect(b)
+		c.Image = c.Image.(interface {
+			SubImage(image.Rectangle) image.Image
+		}).SubImage(r)
+		cs = append(cs, c)
+	}
+	return cs
+}
+
 func TestEncodeModularCorpus(t *testing.T) {
-	for _, c := range imagetest.Corpus() {
+	for _, c := range encoderCorpus() {
 		b := c.Image.Bounds()
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			for _, bits := range []int{8, 16} {
 				// The 16-bit images check on the smaller images what the
-				// larger ones would take as long again to. Under the race
-				// detector, the encoder takes ten times as long, and only
-				// the 8-bit images of at most 128 × 128 are encoded.
-				large := b.Dx()*b.Dy() > 256*256
-				if bits == 16 && (large || raceEnabled) || raceEnabled && b.Dx()*b.Dy() > 128*128 {
+				// larger ones would take as long again to, and are left
+				// out under the race detector.
+				if bits == 16 && (b.Dx()*b.Dy() > 256*256 || raceEnabled) {
 					continue
 				}
 				t.Run(fmt.Sprint(bits), func(t *testing.T) {
@@ -235,17 +260,13 @@ func TestEncodeModularOptions(t *testing.T) {
 	}
 }
 
-// TestEncodeImageCorpus encodes every corpus image with EncodeImage, in
-// groups of the size that the encoder chooses, 0, and of 128 for an image
-// larger than one, and checks that Decode returns its samples. Under the
-// race detector, which makes the encoder ten times as slow, only the
-// images of at most 128 × 128 are encoded.
+// TestEncodeImageCorpus encodes the images of encoderCorpus with
+// EncodeImage, in groups of the size that the encoder chooses, 0, and of
+// 128 for an image larger than one, and checks that Decode returns its
+// samples.
 func TestEncodeImageCorpus(t *testing.T) {
-	for _, c := range imagetest.Corpus() {
+	for _, c := range encoderCorpus() {
 		b := c.Image.Bounds()
-		if raceEnabled && b.Dx()*b.Dy() > 128*128 {
-			continue
-		}
 		for _, dim := range []int{0, 128} {
 			if dim != 0 && max(b.Dx(), b.Dy()) <= dim {
 				continue

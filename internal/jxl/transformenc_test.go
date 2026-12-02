@@ -72,12 +72,16 @@ func checkTransformed(t *testing.T, p *transformed, want []Channel) {
 // decode to the channels: each RCT, the palette of the colours, and a
 // palette of the values of each channel, on images in colour or grey,
 // with an extra channel of the same size or subsampled, and of 1 to 16
-// bits.
+// bits. Under the race detector, each layout is checked in one depth,
+// and each depth in one layout.
 func TestTransformedStreams(t *testing.T) {
-	for _, bits := range []uint32{1, 8, 12, 16} {
+	for i, bits := range []uint32{1, 8, 12, 16} {
 		top := int32(1)<<bits - 1
 		vals := []int32{0, top, top / 3, top / 2, top / 5}
-		for _, layout := range []string{"gray", "rgb", "rgba", "rgb-subsampled"} {
+		for j, layout := range []string{"gray", "rgb", "rgba", "rgb-subsampled"} {
+			if raceEnabled && i != j {
+				continue
+			}
 			t.Run(fmt.Sprintf("%s/%d", layout, bits), func(t *testing.T) {
 				t.Parallel()
 				rng := rand.New(rand.NewPCG(uint64(bits), uint64(len(layout))))
@@ -137,8 +141,8 @@ func TestTransformedStreams(t *testing.T) {
 // TestChooseStream checks the transforms that the encoder chooses for
 // corpus images that each call for one, and that the stream it chooses is
 // no larger than the stream without transforms. It is skipped under the
-// race detector, as the larger corpus images are in
-// TestEncodeModularCorpus.
+// race detector, as the encoder chooses the streams of the smaller images
+// of TestEncodeModularCorpus.
 func TestChooseStream(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector makes the encoder ten times as slow")

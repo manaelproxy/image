@@ -49,24 +49,30 @@ var modularFixtures = []struct{ name, corpus string }{
 	{"modular-group-palettes.jxl", "odd-129x67"},
 }
 
-// corpusChannels returns the channels of the corpus image name: grey, or
-// red, green, blue and alpha unpremultiplied, without alpha if
-// withAlpha is not set.
+// corpusChannels returns the channels of the corpus image name, as
+// imageSamples returns them.
 func corpusChannels(t *testing.T, name string, withAlpha bool) [][]int32 {
 	t.Helper()
 	i := slices.IndexFunc(imagetest.Corpus(), func(c imagetest.Case) bool { return c.Name == name })
 	if i < 0 {
 		t.Fatalf("no corpus image %s", name)
 	}
-	m := imagetest.Corpus()[i].Image
+	return imageSamples(imagetest.Corpus()[i].Image, withAlpha)
+}
+
+// imageSamples returns the channels of m: grey, or red, green, blue and
+// alpha unpremultiplied, without alpha if withAlpha is not set.
+func imageSamples(m image.Image, withAlpha bool) [][]int32 {
+	b := m.Bounds()
 	if g, ok := m.(*image.Gray); ok {
-		var gray []int32
-		for _, v := range g.Pix {
-			gray = append(gray, int32(v))
+		gray := make([]int32, 0, b.Dx()*b.Dy())
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for _, v := range g.Pix[g.PixOffset(b.Min.X, y):][:b.Dx()] {
+				gray = append(gray, int32(v))
+			}
 		}
 		return [][]int32{gray}
 	}
-	b := m.Bounds()
 	n := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
 	draw.Draw(n, n.Rect, m, b.Min, draw.Src)
 	chans := make([][]int32, 4)
@@ -500,8 +506,13 @@ func TestDecodeModularGroupsMalformed(t *testing.T) {
 // several groups with each section cut short, which must return
 // io.ErrUnexpectedEOF or, for a section that codes no channels, decode,
 // and corrupted, which must return a documented error or decode, and
-// not panic.
+// not panic. Under the race detector, each fixture is corrupted in 30
+// ways rather than 300.
 func TestDecodeModularGroupsFixturesMalformed(t *testing.T) {
+	mutations := 300
+	if raceEnabled {
+		mutations = 30
+	}
 	for _, fx := range modularFixtures {
 		b := readFixture(t, fx.name)
 		p, err := parseFile(b)
@@ -522,7 +533,7 @@ func TestDecodeModularGroupsFixturesMalformed(t *testing.T) {
 					}
 				}
 			}
-			for i, m := range imagetest.Mutations(b, 2, 300) {
+			for i, m := range imagetest.Mutations(b, 2, mutations) {
 				p, err := parseFile(m)
 				if err != nil {
 					continue
@@ -645,8 +656,13 @@ func TestDecodeModularChannelShapes(t *testing.T) {
 // TestDecodeModularFixturesMalformed decodes the fixtures with their
 // section cut short, which must return io.ErrUnexpectedEOF, and
 // corrupted, which must return a documented error or decode, and not
-// panic.
+// panic. Under the race detector, each fixture is corrupted in 30 ways
+// rather than 300.
 func TestDecodeModularFixturesMalformed(t *testing.T) {
+	mutations := 300
+	if raceEnabled {
+		mutations = 30
+	}
 	for _, fx := range modularFixtures {
 		t.Run(fx.name, func(t *testing.T) {
 			b := readFixture(t, fx.name)
@@ -669,7 +685,7 @@ func TestDecodeModularFixturesMalformed(t *testing.T) {
 					t.Fatalf("section of %d of %d bytes: returned %v", end-sec.Start, sec.End-sec.Start, err)
 				}
 			}
-			for i, m := range imagetest.Mutations(b, 2, 300) {
+			for i, m := range imagetest.Mutations(b, 2, mutations) {
 				p, err := parseFile(m)
 				if err != nil {
 					continue

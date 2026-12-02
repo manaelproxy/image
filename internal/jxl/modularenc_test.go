@@ -68,7 +68,7 @@ func corpusImage(t *testing.T, c imagetest.Case, deep bool) (*Headers, []Channel
 		extra = append(extra, a)
 	}
 	h := encodeHeadersOf(uint32(b.Dx()), uint32(b.Dy()), color, bits, extra...)
-	pix := corpusChannels(t, c.Name, alpha)
+	pix := imageSamples(c.Image, alpha)
 	chans := make([]Channel, len(pix))
 	for i, p := range pix {
 		if deep {
