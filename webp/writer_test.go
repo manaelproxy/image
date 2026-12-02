@@ -182,7 +182,7 @@ func TestWriteContainerFixtures(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			if err := writeContainer(&buf, &tt.m); err != nil {
+			if err := writeContainer(&buf, &tt.m, &metadata{}); err != nil {
 				t.Fatalf("writeContainer: %v", err)
 			}
 			if got := buf.Bytes(); !bytes.Equal(got, tt.want) {
@@ -205,7 +205,7 @@ func TestWriteContainerLargePayload(t *testing.T) {
 		alpha: &alphaData{bitstream: alpha},
 	}
 	var buf bytes.Buffer
-	if err := writeContainer(&buf, &m); err != nil {
+	if err := writeContainer(&buf, &m, &metadata{}); err != nil {
 		t.Fatalf("writeContainer: %v", err)
 	}
 	want := cat(
@@ -274,7 +274,7 @@ func TestWriteContainerInvalid(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			err := writeContainer(&buf, &tt.m)
+			err := writeContainer(&buf, &tt.m, &metadata{})
 			if !errors.Is(err, errContainer) {
 				t.Fatalf("writeContainer error = %v, want one wrapping errContainer", err)
 			}
@@ -309,12 +309,12 @@ func TestWriteContainerWriterError(t *testing.T) {
 		alpha: &alphaData{bitstream: make([]byte, 16*16)},
 	}
 	var full bytes.Buffer
-	if err := writeContainer(&full, &m); err != nil {
+	if err := writeContainer(&full, &m, &metadata{}); err != nil {
 		t.Fatalf("writeContainer: %v", err)
 	}
 	for _, limit := range []int{0, 1, 12, 50, 300, full.Len() - 1} {
 		w := &errWriter{limit: limit}
-		if err := writeContainer(w, &m); err != errWrite {
+		if err := writeContainer(w, &m, &metadata{}); err != errWrite {
 			t.Errorf("limit %d: writeContainer error = %v, want %v", limit, err, errWrite)
 		}
 	}
@@ -329,7 +329,7 @@ func TestWriteContainerDecode(t *testing.T) {
 		c := color.NRGBA{R: 0x12, G: 0x34, B: 0x56, A: 0x78}
 		m := stillImage{width: 3, height: 2, lossless: true, bitstream: solidVP8L(3, 2, c)}
 		var buf bytes.Buffer
-		if err := writeContainer(&buf, &m); err != nil {
+		if err := writeContainer(&buf, &m, &metadata{}); err != nil {
 			t.Fatalf("writeContainer: %v", err)
 		}
 		img, err := Decode(bytes.NewReader(buf.Bytes()))
@@ -375,7 +375,7 @@ func TestWriteContainerDecode(t *testing.T) {
 	for _, tt := range configs {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			if err := writeContainer(&buf, &tt.m); err != nil {
+			if err := writeContainer(&buf, &tt.m, &metadata{}); err != nil {
 				t.Fatalf("writeContainer: %v", err)
 			}
 			cfg, err := DecodeConfig(bytes.NewReader(buf.Bytes()))
@@ -902,5 +902,223 @@ func TestEncodeAllWriterError(t *testing.T) {
 				t.Errorf("EncodeAll(%+v) failing after %d bytes: error = %v, want %v", o, n, err, errWrite)
 			}
 		}
+	}
+}
+
+// Metadata of odd lengths, so that their chunks are padded, RFC 9649,
+// Section 2.3. Encode does not read them, so the ICC profile need not be
+// one.
+var (
+	testICCProfile = []byte("an ICC profile, which is not parsed")
+	testExifBig    = []byte("MM\x00*\x00\x00\x00\x08\x00")
+	testExifLittle = []byte("II*\x00\x08\x00\x00\x00\x00")
+	testXMP        = []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`)
+)
+
+// metadataCase is a set of metadata fields and the chunks they are
+// written in.
+type metadataCase struct {
+	name           string
+	icc, exif, xmp []byte
+	flags          byte
+	before, after  []chunk
+}
+
+// metadataCases returns each metadata field alone, both Exif byte orders,
+// and every field together.
+func metadataCases() []metadataCase {
+	return []metadataCase{
+		{name: "icc", icc: testICCProfile, flags: vp8xICCFlag, before: []chunk{{"ICCP", testICCProfile}}},
+		{name: "exif-big-endian", exif: testExifBig, flags: vp8xExifFlag, after: []chunk{{"EXIF", testExifBig}}},
+		{name: "exif-little-endian", exif: testExifLittle, flags: vp8xExifFlag, after: []chunk{{"EXIF", testExifLittle}}},
+		{name: "xmp", xmp: testXMP, flags: vp8xXMPFlag, after: []chunk{{"XMP ", testXMP}}},
+		{
+			name: "all", icc: testICCProfile, exif: testExifBig, xmp: testXMP,
+			flags:  vp8xICCFlag | vp8xExifFlag | vp8xXMPFlag,
+			before: []chunk{{"ICCP", testICCProfile}},
+			after:  []chunk{{"EXIF", testExifBig}, {"XMP ", testXMP}},
+		},
+	}
+}
+
+// checkChunks checks that got are the chunks of want, payloads included.
+func checkChunks(t *testing.T, got, want []chunk) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%d chunks, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].id != want[i].id || !bytes.Equal(got[i].data, want[i].data) {
+			t.Errorf("chunk %d is %q of %d bytes, want %q of %d bytes", i, got[i].id, len(got[i].data), want[i].id, len(want[i].data))
+		}
+	}
+}
+
+// TestEncodeMetadata checks that Encode writes the metadata it is given
+// in the extended format, RFC 9649, Section 2.7, for every kind of image:
+// 'VP8X' with the flags of the chunks it holds and the Alpha flag when
+// the image has alpha, 'ICCP' before the image data, and 'EXIF' and
+// 'XMP ' after it, with the image data that Encode writes without
+// metadata, which Decode reads as before.
+func TestEncodeMetadata(t *testing.T) {
+	for _, img := range []struct {
+		name  string
+		m     image.Image
+		o     Options
+		alpha bool
+	}{
+		{"lossy", gradient(30, 20, 0xff), Options{}, false},
+		{"lossy-alpha", gradient(30, 20, 0x80), Options{}, true},
+		{"lossless", gradient(30, 20, 0xff), Options{Lossless: true}, false},
+		{"lossless-alpha", gradient(30, 20, 0x80), Options{Lossless: true}, true},
+	} {
+		plain := encode(t, img.m, &img.o)
+		imageData := chunksOf(t, plain)
+		if imageData[0].id == "VP8X" {
+			imageData = imageData[1:]
+		}
+		want := decodeBoth(t, plain)
+		for _, mc := range metadataCases() {
+			t.Run(img.name+"/"+mc.name, func(t *testing.T) {
+				o := img.o
+				o.ICCProfile, o.Exif, o.XMP = mc.icc, mc.exif, mc.xmp
+				data := encode(t, img.m, &o)
+				flags := mc.flags
+				if img.alpha {
+					flags |= vp8xAlphaFlag
+				}
+				var cs []chunk
+				cs = append(cs, vp8xChunk(flags, 30, 20))
+				cs = append(cs, mc.before...)
+				cs = append(cs, imageData...)
+				cs = append(cs, mc.after...)
+				checkChunks(t, chunksOf(t, data), cs)
+				got := decodeBoth(t, data)
+				if d, err := imagetest.Compare(got, want, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+					t.Errorf("decoded image differs from the one without metadata: %v %v", d, err)
+				}
+			})
+		}
+	}
+}
+
+// TestEncodeEmptyMetadata checks that empty metadata fields write no
+// chunk, so that the file is the one written without them.
+func TestEncodeEmptyMetadata(t *testing.T) {
+	m := gradient(30, 20, 0xff)
+	for _, o := range []Options{{Quality: DefaultQuality}, {Lossless: true}} {
+		want := encode(t, m, &o)
+		o.ICCProfile, o.Exif, o.XMP = []byte{}, []byte{}, []byte{}
+		if got := encode(t, m, &o); !bytes.Equal(got, want) {
+			t.Errorf("Lossless %v: empty metadata wrote chunks %v, want %v", o.Lossless, chunkIDs(t, got), chunkIDs(t, want))
+		}
+	}
+}
+
+// TestEncodeMetadataInvalid checks that Encode and EncodeAll return a
+// FormatError for Exif without a byte-order mark and an UnsupportedError
+// for metadata of more than 16 MiB, and write nothing, and that they
+// accept metadata of 16 MiB.
+func TestEncodeMetadataInvalid(t *testing.T) {
+	large := make([]byte, maxMetadataSize+1)
+	copy(large, testExifBig)
+	formatError := func(err error) bool { var e FormatError; return errors.As(err, &e) }
+	unsupportedError := func(err error) bool { var e UnsupportedError; return errors.As(err, &e) }
+	for _, tc := range []struct {
+		name           string
+		icc, exif, xmp []byte
+		want           func(error) bool
+	}{
+		{name: "exif-jpeg-identifier", exif: append([]byte("Exif\x00\x00"), testExifBig...), want: formatError},
+		{name: "exif-wrong-order", exif: []byte("MM*\x00\x00\x00\x00\x08"), want: formatError},
+		{name: "exif-mixed-mark", exif: []byte("IM*\x00\x08\x00\x00\x00"), want: formatError},
+		{name: "exif-short", exif: []byte("II*"), want: formatError},
+		{name: "icc-too-large", icc: large, want: unsupportedError},
+		{name: "exif-too-large", exif: large, want: unsupportedError},
+		{name: "xmp-too-large", xmp: large, want: unsupportedError},
+		{name: "largest", icc: large[:maxMetadataSize], exif: large[:maxMetadataSize], xmp: large[:maxMetadataSize]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(name string, err error, buf *bytes.Buffer) {
+				t.Helper()
+				if tc.want == nil {
+					if err != nil {
+						t.Errorf("%s: %v", name, err)
+					}
+					return
+				}
+				if !tc.want(err) {
+					t.Errorf("%s error = %v (%T)", name, err, err)
+				}
+				if buf.Len() != 0 {
+					t.Errorf("%s wrote %d bytes before failing", name, buf.Len())
+				}
+			}
+			m := gradient(2, 2, 0xff)
+			var buf bytes.Buffer
+			err := Encode(&buf, m, &Options{ICCProfile: tc.icc, Exif: tc.exif, XMP: tc.xmp})
+			check("Encode", err, &buf)
+			buf.Reset()
+			a := &Animation{Config: image.Config{Width: 2, Height: 2}, Frames: []Frame{{Image: m}}, ICCProfile: tc.icc, Exif: tc.exif, XMP: tc.xmp}
+			err = EncodeAll(&buf, a, nil)
+			check("EncodeAll", err, &buf)
+		})
+	}
+}
+
+// TestEncodeAllMetadata checks that EncodeAll writes the metadata of the
+// Animation in the extended format, RFC 9649, Section 2.7: the flags of
+// the chunks in 'VP8X', 'ICCP' between 'VP8X' and 'ANIM', and 'EXIF' and
+// 'XMP ' after the last 'ANMF', with the frames that EncodeAll writes
+// without metadata, which DecodeAll reads as before.
+func TestEncodeAllMetadata(t *testing.T) {
+	s := imagetest.Sequences()[2]
+	for name, o := range map[string]*Options{"lossy": nil, "lossless": {Lossless: true}} {
+		a := sequenceAnimation(&s, color.NRGBA{}, 0)
+		plain := chunksOf(t, encodeAll(t, a, o))
+		want, err := DecodeAll(bytes.NewReader(encodeAll(t, a, o)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mc := range metadataCases() {
+			t.Run(name+"/"+mc.name, func(t *testing.T) {
+				a.ICCProfile, a.Exif, a.XMP = mc.icc, mc.exif, mc.xmp
+				data := encodeAll(t, a, o)
+				vp8x := chunk{"VP8X", append([]byte(nil), plain[0].data...)}
+				vp8x.data[0] |= mc.flags
+				var cs []chunk
+				cs = append(cs, vp8x)
+				cs = append(cs, mc.before...)
+				cs = append(cs, plain[1:]...)
+				cs = append(cs, mc.after...)
+				checkChunks(t, chunksOf(t, data), cs)
+				got, err := DecodeAll(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkFrames(t, got, want, &Options{Lossless: true})
+			})
+		}
+	}
+}
+
+// TestEncodeAllOptionsMetadata checks that EncodeAll returns a FormatError,
+// and writes nothing, for metadata in its Options, which apply to Encode.
+func TestEncodeAllOptionsMetadata(t *testing.T) {
+	a := &Animation{Config: image.Config{Width: 2, Height: 2}, Frames: []Frame{{Image: gradient(2, 2, 0xff)}}}
+	for _, o := range []*Options{{ICCProfile: testICCProfile}, {Exif: testExifBig}, {XMP: testXMP}, {Lossless: true, XMP: testXMP}} {
+		var buf bytes.Buffer
+		err := EncodeAll(&buf, a, o)
+		var fe FormatError
+		if !errors.As(err, &fe) {
+			t.Errorf("EncodeAll with %+v: error = %v (%T), want a FormatError", o, err, err)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("EncodeAll with %+v wrote %d bytes before failing", o, buf.Len())
+		}
+	}
+	o := &Options{ICCProfile: []byte{}, Exif: []byte{}, XMP: []byte{}}
+	if err := EncodeAll(&bytes.Buffer{}, a, o); err != nil {
+		t.Errorf("EncodeAll with empty metadata in Options: %v", err)
 	}
 }

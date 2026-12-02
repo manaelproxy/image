@@ -28,6 +28,8 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	xwebp "golang.org/x/image/webp"
@@ -480,5 +482,130 @@ func TestVP8AlphaEdgeCases(t *testing.T) {
 				checkLossyPlanes(t, dec.name, got, refYUV, ref)
 			}
 		})
+	}
+}
+
+// Metadata that the WebP metadata tests write: an ICC profile of odd
+// length, which webpmux does not parse, so that its chunk is padded,
+// big-endian Exif of a TIFF header and an empty IFD, and an XMP packet.
+var (
+	webpTestICCProfile = []byte("an ICC profile, which is not parsed")
+	webpTestExif       = []byte("MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00")
+	webpTestXMP        = []byte(`<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"/><?xpacket end="w"?>`)
+)
+
+// webpMetadataCases are the sets of metadata that the WebP encoders are
+// checked with: each item alone, and all of them.
+var webpMetadataCases = []struct {
+	name           string
+	icc, exif, xmp []byte
+}{
+	{"icc", webpTestICCProfile, nil, nil},
+	{"exif", nil, webpTestExif, nil},
+	{"xmp", nil, nil, webpTestXMP},
+	{"all", webpTestICCProfile, webpTestExif, webpTestXMP},
+}
+
+// checkWebPMuxMetadata checks that webpmux reads from data each of icc,
+// exif and xmp byte for byte, and finds none of those that are empty.
+func checkWebPMuxMetadata(t *testing.T, data, icc, exif, xmp []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	writeFile(t, dir, "in.webp", data)
+	for _, item := range []struct {
+		what string
+		want []byte
+	}{{"icc", icc}, {"exif", exif}, {"xmp", xmp}} {
+		out := item.what + ".bin"
+		_, err := webpmux.tryRun(t, dir, "-get", item.what, "in.webp", "-o", out)
+		if len(item.want) == 0 {
+			if err == nil || !strings.Contains(err.Error(), "WEBP_MUX_NOT_FOUND") {
+				t.Errorf("webpmux -get %s of a file without it: %v", item.what, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("webpmux -get %s: %v", item.what, err)
+		} else if got := readFile(t, filepath.Join(dir, out)); !bytes.Equal(got, item.want) {
+			t.Errorf("webpmux -get %s returned %q, want %q", item.what, got, item.want)
+		}
+	}
+}
+
+// TestWebPEncodeMetadata encodes an opaque and a translucent corpus image
+// with webp.Encode, lossily and losslessly, and the first sequence with
+// webp.EncodeAll, with each set of metadata. webpmux must read back each
+// item byte for byte. dwebp and golang.org/x/image/webp must decode a
+// still file to the image that they decode from the file without
+// metadata, and anim_dump an animation to the canvases that it assembles
+// from the file without metadata.
+func TestWebPEncodeMetadata(t *testing.T) {
+	var images []imagetest.Case
+	for _, opaque := range []bool{true, false} {
+		for _, c := range imagetest.Corpus() {
+			if imagetest.Opaque(c.Image) == opaque {
+				images = append(images, c)
+				break
+			}
+		}
+	}
+	stillOptions := []struct {
+		name string
+		o    webp.Options
+	}{{"lossless", webp.Options{Lossless: true}}, {"q75", webp.Options{Quality: 75}}}
+	for _, c := range images {
+		for _, enc := range stillOptions {
+			plain := encodeWebP(t, c.Image, &enc.o)
+			for _, mc := range webpMetadataCases {
+				t.Run(c.Name+"/"+enc.name+"/"+mc.name, func(t *testing.T) {
+					o := enc.o
+					o.ICCProfile, o.Exif, o.XMP = mc.icc, mc.exif, mc.xmp
+					data := encodeWebP(t, c.Image, &o)
+					checkWebPMuxMetadata(t, data, mc.icc, mc.exif, mc.xmp)
+					if d, err := imagetest.Compare(dwebpDecode(t, data), dwebpDecode(t, plain), imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+						t.Errorf("dwebp decoded the file differently from the one without metadata: %v %v", d, err)
+					}
+					want, err := xwebp.Decode(bytes.NewReader(plain))
+					if err != nil {
+						t.Fatalf("x/image/webp, the file without metadata: %v", err)
+					}
+					got, err := decodeSafely(webpDecoders[0], data)
+					if err != nil {
+						t.Errorf("x/image/webp: %v", err)
+					} else if d, err := imagetest.Compare(got, want, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+						t.Errorf("x/image/webp decoded the file differently from the one without metadata: %v %v", d, err)
+					}
+				})
+			}
+		}
+	}
+
+	s := imagetest.Sequences()[0]
+	for _, enc := range webpAnimEncoders {
+		a := sequenceAnimation(&s)
+		var buf bytes.Buffer
+		if err := webp.EncodeAll(&buf, a, enc.o); err != nil {
+			t.Fatal(err)
+		}
+		want := animDumpDecode(t, buf.Bytes())
+		for _, mc := range webpMetadataCases {
+			t.Run(s.Name+"/animation/"+enc.name+"/"+mc.name, func(t *testing.T) {
+				a.ICCProfile, a.Exif, a.XMP = mc.icc, mc.exif, mc.xmp
+				var buf bytes.Buffer
+				if err := webp.EncodeAll(&buf, a, enc.o); err != nil {
+					t.Fatal(err)
+				}
+				checkWebPMuxMetadata(t, buf.Bytes(), mc.icc, mc.exif, mc.xmp)
+				got := animDumpDecode(t, buf.Bytes())
+				if len(got) != len(want) {
+					t.Fatalf("anim_dump assembled %d canvases, want %d", len(got), len(want))
+				}
+				for i := range want {
+					if d, err := imagetest.Compare(got[i], want[i], imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+						t.Errorf("canvas %d differs from the one without metadata: %v %v", i, d, err)
+					}
+				}
+			})
+		}
 	}
 }

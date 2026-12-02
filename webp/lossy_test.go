@@ -37,7 +37,7 @@ func encodeLossyFile(t *testing.T, m image.Image, quality int) (*stillImage, []b
 		t.Fatalf("encodeLossy: %v", err)
 	}
 	var buf bytes.Buffer
-	if err := writeContainer(&buf, s); err != nil {
+	if err := writeContainer(&buf, s, &metadata{}); err != nil {
 		t.Fatalf("writeContainer: %v", err)
 	}
 	return s, buf.Bytes()

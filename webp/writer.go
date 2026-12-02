@@ -21,6 +21,7 @@
 package webp
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -43,6 +44,12 @@ const (
 	// numbered MSB 0 (RFC 9649, Section 2.2), so the 'L' at bit 3 of
 	// Figure 7 is 0x10.
 	vp8xAlphaFlag = 0x10
+	// vp8xICCFlag, vp8xExifFlag and vp8xXMPFlag are the ICC profile (I),
+	// Exif metadata (E) and XMP metadata (X) bits of the same byte, bits
+	// 2, 4 and 5 of Figure 7.
+	vp8xICCFlag  = 0x20
+	vp8xExifFlag = 0x08
+	vp8xXMPFlag  = 0x04
 
 	// maxFrameDuration is the largest Frame Duration of an 'ANMF' chunk,
 	// a 24-bit count of milliseconds, RFC 9649, Section 2.7.1.1.
@@ -79,6 +86,26 @@ type Options struct {
 	// Lossless selects the lossless format of RFC 9649, Section 3, which
 	// keeps every pixel exactly, instead of the lossy VP8 format.
 	Lossless bool
+
+	// ICCProfile, Exif and XMP are the metadata that Encode writes with
+	// the image, which an image.Image cannot carry, each nil or empty for
+	// none. They are written as they are given and not parsed, so a
+	// caller that rotates the pixels passes Exif and XMP whose orientation
+	// it has reset, or none.
+	//
+	// ICCProfile is an ICC profile, written in an 'ICCP' chunk, RFC 9649,
+	// Section 2.7.1.4. Exif is the TIFF-structured Exif data, starting with
+	// its byte-order mark, "II*\x00" or "MM\x00*", without the "Exif\x00\x00"
+	// identifier that JPEG puts before it, as PNG's eXIf chunk holds it;
+	// it is written in an 'EXIF' chunk, Section 2.7.1.5. XMP is the
+	// serialized XMP packet in UTF-8, written in an 'XMP ' chunk.
+	//
+	// EncodeAll takes them from the Animation instead, so that an
+	// animation has one source of metadata, and returns a FormatError
+	// when any of them is set here.
+	ICCProfile []byte
+	Exif       []byte
+	XMP        []byte
 }
 
 // Encode writes the image m to w in WebP format. A nil o encodes lossily
@@ -92,11 +119,19 @@ type Options struct {
 // the lossy format replaces it. The colour of a premultiplied image, such
 // as *image.RGBA, is divided by its alpha first, as color.NRGBAModel does.
 //
-// The file holds one still image and no metadata, in the layout RFC 9649
-// recommends for it: the simple lossy format (Section 2.5) for an opaque
-// lossy image, the extended format with an 'ALPH' chunk (Section 2.7) for a
-// lossy image with alpha, and the simple lossless format (Section 2.6) for
-// a lossless one. An error from w is returned as is.
+// The metadata of o is checked before anything is written, too: Exif
+// that does not start with a byte-order mark returns a FormatError, and
+// an ICC profile, Exif or XMP of more than 16 MiB an UnsupportedError.
+//
+// The file holds one still image in the layout RFC 9649 recommends for
+// it: the simple lossy format (Section 2.5) for an opaque lossy image, the
+// simple lossless format (Section 2.6) for a lossless one, and the
+// extended format (Section 2.7) for a lossy image with alpha, whose
+// 'ALPH' chunk needs it, or for an image with metadata. The extended
+// format holds, in this order, a 'VP8X' chunk with the flags of the
+// chunks that follow, the 'ICCP' chunk, the image data, and the 'EXIF'
+// and 'XMP ' chunks, each metadata chunk only when its field is not
+// empty. An error from w is returned as is.
 func Encode(w io.Writer, m image.Image, o *Options) error {
 	if m == nil {
 		return FormatError("nil image")
@@ -105,13 +140,20 @@ func Encode(w io.Writer, m image.Image, o *Options) error {
 	if b.Dx() < 1 || b.Dy() < 1 || b.Dx() > maxDimension || b.Dy() > maxDimension {
 		return FormatError(fmt.Sprintf("image size %dx%d is outside 1x1 to %dx%d", b.Dx(), b.Dy(), maxDimension, maxDimension))
 	}
+	var md metadata
+	if o != nil {
+		md = metadata{iccProfile: o.ICCProfile, exif: o.Exif, xmp: o.XMP}
+	}
+	if err := md.check(); err != nil {
+		return err
+	}
 
 	quality, lossless := o.settings()
 	s, err := encodeImage(m, quality, lossless)
 	if err != nil {
 		return err
 	}
-	return writeContainer(w, s)
+	return writeContainer(w, s, &md)
 }
 
 // settings returns the quality and the format that o selects, with the
@@ -153,19 +195,27 @@ func encodeImage(m image.Image, quality int, lossless bool) (*stillImage, error)
 // nor reduces them to the rectangle that changes, nor chooses their
 // blending, disposal or format.
 //
+// a.ICCProfile, a.Exif and a.XMP are written as Options describes them
+// for Encode, and o, whose metadata fields apply only to Encode, must
+// leave them empty.
+//
 // The animation is checked before anything is written. A nil animation,
 // one without frames, a frame with a nil image, a frame outside the canvas
 // or at an odd offset, a canvas outside 1x1 to 16383x16383, a negative
 // duration or one of more than 16777215 milliseconds, a loop count outside
-// 0 to 65535, and an undefined blending or disposal method all return a
-// FormatError, as does an animation whose file would exceed the 4 GiB
-// that RIFF can hold, which is known once every frame is encoded and still
-// before anything is written. An error from w is returned as is.
+// 0 to 65535, an undefined blending or disposal method, metadata set in
+// o, and Exif without a byte-order mark all return a FormatError, as does
+// an animation whose file would exceed the 4 GiB that RIFF can hold,
+// which is known once every frame is encoded and still before anything is
+// written. An ICC profile, Exif or XMP of more than 16 MiB returns an
+// UnsupportedError. An error from w is returned as is.
 //
 // The file is in the extended format, Section 2.7: a 'VP8X' chunk with the
-// Animation flag, and the Alpha flag when any frame has alpha, an 'ANIM'
-// chunk and one 'ANMF' chunk per frame, in order. Each frame's image data
-// is the same as Encode writes for the frame's image: a lossy bitstream,
+// Animation flag, the Alpha flag when any frame has alpha, and the flag of
+// each metadata chunk that follows, the 'ICCP' chunk, an 'ANIM' chunk, one
+// 'ANMF' chunk per frame, and the 'EXIF' and 'XMP ' chunks, in that order,
+// each metadata chunk only when its field is not empty. Each frame's image
+// data is the same as Encode writes for the frame's image: a lossy bitstream,
 // preceded by an 'ALPH' chunk when the frame has alpha, or a lossless one.
 // DecodeAll returns the frames' rectangles, durations and methods as they
 // were given, for an animation within the limits on frames and pixels
@@ -177,6 +227,13 @@ func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 	if err := a.check(); err != nil {
 		return err
 	}
+	if o != nil && (len(o.ICCProfile) != 0 || len(o.Exif) != 0 || len(o.XMP) != 0) {
+		return FormatError("metadata in Options, which EncodeAll takes from the Animation")
+	}
+	md := metadata{iccProfile: a.ICCProfile, exif: a.Exif, xmp: a.XMP}
+	if err := md.check(); err != nil {
+		return err
+	}
 	quality, lossless := o.settings()
 
 	// RFC 9649, Section 2.7.1.1, Figure 8: the Background Color in
@@ -184,17 +241,17 @@ func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 	bg := a.Background
 	anim := binary.LittleEndian.AppendUint16([]byte{bg.B, bg.G, bg.R, bg.A}, uint16(a.LoopCount))
 
-	// Section 2.7: 'VP8X', then 'ANIM', then the 'ANMF' chunks. The
-	// 'VP8X' flags are set once every frame is known.
+	// Section 2.7: 'VP8X', 'ICCP', 'ANIM', the 'ANMF' chunks, then 'EXIF'
+	// and 'XMP '. The Alpha flag of 'VP8X' is set once every frame is
+	// known.
 	vp8x := make([]byte, vp8xPayloadSize)
-	vp8x[0] = vp8xAnimationFlag
+	vp8x[0] = vp8xAnimationFlag | md.flags()
 	putUint24(vp8x[4:], uint32(a.Config.Width-1))
 	putUint24(vp8x[7:], uint32(a.Config.Height-1))
-	chunks := make([]riff.Chunk, 0, 2+len(a.Frames))
-	chunks = append(chunks,
-		riff.Chunk{ID: fourCCVP8X, Data: [][]byte{vp8x}},
-		riff.Chunk{ID: fourCCANIM, Data: [][]byte{anim}},
-	)
+	chunks := make([]riff.Chunk, 0, 5+len(a.Frames))
+	chunks = append(chunks, riff.Chunk{ID: fourCCVP8X, Data: [][]byte{vp8x}})
+	chunks = md.appendProfile(chunks)
+	chunks = append(chunks, riff.Chunk{ID: fourCCANIM, Data: [][]byte{anim}})
 	for i := range a.Frames {
 		f := &a.Frames[i]
 		s, err := encodeImage(f.Image, quality, lossless)
@@ -211,6 +268,7 @@ func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 		}
 		chunks = append(chunks, riff.Nest(fourCCANMF, f.header(), s.appendChunks(nil)))
 	}
+	chunks = md.appendMetadata(chunks)
 
 	// Section 2.4 limits the RIFF File Size to 2^32 - 10 bytes.
 	if size := riff.FormSize(chunks); size > maxRIFFSize {
@@ -301,9 +359,90 @@ type alphaData struct {
 	bitstream []byte
 }
 
+// metadata is the ICC profile, Exif and XMP that Encode or EncodeAll
+// writes, RFC 9649, Sections 2.7.1.4 and 2.7.1.5, each as it is given.
+type metadata struct {
+	iccProfile, exif, xmp []byte
+}
+
+// Exif byte-order marks, the first four bytes of TIFF-structured Exif
+// data: "II" for little-endian or "MM" for big-endian, then the number 42
+// as a uint16 in that byte order.
+var (
+	exifLittleEndian = []byte("II*\x00")
+	exifBigEndian    = []byte("MM\x00*")
+)
+
+// check checks md against the forms and bounds that Options documents,
+// before anything is written.
+func (md *metadata) check() error {
+	for _, item := range []struct {
+		name string
+		data []byte
+	}{{"ICC profile", md.iccProfile}, {"Exif", md.exif}, {"XMP", md.xmp}} {
+		if len(item.data) > maxMetadataSize {
+			return UnsupportedError(fmt.Sprintf("%s of %d bytes, more than %d", item.name, len(item.data), maxMetadataSize))
+		}
+	}
+	// RFC 9649 says only that the chunk holds Exif metadata. The package
+	// takes it in the form of PNG Third Edition, Section 11.3.4.5: the
+	// Exif profile without the identifier code of JPEG's APP1 segment,
+	// which starts with the TIFF byte-order mark. A caller that passes
+	// JPEG's form instead gets an error rather than a file that readers
+	// of the other form misread.
+	if len(md.exif) != 0 && !bytes.HasPrefix(md.exif, exifLittleEndian) && !bytes.HasPrefix(md.exif, exifBigEndian) {
+		return FormatError("Exif does not start with a byte-order mark, II*\\x00 or MM\\x00*")
+	}
+	return nil
+}
+
+// empty reports whether md holds no metadata, so that a still image may
+// be written in a simple format.
+func (md *metadata) empty() bool {
+	return len(md.iccProfile) == 0 && len(md.exif) == 0 && len(md.xmp) == 0
+}
+
+// flags returns the 'VP8X' flags of the chunks that md is written in,
+// RFC 9649, Section 2.7, Figure 7.
+func (md *metadata) flags() byte {
+	var f byte
+	if len(md.iccProfile) != 0 {
+		f |= vp8xICCFlag
+	}
+	if len(md.exif) != 0 {
+		f |= vp8xExifFlag
+	}
+	if len(md.xmp) != 0 {
+		f |= vp8xXMPFlag
+	}
+	return f
+}
+
+// appendProfile appends to chunks the 'ICCP' chunk of md, if any, which
+// RFC 9649, Section 2.7.1.4, puts before the image data, and Section 2.7
+// after 'VP8X' and before 'ANIM'.
+func (md *metadata) appendProfile(chunks []riff.Chunk) []riff.Chunk {
+	if len(md.iccProfile) != 0 {
+		chunks = append(chunks, riff.Chunk{ID: fourCCICCP, Data: [][]byte{md.iccProfile}})
+	}
+	return chunks
+}
+
+// appendMetadata appends to chunks the 'EXIF' and 'XMP ' chunks of md, if
+// any, which RFC 9649, Section 2.7, puts after the image data in that
+// order.
+func (md *metadata) appendMetadata(chunks []riff.Chunk) []riff.Chunk {
+	if len(md.exif) != 0 {
+		chunks = append(chunks, riff.Chunk{ID: fourCCEXIF, Data: [][]byte{md.exif}})
+	}
+	if len(md.xmp) != 0 {
+		chunks = append(chunks, riff.Chunk{ID: fourCCXMP, Data: [][]byte{md.xmp}})
+	}
+	return chunks
+}
+
 // stillImage describes a still WebP file to be written by writeContainer,
-// or the image data of an animation frame that EncodeAll writes. Metadata
-// chunks are outside the package's scope and are never written.
+// or the image data of an animation frame that EncodeAll writes.
 type stillImage struct {
 	width, height int
 	// lossless selects a 'VP8L' bitstream chunk; otherwise it is 'VP8 '.
@@ -324,35 +463,42 @@ func containerError(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{errContainer}, args...)...)
 }
 
-// writeContainer writes m to w as a RIFF/WEBP file. It chooses the layout
-// RFC 9649 recommends for m:
+// writeContainer writes m with the metadata md, which has been checked, to
+// w as a RIFF/WEBP file. It chooses the layout RFC 9649 recommends for m:
 //
 //   - the simple lossy format, RIFF + 'VP8 ' (Section 2.5), for an opaque
-//     lossy image;
+//     lossy image without metadata;
 //   - the simple lossless format, RIFF + 'VP8L' (Section 2.6), for a
-//     lossless image, with or without alpha;
-//   - the extended format, RIFF + 'VP8X' + 'ALPH' + 'VP8 ' (Sections 2.7
-//     and 2.7.3, Figure 15), for a lossy image with alpha.
+//     lossless image without metadata, with or without alpha;
+//   - the extended format, RIFF + 'VP8X' + 'ICCP' + image data + 'EXIF' +
+//     'XMP ' (Section 2.7), for a lossy image with alpha, whose image data
+//     is 'ALPH' + 'VP8 ' (Section 2.7.3, Figure 15), or an image with
+//     metadata, each metadata chunk present only when md holds it.
 //
 // m is validated before anything is written, so a validation error leaves w
 // untouched. An error from w is returned as is.
-func writeContainer(w io.Writer, m *stillImage) error {
+func writeContainer(w io.Writer, m *stillImage, md *metadata) error {
 	if err := m.validate(); err != nil {
 		return err
 	}
 
 	var chunks []riff.Chunk
-	if m.alpha != nil {
-		// RFC 9649, Section 2.7, Figure 7. Only the Alpha flag is set: the
-		// writer emits no ICC profile, metadata or animation, and the
-		// reserved bits MUST be 0.
+	if m.alpha != nil || !md.empty() {
+		// RFC 9649, Section 2.7, Figure 7: the flags of the chunks that
+		// follow, without Animation, and the reserved bits, which MUST be
+		// 0.
 		vp8x := make([]byte, vp8xPayloadSize)
-		vp8x[0] = vp8xAlphaFlag
+		vp8x[0] = md.flags()
+		if m.hasAlpha() {
+			vp8x[0] |= vp8xAlphaFlag
+		}
 		putUint24(vp8x[4:], uint32(m.width-1))
 		putUint24(vp8x[7:], uint32(m.height-1))
 		chunks = append(chunks, riff.Chunk{ID: fourCCVP8X, Data: [][]byte{vp8x}})
+		chunks = md.appendProfile(chunks)
 	}
 	chunks = m.appendChunks(chunks)
+	chunks = md.appendMetadata(chunks)
 
 	// RFC 9649, Section 2.4 limits the RIFF File Size to 2^32 - 10 bytes,
 	// below what the 32-bit field itself can hold.

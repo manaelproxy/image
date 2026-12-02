@@ -31,14 +31,14 @@ The module is released as v0.x, so its API may still change between minor versio
 
 ### WebP
 
-| Feature                               | Decode       | Encode       |
-| ------------------------------------- | ------------ | ------------ |
-| Lossy (`VP8 `)                        | Supported    | Supported    |
-| Lossless (`VP8L`)                     | Supported    | Supported    |
-| Alpha (`ALPH` with lossy, VP8L alpha) | Supported    | Supported    |
-| Extended format header (`VP8X`)       | Supported    | Supported    |
-| Animation (`ANIM`, `ANMF`)            | Supported    | Supported    |
-| Metadata (`ICCP`, `EXIF`, `XMP `)     | Skipped      | Not written  |
+| Feature                               | Decode    | Encode           |
+| ------------------------------------- | --------- | ---------------- |
+| Lossy (`VP8 `)                        | Supported | Supported        |
+| Lossless (`VP8L`)                     | Supported | Supported        |
+| Alpha (`ALPH` with lossy, VP8L alpha) | Supported | Supported        |
+| Extended format header (`VP8X`)       | Supported | Supported        |
+| Animation (`ANIM`, `ANMF`)            | Supported | Supported        |
+| Metadata (`ICCP`, `EXIF`, `XMP `)     | Skipped   | Written as given |
 
 The decoder and the encoder are written from the specifications, for the container and for the VP8 and VP8L bitstreams and the `ALPH` data alike; each frame of an animation is decoded as a still image would be. [`golang.org/x/image/webp`](https://pkg.go.dev/golang.org/x/image/webp) serves only as an independent control in the interoperability tests and benchmarks.
 
@@ -194,7 +194,7 @@ The colour description that applies is that of the `colr` property of the image 
 
 ### Options
 
-`Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`. `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
+`Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`, and the metadata fields described under [Metadata](#metadata). `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
 
 APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLevel` of `png.Encoder`, applied to every image, and `ReduceFrames`, described with `apng.EncodeAll` below; a nil `*Options` means `png.DefaultCompression` with frames written as they are given. `hdrpng.Options` holds only the `CompressionLevel`, applied to the image data and to the ICC profile, and a nil `*Options` means `png.DefaultCompression`.
 
@@ -209,6 +209,20 @@ No `Options` sets how many goroutines an encoder or a decoder runs in, since the
 Alpha is preserved when present, exactly in lossy WebP as well, whose `ALPH` chunk is coded losslessly, and in AVIF, whose alpha auxiliary image is coded losslessly at every quality, rounded to 8 bits. An image whose alpha is fully opaque is encoded without an alpha channel.
 
 Lossless WebP also keeps the colour of fully transparent pixels, as `image/png` does, so that decoding returns exactly the pixels that were encoded. Lossy WebP does not keep it: the encoder replaces it, so that it costs nothing to code and does not bleed into the visible pixels at the edge.
+
+### Metadata
+
+The `webp` encoders write the ICC profile, Exif and XMP metadata that the caller gives, so that an image converted to WebP keeps its colours and its metadata. Keeping the metadata is the library's job and dropping it the caller's choice: a caller leaves out what it does not want. The WebP decoder skips the metadata, as the [scope table](#webp) says.
+
+Each item is a `[]byte` field named `ICCProfile`, `Exif` or `XMP`, as `hdrpng` and `ultrahdr` name the ICC profile. `webp.Options` holds them for `Encode`, whose `image.Image` cannot carry them, and `webp.Animation` for `EncodeAll`, which returns a `FormatError` when they are set in its `Options`, so that an animation has one source of metadata.
+
+The metadata is passed through: it is written as it is given, and not parsed, applied or rewritten, and the pixels are not converted to or from the ICC profile. `Exif` is the TIFF-structured Exif data starting with its byte-order mark, `II*\0` or `MM\0*`, as PNG's `eXIf` chunk holds it, without the `Exif\0\0` identifier that JPEG puts before it. `XMP` is the serialized XMP packet in UTF-8.
+
+An empty field means no metadata. The encoders return a `FormatError` for Exif that does not start with a byte-order mark, and an `UnsupportedError` for an item of more than 16 MiB, the bound that `hdrpng` applies to ICC profiles, before writing anything.
+
+No package applies an Exif or XMP orientation to the pixels, and the encoders write the metadata as it is given, so a caller that rotates the pixels passes Exif and XMP whose orientation it has reset, or none.
+
+A WebP file that holds metadata is in the extended format of RFC 9649, Section 2.7, even for an opaque still image that `Encode` otherwise writes in a simple format. Its `VP8X` chunk has the flags of the metadata chunks it holds, the `ICCP` chunk comes before the image data or the `ANIM` chunk, and the `EXIF` and `XMP ` chunks come after the image data or the last `ANMF` chunk, in the order that Section 2.7 gives.
 
 ### Errors
 
@@ -231,7 +245,7 @@ func (a *Animation) Canvases() iter.Seq2[int, *image.NRGBA]
 
 `DecodeAllConfig` is to `DecodeAll` what `DecodeConfig` is to `Decode`. It returns an `AnimationConfig` with the canvas configuration, as `Animation.Config` holds it, the number of frames, and the number of pixels of all the frames together. It reports a still file as its one frame, so that one check serves every file.
 
-`EncodeAll` takes an `Animation` of the same form and writes each frame as it is given, with its rectangle, duration, blending and disposal, so that `DecodeAll` returns it again. It returns a `FormatError`, before writing anything, for an animation without frames, a frame outside the canvas or at an odd offset, a canvas larger than the format's maximum, or a duration or loop count that its field cannot hold. Durations are rounded to the nearest millisecond.
+`EncodeAll` takes an `Animation` of the same form and writes each frame as it is given, with its rectangle, duration, blending and disposal, so that `DecodeAll` returns it again, and the metadata of the `Animation`, described under [Metadata](#metadata). It returns a `FormatError`, before writing anything, for an animation without frames, a frame outside the canvas or at an odd offset, a canvas larger than the format's maximum, or a duration or loop count that its field cannot hold. Durations are rounded to the nearest millisecond.
 
 `EncodeAll` makes no choice of its own: it does not compare frames, reduce them to the rectangle that changes, or choose their blending, disposal or format. An encoder such as `img2webp` searches for those, and the specification leaves them to the encoder.
 
