@@ -22,6 +22,7 @@ package jxl
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"image/color"
 	"math/rand/v2"
@@ -761,6 +762,46 @@ func FuzzEncodeImage(f *testing.F) {
 		}
 		e := encodeImage(t, m, opts)
 		e.check(t, want, width, height, gray, alpha, alpha && !straight, bits, level)
+	})
+}
+
+// FuzzEncodeLF checks that encodeLF encodes the LF image and the HF
+// metadata of any XYB frame of linear RGB samples, with any quantiser
+// whose fields can be coded, as DecodeLF decodes them back, or returns
+// errLFRange for a quantiser too fine for the samples. A frame spans two
+// LF groups across or down when layout asks for it.
+func FuzzEncodeLF(f *testing.F) {
+	f.Add([]byte{}, uint8(0), uint8(0), uint16(0), uint8(0), uint8(0), uint8(0))
+	f.Add([]byte{0, 255, 3, 7, 128, 64}, uint8(16), uint8(12), uint16(5000), uint8(20), uint8(6), uint8(0))
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9}, uint8(39), uint8(2), uint16(65535), uint8(255), uint8(255), uint8(1))
+	f.Add([]byte{9, 9, 9, 0, 0, 0, 255}, uint8(5), uint8(30), uint16(1), uint8(0), uint8(100), uint8(2))
+	f.Fuzz(func(t *testing.T, data []byte, w, h uint8, globalScale uint16, quantLF, quant, layout uint8) {
+		width, height := int(w)%40+1, int(h)%40+1
+		switch layout % 3 {
+		case 1:
+			width += 2048
+		case 2:
+			height += 2048
+		}
+		var p [3]Plane
+		for c := range p {
+			p[c] = Plane{Width: width, Height: height, Pix: make([]float32, width*height)}
+			for i := range p[c].Pix {
+				if len(data) != 0 {
+					p[c].Pix[i] = float32(data[(c*len(p[c].Pix)+i)%len(data)]) / 255
+				}
+			}
+		}
+		linearToXYB(&p, 255)
+		q := quantizer{globalScale: uint32(globalScale) + 1, quantLF: uint32(quantLF) + 1}
+		cs, hd, fr, err := encodeLFFrame(t, &p, q, int32(quant)+1)
+		if errors.Is(err, errLFRange) {
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkEncodedLF(t, cs, hd, fr, &p, q, int32(quant)+1)
 	})
 }
 
