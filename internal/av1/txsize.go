@@ -23,11 +23,11 @@ package av1
 // The transform size of a block. Without TX_MODE_SELECT every block of a
 // frame is coded with the largest transform size it allows, TX_4X4 if it
 // is lossless; with it, an intra block codes with tx_depth how many times
-// that size is split, and a block that uses intra block copy, the only
-// inter block of an intra frame, codes a tree of transform sizes with
+// that size is split, and an inter block, which in an intra frame is one
+// that uses intra block copy, codes a tree of transform sizes with
 // txfm_split. The processes here are those of Sections 5.11.15 to
 // 5.11.17 and 5.11.36, and the CDF selection of Section 8.3.2 for
-// tx_depth and txfm_split, with is_inter equal to use_intrabc.
+// tx_depth and txfm_split.
 
 // blockTxSize codes read_block_tx_size(), Section 5.11.16, for the
 // current block, whose mode info is coded, and sets TxSize, and in a
@@ -42,7 +42,7 @@ func (t *tileCoder) blockTxSize() {
 		return
 	}
 	bw4, bh4 := int(numW4[b.miSize]), int(numH4[b.miSize])
-	if b.miSize > block4x4 && b.useIntrabc && !b.skip && !b.lossless {
+	if b.miSize > block4x4 && b.isInter && !b.skip && !b.lossless {
 		maxTxSz := maxTxSizeRect[b.miSize]
 		txW4, txH4 := int(txWidth[maxTxSz])>>2, int(txHeight[maxTxSz])>>2
 		split := false
@@ -56,7 +56,7 @@ func (t *tileCoder) blockTxSize() {
 		}
 		return
 	}
-	t.txSizeSyntax(!b.skip || !b.useIntrabc)
+	t.txSizeSyntax(!b.skip || !b.isInter)
 	t.setInterTxSizes(b.miRow, b.miCol, bw4, bh4, b.txSize)
 }
 
@@ -206,7 +206,8 @@ func (t *tileCoder) leftTxHeight(row, col int) int {
 }
 
 // isInter returns IsInters at mode info position r, c, which in an intra
-// frame is set only for a block that uses intra block copy.
+// frame is set only for a block that uses intra block copy, and which
+// is kept in every frame with an inter block.
 func (t *tileCoder) isInter(r, c int) bool {
 	return t.f.refs != nil && t.f.refs[t.mi(r, c)].isInter
 }
@@ -223,8 +224,8 @@ func (t *tileCoder) setInterTxSizes(row, col, w4, h4 int, txSz txSize) {
 }
 
 // transformTree codes transform_tree( startX, startY, w, h ), Section
-// 5.11.36, which codes the luma transform blocks of a block that uses
-// intra block copy and is not lossless, with the transform sizes of
+// 5.11.36, which codes the luma transform blocks of an inter block that
+// is not lossless, with the transform sizes of
 // InterTxSizes. Without TX_MODE_SELECT, InterTxSizes holds TxSize over
 // the block, which it is read from.
 func (t *tileCoder) transformTree(startX, startY, w, h int) {

@@ -418,8 +418,8 @@ func (t *tileCoder) txTypes(plane int, txSz txSize, x4, y4 int) []txType {
 	if t.b.lossless || txSizeSqrUp[txSz] > tx32x32 || t.f.hdr.qindex(t.b.segmentID) == 0 {
 		return lumaTxTypes[txSetDCTOnly]
 	}
-	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, t.b.useIntrabc)
-	if t.b.useIntrabc {
+	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, t.b.isInter)
+	if t.b.isInter {
 		return lumaInterTxTypes[set]
 	}
 	return lumaTxTypes[set]
@@ -427,8 +427,8 @@ func (t *tileCoder) txTypes(plane int, txSz txSize, x4, y4 int) []txType {
 
 // computeTxType is compute_tx_type() of Section 5.11.40, which reads the
 // type of a luma transform block from TxTypes at blockX, blockY, and of
-// a chroma one of a block that uses intra block copy, the only inter
-// block of an intra frame, from TxTypes at the luma sample it covers.
+// a chroma one of an inter block from TxTypes at the luma sample it
+// covers.
 func (t *tileCoder) computeTxType(plane int, txSz txSize, blockX, blockY int) txType {
 	b := &t.b
 	if b.lossless || txSizeSqrUp[txSz] > tx32x32 {
@@ -437,15 +437,15 @@ func (t *tileCoder) computeTxType(plane int, txSz txSize, blockX, blockY int) tx
 	if plane == 0 {
 		return t.f.txTypes[t.mi(blockY, blockX)]
 	}
-	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, b.useIntrabc)
+	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, b.isInter)
 	var typ txType
-	if b.useIntrabc {
+	if b.isInter {
 		x4, y4 := max(b.miCol, blockX<<t.f.subX), max(b.miRow, blockY<<t.f.subY)
 		typ = t.f.txTypes[t.mi(y4, x4)]
 	} else {
 		typ = modeToTxfm[b.uvMode]
 	}
-	if !isTxTypeInSet(set, typ, b.useIntrabc) {
+	if !isTxTypeInSet(set, typ, b.isInter) {
 		return dctDCT
 	}
 	return typ
@@ -470,16 +470,16 @@ func (t *tileCoder) setTxTypes(x4, y4 int, txSz txSize, typ txType) {
 // the type is DCT_DCT without being coded.
 func (t *tileCoder) txTypeCoding(c *cdfs, txSz txSize) ([]txType, []uint16) {
 	b := &t.b
-	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, b.useIntrabc)
+	set := getTxSet(txSz, t.f.hdr.ReducedTxSet, b.isInter)
 	// get_qindex( 1, segment_id ) is base_q_idx without segmentation.
 	if set == txSetDCTOnly || t.f.hdr.qindex(t.b.segmentID) == 0 {
 		return nil, nil
 	}
 	sqr := txSizeSqr[txSz]
 	switch {
-	case !b.useIntrabc && set == txSetIntra1:
+	case !b.isInter && set == txSetIntra1:
 		return txTypeIntraInv[set], c.intraTxTypeSet1[sqr][b.intraDir()][:]
-	case !b.useIntrabc:
+	case !b.isInter:
 		return txTypeIntraInv[set], c.intraTxTypeSet2[sqr][b.intraDir()][:]
 	case set == txSetInter1:
 		return txTypeInterInv[set], c.interTxTypeSet1[sqr][:]

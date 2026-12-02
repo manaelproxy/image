@@ -24,11 +24,13 @@
 // sequence header, the frame header, the tile groups,
 // the symbol decoder and encoder with the adaptation of their CDFs, and
 // the inverse transforms with forward transforms that match them. On
-// them it builds the tile syntax of an intra frame, the intra
-// prediction process, the dequantization and reconstruction, the loop
-// filter, CDEF, the upscaling of superres and loop restoration, the
-// film grain synthesis of the output process, the reference frames that
-// a stream keeps between its frames, and a still-image encoder.
+// them it builds the tile syntax of intra frames and of inter frames
+// whose blocks are intra or predicted by a translation from one
+// reference frame, the intra and inter prediction processes, the
+// dequantization and reconstruction, the loop filter, CDEF, the
+// upscaling of superres and loop restoration, the film grain synthesis
+// of the output process, the reference frames that a stream keeps
+// between its frames, and a still-image encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
@@ -163,7 +165,8 @@
 // 6.10.25) keep what its contexts, its prediction and its intra block
 // copy read inside it. The prediction of intra block copy reads only the
 // samples under the taps of its bilinear filter that are not 0, so that
-// it reads none of another tile. Each goroutine reuses its coder from
+// it reads none of another tile; an inter block of an inter frame reads
+// only its reference frame, which nothing writes once it is saved. Each goroutine reuses its coder from
 // one tile to the next, and decodes no tile after one found malformed,
 // whose error, that of the first in the order of the stream, is returned
 // whatever the number of goroutines. The decode frame wrapup process
@@ -188,11 +191,11 @@
 // Section 7.17. The tile syntax records LoopfilterTxSizes for the first
 // as transform_block() does, in a frame whose loop filter levels are not
 // all 0, cdef_idx for the second, and the restoration units for the
-// last. The loop filter takes the level of each edge from the segment
-// and the delta lf of its block, filters only the edges of transform
-// blocks, since every block of an intra frame is intra, and filters
-// every vertical edge of a plane before any horizontal one, as the
-// process requires. CDEF filters each 8 × 8 block of luma samples that
+// last. The loop filter takes the level of each edge from the segment,
+// the delta lf, and the reference frame and the mode of its block,
+// filters the edges of transform blocks, but inside a skipped inter
+// block only those of its prediction, and filters every vertical edge
+// of a plane before any horizontal one, as the process requires. CDEF filters each 8 × 8 block of luma samples that
 // is not wholly skipped, and the chroma at the same place, with the
 // strengths that the cdef_idx of its 64 × 64 block selects, reading the
 // samples that the loop filter leaves and writing a new frame, so that
@@ -234,16 +237,25 @@
 // # Reference frames
 //
 // streamDecoder is the decoding process of Section 7 over the temporal
-// units of a stream, for its intra frames: key frames and intra-only
+// units of a stream: key frames and intra-only frames, inter and switch
 // frames, shown or not, and frames shown again with
 // show_existing_frame. It parses the headers of every frame against its
-// refState, and keeps besides the samples of the eight reference frames
-// that the reference frame update process of Section 7.20 saves, with
-// the colour configuration they were decoded with. It decodes the tiles
-// of intra frames only: an inter or a switch frame, whose header it
-// parses, returns an UnsupportedError for inter prediction, and the
-// CDFs, the motion vectors and the segment ids that the process also
-// saves are left to the decoder of inter frames (#321).
+// refState, and keeps besides what the reference frame update process
+// of Section 7.20 saves of the decoding of each of the eight reference
+// frames: the samples, with the colour configuration they were decoded
+// with, the CDFs that save_cdfs() saves, and SavedSegmentIds. The
+// motion vectors that the process also saves are left to the decoder of
+// temporal motion vectors.
+//
+// A frame without a primary reference frame starts with the default
+// CDFs, and one with it with those that load_cdfs() loads from it, with
+// their counts set to 0 (Section 6.8.2). Each tile adapts a copy of
+// them; the tile of context_update_tile_id saves those it ends with,
+// which frame_end_update_cdf() makes those of the frame (Sections 8.2.4
+// and 7.7), unless disable_frame_end_update_cdf is set, and the frame
+// saves them in turn. An inter frame also loads PrevSegmentIds, which
+// predict its segment ids, from the frame of primary_ref_frame, if it
+// is of the same size in mode info units.
 //
 // A frame is saved into every slot that its refresh_frame_flags
 // selects, which share its header and its samples, and free of film
@@ -264,6 +276,40 @@
 // once one has been saved into it. Decoder, built only with the interop
 // build tag, is how internal/interop drives it, and HeaderParser parses
 // the headers of a stream as it does without decoding any tile.
+//
+// # Inter frames
+//
+// The tile syntax decodes the blocks of an inter frame that are intra,
+// as in an intra frame but for the CDF of y_mode, or predicted by a
+// translation from one reference frame: it reads
+// inter_frame_mode_info() and the syntax below it (Sections 5.11.18 to
+// 5.11.32), with the segment ids that inter_segment_id() predicts from
+// the previous frame, the segmentation features that set the reference
+// frame, skip and global motion, the motion vector prediction of the
+// find MV stack process of Section 7.10.2 from the spatial neighbours,
+// the modes from NEARESTMV to NEWMV with drl_mode, the motion vectors
+// of read_mv() at each precision, and the interpolation filters, dual
+// ones among them. It reads the transform sizes of an inter block with
+// read_var_tx_size() (Section 5.11.17) and its transform types from the
+// inter transform sets, and predicts it whole with the inter
+// prediction process of Section 7.11.3: the motion vector scaling
+// process and the block inter prediction process with the filters of
+// Subpel_Filters, and in 4:2:0 the chroma of a block narrower or shorter
+// than 8 luma samples in parts, with the motion vectors of the blocks
+// whose luma it covers, as compute_prediction() does (Section 5.11.33).
+// The processes of intra block copy are the same, with the values that
+// an intra frame gives them.
+//
+// The tools that the decoder does not decode yet return an
+// UnsupportedError that names each where the syntax reads it: a block
+// that codes compound prediction, skip mode, inter-intra prediction or
+// overlapped block motion compensation, one that would be predicted by
+// warped motion, local or global, or whose syntax depends on the warp
+// samples of Section 7.10.4, a frame with use_ref_frame_mvs, and a
+// block that predicts from a reference frame of another size than the
+// frame, for which the prediction would scale the motion vectors. The
+// writing direction codes inter frames too, which only the tests write:
+// it codes none of these tools.
 //
 // # Encoding
 //
@@ -392,4 +438,14 @@
 // The syntax of an inter frame reads no count: decode_subexp() reads
 // one more bit for each step that raises mk towards numSyms, and every
 // index it reads, of 3 bits, names one of the eight slots.
+//
+// The tiles of an inter frame read no count either: the motion vector
+// stack holds at most MAX_REF_MV_STACK_SIZE entries, and a motion
+// vector that is_mv_valid() rejects, of 1 << 14 or more in magnitude,
+// is a FormatError, so that the mode info keeps each in 16 bits. The
+// block inter prediction clamps every sample it reads to the reference
+// frame, whose size it takes from the samples saved, and a reference
+// frame whose decoding failed, which the parser may still take as
+// valid, or of another bit depth or format than the frame, is a
+// FormatError.
 package av1

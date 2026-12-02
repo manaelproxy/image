@@ -134,7 +134,12 @@ func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV
 // intra block copy and split a transform block with txfm_split, the 64
 // × 64 blocks of luma samples whose cdef_idx is coded, and the loop
 // restoration units coded with the Wiener filter and with the self
-// guided filter.
+// guided filter. Of the frames that Decoder decodes, it counts the inter
+// blocks too, those of each YMode from NEARESTMV to NEWMV, those whose
+// two interpolation filters differ, and the blocks whose
+// seg_id_predicted is set; it counts a block that uses intra block copy
+// or a transform size tree of an inter frame under IntraBC and
+// TxfmSplit.
 type IntraToolUse struct {
 	FilterIntra, CFL, EdgeFilter, Palette, IntraBC int
 	Segment, DeltaQ, DeltaLF                       int
@@ -142,6 +147,20 @@ type IntraToolUse struct {
 	TxDepth, TxfmSplit                             int
 	CDEF                                           int
 	Wiener, SelfGuided                             int
+	Inter                                          int
+	InterModes                                     [4]int
+	DualFilter, SegPredicted                       int
+}
+
+// exported returns the counts of u as IntraToolUse.
+func (u *intraToolUse) exported() IntraToolUse {
+	return IntraToolUse{
+		FilterIntra: u.filterIntra, CFL: u.cfl, EdgeFilter: u.edgeFilter, Palette: u.palette, IntraBC: u.intrabc,
+		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF, QMatrix: u.qmatrix,
+		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit, CDEF: u.cdef,
+		Wiener: u.wiener, SelfGuided: u.sgrproj,
+		Inter: u.inter, InterModes: u.interModes, DualFilter: u.dualFilter, SegPredicted: u.segPredicted,
+	}
 }
 
 // DecodeFrame decodes the tiles of the frame hdr, 8-bit or 10-bit, 4:2:0
@@ -160,35 +179,40 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Pl
 	if err != nil {
 		return nil, IntraToolUse{}, err
 	}
-	return f.output(), IntraToolUse{
-		FilterIntra: u.filterIntra, CFL: u.cfl, EdgeFilter: u.edgeFilter, Palette: u.palette, IntraBC: u.intrabc,
-		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF, QMatrix: u.qmatrix,
-		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit, CDEF: u.cdef,
-		Wiener: u.wiener, SelfGuided: u.sgrproj,
-	}, nil
+	return f.output(), u.exported(), nil
 }
 
 // Decoder decodes the temporal units of an AV1 bitstream in order, as
-// the decoding process of Section 7 does, for the intra frames of the
-// streams that DecodeFrame decodes: key frames and intra-only frames,
-// shown or not, of up to 1 << 26 luma samples, and frames shown again
-// with show_existing_frame, with the reference frames that the
-// reference frame update and loading processes of Sections 7.20 and
-// 7.21 keep between them. It parses the headers of inter and switch
-// frames too, but decodes none of their tiles. It is built only with
-// the interop build tag.
-type Decoder struct{ d streamDecoder }
+// the decoding process of Section 7 does, for the streams that
+// DecodeFrame decodes: key frames and intra-only frames, and inter and
+// switch frames whose blocks are intra or predicted by a translation
+// from one reference frame of the frame's size, shown or not, of up to
+// 1 << 26 luma samples, and frames shown again with
+// show_existing_frame, with the reference frames that the reference
+// frame update and loading processes of Sections 7.20 and 7.21 keep
+// between them. It is built only with the interop build tag.
+type Decoder struct {
+	d    streamDecoder
+	uses intraToolUse
+}
 
 // Decode decodes the next temporal unit, data, whose OBUs are in the low
 // overhead bitstream format of Section 5.2, and returns the frames that
 // the output process of Section 7.18 outputs for it, in order, with
 // film grain added where their parameters apply it. The frames may
 // share their samples with the reference frames, and must not be
-// changed. An inter or a switch frame returns the UnsupportedError
-// "inter prediction" once its header is parsed; after an error, what
-// the decoder decodes is unspecified.
+// changed. A frame with a block that uses a tool that the decoder does
+// not decode returns an UnsupportedError that names it; after an error,
+// what the decoder decodes is unspecified.
 func (d *Decoder) Decode(data []byte) ([]*ycbcr.Planes, error) {
+	d.d.uses = &d.uses
 	return d.d.decodeTemporalUnit(data)
+}
+
+// Use returns what the frames that d has decoded use of the tools that
+// IntraToolUse counts.
+func (d *Decoder) Use() IntraToolUse {
+	return d.uses.exported()
 }
 
 // HeaderParser parses the temporal units of an AV1 bitstream in order,
@@ -668,14 +692,15 @@ func (c *variedChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types [
 func (c *variedChooser) segmentModes(t *tileCoder) {
 	b := &t.b
 	h := t.f.hdr
-	s := &h.Segmentation
-	id := c.r.IntN(s.LastActiveSegID + 1)
-	if !s.SegIDPreSkip && b.skip {
-		id, _ = t.segmentPred()
-	}
-	t.setSegment(id)
-	if s.SegIDPreSkip && h.segFeatureActive(id, segLvlSkip) {
-		b.skip = true
+	if s := &h.Segmentation; s.Enabled {
+		id := c.r.IntN(s.LastActiveSegID + 1)
+		if !s.SegIDPreSkip && b.skip {
+			id, _ = t.segmentPred()
+		}
+		t.setSegment(id)
+		if s.SegIDPreSkip && h.segFeatureActive(id, segLvlSkip) {
+			b.skip = true
+		}
 	}
 	if !t.deltasCoded() {
 		return
@@ -701,11 +726,11 @@ func (c *variedChooser) segmentModes(t *tileCoder) {
 // screenContentModes gives the current block intra block copy, with a
 // motion vector chosen at random among those that is_mv_valid() allows,
 // or palettes of random colours with random colour index maps, where the
-// block can code them.
+// frame and the block can code them.
 func (c *variedChooser) screenContentModes(t *tileCoder) {
 	b := &t.b
 	r := c.r
-	if r.IntN(3) == 0 {
+	if t.f.hdr.AllowIntraBC && r.IntN(3) == 0 {
 		pred := t.predMV()
 		for range 64 {
 			y := t.miRowStart*4 + r.IntN((b.miRow-t.miRowStart)*4+1)
@@ -757,5 +782,333 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 		b.paletteColors[2] = palette(b.paletteSizeUV, false)
 		b.paletteDeltaV = r.IntN(2) == 0
 		colorMap(&t.colorMap[1], b.paletteSizeUV, max(bw>>t.f.subX, 4), max(bh>>t.f.subY, 4))
+	}
+}
+
+// EncodeVariedInter encodes frames, of one size, *image.YCbCr with 4:2:0
+// subsampling or *image.Gray, as a stream of a shown key frame and shown
+// inter frames at bitDepth, 8 or 10, and baseQIdx, with the partitions,
+// modes, intra tools, segments and transform sizes of EncodeVaried
+// chosen with seed, and in the inter frames blocks that are intra or
+// predicted from a random reference frame with a random mode, entry of
+// the motion vector stack, motion vector and interpolation filters, dual
+// ones among them, whose residuals approach the frame. The inter frames
+// take their headers in turn from a fixed list, each predicting with the
+// frame before it as its primary reference frame: switchable and fixed
+// interpolation filters, motion vectors of each precision, palettes,
+// global motion by a translation and of other types, the deltas of the
+// loop filter by reference frame and mode, segments that set the
+// reference frame, skip and global motion, lossless segments, and
+// segment ids predicted from the frame before, among them from one that
+// kept those of the frame before it. The frames are split
+// into 2 × 2 tiles where they have the superblocks for them. It returns
+// the sequence header, the temporal units, and what the frames decode
+// to, the reconstruction that writing them leaves. It is built only with
+// the interop build tag.
+func EncodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*SequenceHeader, [][]byte, []*ycbcr.Planes, error) {
+	if len(frames) == 0 {
+		return nil, nil, nil, UnsupportedError("no frames")
+	}
+	srcs := make([]*source, len(frames))
+	for i, m := range frames {
+		s, err := newSource(m)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if i > 0 && (s.width != srcs[0].width || s.height != srcs[0].height || s.numPlanes != srcs[0].numPlanes) {
+			return nil, nil, nil, UnsupportedError("frames of different sizes or formats")
+		}
+		srcs[i] = s
+	}
+	r := rand.New(rand.NewPCG(seed, 2))
+	mono := srcs[0].numPlanes == 1
+	seq := encoderSequence(srcs[0])
+	seq.StillPicture, seq.ReducedStillPictureHeader = false, false
+	seq.ColorConfig.BitDepth = bitDepth
+	seq.EnableOrderHint, seq.OrderHintBits = true, 7
+	seq.EnableDualFilter, seq.EnableCDEF, seq.EnableInterintraCompound = true, true, true
+	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = true, true
+	key := encoderFrameHeader(seq, baseQIdx, 1, 1, superresNum)
+	key.DisableFrameEndUpdateCDF = false
+	if !key.CodedLossless {
+		// A lossless frame codes neither the loop filter nor CDEF.
+		key.TxMode = TxModeSelect
+		key.LoopFilter.Level = [4]uint8{uint8(1 + r.IntN(maxLoopFilter)), uint8(r.IntN(maxLoopFilter + 1))}
+		if !mono {
+			key.LoopFilter.Level[2], key.LoopFilter.Level[3] = uint8(r.IntN(maxLoopFilter+1)), uint8(r.IntN(maxLoopFilter+1))
+		}
+		key.LoopFilter.Sharpness = uint8(r.IntN(8))
+		variedCDEF(key, mono, seed)
+	}
+	if key.TileInfo.NumTiles() > 1 {
+		key.TileInfo.TileSizeBytes = 4
+	}
+	choose := func(i int) blockChooser {
+		return &variedInterChooser{variedChooser{
+			r: r, quant: &predChooser{src: srcs[i]}, intraTools: true, screenContent: true, segmentation: true, txSizes: true,
+		}}
+	}
+	var (
+		refs  refState
+		d     streamDecoder
+		units [][]byte
+		out   []*ycbcr.Planes
+	)
+	// add decodes the unit data, which the next frame is written against.
+	add := func(data []byte) (*TemporalUnit, error) {
+		tu, err := parseTemporalUnit(data, seq, &refs)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := d.decodeTemporalUnit(data); err != nil {
+			return nil, err
+		}
+		units = append(units, data)
+		return tu, nil
+	}
+	tiles, f := writeTiles(seq, key, &frameInputs{}, choose(0))
+	payload, err := AppendFrameHeader(nil, seq, OBUHeader{Type: OBUFrame}, key, false)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if payload, err = AppendTileGroup(payload, key, 0, tiles, true); err != nil {
+		return nil, nil, nil, err
+	}
+	seqPayload, err := AppendSequenceHeader(nil, seq)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	data := AppendOBU(nil, OBUHeader{Type: OBUTemporalDelimiter}, nil)
+	data = AppendOBU(data, OBUHeader{Type: OBUSequenceHeader}, seqPayload)
+	tu, err := add(AppendOBU(data, OBUHeader{Type: OBUFrame}, payload))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	out = append(out, f.output())
+	parsedKey := tu.Frames[0].Header
+	one := int32(1 << warpedModelPrecBits)
+	for i := 1; i < len(frames); i++ {
+		h := *parsedKey
+		h.OrderHint = uint32(i)
+		h.FrameType, h.ShowFrame, h.ShowableFrame, h.ErrorResilientMode = InterFrame, true, true, false
+		h.ForceIntegerMV, h.AllowScreenContentTools = false, false
+		h.PrimaryRefFrame, h.RefreshFrameFlags = primaryRefNone, uint8(1<<(i%7))
+		if i > 1 {
+			// The frame before is in slot (i - 1) % 7, which ref_frame_idx
+			// names first.
+			h.PrimaryRefFrame = 0
+		}
+		for j := range h.RefFrameIdx {
+			h.RefFrameIdx[j] = uint8((i - 1 + j) % 7)
+		}
+		h.InterpolationFilter, h.TxMode = Switchable, TxModeSelect
+		h.Segmentation = SegmentationParams{}
+		switch (i - 1) % 7 {
+		case 0:
+			h.AllowHighPrecisionMV = true
+			h.LoopFilter.DeltaUpdate = true
+			for j := range h.LoopFilter.RefDeltas {
+				h.LoopFilter.RefDeltas[j] = int8(r.IntN(21) - 10)
+			}
+			h.LoopFilter.ModeDeltas = [2]int8{int8(r.IntN(21) - 10), int8(r.IntN(21) - 10)}
+		case 1:
+			h.InterpolationFilter = InterpolationFilter(r.IntN(4))
+			h.GmType[lastFrame], h.GmParams[lastFrame] = Translation, [6]int32{int32(r.IntN(33)-16) << 13, int32(r.IntN(33)-16) << 13, one, 0, 0, one}
+			h.GmType[goldenFrame], h.GmParams[goldenFrame] = RotZoom, [6]int32{3 << 10, -7 << 10, one + 2*20, 2 * 5, -2 * 5, one + 2*20}
+			h.GmType[altrefFrame], h.GmParams[altrefFrame] = Affine, [6]int32{-9 << 10, 4 << 10, one - 2*30, 2 * 7, 2 * 3, one + 2*11}
+		case 2:
+			s := &h.Segmentation
+			s.Enabled, s.UpdateMap, s.UpdateData = true, true, true
+			s.FeatureEnabled[1][segLvlAltQ], s.FeatureData[1][segLvlAltQ] = true, -255
+			s.FeatureEnabled[2][segLvlRefFrame], s.FeatureData[2][segLvlRefFrame] = true, int16(lastFrame+r.IntN(refsPerFrame))
+			s.FeatureEnabled[3][segLvlSkip] = true
+			s.FeatureEnabled[4][segLvlGlobalMV] = true
+			s.FeatureEnabled[5][segLvlRefFrame] = true
+			s.FeatureEnabled[6][segLvlAltLFYV], s.FeatureData[6][segLvlAltLFYV] = true, int16(r.IntN(2*maxLoopFilter+1)-maxLoopFilter)
+		case 3:
+			h.Segmentation = SegmentationParams{Enabled: true, UpdateMap: true, TemporalUpdate: true}
+			h.ReferenceSelect, h.IsMotionModeSwitchable = true, true
+		case 4:
+			h.Segmentation = SegmentationParams{Enabled: true}
+			h.AllowScreenContentTools, h.ForceIntegerMV = true, true
+		case 5:
+			// The segment ids that the frame before kept from its own.
+			h.Segmentation = SegmentationParams{Enabled: true, UpdateMap: true, TemporalUpdate: true}
+			h.InterpolationFilter = InterpolationFilter(r.IntN(4))
+		case 6:
+			h.AllowScreenContentTools, h.AllowHighPrecisionMV = true, r.IntN(2) == 0
+			s := &h.Segmentation
+			s.Enabled, s.UpdateMap, s.UpdateData = true, true, true
+			s.FeatureEnabled[1][segLvlAltQ], s.FeatureData[1][segLvlAltQ] = true, 60
+			s.FeatureEnabled[2][segLvlAltLFYV+1], s.FeatureData[2][segLvlAltLFYV+1] = true, 20
+		}
+		// The writer takes what the segments derive as it stands.
+		h.Segmentation.derive()
+		h.deriveLossless()
+		var w bitWriter
+		check := refs
+		h.write(&w, seq, OBUHeader{Type: OBUFrame}, &check)
+		check = refs
+		hdr, err := parseUncompressedHeader(&bitReader{data: w.buf}, seq, OBUHeader{Type: OBUFrame}, &check)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		in, err := d.inputs(hdr)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		tiles, f := writeTiles(seq, hdr, in, choose(i))
+		w = bitWriter{}
+		check = refs
+		hdr.write(&w, seq, OBUHeader{Type: OBUFrame}, &check)
+		w.byteAlignment()
+		payload, err := AppendTileGroup(w.buf, hdr, 0, tiles, true)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		data := AppendOBU(nil, OBUHeader{Type: OBUTemporalDelimiter}, nil)
+		if _, err := add(AppendOBU(data, OBUHeader{Type: OBUFrame}, payload)); err != nil {
+			return nil, nil, nil, err
+		}
+		out = append(out, f.output())
+	}
+	return seq, units, out, nil
+}
+
+// writeTiles writes the tiles of the frame hdr of seq with the tile
+// syntax in the writing direction, the choices made by choose, against
+// what in gives of the frames before it, and returns them with the
+// state of the frame once the decode frame wrapup process has filtered
+// it.
+func writeTiles(seq *SequenceHeader, hdr *FrameHeader, in *frameInputs, choose blockChooser) ([][]byte, *frameState) {
+	f := newFrameState(seq, hdr)
+	f.frameInputs = *in
+	ti := &hdr.TileInfo
+	var tiles [][]byte
+	for row := range ti.TileRows {
+		for col := range ti.TileCols {
+			cdf := newDefaultCDFs(hdr.Quantization.BaseQIdx)
+			if in.cdf != nil {
+				*cdf = *in.cdf
+			}
+			t := newTileCoderCDFs(f, row, col, cdf)
+			t.enc, t.choose = &symbolEncoder{}, choose
+			t.enc.init(hdr.DisableCDFUpdate)
+			t.tile()
+			tiles = append(tiles, t.enc.finish())
+		}
+	}
+	f.wrapUp()
+	return tiles, f
+}
+
+// variedInterChooser is variedChooser extended to the blocks of inter
+// frames, as EncodeVariedInter describes them.
+type variedInterChooser struct{ variedChooser }
+
+func (c *variedInterChooser) modes(t *tileCoder) {
+	h, b, r := t.f.hdr, &t.b, c.r
+	c.variedChooser.modes(t)
+	if h.frameIsIntra() {
+		return
+	}
+	if s := &h.Segmentation; s.Enabled {
+		id := b.segmentID
+		b.segIDPredicted = false
+		switch {
+		case !s.UpdateMap:
+			id = t.predictedSegmentID()
+		case !s.SegIDPreSkip && b.skip:
+			id, _ = t.segmentPred()
+		case s.TemporalUpdate && r.IntN(2) == 0:
+			b.segIDPredicted, id = true, t.predictedSegmentID()
+		}
+		t.setSegment(id)
+		if s.SegIDPreSkip && h.segFeatureActive(id, segLvlSkip) {
+			b.skip = true
+		}
+	}
+	seg := b.segmentID
+	switch {
+	case h.segFeatureActive(seg, segLvlRefFrame):
+		b.isInter = h.Segmentation.FeatureData[seg][segLvlRefFrame] != intraFrame
+	case h.segFeatureActive(seg, segLvlGlobalMV):
+		b.isInter = true
+	default:
+		b.isInter = r.IntN(4) > 0
+	}
+	if !b.isInter {
+		if b.uvMode == uvCflPred && !t.cflAllowed() {
+			b.uvMode = dcPred
+		}
+		t.setSegment(seg)
+		c.txSizeModes(t)
+		return
+	}
+	b.paletteSizeY, b.paletteSizeUV, b.useFilterIntra = 0, 0, false
+	forced := h.segFeatureActive(seg, segLvlSkip) || h.segFeatureActive(seg, segLvlGlobalMV)
+	switch {
+	case h.segFeatureActive(seg, segLvlRefFrame):
+		b.refFrame[0] = int8(h.Segmentation.FeatureData[seg][segLvlRefFrame])
+	case forced:
+		b.refFrame[0] = lastFrame
+	default:
+		b.refFrame[0] = int8(lastFrame + r.IntN(refsPerFrame))
+	}
+	t.findMVStack()
+	s := &t.stack
+	b.yMode = nearestMV + predMode(r.IntN(4))
+	if forced {
+		b.yMode = globalMV
+	}
+	if b.yMode == globalMV && h.GmType[b.refFrame[0]] > Translation && !h.ForceIntegerMV &&
+		blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 {
+		b.yMode = nearestMV
+	}
+	b.refMvIdx = 0
+	switch b.yMode {
+	case newMV:
+		b.refMvIdx = r.IntN(min(2, max(0, s.n-1)) + 1)
+	case nearMV:
+		b.refMvIdx = 1 + r.IntN(min(3, max(1, s.n-1)))
+	}
+	b.mv = t.interPredMV()
+	if b.yMode == newMV {
+		unit := int32(1)
+		switch {
+		case h.ForceIntegerMV:
+			unit = 8
+		case !h.AllowHighPrecisionMV:
+			unit = 2
+		}
+		for {
+			mv := b.mv
+			for i := range mv {
+				if r.IntN(3) > 0 {
+					mv[i] += unit * int32(r.IntN(129)-64)
+				}
+			}
+			if max(mv[0], -mv[0]) < 1<<14 && max(mv[1], -mv[1]) < 1<<14 {
+				b.mv = mv
+				break
+			}
+		}
+	}
+	for dir := range b.interpFilter {
+		b.interpFilter[dir] = InterpolationFilter(r.IntN(interpFilters))
+	}
+	b.txSize = maxTxSizeRect[b.miSize]
+	if b.lossless {
+		b.txSize = tx4x4
+	}
+	if h.TxMode != TxModeSelect || b.lossless || b.miSize == block4x4 || b.skip {
+		return
+	}
+	maxTxSz := maxTxSizeRect[b.miSize]
+	txW4, txH4 := int(txWidth[maxTxSz])>>2, int(txHeight[maxTxSz])>>2
+	for row := b.miRow; row < b.miRow+int(numH4[b.miSize]); row += txH4 {
+		for col := b.miCol; col < b.miCol+int(numW4[b.miSize]); col += txW4 {
+			c.varTx(t, row, col, maxTxSz, 0)
+		}
 	}
 }

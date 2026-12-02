@@ -1,0 +1,290 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package av1
+
+// The inter prediction of an inter block of an inter frame from its
+// reference frame: compute_prediction() of Section 5.11.33 and the
+// inter prediction process of Section 7.11.3 for a block that predicts
+// from one reference frame by a translation, with neither a mask nor
+// OBMC. The block inter prediction process reads only the reference
+// frames, which nothing writes once they are saved, so that the tiles of
+// a frame, decoded at the same time, read the same samples.
+
+// predictInterBlock is the inter prediction of compute_prediction(),
+// Section 5.11.33, for the current block, an inter block of an inter
+// frame. Each plane is predicted whole with the motion vector of the
+// block, but in 4:2:0 the chroma of a block narrower or shorter than 8
+// luma samples, which covers the luma of the blocks before it too, is
+// predicted in parts, each with the motion vector, the reference frame
+// and the filters of the block whose luma it covers, unless one of
+// those blocks is intra.
+func (t *tileCoder) predictInterBlock() {
+	f, b := t.f, &t.b
+	for p := range 1 + 2*b2i(b.hasChroma) {
+		subX, subY := f.planeSubsampling(p)
+		planeSz := subsampledSize[b.miSize][subX][subY]
+		num4x4W, num4x4H := int(numW4[planeSz]), int(numH4[planeSz])
+		baseX, baseY := b.miCol>>subX*4, b.miRow>>subY*4
+		candRow, candCol := b.miRow>>subY<<subY, b.miCol>>subX<<subX
+		predW, predH := blockWidth(b.miSize)>>subX, blockHeight(b.miSize)>>subY
+		someUseIntra := false
+		for r := range num4x4H << subY {
+			for c := range num4x4W << subX {
+				// RefFrames past the frame is that of the current block,
+				// which is not intra.
+				row, col := candRow+r, candCol+c
+				if row < f.miRows && col < f.miCols && f.refs[t.mi(row, col)].refFrame[0] == intraFrame {
+					someUseIntra = true
+				}
+			}
+		}
+		if someUseIntra {
+			predW, predH = num4x4W*4, num4x4H*4
+			candRow, candCol = b.miRow, b.miCol
+		}
+		for r, y := 0, 0; y < num4x4H*4; r, y = r+1, y+predH {
+			for c, x := 0, 0; x < num4x4W*4; c, x = c+1, x+predW {
+				t.predictInter(p, baseX+x, baseY+y, predW, predH, candRow+r, candCol+c)
+			}
+		}
+	}
+}
+
+// predictInter is the inter prediction process of Section 7.11.3.1 for
+// the region of plane of w × h samples at x, y of CurrFrame, with the
+// motion vector information at mode info position candRow, candCol, of
+// a block that predicts from one reference frame without warp: the
+// rounding variables derivation process of Section 7.11.3.2 without
+// compound prediction, after which InterPostRound is 0, the motion
+// vector scaling process of Section 7.11.3.3, and the block inter
+// prediction process of Section 7.11.3.4, whose prediction is clipped
+// into CurrFrame.
+func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
+	f, hdr := t.f, t.f.hdr
+	cand := &f.refs[t.mi(candRow, candCol)]
+	round0, round1 := 3, 11
+	if f.bitDepth == 12 {
+		round0, round1 = 5, 9
+	}
+	ref := f.refPlanes[cand.refFrame[0]-lastFrame]
+	refPix, refStride := ref.Y, ref.YStride
+	switch plane {
+	case 1:
+		refPix, refStride = ref.Cb, ref.CStride
+	case 2:
+		refPix, refStride = ref.Cr, ref.CStride
+	}
+
+	// The motion vector scaling process of Section 7.11.3.3.
+	const (
+		refScaleShift   = 14 // REF_SCALE_SHIFT
+		subpelBits      = 4  // SUBPEL_BITS
+		scaleSubpelBits = 10 // SCALE_SUBPEL_BITS
+	)
+	subX, subY := f.planeSubsampling(plane)
+	xScale := (ref.Width<<refScaleShift + hdr.FrameWidth/2) / hdr.FrameWidth
+	yScale := (ref.Height<<refScaleShift + hdr.FrameHeight/2) / hdr.FrameHeight
+	const halfSample = 1 << (subpelBits - 1)
+	origX := x<<subpelBits + int(2*int32(cand.mv[1]))>>subX + halfSample
+	origY := y<<subpelBits + int(2*int32(cand.mv[0]))>>subY + halfSample
+	baseX := origX*xScale - halfSample<<refScaleShift
+	baseY := origY*yScale - halfSample<<refScaleShift
+	const off = 1 << (scaleSubpelBits - subpelBits) / 2
+	startX := int(round2Signed(int64(baseX), refScaleShift+subpelBits-scaleSubpelBits)) + off
+	startY := int(round2Signed(int64(baseY), refScaleShift+subpelBits-scaleSubpelBits)) + off
+	stepX := int(round2Signed(int64(xScale), refScaleShift-scaleSubpelBits))
+	stepY := int(round2Signed(int64(yScale), refScaleShift-scaleSubpelBits))
+
+	// The block inter prediction process of Section 7.11.3.4.
+	lastX := (ref.Width+subX)>>subX - 1
+	lastY := (ref.Height+subY)>>subY - 1
+	interH := ((h-1)*stepY+1<<scaleSubpelBits-1)>>scaleSubpelBits + 8
+	if len(t.interBuf) < interH*w {
+		t.interBuf = make([]int32, interH*w)
+	}
+	inter := t.interBuf[:interH*w]
+	filterX := &subpelFilters[smallBlockFilter(cand.filter[1], w)]
+	for r := range interH {
+		row := refPix[min(max(startY>>scaleSubpelBits+r-3, 0), lastY)*refStride:]
+		for c := range w {
+			p := startX + stepX*c
+			taps := &filterX[p>>6&15]
+			x0 := p>>scaleSubpelBits - 3
+			var s int32
+			for k, tap := range taps {
+				if tap != 0 {
+					s += tap * int32(row[min(max(x0+k, 0), lastX)])
+				}
+			}
+			inter[r*w+c] = round2(s, round0)
+		}
+	}
+	filterY := &subpelFilters[smallBlockFilter(cand.filter[0], h)]
+	cur := &f.cur[plane]
+	maxV := int32(1)<<f.bitDepth - 1
+	for r := range h {
+		p := startY&(1<<scaleSubpelBits-1) + stepY*r
+		taps := &filterY[p>>6&15]
+		src := inter[(p>>scaleSubpelBits)*w:]
+		dst := cur.pix[(y+r)*cur.stride+x:][:w]
+		for c := range dst {
+			var s int32
+			for k, tap := range taps {
+				if tap != 0 {
+					s += tap * src[k*w+c]
+				}
+			}
+			dst[c] = uint16(min(max(round2(s, round1), 0), maxV))
+		}
+	}
+}
+
+// smallBlockFilter returns the type of the filter of Subpel_Filters that
+// the block inter prediction process of Section 7.11.3.4 applies along
+// a dimension of n samples with the interpolation filter typ: the
+// filters of four taps for EIGHTTAP, EIGHTTAP_SHARP and EIGHTTAP_SMOOTH
+// across 4 samples or fewer.
+func smallBlockFilter(typ InterpolationFilter, n int) int {
+	if n <= 4 {
+		switch typ {
+		case EightTap, EightTapSharp:
+			return 4
+		case EightTapSmooth:
+			return 5
+		}
+	}
+	return int(typ)
+}
+
+// subpelFilters is Subpel_Filters of Section 7.11.3.4, by the type of
+// filter, EIGHTTAP, EIGHTTAP_SMOOTH, EIGHTTAP_SHARP, BILINEAR and the
+// four tap versions of EIGHTTAP and EIGHTTAP_SMOOTH, and the position
+// of a sample in units of 1/16 of a sample.
+var subpelFilters = [6][16][8]int32{
+	{
+		{0, 0, 0, 128, 0, 0, 0, 0},
+		{0, 2, -6, 126, 8, -2, 0, 0},
+		{0, 2, -10, 122, 18, -4, 0, 0},
+		{0, 2, -12, 116, 28, -8, 2, 0},
+		{0, 2, -14, 110, 38, -10, 2, 0},
+		{0, 2, -14, 102, 48, -12, 2, 0},
+		{0, 2, -16, 94, 58, -12, 2, 0},
+		{0, 2, -14, 84, 66, -12, 2, 0},
+		{0, 2, -14, 76, 76, -14, 2, 0},
+		{0, 2, -12, 66, 84, -14, 2, 0},
+		{0, 2, -12, 58, 94, -16, 2, 0},
+		{0, 2, -12, 48, 102, -14, 2, 0},
+		{0, 2, -10, 38, 110, -14, 2, 0},
+		{0, 2, -8, 28, 116, -12, 2, 0},
+		{0, 0, -4, 18, 122, -10, 2, 0},
+		{0, 0, -2, 8, 126, -6, 2, 0},
+	},
+	{
+		{0, 0, 0, 128, 0, 0, 0, 0},
+		{0, 2, 28, 62, 34, 2, 0, 0},
+		{0, 0, 26, 62, 36, 4, 0, 0},
+		{0, 0, 22, 62, 40, 4, 0, 0},
+		{0, 0, 20, 60, 42, 6, 0, 0},
+		{0, 0, 18, 58, 44, 8, 0, 0},
+		{0, 0, 16, 56, 46, 10, 0, 0},
+		{0, -2, 16, 54, 48, 12, 0, 0},
+		{0, -2, 14, 52, 52, 14, -2, 0},
+		{0, 0, 12, 48, 54, 16, -2, 0},
+		{0, 0, 10, 46, 56, 16, 0, 0},
+		{0, 0, 8, 44, 58, 18, 0, 0},
+		{0, 0, 6, 42, 60, 20, 0, 0},
+		{0, 0, 4, 40, 62, 22, 0, 0},
+		{0, 0, 4, 36, 62, 26, 0, 0},
+		{0, 0, 2, 34, 62, 28, 2, 0},
+	},
+	{
+		{0, 0, 0, 128, 0, 0, 0, 0},
+		{-2, 2, -6, 126, 8, -2, 2, 0},
+		{-2, 6, -12, 124, 16, -6, 4, -2},
+		{-2, 8, -18, 120, 26, -10, 6, -2},
+		{-4, 10, -22, 116, 38, -14, 6, -2},
+		{-4, 10, -22, 108, 48, -18, 8, -2},
+		{-4, 10, -24, 100, 60, -20, 8, -2},
+		{-4, 10, -24, 90, 70, -22, 10, -2},
+		{-4, 12, -24, 80, 80, -24, 12, -4},
+		{-2, 10, -22, 70, 90, -24, 10, -4},
+		{-2, 8, -20, 60, 100, -24, 10, -4},
+		{-2, 8, -18, 48, 108, -22, 10, -4},
+		{-2, 6, -14, 38, 116, -22, 10, -4},
+		{-2, 6, -10, 26, 120, -18, 8, -2},
+		{-2, 4, -6, 16, 124, -12, 6, -2},
+		{0, 2, -2, 8, 126, -6, 2, -2},
+	},
+	{
+		{0, 0, 0, 128, 0, 0, 0, 0},
+		{0, 0, 0, 120, 8, 0, 0, 0},
+		{0, 0, 0, 112, 16, 0, 0, 0},
+		{0, 0, 0, 104, 24, 0, 0, 0},
+		{0, 0, 0, 96, 32, 0, 0, 0},
+		{0, 0, 0, 88, 40, 0, 0, 0},
+		{0, 0, 0, 80, 48, 0, 0, 0},
+		{0, 0, 0, 72, 56, 0, 0, 0},
+		{0, 0, 0, 64, 64, 0, 0, 0},
+		{0, 0, 0, 56, 72, 0, 0, 0},
+		{0, 0, 0, 48, 80, 0, 0, 0},
+		{0, 0, 0, 40, 88, 0, 0, 0},
+		{0, 0, 0, 32, 96, 0, 0, 0},
+		{0, 0, 0, 24, 104, 0, 0, 0},
+		{0, 0, 0, 16, 112, 0, 0, 0},
+		{0, 0, 0, 8, 120, 0, 0, 0},
+	},
+	{
+		{0, 0, 0, 128, 0, 0, 0, 0},
+		{0, 0, -4, 126, 8, -2, 0, 0},
+		{0, 0, -8, 122, 18, -4, 0, 0},
+		{0, 0, -10, 116, 28, -6, 0, 0},
+		{0, 0, -12, 110, 38, -8, 0, 0},
+		{0, 0, -12, 102, 48, -10, 0, 0},
+		{0, 0, -14, 94, 58, -10, 0, 0},
+		{0, 0, -12, 84, 66, -10, 0, 0},
+		{0, 0, -12, 76, 76, -12, 0, 0},
+		{0, 0, -10, 66, 84, -12, 0, 0},
+		{0, 0, -10, 58, 94, -14, 0, 0},
+		{0, 0, -10, 48, 102, -12, 0, 0},
+		{0, 0, -8, 38, 110, -12, 0, 0},
+		{0, 0, -6, 28, 116, -10, 0, 0},
+		{0, 0, -4, 18, 122, -8, 0, 0},
+		{0, 0, -2, 8, 126, -4, 0, 0},
+	},
+	{
+		{0, 0, 0, 128, 0, 0, 0, 0},
+		{0, 0, 30, 62, 34, 2, 0, 0},
+		{0, 0, 26, 62, 36, 4, 0, 0},
+		{0, 0, 22, 62, 40, 4, 0, 0},
+		{0, 0, 20, 60, 42, 6, 0, 0},
+		{0, 0, 18, 58, 44, 8, 0, 0},
+		{0, 0, 16, 56, 46, 10, 0, 0},
+		{0, 0, 14, 54, 48, 12, 0, 0},
+		{0, 0, 12, 52, 52, 12, 0, 0},
+		{0, 0, 12, 48, 54, 14, 0, 0},
+		{0, 0, 10, 46, 56, 16, 0, 0},
+		{0, 0, 8, 44, 58, 18, 0, 0},
+		{0, 0, 6, 42, 60, 20, 0, 0},
+		{0, 0, 4, 40, 62, 22, 0, 0},
+		{0, 0, 4, 36, 62, 26, 0, 0},
+		{0, 0, 2, 34, 62, 30, 0, 0},
+	},
+}

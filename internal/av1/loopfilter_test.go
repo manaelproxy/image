@@ -166,8 +166,9 @@ func TestFilterSample(t *testing.T) {
 // Section 7.14 filters in a 4:2:0 frame of 28 × 16 samples: the edges of
 // the transform blocks, and not those inside them, at the left of the
 // frame or at FrameWidth, beyond which the mode info extends; in a
-// chroma plane only if its level is not 0; and with the level of the
-// block before the edge where that of the block after it is 0.
+// chroma plane only if its level is not 0; with the level of the block
+// before the edge where that of the block after it is 0; and inside a
+// skipped inter block only at the edges of its prediction.
 func TestLoopFilterEdges(t *testing.T) {
 	newFrame := func(header func(*FrameHeader)) *frameState {
 		seq := encoderSequence(&source{width: 28, height: 16, numPlanes: 3})
@@ -254,4 +255,22 @@ func TestLoopFilterEdges(t *testing.T) {
 		}
 	}
 	check("level 0 after the edge", f, [3][]uint16{filtered(12), unfiltered(4, 14), filtered(4)[:14]})
+
+	// Inside a skipped inter block of 16 × 16 samples, whose prediction
+	// covers the step, only the edges of the block are filtered, whatever
+	// its transform blocks; inside one that is not skipped, or an intra
+	// one, the edges of the transform blocks are filtered too. GLOBALMV
+	// and LAST_FRAME leave the level at 10.
+	inter := func(skip bool, ref int8) *frameState {
+		f := newFrame(nil)
+		f.refs = make([]miRef, len(f.miSizes))
+		for i := range f.refs {
+			f.miSizes[i], f.skips[i], f.yModes[i] = block16x16, skip, globalMV
+			f.refs[i] = miRef{written: true, isInter: ref > intraFrame, refFrame: [2]int8{ref, noneFrame}}
+		}
+		return f
+	}
+	check("skipped inter block", inter(true, lastFrame), [3][]uint16{unfiltered(12, 28), unfiltered(4, 14), unfiltered(4, 14)})
+	check("inter block", inter(false, lastFrame), [3][]uint16{filtered(12), unfiltered(4, 14), filtered(4)[:14]})
+	check("skipped intra block", inter(true, intraFrame), [3][]uint16{filtered(12), unfiltered(4, 14), filtered(4)[:14]})
 }

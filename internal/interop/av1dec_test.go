@@ -36,6 +36,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"manael.org/x/image/internal/av1"
@@ -1604,22 +1605,37 @@ func imageSamples(m image.Image) *ycbcr.Planes {
 	return p
 }
 
-// argonInterFrames is why TestAV1DecodeArgon skips a stream that codes
-// inter frames: av1.Decoder parses their headers but decodes none of
-// their tiles yet.
-const argonInterFrames = "inter frames, whose tiles av1.Decoder does not decode until #321"
+// argonUnsupported are the UnsupportedErrors of the inter prediction
+// tools that av1.Decoder does not decode yet, with the issue that will
+// decode each: TestAV1DecodeArgon skips a stream that uses one.
+var argonUnsupported = map[av1.UnsupportedError]string{
+	"references of another size":           "#322",
+	"temporal motion vectors":              "#323",
+	"compound prediction":                  "#324",
+	"skip mode":                            "#324",
+	"inter-intra prediction":               "#325",
+	"overlapped block motion compensation": "#326",
+	"warped motion":                        "#327",
+}
 
 // TestAV1DecodeArgon decodes every stream of the Argon conformance suite
 // that scripts/install-argon-streams.sh installs, the AV1 Main profile
 // streams, with av1.Decoder, and checks the MD5 of what it outputs,
 // written as the suite's reference decoder writes it, against the
-// stream's reference MD5. The streams that code no inter frames must
-// match; those that do are decoded up to their first inter frame, whose
-// tiles must be what stops av1.Decoder, and skipped, until it decodes
-// them.
+// stream's reference MD5. A stream that uses one of the tools of
+// argonUnsupported is skipped once the decoder reaches it; every other
+// stream must match.
 func TestAV1DecodeArgon(t *testing.T) {
 	dir := argonDir(t)
 	streams, md5s := argonStreams(t)
+	var (
+		mu      sync.Mutex
+		matched int
+		skipped = map[av1.UnsupportedError]int{}
+	)
+	t.Cleanup(func() {
+		t.Logf("%d streams match their MD5; skipped for %v", matched, skipped)
+	})
 	for i, name := range streams {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1643,8 +1659,12 @@ func TestAV1DecodeArgon(t *testing.T) {
 			frames := 0
 			for n, tu := range units {
 				out, err := d.Decode(tu)
-				if errors.Is(err, av1.UnsupportedError("inter prediction")) {
-					t.Skip(argonInterFrames)
+				var ue av1.UnsupportedError
+				if errors.As(err, &ue) && argonUnsupported[ue] != "" {
+					mu.Lock()
+					skipped[ue]++
+					mu.Unlock()
+					t.Skipf("temporal unit %d of %d uses %s, which av1.Decoder does not decode until %s", n, len(units), ue, argonUnsupported[ue])
 				}
 				if err != nil {
 					t.Fatalf("temporal unit %d of %d: %v", n, len(units), err)
@@ -1656,7 +1676,11 @@ func TestAV1DecodeArgon(t *testing.T) {
 			}
 			if got := hex.EncodeToString(h.Sum(nil)); got != string(ref[:32]) {
 				t.Errorf("MD5 of the %d frames output %s, want %s", frames, got, ref[:32])
+				return
 			}
+			mu.Lock()
+			matched++
+			mu.Unlock()
 		})
 	}
 }
@@ -1751,4 +1775,285 @@ func hashRawVideo(w hash.Hash, p *ycbcr.Planes) {
 	cw, ch := (p.Width+1)>>1, (p.Height+1)>>1
 	plane(p.Cb, p.CStride, cw, ch)
 	plane(p.Cr, p.CStride, cw, ch)
+}
+
+// av1InterOptions are the options of libaom, which avifenc passes it,
+// that leave out of an image sequence the inter prediction tools that
+// av1.Decoder does not decode: the frames that lag-in-frames lets libaom
+// code before those it shows, which predict from later frames, one-sided
+// compound prediction, temporal motion vectors, OBMC, warped and global
+// motion, and inter-intra prediction.
+var av1InterOptions = []string{
+	"-a", "auto-alt-ref=0", "-a", "enable-onesided-comp=0", "-a", "enable-ref-frame-mvs=0",
+	"-a", "enable-obmc=0", "-a", "enable-warped-motion=0", "-a", "enable-global-motion=0",
+	"-a", "enable-interintra-comp=0",
+}
+
+// avifdecFrames returns the planes that avifdec --index all writes as
+// Y4M for each frame of the image sequence data.
+func avifdecFrames(tb testing.TB, data []byte) []*ycbcr.Planes {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeFile(tb, dir, "in.avif", data)
+	avifdec.run(tb, dir, "--index", "all", "in.avif", "out.y4m")
+	var frames []*ycbcr.Planes
+	for i := 0; ; i++ {
+		name := filepath.Join(dir, fmt.Sprintf("out-%010d.y4m", i))
+		if _, err := os.Stat(name); err != nil {
+			break
+		}
+		frames = append(frames, readY4MPlanes(tb, readFile(tb, name)))
+	}
+	return frames
+}
+
+// decodeAV1Sequence decodes the temporal units of an image sequence with
+// av1.Decoder, and returns the frames it outputs and what they use of
+// the tools that av1.IntraToolUse counts.
+func decodeAV1Sequence(tb testing.TB, units [][]byte) ([]*ycbcr.Planes, av1.IntraToolUse) {
+	tb.Helper()
+	var d av1.Decoder
+	var frames []*ycbcr.Planes
+	for n, unit := range units {
+		out, err := d.Decode(unit)
+		if err != nil {
+			tb.Fatalf("temporal unit %d of %d: %v", n, len(units), err)
+		}
+		frames = append(frames, out...)
+	}
+	return frames, d.Use()
+}
+
+// TestAV1DecodeInterAvifenc encodes image sequences of eight frames
+// panned across a photograph of the corpus with avifenc (libaom), in
+// 4:2:0 and monochrome at 8 and 10 bits, with av1InterOptions, decodes
+// them with av1.Decoder and with avifdec (dav1d), and checks that every
+// frame is the same. The frames must code inter blocks of NEARESTMV,
+// NEARMV and NEWMV.
+func TestAV1DecodeInterAvifenc(t *testing.T) {
+	var src image.Image
+	for _, c := range imagetest.Corpus() {
+		if c.Name == "photo-rgba" {
+			src = c.Image
+		}
+	}
+	if src == nil {
+		t.Fatal("no photo-rgba in the corpus")
+	}
+	frames := panFrames(src, 8, 3, 2)
+	var modes [4]int
+	stillFrames := slices.Repeat(frames[:1], len(frames))
+	for _, c := range []struct {
+		name  string
+		opts  []string
+		still bool
+	}{
+		{"420", []string{"-y", "420"}, false},
+		{"420-10-bit", []string{"-y", "420", "-d", "10"}, false},
+		{"400", []string{"-y", "400"}, false},
+		{"400-10-bit", []string{"-y", "400", "-d", "10"}, false},
+		{"slow", []string{"-y", "420", "-s", "2", "-q", "70"}, false},
+		{"tiles", []string{"-y", "420", "--tilerowslog2", "1", "--tilecolslog2", "1"}, false},
+		{"aq1", []string{"-y", "420", "-a", "aq-mode=1"}, false},
+		{"aq2", []string{"-y", "420", "-a", "aq-mode=2"}, false},
+		{"aq3", []string{"-y", "420", "-a", "aq-mode=3"}, false},
+		{"deltaq", []string{"-y", "420", "-a", "deltaq-mode=1", "-a", "aq-mode=1"}, false},
+		{"error-resilient", []string{"-y", "420", "-a", "error-resilient=1"}, false},
+		{"cdf-update", []string{"-y", "420", "-a", "cdf-update-mode=2"}, false},
+		{"q20", []string{"-y", "420", "-q", "20"}, false},
+		{"q90", []string{"-y", "420", "-q", "90"}, false},
+		{"s0", []string{"-y", "420", "-s", "0"}, false},
+		{"s1-10-bit", []string{"-y", "420", "-d", "10", "-s", "1"}, false},
+		{"still", []string{"-y", "420"}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			opts := append(append([]string{"-q", "50", "-s", "6"}, c.opts...), av1InterOptions...)
+			in := frames
+			if c.still {
+				in = stillFrames
+			}
+			data := avifencEncodeFrames(t, in, opts...)
+			got, u := decodeAV1Sequence(t, av1Samples(t, data))
+			want := avifdecFrames(t, data)
+			if len(got) != len(want) {
+				t.Fatalf("%d frames output, avifdec wrote %d", len(got), len(want))
+			}
+			for i := range got {
+				if diff := compareSamples(got[i], want[i]); diff != "" {
+					t.Errorf("frame %d: %s", i, diff)
+				}
+			}
+			t.Logf("%d inter blocks, by mode %v, %d with dual filters", u.Inter, u.InterModes, u.DualFilter)
+			for i, n := range u.InterModes {
+				modes[i] += n
+			}
+		})
+	}
+	// libaom codes no GLOBALMV without global motion, which
+	// TestAV1DecodeVariedInterAvifdec reaches.
+	for i, n := range modes {
+		if n == 0 && 13+i != 15 {
+			t.Errorf("no inter block of YMode %d", 13+i)
+		}
+	}
+}
+
+// av1SequenceAVIF returns an AVIF image sequence of one track, as
+// avifdec reads one, whose samples are the temporal units units of a
+// stream of the sequence header seq, of frames of width × height
+// samples: 'ftyp', and 'moov' with the track's sample table, all its
+// samples in one chunk of 'mdat', and an 'av01' sample entry with the
+// 'av1C' of seq.
+func av1SequenceAVIF(seq *av1.SequenceHeader, width, height int, units [][]byte) []byte {
+	box := func(typ string, parts ...[]byte) []byte {
+		n := 8
+		for _, p := range parts {
+			n += len(p)
+		}
+		b := binary.BigEndian.AppendUint32(nil, uint32(n))
+		b = append(b, typ...)
+		for _, p := range parts {
+			b = append(b, p...)
+		}
+		return b
+	}
+	u32 := func(vs ...uint32) []byte {
+		var b []byte
+		for _, v := range vs {
+			b = binary.BigEndian.AppendUint32(b, v)
+		}
+		return b
+	}
+	u16 := func(vs ...uint16) []byte {
+		var b []byte
+		for _, v := range vs {
+			b = binary.BigEndian.AppendUint16(b, v)
+		}
+		return b
+	}
+	// full is the version and flags of a full box.
+	full := func(flags uint32) []byte { return u32(flags) }
+	flag := func(v bool, bit uint) byte { return byte(b2i(v)) << bit }
+	n := uint32(len(units))
+	matrix := u32(0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+	cc := &seq.ColorConfig
+	op := seq.OperatingPoints[0]
+	av1C := box("av1C", []byte{
+		0x81, seq.Profile<<5 | op.SeqLevelIdx,
+		op.SeqTier<<7 | flag(cc.BitDepth > 8, 6) | flag(cc.BitDepth == 12, 5) | flag(cc.MonoChrome, 4) |
+			flag(cc.SubsamplingX, 3) | flag(cc.SubsamplingY, 2) | cc.ChromaSamplePosition,
+		0,
+	})
+	// VisualSampleEntry: reserved, data_reference_index, pre_defined and
+	// reserved, width, height, resolutions, reserved, frame_count,
+	// compressorname, depth and pre_defined.
+	entry := slices.Concat(make([]byte, 6), u16(1, 0, 0), u32(0, 0, 0), u16(uint16(width), uint16(height)),
+		u32(0x00480000, 0x00480000, 0), u16(1), make([]byte, 32), u16(0x0018, 0xffff))
+	sizes := u32(0, n)
+	for _, u := range units {
+		sizes = append(sizes, u32(uint32(len(u)))...)
+	}
+	moov := func(offset uint32) []byte {
+		stbl := box("stbl",
+			box("stsd", full(0), u32(1), box("av01", entry, av1C)),
+			box("stts", full(0), u32(1, n, 1)),
+			box("stsc", full(0), u32(1, 1, n, 1)),
+			box("stsz", full(0), sizes),
+			box("stco", full(0), u32(1, offset)))
+		dinf := box("dinf", box("dref", full(0), u32(1), box("url ", full(1))))
+		minf := box("minf", box("vmhd", full(1), u16(0, 0, 0, 0)), dinf, stbl)
+		mdia := box("mdia",
+			box("mdhd", full(0), u32(0, 0, 1, n), u16(0x55c4, 0)),
+			box("hdlr", full(0), u32(0), []byte("pict"), u32(0, 0, 0), []byte{0}), minf)
+		tkhd := box("tkhd", full(3), u32(0, 0, 1, 0, n, 0, 0), u16(0, 0, 0, 0), matrix, u32(uint32(width)<<16, uint32(height)<<16))
+		mvhd := box("mvhd", full(0), u32(0, 0, 1, n, 0x00010000), u16(0x0100, 0), u32(0, 0), matrix, make([]byte, 24), u32(2))
+		return box("moov", mvhd, box("trak", tkhd, mdia))
+	}
+	ftyp := box("ftyp", []byte("avis"), u32(0), []byte("avismsf1iso8mif1miaf"))
+	offset := uint32(len(ftyp) + len(moov(0)) + 8)
+	return slices.Concat(ftyp, moov(offset), box("mdat", slices.Concat(units...)))
+}
+
+// TestAV1DecodeVariedInterAvifdec encodes eight frames panned across
+// corpus images, by fewer samples across the smallest, with
+// av1.EncodeVariedInter, in 4:2:0 and monochrome at
+// 8 and 10 bits, whose inter frames choose their blocks, references,
+// modes, motion vectors and interpolation filters at random through the
+// headers that it lists, and decodes them with av1.Decoder and with
+// avifdec (dav1d) from an AVIF image sequence. Every frame must equal
+// the reconstruction that writing it leaves; this reaches GLOBALMV, dual
+// interpolation filters, the frame's interpolation filters, every entry
+// of the motion vector stack, the segmentation features of inter
+// frames, segment ids predicted from the frame before, and lossless
+// inter blocks, which libaom does not code.
+func TestAV1DecodeVariedInterAvifdec(t *testing.T) {
+	var use av1.IntraToolUse
+	for _, c := range imagetest.Corpus() {
+		if c.Kind != imagetest.Photo && c.Kind != imagetest.OddSize {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			for _, bitDepth := range []int{8, 10} {
+				for _, q := range []uint8{0, 60, 200} {
+					seed := uint64(q) + uint64(bitDepth)
+					name := fmt.Sprintf("%s/mono%v/%d-bit/q%d", c.Name, mono, bitDepth, q)
+					t.Run(name, func(t *testing.T) {
+						// Panned by 3 and 2 samples a frame, or less in an
+						// image too small to keep a sample.
+						b := c.Image.Bounds()
+						pan := panFrames(c.Image, 8, min(3, (b.Dx()-1)/7), min(2, (b.Dy()-1)/7))
+						frames := make([]image.Image, len(pan))
+						for i, m := range pan {
+							if mono {
+								frames[i] = toGrayImage(m)
+							} else {
+								frames[i] = toYCbCr420(m)
+							}
+						}
+						seq, units, want, err := av1.EncodeVariedInter(frames, q, bitDepth, seed)
+						if err != nil {
+							t.Fatalf("EncodeVariedInter: %v", err)
+						}
+						got, u := decodeAV1Sequence(t, units)
+						b = frames[0].Bounds()
+						ref := avifdecFrames(t, av1SequenceAVIF(seq, b.Dx(), b.Dy(), units))
+						if len(got) != len(want) || len(ref) != len(want) {
+							t.Fatalf("av1.Decoder output %d frames and avifdec %d, want %d", len(got), len(ref), len(want))
+						}
+						for i := range want {
+							if d := compareSamples(ref[i], want[i]); d != "" {
+								t.Errorf("frame %d: avifdec against the reconstruction: %s", i, d)
+							}
+							if d := compareSamples(got[i], want[i]); d != "" {
+								t.Errorf("frame %d: av1.Decoder against the reconstruction: %s", i, d)
+							}
+						}
+						use.Inter += u.Inter
+						for i, n := range u.InterModes {
+							use.InterModes[i] += n
+						}
+						use.DualFilter += u.DualFilter
+						use.SegPredicted += u.SegPredicted
+						use.Palette += u.Palette
+						use.CFL += u.CFL
+						use.FilterIntra += u.FilterIntra
+						use.TxfmSplit += u.TxfmSplit
+					})
+				}
+			}
+		}
+	}
+	t.Logf("%+v", use)
+	for _, u := range []struct {
+		name string
+		n    int
+	}{
+		{"NEARESTMV", use.InterModes[0]}, {"NEARMV", use.InterModes[1]}, {"GLOBALMV", use.InterModes[2]}, {"NEWMV", use.InterModes[3]},
+		{"dual filters", use.DualFilter}, {"seg_id_predicted", use.SegPredicted}, {"a palette", use.Palette},
+		{"chroma from luma", use.CFL}, {"filter intra", use.FilterIntra}, {"txfm_split", use.TxfmSplit},
+	} {
+		if u.n == 0 {
+			t.Errorf("no block used %s", u.name)
+		}
+	}
 }

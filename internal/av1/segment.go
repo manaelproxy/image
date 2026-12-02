@@ -121,39 +121,50 @@ func negDeinterleave(diff, ref, n int) int {
 // stands, and sets segment_id and Lossless: when writing, to
 // b.segmentID, which must be one that the syntax can code: the
 // prediction that segmentPred gives, if skip is set.
-// A segment_id outside 0 to LastActiveSegId, which Section 6.10.8
-// forbids, is a FormatError.
 func (t *tileCoder) intraSegmentID(skip bool) {
 	b := &t.b
-	s := &t.f.hdr.Segmentation
-	if !s.Enabled {
+	if !t.f.hdr.Segmentation.Enabled {
 		// block() has set segment 0.
 		return
 	}
-	pred, ctx := t.segmentPred()
-	id := pred
-	if !skip {
-		n := s.LastActiveSegID + 1
-		diff := 0
-		if t.enc != nil {
-			for diff < maxSegments-1 && negDeinterleave(diff, pred, n) != b.segmentID {
-				diff++
-			}
-		}
-		id = negDeinterleave(t.symbol(t.cdf.segmentID[ctx][:], diff), pred, n)
+	id := t.readSegmentID(skip)
+	if t.err != nil {
+		return
 	}
 	if t.enc != nil && id != b.segmentID {
 		panic("av1: encoder chose a segment_id the syntax cannot code")
-	}
-	if id < 0 || id > s.LastActiveSegID {
-		t.err = FormatError("segment_id past LastActiveSegId")
-		return
 	}
 	// When writing, the chooser has set the segment, and may have chosen
 	// TxSize with it, which setSegment would set back.
 	if t.dec != nil {
 		t.setSegment(id)
 	}
+}
+
+// readSegmentID codes read_segment_id(), Section 5.11.9, where skip is
+// the skip flag as it stands, and returns segment_id: the prediction
+// that segmentPred gives if skip is set, and otherwise the segment that
+// it codes, b.segmentID when writing. A segment_id outside 0 to
+// LastActiveSegId, which Section 6.10.8 forbids, is a FormatError.
+func (t *tileCoder) readSegmentID(skip bool) int {
+	b := &t.b
+	s := &t.f.hdr.Segmentation
+	pred, ctx := t.segmentPred()
+	if skip {
+		return pred
+	}
+	n := s.LastActiveSegID + 1
+	diff := 0
+	if t.enc != nil {
+		for diff < maxSegments-1 && negDeinterleave(diff, pred, n) != b.segmentID {
+			diff++
+		}
+	}
+	id := negDeinterleave(t.symbol(t.cdf.segmentID[ctx][:], diff), pred, n)
+	if id < 0 || id > s.LastActiveSegID {
+		t.err = FormatError("segment_id past LastActiveSegId")
+	}
+	return id
 }
 
 // skipFlag codes read_skip() of Section 5.11.11, which sets skip without
@@ -291,12 +302,13 @@ func (t *tileCoder) setQuantizers() {
 // 7.14.4, with the adaptive filter strength selection process of
 // Section 7.14.5, for the edges of plane in direction pass, 0 for
 // vertical and 1 for horizontal, of the block at mode info position
-// row, col of an intra frame, whose reference frame is INTRA_FRAME and
-// whose modeType is 0. It applies the loop filter level of the
-// segment and the delta lf of the block, which decoding the tiles
-// records, to the levels of loop_filter_params().
+// row, col. It applies the loop filter level of the segment and the
+// delta lf of the block, which decoding the tiles records, to the levels
+// of loop_filter_params(), and the deltas of its reference frame and its
+// mode with loop_filter_delta_enabled.
 func (f *frameState) filterLevel(row, col, plane, pass int) int {
 	h := f.hdr
+	mi := row*f.miCols + col
 	i := pass
 	if plane > 0 {
 		i = plane + 1
@@ -307,18 +319,29 @@ func (f *frameState) filterLevel(row, col, plane, pass int) int {
 		if h.DeltaLFMulti {
 			j = i
 		}
-		deltaLF = int(f.deltaLFs[row*f.miCols+col][j])
+		deltaLF = int(f.deltaLFs[mi][j])
 	}
 	segment := 0
 	if f.segmentIDs != nil {
-		segment = int(f.segmentIDs[row*f.miCols+col])
+		segment = int(f.segmentIDs[mi])
 	}
 	lvl := min(max(deltaLF+int(h.LoopFilter.Level[i]), 0), maxLoopFilter)
 	if feature := segLvlAltLFYV + i; h.segFeatureActive(segment, feature) {
 		lvl = min(max(lvl+int(h.Segmentation.FeatureData[segment][feature]), 0), maxLoopFilter)
 	}
 	if h.LoopFilter.DeltaEnabled {
-		lvl = min(max(lvl+int(h.LoopFilter.RefDeltas[intraFrame])<<(lvl>>5), 0), maxLoopFilter)
+		nShift := lvl >> 5
+		ref := int8(intraFrame)
+		if f.refs != nil {
+			ref = max(f.refs[mi].refFrame[0], intraFrame)
+		}
+		lvl += int(h.LoopFilter.RefDeltas[ref]) << nShift
+		if ref != intraFrame {
+			// modeType is 1 for an inter mode other than GLOBALMV.
+			modeType := b2i(f.yModes[mi] != globalMV)
+			lvl += int(h.LoopFilter.ModeDeltas[modeType]) << nShift
+		}
+		lvl = min(max(lvl, 0), maxLoopFilter)
 	}
 	return lvl
 }
