@@ -29,11 +29,12 @@
 // decoder that the decoders of the sections will share, and writes them
 // with the entropy encoder that the image encoders will share. It decodes
 // the channels of a Modular frame, from all of its sections, and undoes
-// its transforms, and decodes a still image of a single Modular frame to
-// its samples, with the restoration filters that the frame asks for. It
-// decodes the LF image, the metadata of the blocks and the quantised HF
-// coefficients of a VarDCT frame, and reconstructs its colour channels
-// from them, with the restoration filters. It encodes
+// its transforms. It decodes the LF image, the metadata of the blocks and
+// the quantised HF coefficients of a VarDCT frame, and reconstructs its
+// colour channels from them. It decodes a still image of a single frame,
+// Modular or VarDCT, with the LF frames that code its LF image, to its
+// samples, with the restoration filters that the frame asks for and the
+// colour of an XYB image converted to its colour encoding. It encodes
 // the channels of an image of any size that level 5 allows as a lossless
 // Modular frame, in groups, with the RCT and palettes that make each
 // smallest, and writes an image.Image as such a frame in a file.
@@ -333,7 +334,7 @@
 //
 // DecodeLF returns an UnsupportedError for a frame with patches, splines
 // or noise, as DecodeModular does, and for one whose LF image an LF
-// frame codes. It takes untrusted input, and returns a FormatError for a
+// frame codes, which Decode decodes with the LF frame. It takes untrusted input, and returns a FormatError for a
 // malformed frame:
 //
 //   - A block context map with more than 64 combinations of the ranges
@@ -538,24 +539,60 @@
 // # Pixels
 //
 // Decode decodes a still image whose codestream holds one frame, besides
-// a preview frame, which it skips, to the samples of each channel on the
-// canvas of the image, as the render pipeline of libjxl's decoder
-// produces them for a Modular frame (PassesDecoderState::PreparePipeline
-// in lib/jxl/dec_cache.cc). It does not apply the orientation of the
-// image metadata, and returns the samples in the colour space of the
-// image: it does not render spot colours into the colour channels, and
-// leaves premultiplied colour premultiplied.
+// a preview frame, which it skips, and the LF frames that code the LF
+// image of the frame, to the samples of each channel on the canvas of
+// the image, as the render pipeline of libjxl's decoder produces them
+// (PassesDecoderState::PreparePipeline in lib/jxl/dec_cache.cc). It does
+// not apply the orientation of the image metadata, and returns the
+// samples in the colour space of the image: it does not render spot
+// colours into the colour channels, and leaves premultiplied colour
+// premultiplied.
 //
-//   - The samples of a channel of integers of at most 16 bits are those
-//     that DecodeModular decodes, clamped to the range of the bit depth
-//     (Sneyers et al. 2025, Section 4.1.4). libjxl's decoder converts
-//     them to floating point, dividing by 2^bits − 1, and back when it
-//     writes them, which gives back each integer in the range. Integers
-//     of more bits are its floating-point samples, divided in float32 or,
-//     when the colour channels have 23 bits or more, in float64, and a
-//     floating-point sample, which the channel codes as the bits of a
-//     number of 2 to 8 bits of exponent and 2 to 23 of mantissa, is
-//     converted to binary32 as libjxl's int_to_float converts it.
+//   - The samples of a channel of integers of at most 16 bits of a
+//     lossless Modular frame are those that DecodeModular decodes,
+//     clamped to the range of the bit depth (Sneyers et al. 2025, Section
+//     4.1.4). libjxl's decoder converts them to floating point, dividing
+//     by 2^bits − 1, and back when it writes them, which gives back each
+//     integer in the range. Integers of more bits are its floating-point
+//     samples, divided in float32 or, when the colour channels have 23
+//     bits or more, in float64, and a floating-point sample, which the
+//     channel codes as the bits of a number of 2 to 8 bits of exponent
+//     and 2 to 23 of mantissa, is converted to binary32 as libjxl's
+//     int_to_float converts it.
+//   - The colour channels of a VarDCT frame are those that
+//     ReconstructColor reconstructs, filtered by the restoration filters.
+//     Those of an XYB Modular frame, which codes Y, X and B − Y as
+//     integers, are multiplied by the LF dequantisation factors of the
+//     frame and filtered (ModularFrameDecoder::ModularImageToDecodedRect
+//     in lib/jxl/dec_modular.cc). The extra channels of either are the
+//     Modular channels of the frame.
+//   - A frame whose LF image an LF frame codes (Sneyers et al. 2025,
+//     Section 9.1) takes it from the last LF frame of the level above
+//     its own, which Decode decodes first, as a Modular or VarDCT frame,
+//     to its colour channels at its size, filtered and before its colour
+//     transform, as libjxl's decoder keeps them; their extra channels
+//     are dropped. The LF image is not smoothed, and the blocks take the
+//     LF context 0, as libjxl's decoder gives them (InitializePassesSharedState
+//     in lib/jxl/passes_state.cc and FinalizeDC in lib/jxl/dec_frame.cc).
+//     A frame that uses an LF frame that no frame before it coded is
+//     malformed, and one whose LF frame is not of its size in blocks, or
+//     that subsamples chroma, is unsupported.
+//   - The colour of an XYB image is converted to the colour encoding of
+//     its headers, as libjxl's decoder converts it when no colour
+//     management system is given (OutputEncodingInfo::SetColorEncoding in
+//     lib/jxl/dec_xyb.cc): by the inverse XYB transform to linear sRGB,
+//     scaled by 255 over the intensity target; to the primaries and white
+//     point of the image by the matrices of their chromaticities and the
+//     Bradford adaptation (PrimariesToXYZ and AdaptToXYZD50 in
+//     lib/jxl/cms/jxl_cms_internal.h), or, for greyscale, to the
+//     luminance of linear sRGB; and then by the transfer function of the
+//     image, sRGB, BT.709, DCI, a gamma, or linear, with the handling of
+//     values near and below 0 of libjxl's FromLinearStage in
+//     lib/jxl/render_pipeline/stage_from_linear.cc. libjxl approximates
+//     the power of sRGB by a rational polynomial, which the package
+//     computes exactly. A YCbCr image is converted to
+//     RGB as JFIF converts it. A greyscale image takes the first of the
+//     three channels.
 //   - An extra channel coded at a lower resolution is upsampled by 2, 4 or
 //     8 with the non-separable filter of Section 7.3, of the weights of
 //     the custom transform data or the default ones, which Figure 39 of
@@ -571,45 +608,59 @@
 //     or not, adding weighted by alpha and multiplying, with the
 //     arithmetic of libjxl's PerformBlending, and the canvas that the
 //     frame does not cover is zero.
-//   - The colour channels of a frame with restoration filters are
-//     converted to floating point and filtered as the section above
-//     describes, with the sigma of the frame header for every block of
-//     the edge-preserving filter. The channel of a greyscale image is
+//   - The colour channels of a lossless Modular frame with restoration
+//     filters are converted to floating point and filtered as the section
+//     above describes, with the sigma of the frame header for every block
+//     of the edge-preserving filter. The channel of a greyscale image is
 //     filtered as three equal ones, as libjxl's decoder copies it into
 //     R, G and B (ModularFrameDecoder::ModularImageToDecodedRect in
 //     lib/jxl/dec_modular.cc).
-//   - Where libjxl computes in floating point, to filter, upsample or
-//     blend, the samples are its results, within the rounding of float32
-//     for the filters, and integers of at most 16 bits are rounded from
-//     them to the nearest, half to even, as libjxl rounds them into a
-//     buffer of 16-bit samples; into one of 8 bits libjxl dithers them,
-//     which the package does not.
+//   - Where libjxl computes in floating point, to reconstruct, filter,
+//     convert, upsample or blend, the samples are its results, within the
+//     rounding of float32 and of its approximations of powers, and
+//     integers of at most 16 bits are rounded from them to the nearest,
+//     half to even, as libjxl rounds them into a buffer of 16-bit
+//     samples; into one of 8 bits libjxl dithers them, which the package
+//     does not. The interop tests find the samples of lossy images within
+//     10^-4 of those of djxl's 16-bit and floating-point output, as a
+//     fraction of the range.
 //
 // The package returns an UnsupportedError for what it cannot decode yet:
-// an image of several frames, among them animations and layers that are
-// blended onto each other, a VarDCT frame, XYB or YCbCr in a Modular
-// frame, a frame that uses an LF frame, patches, splines and noise, and
-// upsampling of the colour channels.
+// an image of several frames other than LF frames, among them animations,
+// layers that are blended onto each other and the reference frames of
+// patches, YCbCr in a Modular frame, patches, splines and noise, and
+// upsampling of the colour channels. It returns one too for an XYB image
+// whose colour libjxl's decoder converts only with a colour management
+// system, which the package does not have: one of an ICC profile, of
+// greyscale of another white point than D65, or of primaries that do not
+// convert from sRGB; and for one of the PQ or HLG transfer function,
+// whose conversion depends on the luminance of the display.
 //
-// Decode takes untrusted input, and returns the errors of ParseFrame and
-// DecodeModular. What it allocates is bounded by the level of the
-// codestream, through the size of the frame and of the image that
-// ParseHeaders and ParseFrame check against it, and the number of extra
-// channels: besides the channels that DecodeModular allocates, 4 bytes
-// for each sample of the frame, it allocates the samples of the image,
-// 2 bytes each for integers of at most 16 bits and 4 for the others. A
-// channel that it upsamples or blends takes, in addition, 4 bytes for
-// each of its samples at the resolution at which it is coded and for
-// each sample of the frame on the canvas, and a blended frame 4 bytes
-// for each sample of the canvas while it is converted. A frame with
-// restoration filters takes 24 bytes for each sample of the frame while
-// its colour channels are filtered, and 4 for each 8 × 8 block. The
-// channels of the frame are released as each is converted. The work is
-// a fixed amount for each sample of the frame and of the canvas, of at
-// most 25 multiply-adds to upsample one and about 200 additions for each
-// iteration of the edge-preserving filter. An image or a frame of more samples
-// than an int can count on the platform, which only a 32-bit platform
-// reaches within a level, is unsupported.
+// Decode takes untrusted input, and returns the errors of ParseFrame,
+// DecodeModular, DecodeLF and DecodeHF. What it allocates is bounded by
+// the level of the codestream, through the size of the frames and of the
+// image that ParseHeaders and ParseFrame check against it, and the number
+// of extra channels. Besides the channels that DecodeModular allocates,
+// 4 bytes for each sample of the frame, or what DecodeLF, DecodeHF and
+// ReconstructColor allocate for a VarDCT frame, it allocates the samples
+// of the image, 2 bytes each for integers of at most 16 bits and 4 for
+// the others. A channel that it upsamples or blends takes, in addition,
+// 4 bytes for each of its samples at the resolution at which it is coded
+// and for each sample of the frame on the canvas, and a blended frame 4
+// bytes for each sample of the canvas while it is converted. The colour
+// channels of a frame with restoration filters, of a VarDCT frame and of
+// an XYB Modular one take 12 bytes for each pixel of the frame, rounded
+// up to whole blocks, and 12 more while they are filtered, and 4 bytes
+// for each 8 × 8 block. Those of each LF frame are kept, 12 bytes for
+// each of its pixels, which is a 64th of the pixels of the frame below
+// it; the extra channels of an LF frame are released once it is decoded,
+// and the channels of the frame as each is converted. The work is a
+// fixed amount for each sample of the frames and of the canvas, of at
+// most 25 multiply-adds to upsample one, about 200 additions for each
+// iteration of the edge-preserving filter, and the inverse transforms of
+// ReconstructColor. An image or a frame of more samples than an int can
+// count on the platform, which only a 32-bit platform reaches within a
+// level, is unsupported.
 //
 // # Modular encoding
 //

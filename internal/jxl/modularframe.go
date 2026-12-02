@@ -69,18 +69,28 @@ const almostZero = 1e-8
 // the package cannot decode yet: a VarDCT frame and one with patches,
 // splines or noise.
 func DecodeModular(codestream []byte, h *Headers, fr *Frame) ([]Channel, error) {
+	chans, _, err := decodeModularFrame(codestream, h, fr)
+	return chans, err
+}
+
+// decodeModularFrame decodes the channels of the Modular frame fr as
+// DecodeModular does, and returns with them the dequantisation factors
+// of the LF image that LfGlobal codes, which scale the channels of an XYB
+// frame.
+func decodeModularFrame(codestream []byte, h *Headers, fr *Frame) ([]Channel, [3]float32, error) {
 	if fr.Header.Encoding != Modular {
-		return nil, UnsupportedError("VarDCT frame")
+		return nil, [3]float32{}, UnsupportedError("VarDCT frame")
 	}
 	g, err := readLFGlobal(codestream, h, fr)
 	if err != nil {
-		return nil, err
+		return nil, [3]float32{}, err
 	}
 	sd := g.modular
 	if err := sd.decodeGroups(); err != nil {
-		return nil, err
+		return nil, [3]float32{}, err
 	}
-	return sd.finish()
+	chans, err := sd.finish()
+	return chans, g.lfFactors, err
 }
 
 // lfGlobal is what the LfGlobal section of a frame codes (Sneyers et al.

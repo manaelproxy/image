@@ -48,22 +48,26 @@ type Samples struct {
 }
 
 // stillFrame returns the frame of the still image of codestream, which
-// must be the only one besides the preview frame.
-func stillFrame(codestream []byte, h *Headers, level int) (*Frame, error) {
+// must be the only one besides the preview frame and LF frames, and the
+// LF frames before it, in order.
+func stillFrame(codestream []byte, h *Headers, level int) (*Frame, []*Frame, error) {
 	offset := h.Len
+	var lfFrames []*Frame
 	for {
 		fr, err := ParseFrame(codestream, offset, h, level)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if fr.Preview {
-			offset = fr.End
-			continue
+		switch {
+		case fr.Preview:
+		case fr.Header.Type == LFFrame:
+			lfFrames = append(lfFrames, fr)
+		case !fr.Header.IsLast:
+			return nil, nil, UnsupportedError("image of several frames")
+		default:
+			return fr, lfFrames, nil
 		}
-		if !fr.Header.IsLast {
-			return nil, UnsupportedError("image of several frames")
-		}
-		return fr, nil
+		offset = fr.End
 	}
 }
 
@@ -72,14 +76,8 @@ func stillFrame(codestream []byte, h *Headers, level int) (*Frame, error) {
 func checkRendered(fr *Frame) error {
 	f := &fr.Header
 	switch {
-	case f.Encoding != Modular:
-		return UnsupportedError("VarDCT frame")
-	case f.ColorTransform == ColorTransformXYB:
-		return UnsupportedError("XYB in a Modular frame")
-	case f.ColorTransform == ColorTransformYCbCr:
+	case f.Encoding == Modular && f.ColorTransform == ColorTransformYCbCr:
 		return UnsupportedError("YCbCr in a Modular frame")
-	case f.Flags&FlagUseLFFrame != 0:
-		return UnsupportedError("frame that uses an LF frame")
 	case f.Upsampling != 1:
 		return UnsupportedError("upsampling of the colour channels")
 	}
@@ -120,7 +118,11 @@ type renderer struct {
 }
 
 // render returns the image that the channels chans of frame fr decode to.
-func render(h *Headers, fr *Frame, chans []Channel) (*Image, error) {
+// If color is not nil, it holds the colour channels in floating point,
+// filtered and in the colour space of the image, and the colour channels
+// of chans are not used; otherwise those of chans are filtered, if the
+// frame has restoration filters, or used as they are.
+func render(h *Headers, fr *Frame, chans []Channel, color []Plane) (*Image, error) {
 	m := &h.Metadata
 	r := &renderer{
 		h: h, f: &fr.Header, chans: chans,
@@ -134,7 +136,11 @@ func render(h *Headers, fr *Frame, chans []Channel) (*Image, error) {
 	if !blend && (r.width != img.Width || r.height != img.Height) {
 		return nil, FormatError(fmt.Sprintf("frame of %d×%d replaces an image of %d×%d", r.width, r.height, img.Width, img.Height))
 	}
-	r.filter()
+	if color != nil {
+		r.filtered = color
+	} else {
+		r.filter()
+	}
 	if blend {
 		r.blend(img)
 		return img, nil

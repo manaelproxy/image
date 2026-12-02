@@ -20,7 +20,10 @@
 
 package jxl
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // LF is what the LfGlobal and LF group sections of a VarDCT frame code
 // besides the Modular channels of the frame (Sneyers et al. 2025,
@@ -51,26 +54,49 @@ type LF struct {
 // image, the metadata of its blocks and its varblocks, at most 43 bytes
 // for each block of 64 pixels, once its streams are.
 func DecodeLF(codestream []byte, h *Headers, fr *Frame) (*LF, error) {
+	return decodeLF(codestream, h, fr, nil)
+}
+
+// decodeLF decodes the LfGlobal and LF group sections of the VarDCT
+// frame fr as DecodeLF does. A frame that uses an LF frame takes its LF
+// image from lfImage, the X, Y and B of that LF frame, of one sample for
+// each block of fr, and returns an UnsupportedError if lfImage is nil or
+// of another size (FrameDecoder::ProcessDCGroup in libjxl's
+// lib/jxl/dec_frame.cc and InitializePassesSharedState in
+// lib/jxl/passes_state.cc).
+func decodeLF(codestream []byte, h *Headers, fr *Frame, lfImage *[3]Plane) (*LF, error) {
 	f := &fr.Header
+	d := &fr.Dimensions
 	if f.Encoding != VarDCT {
 		return nil, errors.New("jxl: DecodeLF of a Modular frame")
 	}
-	if f.Flags&FlagUseLFFrame != 0 {
+	if f.Flags&FlagUseLFFrame == 0 {
+		lfImage = nil
+	} else if lfImage == nil {
 		return nil, UnsupportedError("frame that uses an LF frame")
+	} else if !f.ChromaSubsampling.Is444() {
+		// libjxl's encoder writes an LF frame only for a frame that does
+		// not subsample chroma, whose LF image is not subsampled either.
+		return nil, UnsupportedError("LF frame for a frame that subsamples chroma")
+	} else {
+		for _, p := range lfImage {
+			if p.Width != int(d.BlocksX) || p.Height != int(d.BlocksY) {
+				return nil, UnsupportedError(fmt.Sprintf("LF frame of %d×%d for a frame of %d×%d blocks", p.Width, p.Height, d.BlocksX, d.BlocksY))
+			}
+		}
 	}
 	g, err := readLFGlobal(codestream, h, fr)
 	if err != nil {
 		return nil, err
 	}
 	lf := &LF{lfGlobal: *g}
-	d := &fr.Dimensions
 	lf.Groups = make([]LFGroup, 0, min(d.NumLFGroups(), 1024))
 	for i := range int(d.NumLFGroups()) {
 		r, err := lf.modular.reader(fr.LFGroup(i))
 		if err != nil {
 			return nil, err
 		}
-		grp, err := lf.decodeGroup(r, h, fr, i)
+		grp, err := lf.decodeGroup(r, h, fr, i, lfImage)
 		if err != nil {
 			return nil, err
 		}

@@ -53,12 +53,121 @@ func TestDecodeFixtures(t *testing.T) {
 	}
 }
 
+// lossyFixtures are the fixtures of lossy frames that Decode decodes, and
+// the corpus images that cjxl encoded at a distance of 1: VarDCT, VarDCT
+// with an LF frame, and Modular in XYB.
+var lossyFixtures = []struct{ name, corpus string }{
+	{"lossy.jxl", "odd-17x13"},
+	{"metadata.jxl", "odd-17x13"},
+	{"progressive.jxl", "odd-17x13"},
+	{"groups.jxl", "odd-129x67"},
+}
+
+// TestDecodeLossyFixtures decodes the lossy fixtures, whose samples must
+// be close to those of the corpus images that cjxl encoded: on average
+// within 3 of 255, and each within 24, above the errors of up to 2.2 and
+// 17 that a distance of 1 leaves in these small images. The interop tests
+// compare them with djxl.
+func TestDecodeLossyFixtures(t *testing.T) {
+	for _, fx := range lossyFixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			p, err := parseFile(readFixture(t, fx.name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := Decode(p.codestream, p.headers, p.z.Level())
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkImage(t, img, p.headers)
+			want := corpusChannels(t, fx.corpus, false)
+			if len(img.Channels) != len(want) {
+				t.Fatalf("%d channels, want %d", len(img.Channels), len(want))
+			}
+			var sum, worst int32
+			for c, s := range img.Channels {
+				for i, v := range s.Int {
+					d := int32(v) - want[c][i]
+					sum += max(d, -d)
+					worst = max(worst, d, -d)
+				}
+			}
+			mean := float64(sum) / float64(len(want)*img.Width*img.Height)
+			t.Logf("mean error %.2f, largest %d", mean, worst)
+			if mean > 3 || worst > 24 {
+				t.Errorf("mean error %.2f and largest %d, want at most 3 and 24", mean, worst)
+			}
+		})
+	}
+}
+
+// TestDecodeReconstructColor checks that Decode returns, for an XYB
+// VarDCT frame in sRGB, the linear sRGB that ReconstructColor
+// reconstructs, encoded by the transfer function of sRGB and rounded to
+// the bit depth.
+func TestDecodeReconstructColor(t *testing.T) {
+	for _, name := range []string{"lossy.jxl", "metadata.jxl"} {
+		t.Run(name, func(t *testing.T) {
+			p, err := parseFile(readFixture(t, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := Decode(p.codestream, p.headers, p.z.Level())
+			if err != nil {
+				t.Fatal(err)
+			}
+			fr := p.frames[len(p.frames)-1]
+			lf, err := DecodeLF(p.codestream, p.headers, fr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hf, err := DecodeHF(p.codestream, p.headers, fr, lf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			linear, err := ReconstructColor(p.headers, fr, lf, hf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hi := float32(uint32(1)<<p.headers.Metadata.BitDepth.BitsPerSample - 1)
+			for c, s := range img.Channels {
+				for i, v := range s.Int {
+					if want := toInt(encodeSRGB(linear[c].Pix[i]), hi); v != want {
+						t.Fatalf("channel %d, sample %d: %d, want %d", c, i, v, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeLFFrame checks the LF frame of progressive.jxl, which codes
+// the LF image of its VarDCT frame: without it, the frame uses an LF
+// frame that no frame coded, which is malformed, and DecodeLF, which
+// decodes a frame alone, returns an UnsupportedError for it.
+func TestDecodeLFFrame(t *testing.T) {
+	p, err := parseFile(readFixture(t, "progressive.jxl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.frames) != 2 || p.frames[0].Header.Type != LFFrame || p.frames[1].Header.Flags&FlagUseLFFrame == 0 {
+		t.Fatalf("%d frames, want an LF frame and a frame that uses it", len(p.frames))
+	}
+	last := p.frames[1]
+	if _, err := DecodeLF(p.codestream, p.headers, last); err != UnsupportedError("frame that uses an LF frame") {
+		t.Errorf("DecodeLF returned %v", err)
+	}
+	lf := p.frames[0]
+	cs := slices.Concat(p.codestream[:p.headers.Len], p.codestream[lf.End:])
+	if _, err := Decode(cs, p.headers, p.z.Level()); err != FormatError("frame uses an LF frame of level 1 that no frame coded") {
+		t.Errorf("Decode without the LF frame returned %v", err)
+	}
+}
+
 func TestDecodeFixturesUnsupported(t *testing.T) {
 	for name, want := range map[string]string{
-		"lossy.jxl":       "VarDCT frame",
-		"groups.jxl":      "XYB in a Modular frame",
-		"progressive.jxl": "image of several frames",
-		"upsampled.jxl":   "VarDCT frame",
+		"pq.jxl":        "XYB image of the PQ transfer function",
+		"upsampled.jxl": "upsampling of the colour channels",
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, err := parseFile(readFixture(t, name))
@@ -73,17 +182,25 @@ func TestDecodeFixturesUnsupported(t *testing.T) {
 }
 
 // TestDecodeFixturesMalformed decodes truncated and corrupted copies of
-// the lossless fixtures, which must return a documented error, or decode
-// to an image of the size of their headers, and not panic. Under the
-// race detector, each fixture is corrupted in 30 ways rather than 300.
+// the lossless and lossy fixtures, which must return a documented error,
+// or decode to an image of the size of their headers, and not panic.
+// Under the race detector, each fixture is corrupted in 30 ways rather
+// than 300.
 func TestDecodeFixturesMalformed(t *testing.T) {
 	mutations := 300
 	if raceEnabled {
 		mutations = 30
 	}
+	var names []string
 	for _, fx := range modularFixtures {
-		t.Run(fx.name, func(t *testing.T) {
-			p, err := parseFile(readFixture(t, fx.name))
+		names = append(names, fx.name)
+	}
+	for _, fx := range lossyFixtures {
+		names = append(names, fx.name)
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			p, err := parseFile(readFixture(t, name))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -122,7 +239,6 @@ func TestDecodeUnsupported(t *testing.T) {
 	}{
 		{"YCbCr", func(f *FrameHeader) { f.ColorTransform = ColorTransformYCbCr }, "YCbCr in a Modular frame"},
 		{"upsampling", func(f *FrameHeader) { f.Upsampling = 2 }, "upsampling of the colour channels"},
-		{"VarDCT", func(f *FrameHeader) { f.Encoding = VarDCT }, "VarDCT frame"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := plainFrame(h)
@@ -147,5 +263,22 @@ func TestDecodeUnsupported(t *testing.T) {
 	codestream, parsed, _ := modularFrame(t, h, &f, nil, []testNode{leaf(predictorZero)}, residuals(0, slices.Concat(colour, colour, colour)...))
 	if _, err := Decode(codestream, parsed, 5); err != UnsupportedError("image of several frames") {
 		t.Fatalf("returned %v for the first of several frames", err)
+	}
+}
+
+// TestModularXYB checks the X, Y and B of the channels of an XYB Modular
+// frame, which code Y, X and B − Y in steps of the LF factors.
+func TestModularXYB(t *testing.T) {
+	chans := []Channel{
+		{Width: 2, Height: 1, Pix: []int32{4, -2}},
+		{Width: 2, Height: 1, Pix: []int32{1, 3}},
+		{Width: 2, Height: 1, Pix: []int32{-1, 5}},
+	}
+	got := modularXYB(chans, &[3]float32{0.5, 0.25, 2})
+	want := [3][]float32{{0.5, 1.5}, {1, -0.5}, {6, 6}}
+	for c := range got {
+		if got[c].Width != 2 || got[c].Height != 1 || got[c].Pix[0] != want[c][0] || got[c].Pix[1] != want[c][1] {
+			t.Errorf("channel %d: %+v, want %v", c, got[c], want[c])
+		}
 	}
 }

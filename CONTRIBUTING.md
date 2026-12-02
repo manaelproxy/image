@@ -145,7 +145,7 @@ Still images are decoded to their samples by `jxl.Decode`, which must return the
 - The files that `cjxl` writes from the images with alpha with the alpha channel downsampled by 2, 4 and 8 (`--ec_resampling`), which the decoder upsamples as `djxl` does on the processors that the tests run on.
 - The files that `cjxl` writes losslessly from PFM files of 32-bit floating-point samples.
 
-On the Modular bitstreams of the conformance suite that `jxl.Decode` decodes, of 8, 9 and 12 bits, with alpha, with a lossy palette and with restoration filters, and of floating-point samples, its samples must also match the reference image of the test case, except for the colour of transparent pixels, which the reference images set to 0; on the others it must return an `UnsupportedError`.
+On the Modular bitstreams of the conformance suite that `jxl.Decode` decodes, of 8, 9 and 12 bits, with alpha, with a lossy palette and with restoration filters, and of floating-point samples, its samples must also match the reference image of the test case, except for the colour of transparent pixels, which the reference images set to 0; on the bitstreams that it decodes in neither this way nor the lossy one below, it must return an `UnsupportedError`.
 
 The Modular encoder is checked on the files that `jxl.EncodeModular` writes from the corpus images that fit a group of 1024 × 1024, greyscale, RGB and with alpha, in 8 bits and, from the images of at most 256 × 256 pixels, in 16 with low bits that vary, as the PNG files given to `cjxl` above hold them, a codestream of level 10 in a container with a `jxll` box: `jxlinfo` must read each file as the Go packages read it, and `djxl` must decode the samples encoded.
 
@@ -161,7 +161,15 @@ The colour channels of VarDCT frames are checked against `djxl` on the same loss
 
 The restoration filters are checked against `djxl` on the lossy VarDCT files that `cjxl` writes from the same images with the Gabor-like transform alone, with one, two and three iterations of the edge-preserving filter alone, with both, and with the filters that `cjxl` chooses, at distances from 0.5 to 6, and on the VarDCT bitstreams of the conformance suite that use them and that the package reconstructs (`alpha_premultiplied`, `grayscale` and `opsin_inverse`): decoded to linear sRGB, no sample of the colour channels that `jxl.ReconstructColor` filters may differ from what `djxl` decodes by more than 10^-4. On the Modular frames, they are checked on the files that `cjxl` writes losslessly from the corpus images, greyscale, RGB and with alpha, in 8 and 16 bits, with each filter alone and both: the colour samples that `jxl.Decode` filters may differ from those of `djxl` by 1, and the extra channels must be equal. `internal/interop/jxlvardct_test.go` and `internal/interop/jxldecode_test.go` give the reasons for these tolerances, and the unit tests compare the filters with a plain model in float64.
 
-Truncated and corrupted copies of files that `cjxl` writes must return the documented errors.
+Lossy still images are decoded to their samples by `jxl.Decode`, whose colour samples may differ from the floating-point samples that `djxl` writes by 10^-4 of the range, besides the rounding of an integer sample, and whose extra channels must be those of `djxl`, on these files:
+
+- The files that `cjxl` writes, without patches, from every corpus image, in 8 and 16 bits: VarDCT at distances 0.5 to 6 and efforts 1 to 9, with the HF coefficients in several passes (`-p` and `--qprogressive_ac`), with an LF frame of one level and of two (`--progressive_dc`), and lossy Modular (`-m 1`), which codes XYB.
+- The files that `cjxl` writes from PNG files with the colour chunks above and that of BT.709, in 8 and 16 bits, which `jxl.Decode` converts to their primaries, white point and transfer function; those of the PQ and HLG transfer functions must return an `UnsupportedError`.
+- The lossy bitstreams of the conformance suite that `jxl.Decode` decodes: VarDCT with premultiplied alpha and with a custom inverse XYB transform, lossy Modular, and recompressed JPEG files, oriented as their headers say. Their samples must also match the reference image of the test case within the peak error that the test case allows.
+
+`internal/interop/jxldecode_test.go` gives the reasons for the tolerance.
+
+Truncated and corrupted copies of files that `cjxl` writes, lossless, VarDCT, with an LF frame and lossy Modular, must return the documented errors.
 
 ### Running the tests
 

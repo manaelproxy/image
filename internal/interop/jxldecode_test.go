@@ -25,13 +25,16 @@ package interop
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -39,6 +42,7 @@ import (
 	"strings"
 	"testing"
 
+	"manael.org/x/image/hdrpng"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
 )
@@ -441,8 +445,8 @@ func TestJXLDecodeFloat(t *testing.T) {
 }
 
 // jxlDecodeConformance are the test cases of the conformance suite that
-// jxl.Decode decodes: a single Modular frame of samples in the colour
-// space of the image. It returns an UnsupportedError for the others.
+// jxl.Decode decodes to the samples of a lossless Modular frame in the
+// colour space of the image.
 var jxlDecodeConformance = []string{
 	"alpha_nonpremultiplied",      // 12 bits, with alpha
 	"alpha_triangles",             // 9 bits, with alpha
@@ -452,12 +456,34 @@ var jxlDecodeConformance = []string{
 	"lz77_flower",                 // 8 bits
 }
 
+// jxlLossyConformance are the test cases of the conformance suite whose
+// lossy frame jxl.Decode decodes. Each is 8 bits. The others hold
+// several frames, patches, noise or upsampled colour channels, or are XYB
+// images of an ICC profile, as grayscale is, which only a colour
+// management system converts to.
+var jxlLossyConformance = []string{
+	"alpha_premultiplied",  // VarDCT in XYB, with premultiplied alpha
+	"bench_oriented_brg",   // a recompressed JPEG file of YCbCr, oriented
+	"bench_oriented_brg_5", // the same at level 5
+	"bicycles",             // lossy Modular in XYB
+	"cafe",                 // a recompressed JPEG file of YCbCr
+	"cafe_5",               // the same at level 5
+	"grayscale_jpeg",       // a recompressed JPEG file of grey
+	"grayscale_jpeg_5",     // the same at level 5
+	"opsin_inverse",        // VarDCT with a custom inverse XYB transform
+	"opsin_inverse_5",      // the same at level 5
+}
+
 // TestJXLDecodeConformance decodes the bitstreams of the libjxl
-// conformance suite. Those that jxl.Decode decodes must match the
+// conformance suite. Those of jxlDecodeConformance must match the
 // reference image of their test case, ref.pfm for floating-point samples
 // and otherwise ref.png, into which each integer sample is converted as
-// jxlToInt converts it, and the samples that djxl decodes; the others
-// must return an UnsupportedError.
+// jxlToInt converts it, and the samples that djxl decodes. Those of
+// jxlLossyConformance, oriented as their headers say, must match the
+// samples that djxl decodes within the tolerance of
+// TestJXLDecodeLossyCjxl, and their reference image, if they have one,
+// within the peak error that their test case allows. The others must
+// return an UnsupportedError.
 func TestJXLDecodeConformance(t *testing.T) {
 	dir := jxlConformanceDir(t)
 	tests, err := filepath.Glob(filepath.Join(dir, "testcases", "*", "input.jxl"))
@@ -469,7 +495,8 @@ func TestJXLDecodeConformance(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			data := readFile(t, path)
 			p, img, err := decodeJXL(t, data)
-			if !slices.Contains(jxlDecodeConformance, name) {
+			lossy := slices.Contains(jxlLossyConformance, name)
+			if !lossy && !slices.Contains(jxlDecodeConformance, name) {
 				var ue jxl.UnsupportedError
 				if !errors.As(err, &ue) {
 					t.Fatalf("returned %v, want an UnsupportedError", err)
@@ -479,9 +506,122 @@ func TestJXLDecodeConformance(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if lossy {
+				img = orientImage(img, p.headers.Metadata.Orientation)
+				checkLossy(t, data, p.headers, img, jxlLossyTolerance)
+				checkLossyReference(t, filepath.Dir(path), p.headers, img)
+				return
+			}
 			checkConformanceImage(t, filepath.Dir(path), p.headers, img)
 			checkAgainstDjxl(t, data, p.headers, img, 0)
 		})
+	}
+}
+
+// orientImage returns img as orientation o of the image headers turns
+// it, as djxl does.
+func orientImage(img *jxl.Image, o uint32) *jxl.Image {
+	w, h := img.Width, img.Height
+	ow, oh := w, h
+	if o >= 5 {
+		ow, oh = h, w
+	}
+	out := &jxl.Image{Width: ow, Height: oh, Channels: make([]jxl.Samples, len(img.Channels))}
+	for c, s := range img.Channels {
+		var d jxl.Samples
+		if s.Int != nil {
+			d.Int = make([]uint16, len(s.Int))
+		} else {
+			d.Float = make([]float32, len(s.Float))
+		}
+		for y := range oh {
+			for x := range ow {
+				sx, sy := orientSource(x, y, w, h, o)
+				if s.Int != nil {
+					d.Int[y*ow+x] = s.Int[sy*w+sx]
+				} else {
+					d.Float[y*ow+x] = s.Float[sy*w+sx]
+				}
+			}
+		}
+		out.Channels[c] = d
+	}
+	return out
+}
+
+// checkLossyReference compares img, the oriented image of a lossy test
+// case of the conformance suite in dir, of headers h, with its reference
+// image, ref.png, of the samples of libjxl's decoder rounded to 8 or 16
+// bits. A sample may differ from the reference by the peak error that
+// test.json gives for the frame, as a fraction of the range, and the
+// rounding of each. The colour of a transparent pixel, which the
+// reference sets to 0, is not compared.
+func checkLossyReference(t *testing.T, dir string, h *jxl.Headers, img *jxl.Image) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(dir, "ref.png")); errors.Is(err, os.ErrNotExist) {
+		t.Log("the test case has no reference image")
+		return
+	}
+	var ref struct {
+		Frames []struct {
+			PeakError float64 `json:"peak_error"`
+		} `json:"frames"`
+	}
+	if err := json.Unmarshal(readFile(t, filepath.Join(dir, "test.json")), &ref); err != nil || len(ref.Frames) != 1 {
+		t.Fatalf("test.json of %d frames: %v", len(ref.Frames), err)
+	}
+	m := readPNG(t, filepath.Join(dir, "ref.png"))
+	b := m.Bounds()
+	if b.Dx() != img.Width || b.Dy() != img.Height {
+		t.Fatalf("reference of %v for an image of %d×%d", b, img.Width, img.Height)
+	}
+	refHi := 65535.0
+	switch m.ColorModel() {
+	case color.GrayModel, color.RGBAModel, color.NRGBAModel:
+		refHi = 255
+	}
+	// The reference holds colour that is not multiplied by alpha, which an
+	// image of associated alpha is decoded to. Its colour is multiplied by
+	// its alpha, whose rounding adds to the tolerance, and is at most 1,
+	// so that the colour decoded is compared at most as large as alpha.
+	numColor := len(img.Channels) - len(h.Metadata.ExtraChannels)
+	alpha := -1
+	for i, e := range h.Metadata.ExtraChannels {
+		if e.Type == jxl.Alpha && e.AlphaAssociated && alpha < 0 {
+			alpha = numColor + i
+		}
+	}
+	for c, s := range img.Channels {
+		hi := float64(uint64(1)<<jxlBitDepth(h, numColor, c).BitsPerSample - 1)
+		premultiplied := alpha >= 0 && c < numColor
+		tolerance := ref.Frames[0].PeakError + 0.5/hi + 0.5/refHi
+		if premultiplied {
+			tolerance += 0.5 / refHi
+		}
+		var worst float64
+		for i, v := range s.Int {
+			x, y := i%img.Width, i/img.Width
+			r, g, bl, a := pngSample(m.At(b.Min.X+x, b.Min.Y+y))
+			if c < numColor && a == 0 {
+				continue
+			}
+			want := float64([]uint32{r, g, bl, a}[min(c, 3)]) / 65535
+			if numColor == 1 && c == 0 {
+				want = float64(r) / 65535
+			}
+			got := float64(v) / hi
+			if premultiplied {
+				want *= float64(a) / 65535
+				alphaHi := float64(uint64(1)<<jxlBitDepth(h, numColor, alpha).BitsPerSample - 1)
+				got = min(got, float64(img.Channels[alpha].Int[i])/alphaHi)
+			}
+			d := math.Abs(got - want)
+			if d > tolerance {
+				t.Fatalf("channel %d, pixel %d, %d: %d of %d, reference %.6f, beyond the peak error %g", c, x, y, v, int(hi), want, ref.Frames[0].PeakError)
+			}
+			worst = max(worst, d)
+		}
+		t.Logf("channel %d: largest difference from the reference %.3g", c, worst)
 	}
 }
 
@@ -545,42 +685,218 @@ func pngSample(c color.Color) (r, g, b, a uint32) {
 }
 
 // TestJXLDecodeMalformed decodes truncated and corrupted copies of files
-// that cjxl writes losslessly, which must return a documented error, or
-// decode, and not panic; a truncated copy must return
-// io.ErrUnexpectedEOF.
+// that cjxl writes losslessly and lossily, VarDCT, with an LF frame and
+// lossy Modular, which must return a documented error, or decode, and not
+// panic; a truncated copy must return io.ErrUnexpectedEOF.
 func TestJXLDecodeMalformed(t *testing.T) {
 	for _, c := range imagetest.Corpus() {
 		if b := c.Image.Bounds(); b.Dx()*b.Dy() > 64*64 {
 			continue
 		}
+		for _, opts := range [][]string{{"-d", "0"}, {"-d", "1"}, {"-d", "1", "--progressive_dc=1"}, {"-d", "1", "-m", "1"}} {
+			t.Run(c.Name+"/"+strings.Join(opts, ""), func(t *testing.T) {
+				checkDecodeMalformed(t, cjxlEncode(t, t.TempDir(), jxlModularInput(t, c.Image, false), opts...))
+			})
+		}
+	}
+}
+
+// checkDecodeMalformed decodes truncated and corrupted copies of the
+// codestream of data as TestJXLDecodeMalformed describes.
+func checkDecodeMalformed(t *testing.T, data []byte) {
+	t.Helper()
+	p, err := parseJXL(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(cs []byte, truncated bool) {
+		h, err := jxl.ParseHeaders(cs, p.level)
+		if err == nil {
+			_, err = jxl.Decode(cs, h, p.level)
+		}
+		var fe jxl.FormatError
+		var ue jxl.UnsupportedError
+		switch {
+		case errors.Is(err, io.ErrUnexpectedEOF):
+		case truncated:
+			t.Errorf("%d bytes: returned %v", len(cs), err)
+		case err == nil, errors.As(err, &fe), errors.As(err, &ue):
+		default:
+			t.Errorf("returned %v", err)
+		}
+	}
+	for _, cs := range imagetest.Truncations(p.codestream) {
+		check(cs, true)
+	}
+	for _, cs := range imagetest.Mutations(p.codestream, 1, 300) {
+		check(cs, false)
+	}
+}
+
+// jxlLossyCases are the options of cjxl for the lossy files that
+// TestJXLDecodeLossyCjxl decodes: VarDCT at distances from 0.5 to 6 and
+// efforts from 1 to 9, with the HF coefficients in several passes, with
+// an LF frame of one and of two levels, and lossy Modular, whose frames
+// are XYB. Patches, which the package does not decode, are turned off.
+var jxlLossyCases = []struct {
+	name string
+	opts []string
+}{
+	{"d0.5", []string{"-d", "0.5"}},
+	{"d1-e1", []string{"-d", "1", "-e", "1"}},
+	{"d1-e3", []string{"-d", "1", "-e", "3"}},
+	{"d1", []string{"-d", "1"}},
+	{"d1-e9", []string{"-d", "1", "-e", "9"}},
+	{"d3", []string{"-d", "3"}},
+	{"d6-e5", []string{"-d", "6", "-e", "5"}},
+	{"d6-e9", []string{"-d", "6", "-e", "9"}},
+	{"progressive", []string{"-d", "1", "-p"}},
+	{"qprogressive-ac-d3", []string{"-d", "3", "--qprogressive_ac"}},
+	{"lf-frame", []string{"-d", "1", "--progressive_dc=1"}},
+	{"lf-frames-2", []string{"-d", "2", "--progressive_dc=2"}},
+	{"modular-d1", []string{"-d", "1", "-m", "1"}},
+}
+
+// jxlLossyTolerance is the difference, as a fraction of the range, by
+// which a colour sample that jxl.Decode decodes from a lossy frame may
+// differ from that of djxl, besides the rounding of an integer sample.
+// The package reconstructs and filters the channels in float32 as libjxl
+// does, but adds some terms in another order, and computes the powers of
+// the transfer functions exactly where libjxl approximates them by
+// polynomials; the largest difference found is about 6 × 10^-5, in
+// 16-bit sRGB samples. An 8-bit sample is then that of djxl, or one more
+// or less where djxl's lies within the tolerance of a half.
+const jxlLossyTolerance = 1e-4
+
+// checkLossy compares img, which jxl.Decode decoded from data of headers
+// h, with the floating-point samples that djxl decodes: a sample of a
+// colour channel may differ from djxl's by tolerance, as a fraction of
+// the range, and an integer sample by the rounding of half a step more,
+// and the extra channels, which lossy files code losslessly, must be
+// those of djxl, converted as jxlToInt converts them.
+func checkLossy(t *testing.T, data []byte, h *jxl.Headers, img *jxl.Image, tolerance float64) {
+	t.Helper()
+	ref := djxlNPY(t, data)
+	if ref.width != img.Width || ref.height != img.Height || ref.channels != len(img.Channels) {
+		t.Fatalf("djxl decoded %d×%d with %d channels, jxl.Decode %d×%d with %d", ref.width, ref.height, ref.channels, img.Width, img.Height, len(img.Channels))
+	}
+	numColor := len(img.Channels) - len(h.Metadata.ExtraChannels)
+	for c, s := range img.Channels {
+		bd := jxlBitDepth(h, numColor, c)
+		hi := float64(uint64(1)<<bd.BitsPerSample - 1)
+		limit := tolerance
+		if s.Int != nil {
+			limit += 0.5 / hi
+		}
+		var worst, sum float64
+		for i := range img.Width * img.Height {
+			r := float64(ref.pix[i*ref.channels+c])
+			var d float64
+			switch {
+			case c >= numColor && s.Int != nil:
+				if got, want := int32(s.Int[i]), jxlToInt(float32(r), bd.BitsPerSample); got != want {
+					t.Fatalf("extra channel %d, sample %d: %d, djxl %d", c-numColor, i, got, want)
+				}
+			case c >= numColor:
+				if got := s.Float[i]; math.Float32bits(got) != math.Float32bits(float32(r)) {
+					t.Fatalf("extra channel %d, sample %d: %v, djxl %v", c-numColor, i, got, r)
+				}
+			case s.Float != nil:
+				d = math.Abs(float64(s.Float[i]) - r)
+			default:
+				d = math.Abs(float64(s.Int[i])/hi - min(max(r, 0), 1))
+			}
+			if d > limit {
+				t.Fatalf("channel %d, pixel %d, %d: differs from djxl's %g by %.3g, more than %.3g", c, i%img.Width, i/img.Width, r, d, limit)
+			}
+			worst = max(worst, d)
+			sum += d
+		}
+		t.Logf("channel %d: largest difference %.3g, mean %.3g", c, worst, sum/float64(img.Width*img.Height))
+	}
+}
+
+// TestJXLDecodeLossyCjxl decodes the lossy files that cjxl writes from
+// the corpus images, greyscale, RGB and with alpha, in 8 and 16 bits,
+// with the options of jxlLossyCases, with jxl.Decode, and compares them
+// with what djxl decodes, within the tolerance of checkLossy.
+func TestJXLDecodeLossyCjxl(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
 		t.Run(c.Name, func(t *testing.T) {
-			data := cjxlEncode(t, t.TempDir(), jxlModularInput(t, c.Image, false), "-d", "0")
-			p, err := parseJXL(data)
-			if err != nil {
-				t.Fatal(err)
-			}
-			check := func(cs []byte, truncated bool) {
-				h, err := jxl.ParseHeaders(cs, p.level)
-				if err == nil {
-					_, err = jxl.Decode(cs, h, p.level)
-				}
-				var fe jxl.FormatError
-				var ue jxl.UnsupportedError
+			_, gray := c.Image.(*image.Gray)
+			for _, deep := range []bool{false, true} {
+				var in []byte
 				switch {
-				case errors.Is(err, io.ErrUnexpectedEOF):
-				case truncated:
-					t.Errorf("%d bytes: returned %v", len(cs), err)
-				case err == nil, errors.As(err, &fe), errors.As(err, &ue):
+				case deep && gray:
+					in = jxlGray16Input(t, c.Image)
 				default:
-					t.Errorf("returned %v", err)
+					in = jxlModularInput(t, c.Image, deep)
 				}
-			}
-			for _, cs := range imagetest.Truncations(p.codestream) {
-				check(cs, true)
-			}
-			for _, cs := range imagetest.Mutations(p.codestream, 1, 300) {
-				check(cs, false)
+				for _, lc := range jxlLossyCases {
+					name := fmt.Sprintf("%d-bit/%s", map[bool]int{false: 8, true: 16}[deep], lc.name)
+					t.Run(name, func(t *testing.T) {
+						data := cjxlEncode(t, t.TempDir(), in, append([]string{"--patches=0"}, lc.opts...)...)
+						p, img, err := decodeJXL(t, data)
+						if err != nil {
+							t.Fatal(err)
+						}
+						checkLossy(t, data, p.headers, img, jxlLossyTolerance)
+					})
+				}
 			}
 		})
+	}
+}
+
+// TestJXLDecodeLossyColor decodes the lossy files that cjxl writes from
+// PNG files with the colour chunks of jxlColorCases and of BT.709, in 8
+// and 16 bits, whose XYB frames jxl.Decode converts to the primaries,
+// white point and transfer function of the colour encoding of the
+// headers, and compares them with what djxl decodes, within the
+// tolerance of checkLossy. The PQ and HLG transfer functions, of HDR
+// images, are unsupported. cjxl replaces an ICC profile that describes
+// one of these colour encodings by the encoding when it writes an XYB
+// image, so the XYB images of an ICC profile, which are unsupported, are
+// those of the conformance suite.
+func TestJXLDecodeLossyColor(t *testing.T) {
+	src := imagetest.Corpus()[1].Image // photo-rgba
+	b := src.Bounds()
+	cases := append(slices.Clone(jxlColorCases), struct {
+		name  string
+		color hdrpng.Color
+	}{"bt709", hdrpng.Color{CICP: &hdrpng.CICP{ColorPrimaries: 1, TransferFunction: 1, FullRange: true}}})
+	unsupported := map[string]string{
+		"pq":  "XYB image of the PQ transfer function",
+		"hlg": "XYB image of the HLG transfer function",
+	}
+	for _, cc := range cases {
+		for _, depth := range []int{8, 16} {
+			t.Run(fmt.Sprintf("%s-%d", cc.name, depth), func(t *testing.T) {
+				var px draw.Image = image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+				if depth == 16 {
+					px = image.NewNRGBA64(px.Bounds())
+				}
+				draw.Draw(px, px.Bounds(), src, b.Min, draw.Src)
+				var buf bytes.Buffer
+				if err := hdrpng.Encode(&buf, &hdrpng.Image{Pixels: px, Color: cc.color}, nil); err != nil {
+					t.Fatal(err)
+				}
+				data := cjxlEncode(t, t.TempDir(), buf.Bytes(), "-d", "1")
+				p, img, err := decodeJXL(t, data)
+				if c := p.headers.Metadata.Color; c.WantICC || c.Primaries == jxl.SRGBPrimaries && c.TransferFunction == jxl.SRGB && !c.HaveGamma {
+					t.Fatalf("colour encoding %+v, not that of the colour chunk", c)
+				}
+				if want, ok := unsupported[cc.name]; ok {
+					if err != jxl.UnsupportedError(want) {
+						t.Fatalf("returned %v, want an UnsupportedError for %s", err, want)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkLossy(t, data, p.headers, img, jxlLossyTolerance)
+			})
+		}
 	}
 }
