@@ -131,11 +131,34 @@ type sectionStream struct {
 
 // encode returns the sections of the frame of layout d, in the order of
 // Frame.Sections: LfGlobal, the LF groups, HfGlobal and the groups. A
-// section that codes no channel is empty. It encodes a section at a
-// time, so that it allocates the channels of a single section, besides
-// the streams written, and the counts of the residuals for each fixed
-// tree.
+// section that codes no channel is empty.
 func (e *groupEncoder) encode(d *FrameDimensions) [][]byte {
+	global, streams := e.streams(d)
+	sections := make([][]byte, len(streams))
+	lf := new(bitWriter)
+	lf.bool(true) // the default LF dequantisation factors
+	lf.append(global)
+	lf.pad()
+	sections[0] = lf.b
+	for i, s := range streams[1:] {
+		if s != nil {
+			s.pad()
+			sections[1+i] = s.b
+		}
+	}
+	return sections
+}
+
+// streams returns what the Modular streams of the frame of layout d write
+// in its sections: what LfGlobal codes of them, the global tree of the
+// frame, if it has one, and the global stream, which codes no channel;
+// and the stream of each other section, by its index in Frame.Sections,
+// or nil for a section that codes no channel. None is padded, so that a
+// VarDCT frame can write them after what its sections code first. It
+// encodes a section at a time, so that it allocates the channels of a
+// single section, besides the streams written, and the counts of the
+// residuals for each fixed tree.
+func (e *groupEncoder) streams(d *FrameDimensions) (*bitWriter, []*bitWriter) {
 	regions := groupRegions(d)
 	streams := make([]*sectionStream, len(regions))
 
@@ -176,9 +199,7 @@ func (e *groupEncoder) encode(d *FrameDimensions) [][]byte {
 	}
 
 	global := e.chooseGlobal(regions, streams, trees, bins)
-	sections := make([][]byte, 2+len(regions))
 	lf := new(bitWriter)
-	lf.bool(true) // the default LF dequantisation factors
 	lf.bool(global != nil)
 	if global != nil {
 		lf.append(global)
@@ -188,15 +209,13 @@ func (e *groupEncoder) encode(d *FrameDimensions) [][]byte {
 	lf.bool(false)
 	lf.bool(true)
 	lf.u32(numTransformsDist, 0)
-	lf.pad()
-	sections[0] = lf.b
+	sections := make([]*bitWriter, 2+len(regions))
 	for i, s := range streams {
 		if s != nil {
-			s.w.pad()
-			sections[regions[i].section] = s.w.b
+			sections[regions[i].section] = s.w
 		}
 	}
-	return sections
+	return lf, sections
 }
 
 // chooseGlobal chooses the global tree of the frame among trees, of

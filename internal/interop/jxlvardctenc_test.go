@@ -22,11 +22,14 @@
 package interop
 
 import (
+	"bytes"
 	"image"
 	"image/color"
 	"math"
+	"strings"
 	"testing"
 
+	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
 )
 
@@ -93,6 +96,107 @@ func TestJXLVarDCTEncodeDjxl(t *testing.T) {
 					t.Logf("%d bytes", len(data))
 					checkColor(t, got, djxlColor(t, data, "--color_space=RGB_D65_SRG_Rel_Lin"), 1e-4)
 				})
+			}
+		})
+	}
+}
+
+// jxlLossyPSNR gives, for each quality at which TestJXLEncodeLossyImageDjxl
+// encodes images, the least PSNR of the colour that djxl must decode from
+// each, those of the unit tests of jxl.EncodeLossyImage: 1 to 2 dB below
+// the least that the encoder reaches on the corpus, set by the sharp
+// edges of the illustrations and of the binary alpha mask, which ring
+// with no filter and every varblock a DCT8 of the same quantisation.
+var jxlLossyPSNR = []struct {
+	quality int
+	psnr    float64
+}{
+	{1, 16},
+	{10, 19},
+	{50, 24},
+	{75, 26},
+	{90, 30},
+	{100, 41},
+}
+
+// TestJXLEncodeLossyImageDjxl encodes the corpus images, the 16-bit
+// images of jxlDeepImages, jxlLargeImage, which spans several LF groups,
+// and a part of it at odd bounds with alpha, with jxl.EncodeLossyImage at
+// each quality of jxlLossyPSNR. jxlinfo must read each file as the Go
+// packages read it, and djxl must decode the alpha that
+// jxl.EncodeImage would code exactly and the colour that it would code
+// within the PSNR given for the quality, its samples clamped to the range
+// of the image. alpha-transparent, whose colour, under alpha 0
+// everywhere, is noise, is not held to the PSNR.
+func TestJXLEncodeLossyImageDjxl(t *testing.T) {
+	large := jxlLargeImage(t).(*image.NRGBA)
+	b := large.Rect
+	withAlpha := image.NewNRGBA(b)
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			v := large.NRGBAAt(x, y)
+			v.A = uint8(255 - (x*3+y*5)%97)
+			withAlpha.SetNRGBA(x, y, v)
+		}
+	}
+	cases := append(imagetest.Corpus(), jxlDeepImages()...)
+	cases = append(cases,
+		imagetest.Case{Name: "large-2049x1187", Image: large},
+		imagetest.Case{Name: "alpha-part-1029x517", Image: withAlpha.SubImage(image.Rect(3, 1, 3+1029, 1+517))},
+	)
+	for _, c := range cases {
+		t.Run(c.Name, func(t *testing.T) {
+			t.Parallel()
+			want, bits, associated := jxlImageWant(c.Image)
+			r := c.Image.Bounds()
+			numColor := len(want)
+			alpha := !imagetest.Opaque(c.Image)
+			if alpha {
+				numColor--
+			}
+			for _, q := range jxlLossyPSNR {
+				var buf bytes.Buffer
+				if err := jxl.EncodeLossyImage(&buf, c.Image, &jxl.LossyOptions{Quality: q.quality}); err != nil {
+					t.Fatalf("quality %d: %v", q.quality, err)
+				}
+				p, _, err := checkJXLInfo(t, buf.Bytes())
+				if err != nil {
+					t.Fatal(err)
+				}
+				m := &p.headers.Metadata
+				if !m.XYBEncoded || m.BitDepth.BitsPerSample != bits {
+					t.Errorf("quality %d: XYB %v, %d bits, want %d", q.quality, m.XYBEncoded, m.BitDepth.BitsPerSample, bits)
+				}
+				if alpha && m.ExtraChannels[0].AlphaAssociated != associated {
+					t.Errorf("quality %d: alpha associated %v, want %v", q.quality, m.ExtraChannels[0].AlphaAssociated, associated)
+				}
+				npy := djxlNPY(t, buf.Bytes())
+				if npy.width != r.Dx() || npy.height != r.Dy() || npy.channels != len(want) {
+					t.Fatalf("quality %d: djxl decodes %d×%d of %d channels, want %d×%d of %d", q.quality, npy.width, npy.height, npy.channels, r.Dx(), r.Dy(), len(want))
+				}
+				if alpha {
+					for j, v := range want[numColor] {
+						if got := jxlToInt(npy.pix[j*npy.channels+numColor], bits); got != v {
+							t.Fatalf("quality %d: djxl decodes alpha %d at (%d, %d), want %d", q.quality, got, j%r.Dx(), j/r.Dx(), v)
+						}
+					}
+				}
+				top := float64(uint32(1)<<bits - 1)
+				var sum float64
+				for i, pix := range want[:numColor] {
+					for j, v := range pix {
+						d := min(max(float64(npy.pix[j*npy.channels+i]), 0), 1) - float64(v)/top
+						sum += d * d
+					}
+				}
+				psnr := math.Inf(1)
+				if sum != 0 {
+					psnr = 10 * math.Log10(float64(numColor*len(want[0]))/sum)
+				}
+				t.Logf("quality %d: %d bytes, %.2f dB", q.quality, buf.Len(), psnr)
+				if psnr < q.psnr && !strings.HasPrefix(c.Name, "alpha-transparent") {
+					t.Errorf("quality %d: PSNR %.2f dB, want at least %g", q.quality, psnr, q.psnr)
+				}
 			}
 		})
 	}

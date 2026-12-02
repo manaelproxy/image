@@ -48,10 +48,12 @@ import (
 // and compare runs with golang.org/x/perf/cmd/benchstat. Compare encoders by
 // size against SSIM rather than by their quality settings, which mean
 // different things to different encoders; BenchmarkWebPSize does so for
-// webp.Encode against cwebp, and BenchmarkAVIFSize for av1.Encode against
-// avifenc, and each gives the ratio of their sizes at equal SSIM. The time of a reference tool includes starting its process and
-// reading and writing files, so it is an upper bound, and its allocations
-// are those of the harness only.
+// webp.Encode against cwebp, BenchmarkAVIFSize for av1.Encode against
+// avifenc, and BenchmarkJXLSize for jxl.EncodeLossyImage against cjxl,
+// and each gives the ratio of their sizes at equal SSIM. The time of a
+// reference tool includes starting its process and reading and writing
+// files, so it is an upper bound, and its allocations are those of the
+// harness only.
 
 // benchCorpus is the part of the corpus that is benchmarked: the larger
 // images of each kind, where per-image overhead does not dominate.
@@ -177,10 +179,12 @@ func avifBenchEncoders() []benchEncoder {
 	return encs
 }
 
-// jxlBenchEncoders are jxl.EncodeImage and cjxl losslessly, -d 0, at its
-// default effort, 7, and at effort 3, on one thread, --num_threads 0, as
-// jxl.EncodeImage encodes. cjxl is given the samples that jxl.EncodeImage
-// codes, as jxlInputPAM writes them.
+// jxlBenchEncoders are jxl.EncodeImage and cjxl losslessly, -d 0, and
+// jxl.EncodeLossyImage and cjxl lossily at the same quality settings, -q,
+// cjxl at its default effort, 7, and at effort 3, on one thread,
+// --num_threads 0, as the jxl package encodes. cjxl is given the samples
+// that jxl.EncodeImage codes, as jxlInputPAM writes them, which are those
+// that jxl.EncodeLossyImage converts to XYB.
 func jxlBenchEncoders() []benchEncoder {
 	decode := func(b *testing.B, data []byte) image.Image { return djxlImage(b, data) }
 	encs := []benchEncoder{
@@ -195,21 +199,50 @@ func jxlBenchEncoders() []benchEncoder {
 			}
 		}, decode: decode},
 	}
+	cjxlEncoder := func(opts ...string) func(*testing.B, image.Image) func() []byte {
+		return func(b *testing.B, m image.Image) func() []byte {
+			dir := b.TempDir()
+			args := append(append(jxlInputPAM(b, dir, "in.pam", m), opts...), "--num_threads=0", "in.pam", "out.jxl")
+			return func() []byte {
+				cjxl.run(b, dir, args...)
+				return readFile(b, filepath.Join(dir, "out.jxl"))
+			}
+		}
+	}
 	for _, e := range []string{"7", "3"} {
 		encs = append(encs, benchEncoder{
-			name: "cjxl-lossless-e" + e,
+			name:    "cjxl-lossless-e" + e,
+			prepare: cjxlEncoder("-d", "0", "-e", e),
+			decode:  decode,
+		})
+	}
+	for _, q := range []int{50, 75, 90} {
+		encs = append(encs, benchEncoder{
+			name: fmt.Sprintf("jxl-q%d", q),
 			prepare: func(b *testing.B, m image.Image) func() []byte {
-				dir := b.TempDir()
-				args := append(jxlInputPAM(b, dir, "in.pam", m), "-d", "0", "-e", e, "--num_threads=0", "in.pam", "out.jxl")
-				return func() []byte {
-					cjxl.run(b, dir, args...)
-					return readFile(b, filepath.Join(dir, "out.jxl"))
-				}
+				return func() []byte { return encodeJXLLossy(b, m, q) }
 			},
 			decode: decode,
 		})
+		for _, e := range []string{"7", "3"} {
+			encs = append(encs, benchEncoder{
+				name:    fmt.Sprintf("cjxl-q%d-e%s", q, e),
+				prepare: cjxlEncoder("-q", strconv.Itoa(q), "-e", e),
+				decode:  decode,
+			})
+		}
 	}
 	return encs
+}
+
+// encodeJXLLossy encodes m with jxl.EncodeLossyImage at quality.
+func encodeJXLLossy(tb testing.TB, m image.Image, quality int) []byte {
+	tb.Helper()
+	var buf bytes.Buffer
+	if err := jxl.EncodeLossyImage(&buf, m, &jxl.LossyOptions{Quality: quality}); err != nil {
+		tb.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 // jxlInputPAM writes to dir/name a PAM file of the samples that
@@ -325,10 +358,10 @@ func BenchmarkAVIFEncode(b *testing.B) { runEncodeBenchmarks(b, avifBenchEncoder
 
 func BenchmarkJXLEncode(b *testing.B) { runEncodeBenchmarks(b, jxlBenchEncoders()) }
 
-// sizeQualities are the quality settings at which BenchmarkWebPSize and
-// BenchmarkAVIFSize sample each lossy encoder, the same for both encoders
-// of a format. The curves are
-// compared at equal SSIM, not at equal setting, so the settings only need
+// sizeQualities are the quality settings at which BenchmarkWebPSize,
+// BenchmarkAVIFSize and BenchmarkJXLSize sample each lossy encoder, the
+// same for both encoders of a format. The curves are compared at equal
+// SSIM, not at equal setting, so the settings only need
 // to cover both encoders' range of quality densely enough for linear
 // interpolation between them.
 var sizeQualities = func() []int {
@@ -454,12 +487,24 @@ func BenchmarkAVIFSize(b *testing.B) {
 }
 
 // BenchmarkJXLSize reports, for each image of the benchmark corpus, the
-// size of the file that jxl.EncodeImage writes relative to that of cjxl
-// -d 0 at its default effort, 7, as "lossless-size/cjxl", and at effort
-// 3, as "lossless-size/cjxl-e3", each given the samples that
-// jxl.EncodeImage codes, as jxlBenchEncoders gives them. Both are
-// lossless, so they are compared at the same quality; BenchmarkJXLEncode
-// reports the time and allocations of encoding. As for
+// size of the files that the jxl package writes relative to those of
+// cjxl, at its default effort, 7, and at effort 3, each given the
+// samples that jxl.EncodeImage codes, as jxlBenchEncoders gives them.
+//
+// The lossless ratios, of jxl.EncodeImage against cjxl -d 0, are
+// "lossless-size/cjxl" and "lossless-size/cjxl-e3". Both are lossless, so
+// they are compared at the same quality.
+//
+// The lossy ratios, of jxl.EncodeLossyImage against cjxl -q, are
+// "lossy-size/cjxl" and "lossy-size/cjxl-e3", taken at equal SSIM, as
+// BenchmarkWebPSize takes them, over the curves that sizeQualities
+// samples, every file decoded by djxl; "SSIM-min" and "SSIM-max", and
+// "SSIM-min-e3" and "SSIM-max-e3", are the ranges of SSIM over which each
+// is the mean. cjxl chooses its own coding tools, larger transforms,
+// adaptive quantisation and the restoration filters among them, which
+// the encoder leaves out, as the package documentation says.
+//
+// BenchmarkJXLEncode reports the time and allocations of encoding. As for
 // BenchmarkWebPSize, one iteration is enough:
 //
 //	go test -tags interop -run '^$' -bench JXLSize -benchtime 1x ./internal/interop/
@@ -468,21 +513,55 @@ func BenchmarkJXLSize(b *testing.B) {
 		b.Run(c.Name, func(b *testing.B) {
 			dir := b.TempDir()
 			opts := jxlInputPAM(b, dir, "in.pam", c.Image)
+			cjxlFile := func(args ...string) []byte {
+				cjxl.run(b, dir, append(append(opts, args...), "--num_threads=0", "in.pam", "out.jxl")...)
+				return readFile(b, filepath.Join(dir, "out.jxl"))
+			}
+			point := func(data []byte) imagetest.RatePoint {
+				ssim, err := imagetest.SSIM(c.Image, djxlImage(b, data))
+				if err != nil {
+					b.Fatal(err)
+				}
+				return imagetest.RatePoint{Bytes: len(data), SSIM: ssim}
+			}
 			var e7, e3 float64
+			var lossy [2]struct{ ratio, lo, hi float64 }
 			for b.Loop() {
 				var buf bytes.Buffer
 				if err := jxl.EncodeImage(&buf, c.Image, nil); err != nil {
 					b.Fatal(err)
 				}
 				ratio := func(effort string) float64 {
-					cjxl.run(b, dir, append(opts, "-d", "0", "-e", effort, "--num_threads=0", "in.pam", "out.jxl")...)
-					return float64(buf.Len()) / float64(len(readFile(b, filepath.Join(dir, "out.jxl"))))
+					return float64(buf.Len()) / float64(len(cjxlFile("-d", "0", "-e", effort)))
 				}
 				e7, e3 = ratio("7"), ratio("3")
+
+				var ours []imagetest.RatePoint
+				for _, q := range sizeQualities {
+					ours = append(ours, point(encodeJXLLossy(b, c.Image, q)))
+				}
+				for i, effort := range []string{"7", "3"} {
+					var ref []imagetest.RatePoint
+					for _, q := range sizeQualities {
+						ref = append(ref, point(cjxlFile("-q", strconv.Itoa(q), "-e", effort)))
+					}
+					l := &lossy[i]
+					var err error
+					l.ratio, l.lo, l.hi, err = imagetest.SizeRatio(ours, ref)
+					if err != nil {
+						b.Fatalf("jxl.EncodeLossyImage %v against cjxl -e %s %v: %v", ours, effort, ref, err)
+					}
+				}
 			}
 			b.ReportMetric(0, "ns/op")
 			b.ReportMetric(e7, "lossless-size/cjxl")
 			b.ReportMetric(e3, "lossless-size/cjxl-e3")
+			b.ReportMetric(lossy[0].ratio, "lossy-size/cjxl")
+			b.ReportMetric(lossy[0].lo, "SSIM-min")
+			b.ReportMetric(lossy[0].hi, "SSIM-max")
+			b.ReportMetric(lossy[1].ratio, "lossy-size/cjxl-e3")
+			b.ReportMetric(lossy[1].lo, "SSIM-min-e3")
+			b.ReportMetric(lossy[1].hi, "SSIM-max-e3")
 		})
 	}
 }

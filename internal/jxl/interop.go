@@ -32,30 +32,20 @@ import "slices"
 // against the reference decoder before an entry point of the package
 // writes it. It is built only with the interop build tag.
 func EncodeVarDCT(rgb *[3]Plane, globalScale, quantLF uint32, quant int32) ([]byte, error) {
-	var xyb [3]Plane
-	for c := range xyb {
-		xyb[c] = Plane{Width: rgb[c].Width, Height: rgb[c].Height, Pix: slices.Clone(rgb[c].Pix)}
+	var lin [3]Plane
+	for c := range lin {
+		lin[c] = Plane{Width: rgb[c].Width, Height: rgb[c].Height, Pix: slices.Clone(rgb[c].Pix)}
 	}
-	linearToXYB(&xyb, 255)
-	m := ImageMetadata{
-		Orientation:         1,
-		BitDepth:            BitDepth{BitsPerSample: 8},
-		Modular16BitBuffers: true,
-		XYBEncoded:          true,
-		Color:               defaultColorEncoding,
-		ToneMapping:         defaultToneMapping,
+	h := &Headers{
+		Size: Dimensions{Width: uint32(rgb[0].Width), Height: uint32(rgb[0].Height)},
+		Metadata: ImageMetadata{
+			Orientation:         1,
+			BitDepth:            BitDepth{BitsPerSample: 8},
+			Modular16BitBuffers: true,
+			XYBEncoded:          true,
+			Color:               defaultColorEncoding,
+			ToneMapping:         defaultToneMapping,
+		},
 	}
-	size := Dimensions{Width: uint32(rgb[0].Width), Height: uint32(rgb[0].Height)}
-	var w bitWriter
-	w.u(8, uint64(signature[0]))
-	w.u(8, uint64(signature[1]))
-	w.size(size)
-	w.metadata(m)
-	w.transform(CustomTransformData{}, true)
-	w.pad()
-	q := quantizer{globalScale: globalScale, quantLF: quantLF}
-	if err := writeVarDCTFrame(&w, &m, size, &xyb, q, quant); err != nil {
-		return nil, err
-	}
-	return w.b, nil
+	return encodeXYBImage(h, &lin, nil, quantizer{globalScale: globalScale, quantLF: quantLF}, quant)
 }
