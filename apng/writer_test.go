@@ -22,6 +22,7 @@ package apng
 
 import (
 	"bytes"
+	"compress/zlib"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -105,10 +107,10 @@ func chunks(t testing.TB, data []byte) []parsedChunk {
 // checkDatastream checks data, which EncodeAll wrote for a, without the
 // package's decoder: the layout of PNG Third Edition, Section 4.9.1,
 // Tables 3 and 4, the sequence numbers of Section 4.9.2, the fields of
-// IHDR, acTL and fcTL, and each image against image/png's decoding of the
-// image written alone by png.Encode. Each image of data is decoded by
-// image/png, from a still datastream of its IHDR, PLTE, tRNS and image
-// data.
+// IHDR, acTL and fcTL, the metadata chunks of a, in the order that
+// EncodeAll documents, and each image against image/png's decoding of the image written
+// alone by png.Encode. Each image of data is decoded by image/png, from a
+// still datastream of its IHDR, PLTE, tRNS and image data.
 func checkDatastream(t testing.TB, data []byte, a *Animation) {
 	t.Helper()
 	cs := chunks(t, data)
@@ -133,10 +135,27 @@ func checkDatastream(t testing.TB, data []byte, a *Animation) {
 	if actl := next("acTL").data; !bytes.Equal(actl, be32(uint32(len(a.Frames)), uint32(a.LoopCount))) {
 		t.Fatalf("acTL %x, want %d frames and %d plays", actl, len(a.Frames), a.LoopCount)
 	}
+	if len(a.ICCProfile) != 0 {
+		checkICCP(t, next("iCCP").data, a.ICCProfile)
+	}
 	var head []chunk
 	for len(cs) > 0 && (cs[0].typ == "PLTE" || cs[0].typ == "tRNS") {
 		head = append(head, chunk{Type: cs[0].typ, Data: cs[0].data})
 		cs = cs[1:]
+	}
+	if len(a.Exif) != 0 {
+		if got := next("eXIf").data; !bytes.Equal(got, a.Exif) {
+			t.Fatalf("eXIf chunk %q, want %q", got, a.Exif)
+		}
+	}
+	if len(a.XMP) != 0 {
+		// Section 11.3.3.1, Table 21: the keyword, compression flag 0,
+		// compression method 0, and an empty language tag and translated
+		// keyword, each field ended by a null separator, then the text.
+		want := append([]byte("XML:com.adobe.xmp\x00\x00\x00\x00\x00"), a.XMP...)
+		if got := next("iTXt").data; !bytes.Equal(got, want) {
+			t.Fatalf("iTXt chunk %q, want %q", got, want)
+		}
 	}
 	var seq uint32
 	sequence := func(typ string, b []byte) {
@@ -199,6 +218,28 @@ func checkDatastream(t testing.TB, data []byte, a *Animation) {
 	}
 	if next("IEND"); len(cs) > 0 {
 		t.Fatalf("%s chunk after IEND", cs[0].typ)
+	}
+}
+
+// checkICCP checks that data is the data of an iCCP chunk of the profile
+// name "ICC profile" and the ICC profile icc, Section 11.3.2.3, which it
+// decompresses with compress/zlib.
+func checkICCP(t testing.TB, data, icc []byte) {
+	t.Helper()
+	head := []byte("ICC profile\x00\x00")
+	if !bytes.HasPrefix(data, head) {
+		t.Fatalf("iCCP chunk starts %q, want %q", data[:min(len(data), len(head))], head)
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(data[len(head):]))
+	if err != nil {
+		t.Fatalf("iCCP chunk: %v", err)
+	}
+	got, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("iCCP chunk: %v", err)
+	}
+	if !bytes.Equal(got, icc) {
+		t.Fatalf("iCCP chunk holds the profile %q, want %q", got, icc)
 	}
 }
 
@@ -533,6 +574,141 @@ func TestEncodeAllCompressionLevel(t *testing.T) {
 	if got, want := encode(t, a, &Options{}), encode(t, a, nil); !bytes.Equal(got, want) {
 		t.Errorf("zero Options and nil Options wrote different datastreams")
 	}
+}
+
+// Metadata that the metadata tests write: an ICC profile, which is not
+// parsed, big-endian Exif of a TIFF header and an empty IFD, and an XMP
+// packet with a character outside ASCII.
+var (
+	testICCProfile = []byte("an ICC profile, which is not parsed")
+	testExif       = []byte("MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00")
+	testXMP        = []byte(`<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"/><?xpacket end="w"?>`)
+)
+
+// TestEncodeAllMetadata encodes animations of indexed colour with a tRNS
+// chunk, greyscale and truecolour, with the default image in and out of
+// the animation, with each item of metadata alone and all of them, and
+// checks that the datastream holds them, in the order that EncodeAll
+// documents, and that DecodeAll and image/png read it as they read the
+// datastream without metadata. Empty fields write the datastream without
+// metadata byte for byte.
+func TestEncodeAllMetadata(t *testing.T) {
+	p := testPalette(5, true)
+	r := image.Rect(0, 0, 6, 4)
+	formats := []struct {
+		name   string
+		images [2]image.Image
+	}{
+		{"indexed", [2]image.Image{palettedImage(r, p, 1), palettedImage(image.Rect(1, 1, 4, 3), p, 2)}},
+		{"greyscale", [2]image.Image{images(r)["gray16"], images(image.Rect(2, 0, 5, 4))["gray"]}},
+		{"truecolour", [2]image.Image{gradient(6, 4), solid(image.Rect(1, 1, 3, 3), color.NRGBA{0x10, 0x80, 0xf0, 0x40})}},
+	}
+	cases := []struct {
+		name           string
+		icc, exif, xmp []byte
+	}{
+		{"icc", testICCProfile, nil, nil},
+		{"exif", nil, testExif, nil},
+		{"xmp", nil, nil, testXMP},
+		{"all", testICCProfile, testExif, testXMP},
+	}
+	for _, f := range formats {
+		for _, hidden := range []bool{false, true} {
+			a := &Animation{Config: image.Config{Width: 6, Height: 4}, DefaultIsFrame: !hidden,
+				Frames: []Frame{{Image: f.images[0], DelayNum: 1}, {Image: f.images[1], DelayNum: 2, Blend: BlendOver}}}
+			if hidden {
+				a.Default = gradient(6, 4)
+				if f.name != "truecolour" {
+					a.Default = f.images[0]
+				}
+			}
+			name := fmt.Sprintf("%s/hidden=%v", f.name, hidden)
+			plain := encode(t, a, nil)
+			t.Run(name+"/empty", func(t *testing.T) {
+				a := *a
+				a.ICCProfile, a.Exif, a.XMP = []byte{}, []byte{}, []byte{}
+				if got := encode(t, &a, nil); !bytes.Equal(got, plain) {
+					t.Errorf("empty metadata changed the datastream")
+				}
+			})
+			for _, c := range cases {
+				t.Run(name+"/"+c.name, func(t *testing.T) {
+					a := *a
+					a.ICCProfile, a.Exif, a.XMP = c.icc, c.exif, c.xmp
+					data := encode(t, &a, nil)
+					got := checkRoundTrip(t, data, &a)
+					want := decode(t, plain)
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("DecodeAll returned a different animation from the datastream without metadata")
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestEncodeAllMetadataCompressionLevel checks that the ICC profile is
+// compressed at the compression level of the options.
+func TestEncodeAllMetadataCompressionLevel(t *testing.T) {
+	icc := bytes.Repeat(testICCProfile, 100)
+	a := &Animation{Config: image.Config{Width: 2, Height: 2}, DefaultIsFrame: true,
+		Frames: []Frame{{Image: gradient(2, 2)}}, ICCProfile: icc}
+	sizes := map[png.CompressionLevel]int{}
+	for _, l := range []png.CompressionLevel{png.NoCompression, png.BestCompression} {
+		for _, c := range chunks(t, encode(t, a, &Options{CompressionLevel: l})) {
+			if c.typ == "iCCP" {
+				sizes[l] = len(c.data)
+			}
+		}
+	}
+	if sizes[png.NoCompression] <= len(icc) || sizes[png.BestCompression] >= len(icc)/10 {
+		t.Errorf("iCCP chunk sizes by compression level %v for a profile of %d bytes", sizes, len(icc))
+	}
+}
+
+// TestEncodeAllMetadataErrors checks that metadata that EncodeAll cannot
+// write returns a FormatError, and metadata of more than 16 MiB an
+// UnsupportedError, before anything is written, and that 16 MiB is
+// written.
+func TestEncodeAllMetadataErrors(t *testing.T) {
+	const maxSize = 1 << 24
+	ok := func() *Animation {
+		return &Animation{Config: image.Config{Width: 2, Height: 2}, DefaultIsFrame: true, Frames: []Frame{{Image: gradient(2, 2)}}}
+	}
+	exif := func(n int) []byte { return append([]byte("II*\x00"), make([]byte, n-4)...) }
+	xmp := func(n int) []byte { return bytes.Repeat([]byte{'x'}, n) }
+	tests := []struct {
+		name        string
+		modify      func(a *Animation)
+		unsupported bool
+	}{
+		{"Exif of JPEG's APP1 segment", func(a *Animation) { a.Exif = append([]byte("Exif\x00\x00"), testExif...) }, false},
+		{"Exif without a byte-order mark", func(a *Animation) { a.Exif = []byte("II\x00*\x00\x00\x00\x08") }, false},
+		{"Exif shorter than a byte-order mark", func(a *Animation) { a.Exif = []byte("MM\x00") }, false},
+		{"XMP not UTF-8", func(a *Animation) { a.XMP = []byte("<x:xmpmeta>\xff</x:xmpmeta>") }, false},
+		{"XMP with a null byte", func(a *Animation) { a.XMP = []byte("<x:xmpmeta>\x00</x:xmpmeta>") }, false},
+		{"ICC profile beyond 16 MiB", func(a *Animation) { a.ICCProfile = make([]byte, maxSize+1) }, true},
+		{"Exif beyond 16 MiB", func(a *Animation) { a.Exif = exif(maxSize + 1) }, true},
+		{"XMP beyond 16 MiB", func(a *Animation) { a.XMP = xmp(maxSize + 1) }, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := ok()
+			tt.modify(a)
+			var buf bytes.Buffer
+			err := EncodeAll(&buf, a, nil)
+			var fe FormatError
+			var ue UnsupportedError
+			if tt.unsupported && !errors.As(err, &ue) || !tt.unsupported && !errors.As(err, &fe) || buf.Len() != 0 {
+				t.Fatalf("EncodeAll: error %v (%T), %d bytes written; want an UnsupportedError %v and nothing written", err, err, buf.Len(), tt.unsupported)
+			}
+		})
+	}
+	t.Run("16 MiB", func(t *testing.T) {
+		a := ok()
+		a.ICCProfile, a.Exif, a.XMP = make([]byte, maxSize), exif(maxSize), xmp(maxSize)
+		encode(t, a, &Options{CompressionLevel: png.BestSpeed})
+	})
 }
 
 // beyondUint31 is 2^31, the first value beyond a PNG four-byte unsigned

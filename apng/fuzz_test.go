@@ -29,6 +29,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"unicode/utf8"
 
 	"manael.org/x/image/internal/apngtest"
 	"manael.org/x/image/internal/imagetest"
@@ -347,43 +348,74 @@ func fuzzKind(kind, variant int, opaque bool, r image.Rectangle, data []byte) im
 	}
 }
 
+// fuzzMetadata returns an ICC profile, Exif and XMP read from data. Its
+// first byte puts a byte-order mark before the Exif, little-endian when
+// bit 0 is set and big-endian when bit 1 is, so that valid Exif is
+// common; the next three bytes are the lengths of the three, whose bytes
+// follow, each as many as are left. It also returns whether the metadata
+// is valid, as EncodeAll documents it: Exif that is empty or starts with
+// a byte-order mark, and XMP that is UTF-8 without a null byte.
+func fuzzMetadata(data []byte) (icc, exif, xmp []byte, valid bool) {
+	if len(data) < 4 {
+		return nil, nil, nil, true
+	}
+	mark, lengths, rest := data[0], data[1:4], data[4:]
+	take := func(n uint8) []byte {
+		b := rest[:min(int(n), len(rest))]
+		rest = rest[len(b):]
+		return b
+	}
+	icc, exif, xmp = take(lengths[0]), take(lengths[1]), take(lengths[2])
+	switch {
+	case mark&1 != 0:
+		exif = append([]byte("II*\x00"), exif...)
+	case mark&2 != 0:
+		exif = append([]byte("MM\x00*"), exif...)
+	}
+	valid = (len(exif) == 0 || bytes.HasPrefix(exif, []byte("II*\x00")) || bytes.HasPrefix(exif, []byte("MM\x00*"))) &&
+		utf8.Valid(xmp) && bytes.IndexByte(xmp, 0) < 0
+	return icc, exif, xmp, valid
+}
+
 // fuzzLevels are the compression levels of Options that FuzzEncodeAll
 // selects, besides nil Options.
 var fuzzLevels = []png.CompressionLevel{png.DefaultCompression, png.NoCompression, png.BestSpeed, png.BestCompression}
 
-// FuzzEncodeAll encodes animations of images of every type that
-// fuzzPixels makes, of each size and offset, with a default image apart
-// from the animation at an origin of its own and each compression level,
-// and checks the properties that EncodeAll documents: it succeeds exactly
-// when every frame is inside the output buffer, and then the datastream
-// has the layout of Section 4.9.1, image/png reads its default image, and
-// DecodeAll returns the frames as they were given, each with the colours
-// that image/png gives it alone, which is APNG's precision, since the
-// format is lossless, and that Options.ReduceFrames writes the same
-// canvases, as checkReduced does. It also checks that Canvases assembles the animation
-// as given, at either bit depth, as checkCanvases does, which takes frames
-// of types that DecodeAll does not return and outside the output buffer.
+// FuzzEncodeAll encodes animations of images of every type that fuzzPixels
+// makes, of each size and offset, with a default image apart from the
+// animation at an origin of its own and each compression level, and with
+// the metadata of fuzzMetadata, and checks the properties that EncodeAll
+// documents: it succeeds exactly when every frame is inside the output
+// buffer and the metadata is valid, and then the datastream has the layout
+// of Section 4.9.1 with the metadata chunks of the animation, image/png
+// reads its default image, and DecodeAll returns the frames as they were
+// given, each with the colours that image/png gives it alone, which is
+// APNG's precision, since the format is lossless, and that
+// Options.ReduceFrames writes the same canvases, as checkReduced does. It
+// also checks that Canvases assembles the animation as given, at either
+// bit depth, as checkCanvases does, which takes frames of types that
+// DecodeAll does not return and outside the output buffer.
 func FuzzEncodeAll(f *testing.F) {
 	// An NRGBA frame that does not cover the output buffer as the default
 	// image, an animation of Gray and RGBA frames, and one RGBA64 frame.
 	f.Add(uint8(15), uint8(11), uint16(0), false, false, uint8(0), int8(0), int8(0),
-		[]byte{3, 15, 0, 0, 191, 1, 2, 3, 4, 0, 3, 4, 5, 6, 9, 9, 9, 9})
+		[]byte{3, 15, 0, 0, 191, 1, 2, 3, 4, 0, 3, 4, 5, 6, 9, 9, 9, 9}, []byte(nil))
 	f.Add(uint8(9), uint8(9), uint16(2), true, true, uint8(4), int8(-3), int8(5),
-		[]byte{1, 0, 9, 0, 0, 80, 5, 2, 2, 2, 20, 7, 7, 7, 7, 67, 3, 1, 1, 9})
+		[]byte{1, 0, 9, 0, 0, 80, 5, 2, 2, 2, 20, 7, 7, 7, 7, 67, 3, 1, 1, 9}, []byte(nil))
 	f.Add(uint8(5), uint8(7), uint16(1), true, false, uint8(1), int8(2), int8(-1),
-		[]byte{6, 4, 0, 0, 34, 1, 2, 3, 2, 1, 1, 5, 10, 200})
+		[]byte{6, 4, 0, 0, 34, 1, 2, 3, 2, 1, 1, 5, 10, 200}, []byte(nil))
 	// A YCbCr default image and frames of other subsample ratios, one in
 	// a genericImage blended OVER, at 16 bits and the best compression.
 	f.Add(uint8(7), uint8(5), uint16(0), false, true, uint8(3), int8(0), int8(0), slices.Concat(
 		fuzzFrame(10+2*fuzzKinds, 8, 6, 0, 0, 0x10, 0x80, 0xf0, 0x35, 0x9a),
 		fuzzFrame(10+5*fuzzKinds|0x40, 3, 3, 3, 2, 0x20, 0x40, 0xe0),
-		fuzzFrame(12+10*fuzzKinds, 4, 3, 1, 1, 0x7f, 0x01, 0xc3, 0x66)))
+		fuzzFrame(12+10*fuzzKinds, 4, 3, 1, 1, 0x7f, 0x01, 0xc3, 0x66)), []byte(nil))
 	// A hidden default image at a negative origin, and NYCbCrA, Alpha16
 	// blended OVER and CMYK frames, at the best speed.
 	f.Add(uint8(6), uint8(6), uint16(3), true, false, uint8(2), int8(-6), int8(-6), slices.Concat(
 		fuzzFrame(11+fuzzKinds, 6, 5, 1, 1, 0x90, 0x20, 0x40, 0x08),
 		fuzzFrame(8+10*fuzzKinds, 3, 3, 4, 4, 0x11, 0x99, 0x33, 0xcc),
-		fuzzFrame(9, 2, 2, 0, 0, 0x05, 0xfa, 0x80, 0x00)))
+		fuzzFrame(9, 2, 2, 0, 0, 0x05, 0xfa, 0x80, 0x00)), []byte(nil))
 	// RGBA64 blended OVER with DisposalPrevious as the first frame, then
 	// Alpha, a palette of 92 translucent colours and the same palette in a
 	// genericImage, with nil Options.
@@ -391,12 +423,22 @@ func FuzzEncodeAll(f *testing.F) {
 		fuzzFrame(6+10*fuzzKinds, 5, 5, 0, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80),
 		fuzzFrame(7, 2, 2, 3, 3, 0x40, 0x80, 0xff, 0x00),
 		fuzzFrame(3*fuzzKinds, 4, 2, 0, 3, 0x12, 0x34, 0x56),
-		fuzzFrame(12+12*fuzzKinds, 3, 3, 1, 1, 0x05, 0x50, 0x2a)))
+		fuzzFrame(12+12*fuzzKinds, 3, 3, 1, 1, 0x05, 0x50, 0x2a)), []byte(nil))
+	// Metadata: all three items with little-endian Exif, an animation
+	// of indexed colour with an ICC profile, and XMP with a null byte,
+	// which EncodeAll rejects.
+	f.Add(uint8(5), uint8(4), uint16(0), false, false, uint8(1), int8(0), int8(0),
+		[]byte{3, 15, 0, 0, 191, 1, 2, 3, 4, 0, 3, 4, 5, 6, 9, 9, 9, 9}, []byte("\x01\x03\x02\x05iccexxmp<x>"))
+	f.Add(uint8(4), uint8(4), uint16(0), true, false, uint8(0), int8(0), int8(0), slices.Concat(
+		fuzzFrame(3*fuzzKinds, 4, 4, 0, 0, 0x12, 0x34, 0x56),
+		fuzzFrame(3*fuzzKinds, 2, 2, 1, 1, 0x40, 0x80)), []byte("\x00\x09\x00\x00ICC bytes"))
+	f.Add(uint8(3), uint8(3), uint16(0), false, false, uint8(0), int8(0), int8(0),
+		[]byte{1, 0, 9, 0, 0, 80, 5, 2, 2}, []byte("\x02\x00\x00\x03a\x00b"))
 	// A frame left of the output buffer, which EncodeAll rejects.
 	f.Add(uint8(3), uint8(3), uint16(0), false, false, uint8(0), int8(0), int8(0), slices.Concat(
 		fuzzFrame(1, 4, 4, 0, 0, 0x80),
-		fuzzFrame(1, 2, 2, -1, 0, 0x40)))
-	f.Fuzz(func(t *testing.T, cw, ch uint8, plays uint16, hidden, deep bool, level uint8, dx, dy int8, data []byte) {
+		fuzzFrame(1, 2, 2, -1, 0, 0x40)), []byte(nil))
+	f.Fuzz(func(t *testing.T, cw, ch uint8, plays uint16, hidden, deep bool, level uint8, dx, dy int8, data, meta []byte) {
 		model := color.NRGBAModel
 		if deep {
 			model = color.NRGBA64Model
@@ -426,6 +468,9 @@ func FuzzEncodeAll(f *testing.F) {
 				Blend: BlendMethod(k >> 7), Dispose: DisposalMethod(k % 3)})
 		}
 		valid = valid && len(a.Frames) > 0
+		var validMeta bool
+		a.ICCProfile, a.Exif, a.XMP, validMeta = fuzzMetadata(meta)
+		valid = valid && validMeta
 		checkCanvases(t, a)
 		var o *Options
 		if int(level)%(len(fuzzLevels)+1) < len(fuzzLevels) {

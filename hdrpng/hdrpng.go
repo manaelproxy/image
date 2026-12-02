@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"manael.org/x/image/internal/hdrcolor"
+	"manael.org/x/image/internal/pngmeta"
 )
 
 // FormatError reports that the input is not a valid PNG datastream, or
@@ -367,6 +368,17 @@ func publicError(err error) error {
 	}
 	if s, ok := strings.CutPrefix(err.Error(), "hdrcolor: "); ok {
 		return errors.New("hdrpng: " + s)
+	}
+	return err
+}
+
+// metaError returns an error of internal/pngmeta as one of the package.
+func metaError(err error) error {
+	switch e := err.(type) {
+	case pngmeta.FormatError:
+		return FormatError(e)
+	case pngmeta.UnsupportedError:
+		return UnsupportedError(e)
 	}
 	return err
 }

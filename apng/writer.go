@@ -33,13 +33,16 @@ import (
 	"io"
 	"math"
 	"strconv"
+
+	"manael.org/x/image/internal/pngmeta"
 )
 
 // Options are the encoding parameters of EncodeAll.
 type Options struct {
 	// CompressionLevel is the compression level of the image data of the
 	// default image and of every frame, as png.Encoder's CompressionLevel
-	// sets it for a still image. The zero value is png.DefaultCompression.
+	// sets it for a still image, and of the ICC profile of an iCCP chunk.
+	// The zero value is png.DefaultCompression.
 	CompressionLevel png.CompressionLevel
 	// ReduceFrames writes each frame over only the part of its region
 	// that it changes, rather than over the whole region it is given, so
@@ -70,6 +73,11 @@ const maxChunkData = 1 << 20
 // row of up to 8 bytes per pixel. Where an int is 64 bits it is beyond the
 // widest output buffer, and where it is 32 bits it is 2^25-1.
 const maxWidth = (math.MaxInt - 7) / 64
+
+// iccpName is the profile name of the iCCP chunk that EncodeAll writes.
+// Section 11.3.2.3 lets it be any convenient name, and the ICC profile
+// is all that a reader uses.
+const iccpName = "ICC profile"
 
 // EncodeAll writes the animation a to w as an APNG datastream, PNG Third
 // Edition, Section 4.9, as image/gif's EncodeAll does for GIF. A nil o
@@ -128,10 +136,23 @@ const maxWidth = (math.MaxInt - 7) / 64
 // writes for it at 8 bits. As with png.Encode, an image of a premultiplied
 // colour model, such as *image.RGBA, is divided by its alpha first, which
 // may round its translucent pixels; other images keep their pixels
-// exactly. The datastream has no interlacing and no ancillary chunks
-// besides those of the animation, and DecodeAll returns the frames and
-// their fields as they were given, for an animation within the limits
-// that DecodeAll documents.
+// exactly. The datastream has no interlacing, and DecodeAll returns the
+// frames and their fields as they were given, for an animation within the
+// limits that DecodeAll documents.
+//
+// The only ancillary chunks besides those of the animation are those of
+// the metadata of a, each written when its field is not empty, before the
+// first image data, as Section 5.6, Table 7, orders them: an iCCP chunk
+// of a.ICCProfile, Section 11.3.2.3, with the profile name "ICC profile"
+// and the profile compressed with zlib at o.CompressionLevel, before the
+// PLTE chunk; then an eXIf chunk of a.Exif, Section 11.3.4.5; then an
+// iTXt chunk of a.XMP with the keyword XML:com.adobe.xmp, the compression
+// flag 0, and an empty language tag and translated keyword, as Section
+// 11.3.3.1, Table 21, recommends. The ICC profile is not read, so that
+// its colour space is RGB for a colour datastream and greyscale for a
+// greyscale one, as Section 11.3.2.3 requires, is for the caller to
+// ensure: the datastream is greyscale when every image has
+// color.GrayModel or color.Gray16Model, as described above.
 //
 // The animation is checked before anything is written. A nil animation,
 // one without frames, an output buffer outside 1x1 to 2^31-1 pixels in
@@ -140,13 +161,17 @@ const maxWidth = (math.MaxInt - 7) / 64
 // not cover it when it is the default image, a frame outside it, an
 // undefined blending or disposal method, an image whose palette is empty,
 // and a paletted image with an index beyond its palette all return a
-// FormatError. An image too wide for image/png to count the bits of a row
-// of 64 bits per pixel in an int, and one that EncodeAll would convert
-// into an image too large to be indexed by an int, return an
-// UnsupportedError: where an int is 32 bits, an image more than 2^25-1
-// pixels wide, or one converted into more than 2^31-1 bytes; so does an
-// output buffer that o.ReduceFrames would assemble in more bytes than an
-// int can index. An error from w is returned as is.
+// FormatError, as do Exif that does not start with a byte-order mark,
+// "II*\x00" or "MM\x00*", and XMP that is not UTF-8 or holds a null byte,
+// which the text of an iTXt chunk cannot, Section 11.3.3.4. An ICC
+// profile, Exif or XMP of more than 16 MiB returns an UnsupportedError. An
+// image too wide for image/png to count the bits of a row of 64 bits per
+// pixel in an int, and one that EncodeAll would convert into an image too
+// large to be indexed by an int, return an UnsupportedError: where an int
+// is 32 bits, an image more than 2^25-1 pixels wide, or one converted into
+// more than 2^31-1 bytes; so does an output buffer that o.ReduceFrames
+// would assemble in more bytes than an int can index. An error from w is
+// returned as is.
 //
 // EncodeAll holds one image's compressed data in memory at a time, and
 // the image converted from a frame when it converts one, besides the
@@ -173,9 +198,15 @@ func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 		}
 	}
 	e.enc.BufferPool = &bufferPool{}
+	var iccp []byte
+	if len(a.ICCProfile) != 0 {
+		if iccp, err = pngmeta.ICCP(iccpName, a.ICCProfile, e.enc.CompressionLevel); err != nil {
+			return metaError(err)
+		}
+	}
 
-	// Section 5.2, then IHDR first, Table 7, with acTL, PLTE and tRNS
-	// before the image data.
+	// Section 5.2, then IHDR first, Table 7, with acTL, iCCP, PLTE, tRNS,
+	// eXIf and iTXt before the image data, and iCCP before PLTE.
 	e.write([]byte(signature))
 	var ihdr [ihdrLength]byte
 	binary.BigEndian.PutUint32(ihdr[0:], uint32(a.Config.Width))
@@ -188,11 +219,20 @@ func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 	binary.BigEndian.PutUint32(actl[0:], uint32(len(a.Frames)))
 	binary.BigEndian.PutUint32(actl[4:], uint32(a.LoopCount))
 	e.chunk(typeACTL, actl[:])
+	if iccp != nil {
+		e.chunk(pngmeta.TypeICCP, iccp)
+	}
 	if e.f.plte != nil {
 		e.chunk(typePLTE, e.f.plte)
 	}
 	if e.f.trns != nil {
 		e.chunk(typeTRNS, e.f.trns)
+	}
+	if len(a.Exif) != 0 {
+		e.chunk(pngmeta.TypeEXIf, a.Exif)
+	}
+	if len(a.XMP) != 0 {
+		e.chunk(pngmeta.TypeITXt, pngmeta.XMP(a.XMP))
 	}
 
 	// Section 4.9.1, Tables 3 and 4: the fcTL chunk of a first frame that
@@ -241,8 +281,9 @@ func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 }
 
 // check checks a against what EncodeAll can write, PNG Third Edition,
-// Sections 4.9 and 11.3.6, and returns its images in the order they are
-// written: the default image, then the frames that follow IDAT.
+// Sections 4.9 and 11.3.6, and its metadata as pngmeta.Check does, and
+// returns its images in the order they are written: the default image,
+// then the frames that follow IDAT.
 func (a *Animation) check() ([]image.Image, error) {
 	if a == nil {
 		return nil, FormatError("nil animation")
@@ -304,6 +345,9 @@ func (a *Animation) check() ([]image.Image, error) {
 		if dx := m.Bounds().Dx(); dx > maxWidth {
 			return nil, UnsupportedError(fmt.Sprintf("%s is %d pixels wide, more than the %d whose rows image/png can count with an int of %d bits", a.imageName(i), dx, maxWidth, strconv.IntSize))
 		}
+	}
+	if err := pngmeta.Check(a.ICCProfile, a.Exif, a.XMP); err != nil {
+		return nil, metaError(err)
 	}
 	return images, nil
 }
