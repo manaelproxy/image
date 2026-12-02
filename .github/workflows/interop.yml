@@ -19,7 +19,10 @@ jobs:
   # Builds the reference codecs once, for every shard of this run and of
   # later runs. The cache key is the install script, which pins each
   # version and checksum, and the runner image that ultrahdr_app and ffmpeg
-  # are compiled on, so a change to either builds them again.
+  # are compiled on, so a change to either builds them again. The Argon
+  # streams are cached on their own, under a key of their install script
+  # and list alone, so that a new runner image does not download their
+  # 714 MB again.
   reference-codecs:
     # The pinned libavif release has prebuilt binaries for x86-64 only.
     runs-on: ubuntu-26.04
@@ -28,6 +31,7 @@ jobs:
       contents: read
     outputs:
       cache-key: ${{ steps.key.outputs.key }}
+      argon-key: ${{ steps.key.outputs.argon }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,14 +40,27 @@ jobs:
         id: key
         env:
           SCRIPT_HASH: ${{ hashFiles('scripts/install-reference-codecs.sh') }}
-        run: echo "key=reference-codecs-$ImageOS-$ImageVersion-$(uname -m)-$SCRIPT_HASH" >> "$GITHUB_OUTPUT"
+          ARGON_HASH: ${{ hashFiles('scripts/install-argon-streams.sh', 'scripts/argon-streams.txt') }}
+        run: |
+          echo "key=reference-codecs-$ImageOS-$ImageVersion-$(uname -m)-$SCRIPT_HASH" >> "$GITHUB_OUTPUT"
+          echo "argon=argon-$ARGON_HASH" >> "$GITHUB_OUTPUT"
 
       - name: Look up cached reference codecs
         id: cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .tools
+          path: |
+            .tools
+            !.tools/share/argon
           key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+      - name: Look up cached Argon streams
+        id: argon
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/share/argon
+          key: ${{ steps.key.outputs.argon }}
           lookup-only: true
 
       # libjxl's prebuilt tools are compressed with lzip.
@@ -53,7 +70,13 @@ jobs:
 
       - name: Install reference codecs
         if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          SKIP_ARGON: 1
         run: scripts/install-reference-codecs.sh
+
+      - name: Install Argon streams
+        if: steps.argon.outputs.cache-hit != 'true'
+        run: scripts/install-argon-streams.sh
 
   # The tests run in disjoint shards. Each shard selects top-level tests
   # with -run and -skip, so that the four shards partition the package by
@@ -81,6 +104,7 @@ jobs:
           - shard: av1-b
             run: "^TestAV1"
             skip: *av1-a
+            argon: true
           - shard: jxl
             run: "^TestJXL"
           # One iteration of each benchmark, to keep them working; the
@@ -99,8 +123,18 @@ jobs:
       - name: Restore reference codecs
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .tools
+          path: |
+            .tools
+            !.tools/share/argon
           key: ${{ needs.reference-codecs.outputs.cache-key }}
+          fail-on-cache-miss: true
+      # Only the shard that runs the Argon tests restores the streams.
+      - name: Restore Argon streams
+        if: matrix.argon
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/share/argon
+          key: ${{ needs.reference-codecs.outputs.argon-key }}
           fail-on-cache-miss: true
       - name: Add reference codecs to PATH
         run: echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
