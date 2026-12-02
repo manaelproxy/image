@@ -182,8 +182,8 @@ type refFrame struct {
 // streamDecoder is the decoding process of Section 7 over the temporal
 // units of a coded video sequence, or of several, for the frames of the
 // Main profile whose blocks are intra or predicted by a translation from
-// one reference frame of the frame's size: key frames and intra-only
-// frames, inter and switch frames, shown or not, and
+// one reference frame, of the frame's size or of another: key frames and
+// intra-only frames, inter and switch frames, shown or not, and
 // show_existing_frame. It holds the sequence header in force, the state
 // of the reference frames that the frame headers read, and the frames
 // that the reference frame update process saves and the reference frame

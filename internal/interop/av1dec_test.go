@@ -1609,7 +1609,6 @@ func imageSamples(m image.Image) *ycbcr.Planes {
 // tools that av1.Decoder does not decode yet, with the issue that will
 // decode each: TestAV1DecodeArgon skips a stream that uses one.
 var argonUnsupported = map[av1.UnsupportedError]string{
-	"references of another size":           "#322",
 	"temporal motion vectors":              "#323",
 	"compound prediction":                  "#324",
 	"skip mode":                            "#324",
@@ -1987,7 +1986,53 @@ func av1SequenceAVIF(seq *av1.SequenceHeader, width, height int, units [][]byte)
 // frames, segment ids predicted from the frame before, and lossless
 // inter blocks, which libaom does not code.
 func TestAV1DecodeVariedInterAvifdec(t *testing.T) {
-	var use av1.IntraToolUse
+	use, _ := decodeVariedInter(t, av1.EncodeVariedInter)
+	t.Logf("%+v", use)
+	checkVariedInterUse(t, &use)
+}
+
+// TestAV1DecodeVariedScaledInterAvifdec is
+// TestAV1DecodeVariedInterAvifdec with the frames of
+// av1.EncodeVariedScaledInter, which codes a frame that is not shown, of
+// a size of its own, before each frame shown, coded with superres among
+// them, so that the frames predict from reference frames of other
+// sizes. The frames shown are of the sequence's size, since libavif
+// scales a frame of another size to the size of its track. Every frame
+// must equal the reconstruction that writing it leaves; this reaches
+// blocks that predict from a reference frame that is_scaled(),
+// frame_size_with_refs(), frames smaller than the sequence's maximum,
+// and inter frames that use superres, which avifenc cannot make libaom
+// write: its resize-mode and superres-mode are settings of
+// aom_codec_enc_cfg, which avifenc's -a option does not reach.
+func TestAV1DecodeVariedScaledInterAvifdec(t *testing.T) {
+	use, hdrs := decodeVariedInter(t, av1.EncodeVariedScaledInter)
+	t.Logf("%+v; %s", use, hdrs.String())
+	checkVariedInterUse(t, &use)
+	for _, u := range []struct {
+		name string
+		n    int
+	}{
+		{"blocks predicted from a reference frame of another size", use.Scaled},
+		{"frame_size_with_refs()", hdrs.sizeWithRefs},
+		{"frames smaller than the sequence's maximum", hdrs.otherSize},
+		{"inter frames coded with superres", hdrs.superres},
+	} {
+		if u.n == 0 {
+			t.Errorf("no %s", u.name)
+		}
+	}
+}
+
+// decodeVariedInter is TestAV1DecodeVariedInterAvifdec with the frames
+// that encode writes, av1.EncodeVariedInter or
+// av1.EncodeVariedScaledInter: it returns what the frames that
+// av1.Decoder decodes use of the tools of av1.IntraToolUse, and of the
+// syntax of the frame headers that interHeaderUse counts.
+func decodeVariedInter(t *testing.T, encode func([]image.Image, uint8, int, uint64) (*av1.SequenceHeader, [][]byte, []*ycbcr.Planes, error)) (av1.IntraToolUse, interHeaderUse) {
+	var (
+		use  av1.IntraToolUse
+		hdrs interHeaderUse
+	)
 	for _, c := range imagetest.Corpus() {
 		if c.Kind != imagetest.Photo && c.Kind != imagetest.OddSize {
 			continue
@@ -2010,9 +2055,9 @@ func TestAV1DecodeVariedInterAvifdec(t *testing.T) {
 								frames[i] = toYCbCr420(m)
 							}
 						}
-						seq, units, want, err := av1.EncodeVariedInter(frames, q, bitDepth, seed)
+						seq, units, want, err := encode(frames, q, bitDepth, seed)
 						if err != nil {
-							t.Fatalf("EncodeVariedInter: %v", err)
+							t.Fatalf("encode: %v", err)
 						}
 						got, u := decodeAV1Sequence(t, units)
 						b = frames[0].Bounds()
@@ -2028,12 +2073,23 @@ func TestAV1DecodeVariedInterAvifdec(t *testing.T) {
 								t.Errorf("frame %d: av1.Decoder against the reconstruction: %s", i, d)
 							}
 						}
+						var p av1.HeaderParser
+						for n, unit := range units {
+							tu, err := p.Parse(unit)
+							if err != nil {
+								t.Fatalf("temporal unit %d of %d: %v", n, len(units), err)
+							}
+							for _, f := range tu.Frames {
+								hdrs.add(tu.Sequence, f.Header)
+							}
+						}
 						use.Inter += u.Inter
 						for i, n := range u.InterModes {
 							use.InterModes[i] += n
 						}
 						use.DualFilter += u.DualFilter
 						use.SegPredicted += u.SegPredicted
+						use.Scaled += u.Scaled
 						use.Palette += u.Palette
 						use.CFL += u.CFL
 						use.FilterIntra += u.FilterIntra
@@ -2043,7 +2099,14 @@ func TestAV1DecodeVariedInterAvifdec(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("%+v", use)
+	return use, hdrs
+}
+
+// checkVariedInterUse checks that the inter frames that
+// decodeVariedInter decodes, whose use of the tools use sums, reach each
+// of the tools that TestAV1DecodeVariedInterAvifdec lists.
+func checkVariedInterUse(t *testing.T, use *av1.IntraToolUse) {
+	t.Helper()
 	for _, u := range []struct {
 		name string
 		n    int

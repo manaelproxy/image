@@ -164,13 +164,11 @@ func (t *tileCoder) predictIntrabcRegion(plane, x, y, w, h int) {
 	// RefUpscaledWidth[ -1 ] and RefFrameHeight[ -1 ] those of the
 	// current frame, so that the scale is 1.
 	const (
-		refScaleShift   = 14 // REF_SCALE_SHIFT
 		subpelBits      = 4  // SUBPEL_BITS
 		scaleSubpelBits = 10 // SCALE_SUBPEL_BITS
 	)
 	subX, subY := f.planeSubsampling(plane)
-	xScale := (hdr.UpscaledWidth<<refScaleShift + hdr.FrameWidth/2) / hdr.FrameWidth
-	yScale := (hdr.FrameHeight<<refScaleShift + hdr.FrameHeight/2) / hdr.FrameHeight
+	xScale, yScale := refScale(hdr, hdr.UpscaledWidth, hdr.FrameHeight)
 	const halfSample = 1 << (subpelBits - 1)
 	origX := x<<subpelBits + int(2*b.mv[1])>>subX + halfSample
 	origY := y<<subpelBits + int(2*b.mv[0])>>subY + halfSample

@@ -136,10 +136,11 @@ func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV
 // restoration units coded with the Wiener filter and with the self
 // guided filter. Of the frames that Decoder decodes, it counts the inter
 // blocks too, those of each YMode from NEARESTMV to NEWMV, those whose
-// two interpolation filters differ, and the blocks whose
-// seg_id_predicted is set; it counts a block that uses intra block copy
-// or a transform size tree of an inter frame under IntraBC and
-// TxfmSplit.
+// two interpolation filters differ, the blocks whose seg_id_predicted is
+// set, and the inter blocks that predict from a reference frame of
+// another size, which is_scaled(); it counts a block that uses intra
+// block copy or a transform size tree of an inter frame under IntraBC
+// and TxfmSplit.
 type IntraToolUse struct {
 	FilterIntra, CFL, EdgeFilter, Palette, IntraBC int
 	Segment, DeltaQ, DeltaLF                       int
@@ -150,6 +151,7 @@ type IntraToolUse struct {
 	Inter                                          int
 	InterModes                                     [4]int
 	DualFilter, SegPredicted                       int
+	Scaled                                         int
 }
 
 // exported returns the counts of u as IntraToolUse.
@@ -159,7 +161,7 @@ func (u *intraToolUse) exported() IntraToolUse {
 		Segment: u.segment, DeltaQ: u.deltaQ, DeltaLF: u.deltaLF, QMatrix: u.qmatrix,
 		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit, CDEF: u.cdef,
 		Wiener: u.wiener, SelfGuided: u.sgrproj,
-		Inter: u.inter, InterModes: u.interModes, DualFilter: u.dualFilter, SegPredicted: u.segPredicted,
+		Inter: u.inter, InterModes: u.interModes, DualFilter: u.dualFilter, SegPredicted: u.segPredicted, Scaled: u.scaled,
 	}
 }
 
@@ -186,8 +188,8 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Pl
 // the decoding process of Section 7 does, for the streams that
 // DecodeFrame decodes: key frames and intra-only frames, and inter and
 // switch frames whose blocks are intra or predicted by a translation
-// from one reference frame of the frame's size, shown or not, of up to
-// 1 << 26 luma samples, and frames shown again with
+// from one reference frame, of the frame's size or of another, shown or
+// not, of up to 1 << 26 luma samples, and frames shown again with
 // show_existing_frame, with the reference frames that the reference
 // frame update and loading processes of Sections 7.20 and 7.21 keep
 // between them. It is built only with the interop build tag.
@@ -806,6 +808,33 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 // to, the reconstruction that writing them leaves. It is built only with
 // the interop build tag.
 func EncodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*SequenceHeader, [][]byte, []*ycbcr.Planes, error) {
+	return encodeVariedInter(frames, baseQIdx, bitDepth, seed, false)
+}
+
+// EncodeVariedScaledInter is EncodeVariedInter with frames of other
+// sizes among the reference frames: each frame after the key frame is
+// coded twice, in one temporal unit, first as a frame that is not shown,
+// at a size of its own of at least half the sequence's maximum in each
+// direction, so that every reference frame is within the scale that
+// Section 7.11.3.3 allows, and then shown at the sequence's maximum
+// size. Both are signalled with frame_size_override_flag, by
+// frame_size_with_refs() from a reference frame of that size where
+// there is one, and one time in three coded with superres and a
+// SuperresDenom from 9 to 16, so that a frame predicts from reference
+// frames larger and smaller than it and from those of UpscaledWidth.
+// Every frame output is of the sequence's maximum size, so that a
+// decoder that scales its output to the size of the track, as avifdec
+// does, outputs the frames as they are decoded. Blocks of GLOBALMV with
+// global motion other than a translation predict from a reference frame
+// that is_scaled() by a translation. It is built only with the interop
+// build tag.
+func EncodeVariedScaledInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed uint64) (*SequenceHeader, [][]byte, []*ycbcr.Planes, error) {
+	return encodeVariedInter(frames, baseQIdx, bitDepth, seed, true)
+}
+
+// encodeVariedInter is EncodeVariedInter, and EncodeVariedScaledInter
+// if scaled is set.
+func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed uint64, scaled bool) (*SequenceHeader, [][]byte, []*ycbcr.Planes, error) {
 	if len(frames) == 0 {
 		return nil, nil, nil, UnsupportedError("no frames")
 	}
@@ -828,6 +857,7 @@ func EncodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 	seq.EnableOrderHint, seq.OrderHintBits = true, 7
 	seq.EnableDualFilter, seq.EnableCDEF, seq.EnableInterintraCompound = true, true, true
 	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = true, true
+	seq.EnableSuperres = scaled
 	key := encoderFrameHeader(seq, baseQIdx, 1, 1, superresNum)
 	key.DisableFrameEndUpdateCDF = false
 	if !key.CodedLossless {
@@ -854,8 +884,9 @@ func EncodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 		units [][]byte
 		out   []*ycbcr.Planes
 	)
-	// add decodes the unit data, which the next frame is written against.
-	add := func(data []byte) (*TemporalUnit, error) {
+	// apply decodes the OBUs data, which the next frame is written
+	// against.
+	apply := func(data []byte) (*TemporalUnit, error) {
 		tu, err := parseTemporalUnit(data, seq, &refs)
 		if err != nil {
 			return nil, err
@@ -863,7 +894,6 @@ func EncodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 		if _, err := d.decodeTemporalUnit(data); err != nil {
 			return nil, err
 		}
-		units = append(units, data)
 		return tu, nil
 	}
 	tiles, f := writeTiles(seq, key, &frameInputs{}, choose(0))
@@ -880,30 +910,43 @@ func EncodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 	}
 	data := AppendOBU(nil, OBUHeader{Type: OBUTemporalDelimiter}, nil)
 	data = AppendOBU(data, OBUHeader{Type: OBUSequenceHeader}, seqPayload)
-	tu, err := add(AppendOBU(data, OBUHeader{Type: OBUFrame}, payload))
+	data = AppendOBU(data, OBUHeader{Type: OBUFrame}, payload)
+	tu, err := apply(data)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	out = append(out, f.output())
+	units, out = append(units, data), append(out, f.output())
 	parsedKey := tu.Frames[0].Header
 	one := int32(1 << warpedModelPrecBits)
-	for i := 1; i < len(frames); i++ {
+	// Frame k after the key frame codes frames[ k ], or with scaled
+	// frames[ ( k + 1 ) / 2 ] in two frames, the first not shown, whose
+	// OBU hidden holds until the shown one ends their temporal unit.
+	n := len(frames) - 1
+	if scaled {
+		n *= 2
+	}
+	var hidden []byte
+	for k := 1; k <= n; k++ {
+		i, show := k, true
+		if scaled {
+			i, show = (k+1)/2, k%2 == 0
+		}
 		h := *parsedKey
-		h.OrderHint = uint32(i)
-		h.FrameType, h.ShowFrame, h.ShowableFrame, h.ErrorResilientMode = InterFrame, true, true, false
+		h.OrderHint = uint32(k)
+		h.FrameType, h.ShowFrame, h.ShowableFrame, h.ErrorResilientMode = InterFrame, show, show, false
 		h.ForceIntegerMV, h.AllowScreenContentTools = false, false
-		h.PrimaryRefFrame, h.RefreshFrameFlags = primaryRefNone, uint8(1<<(i%7))
-		if i > 1 {
-			// The frame before is in slot (i - 1) % 7, which ref_frame_idx
+		h.PrimaryRefFrame, h.RefreshFrameFlags = primaryRefNone, uint8(1<<(k%7))
+		if k > 1 {
+			// The frame before is in slot (k - 1) % 7, which ref_frame_idx
 			// names first.
 			h.PrimaryRefFrame = 0
 		}
 		for j := range h.RefFrameIdx {
-			h.RefFrameIdx[j] = uint8((i - 1 + j) % 7)
+			h.RefFrameIdx[j] = uint8((k - 1 + j) % 7)
 		}
 		h.InterpolationFilter, h.TxMode = Switchable, TxModeSelect
 		h.Segmentation = SegmentationParams{}
-		switch (i - 1) % 7 {
+		switch (k - 1) % 7 {
 		case 0:
 			h.AllowHighPrecisionMV = true
 			h.LoopFilter.DeltaUpdate = true
@@ -942,6 +985,9 @@ func EncodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 			s.FeatureEnabled[1][segLvlAltQ], s.FeatureData[1][segLvlAltQ] = true, 60
 			s.FeatureEnabled[2][segLvlAltLFYV+1], s.FeatureData[2][segLvlAltLFYV+1] = true, 20
 		}
+		if scaled {
+			variedFrameSize(seq, &h, &refs, r, show)
+		}
 		// The writer takes what the segments derive as it stands.
 		h.Segmentation.derive()
 		h.deriveLossless()
@@ -966,13 +1012,60 @@ func EncodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		obu := AppendOBU(nil, OBUHeader{Type: OBUFrame}, payload)
 		data := AppendOBU(nil, OBUHeader{Type: OBUTemporalDelimiter}, nil)
-		if _, err := add(AppendOBU(data, OBUHeader{Type: OBUFrame}, payload)); err != nil {
+		if _, err := apply(slices.Concat(data, obu)); err != nil {
 			return nil, nil, nil, err
 		}
-		out = append(out, f.output())
+		if !show {
+			hidden = obu
+			continue
+		}
+		units, out = append(units, slices.Concat(data, hidden, obu)), append(out, f.output())
+		hidden = nil
 	}
 	return seq, units, out, nil
+}
+
+// variedFrameSize sets the size of the inter frame h, whose reference
+// frames refs holds, at random as EncodeVariedScaledInter describes it,
+// the sequence's maximum if show is set, with frame_size_override_flag,
+// and its tiles for that size as the key frame of encodeVariedInter has
+// them. A size of which a reference frame would be more than twice as
+// large as FrameWidth or FrameHeight is drawn again, and so is superres
+// that narrows the frame to a FrameWidth below 16, which dav1d, unlike
+// the specification, raises to Min( 16, UpscaledWidth ) (see
+// parseSuperres).
+func variedFrameSize(seq *SequenceHeader, h *FrameHeader, refs *refState, r *rand.Rand, show bool) {
+	maxW, maxH := seq.MaxFrameWidth, seq.MaxFrameHeight
+	for {
+		h.UpscaledWidth, h.FrameHeight = maxW, maxH
+		if !show {
+			h.UpscaledWidth, h.FrameHeight = maxW-r.IntN(maxW/2+1), maxH-r.IntN(maxH/2+1)
+		}
+		h.SuperresDenom = superresNum
+		if r.IntN(3) == 0 {
+			h.SuperresDenom = superresDenomMin + r.IntN(2*superresNum-superresDenomMin+1)
+		}
+		h.UseSuperres = h.SuperresDenom != superresNum
+		h.FrameWidth = (h.UpscaledWidth*superresNum + h.SuperresDenom/2) / h.SuperresDenom
+		ok := superresWidths(&seq.ColorConfig, h) && (!h.UseSuperres || h.FrameWidth >= 16)
+		for _, idx := range h.RefFrameIdx {
+			ref := refs.slots[idx].hdr
+			ok = ok && 2*h.FrameWidth >= ref.UpscaledWidth && 2*h.FrameHeight >= ref.FrameHeight
+		}
+		if ok {
+			break
+		}
+	}
+	h.FrameSizeOverride = true
+	h.RenderWidth, h.RenderHeight = h.UpscaledWidth, h.FrameHeight
+	h.MiCols, h.MiRows = 2*((h.FrameWidth+7)>>3), 2*((h.FrameHeight+7)>>3)
+	h.uniformTiles(seq, 1, 1)
+	h.TileInfo.TileSizeBytes = 0
+	if h.TileInfo.NumTiles() > 1 {
+		h.TileInfo.TileSizeBytes = 4
+	}
 }
 
 // writeTiles writes the tiles of the frame hdr of seq with the tile
@@ -1062,7 +1155,7 @@ func (c *variedInterChooser) modes(t *tileCoder) {
 		b.yMode = globalMV
 	}
 	if b.yMode == globalMV && h.GmType[b.refFrame[0]] > Translation && !h.ForceIntegerMV &&
-		blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 {
+		blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 && !t.isScaled(b.refFrame[0]) {
 		b.yMode = nearestMV
 	}
 	b.refMvIdx = 0

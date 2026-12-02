@@ -300,14 +300,25 @@
 // The processes of intra block copy are the same, with the values that
 // an intra frame gives them.
 //
+// A reference frame may be of another size than the frame, as
+// frame_size_with_refs() and superres let a stream code it (Section
+// 5.9.7): the reference frames are saved at UpscaledWidth, and a frame
+// that uses superres is predicted at FrameWidth. The motion vector
+// scaling process then steps through the reference frame by more or
+// less than a sample for each sample predicted, from xScale and yScale,
+// which the frame header parser has checked are within the ratios that
+// Section 7.11.3.3 allows, and the block inter prediction process clamps
+// each position it reads to the reference frame. is_scaled() of Section
+// 5.11.27 compares those scales rather than the sizes, and a block that
+// predicts from a reference frame that it finds scaled reads use_obmc
+// rather than motion_mode and is not predicted by global warped motion.
+//
 // The tools that the decoder does not decode yet return an
 // UnsupportedError that names each where the syntax reads it: a block
 // that codes compound prediction, skip mode, inter-intra prediction or
 // overlapped block motion compensation, one that would be predicted by
 // warped motion, local or global, or whose syntax depends on the warp
-// samples of Section 7.10.4, a frame with use_ref_frame_mvs, and a
-// block that predicts from a reference frame of another size than the
-// frame, for which the prediction would scale the motion vectors. The
+// samples of Section 7.10.4, and a frame with use_ref_frame_mvs. The
 // writing direction codes inter frames too, which only the tests write:
 // it codes none of these tools.
 //

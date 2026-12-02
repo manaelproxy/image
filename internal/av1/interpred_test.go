@@ -24,6 +24,46 @@ func randomPlanes(r *rand.Rand, w, h, bitDepth int) *ycbcr.Planes {
 	return p
 }
 
+// TestIsScaled checks isScaled, is_scaled() of Section 5.11.27, which
+// compares the scale of the motion vector scaling process rather than
+// the sizes: a frame that uses superres is scaled from a reference frame
+// of its UpscaledWidth, and a frame so wide that a sample more or less
+// does not change the scale is not.
+func TestIsScaled(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		frameW, frameH         int // FrameWidth and FrameHeight
+		refW, refH             int // RefUpscaledWidth and RefFrameHeight
+		want                   bool
+		xStepWant, yStepWant   int // in units of 1/1024 of a sample
+		xScaleWant, yScaleWant int
+	}{
+		{"same size", 72, 56, 72, 56, false, 1024, 1024, 1 << 14, 1 << 14},
+		{"larger reference", 56, 40, 72, 56, true, 1317, 1434, 21065, 22938},
+		{"smaller reference", 72, 56, 56, 40, true, 796, 731, 12743, 11703},
+		{"twice as large", 36, 28, 72, 56, true, 2048, 2048, 2 << 14, 2 << 14},
+		{"superres", 36, 56, 72, 56, true, 2048, 1024, 2 << 14, 1 << 14},
+		{"one sample wider", 40000, 56, 40001, 56, false, 1024, 1024, 1 << 14, 1 << 14},
+		{"one sample taller", 72, 40000, 72, 40001, false, 1024, 1024, 1 << 14, 1 << 14},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &frameState{hdr: &FrameHeader{FrameWidth: tc.frameW, FrameHeight: tc.frameH}}
+			f.refPlanes[goldenFrame-lastFrame] = &ycbcr.Planes{Width: tc.refW, Height: tc.refH}
+			tcr := &tileCoder{f: f}
+			if got := tcr.isScaled(goldenFrame); got != tc.want {
+				t.Errorf("isScaled = %v, want %v", got, tc.want)
+			}
+			xScale, yScale := refScale(f.hdr, tc.refW, tc.refH)
+			if xScale != tc.xScaleWant || yScale != tc.yScaleWant {
+				t.Errorf("refScale = %d, %d, want %d, %d", xScale, yScale, tc.xScaleWant, tc.yScaleWant)
+			}
+			if x, y := int(round2Signed(int64(xScale), 4)), int(round2Signed(int64(yScale), 4)); x != tc.xStepWant || y != tc.yStepWant {
+				t.Errorf("xStep, yStep = %d, %d, want %d, %d", x, y, tc.xStepWant, tc.yStepWant)
+			}
+		})
+	}
+}
+
 // TestPredictInter checks predictInter against refPredictInter, the
 // prediction written as the specification gives it, for regions of
 // each plane of 2 to 32 samples, the interpolation filters of each type
