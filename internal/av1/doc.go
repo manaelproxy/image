@@ -27,7 +27,9 @@
 // them it builds the tile syntax of an intra frame, the intra
 // prediction process, the dequantization and reconstruction, the loop
 // filter, CDEF, the upscaling of superres and loop restoration, the
-// film grain synthesis of the output process, and a still-image encoder.
+// film grain synthesis of the output process, the reference frames that
+// a stream of intra frames keeps between them, and a still-image
+// encoder.
 //
 // The package is internal: the AVIF decoder and encoder build on it, and
 // nothing here is part of the module's public API. It exports the
@@ -50,7 +52,8 @@
 // requirements of bitstream conformance of Section 6 that the header can
 // be checked against on its own, and the trailing bits of Section 5.3.4.
 // The requirements that involve the reference frames, such as RefValid
-// and the frame ids, are left to the decoding process that holds them.
+// and the frame ids, are left to the decoding process that holds them,
+// which streamDecoder is for intra frames.
 // An inter or switch frame needs that state to be parsed, and returns an
 // UnsupportedError; its syntax is left to the decoder of those frames.
 // The film grain parameters of film_grain_params() (Section 5.9.30) are
@@ -209,6 +212,39 @@
 // stripe above for the rows that overlap it, as the note to the process
 // allows, and a test checks it against the process as written.
 //
+// # Reference frames
+//
+// streamDecoder is the decoding process of Section 7 over the temporal
+// units of a stream, for its intra frames: key frames and intra-only
+// frames, shown or not, and frames shown again with
+// show_existing_frame. It keeps the eight reference frames that the
+// reference frame update process of Section 7.20 saves, with what an
+// intra frame and show_existing_frame read back of them: the samples,
+// the frame size, the colour configuration, the frame type, the order
+// hint, the frame id and the film grain parameters. An intra frame
+// loads nothing else, since its primary_ref_frame is PRIMARY_REF_NONE,
+// so the CDFs, the motion vectors and the segmentation and loop filter
+// parameters that the process also saves are left to the decoder of
+// inter frames (#52), and an inter frame returns an UnsupportedError.
+//
+// A frame is saved into every slot that its refresh_frame_flags
+// selects, which share its samples, and free of film grain, which the
+// output process of Section 7.18 adds to a copy each time the frame is
+// shown, with the parameters saved with it. show_existing_frame of a
+// key frame loads it with the reference frame loading process of
+// Section 7.21 and saves it into every slot, as its refresh_frame_flags
+// is allFrames. RefValid is cleared as uncompressed_header() and
+// mark_ref_frames() clear it (Sections 5.9.2 and 5.9.4), so that a frame
+// marked invalid is not shown again.
+//
+// The streams that the Argon conformance suite codes start with a key
+// frame that is not shown and a temporal unit that shows it, which the
+// constraint of Section 7.5 that the first frame header be a shown key
+// frame would forbid, so streamDecoder takes any intra frame first: an
+// intra frame reads no reference frame, and a slot shows a frame only
+// once one has been saved into it. Decoder, built only with the interop
+// build tag, is how internal/interop drives it.
+//
 // # Encoding
 //
 // Encode writes an 8-bit 4:2:0 or monochrome image as a still picture:
@@ -323,4 +359,13 @@
 // scaling lookup initialization process, or 4:2:0 grain for one chroma
 // plane only; the synthesis then reads only inside its grain templates
 // and lookup tables, whatever the other parameters.
+//
+// streamDecoder decodes no frame of more than maxFrameSamples luma
+// samples, more than any level of Annex A but seq_level_idx 31 allows,
+// so that what a frame allocates is bounded however large a frame the
+// sequence header allows, and holds at most eight frames besides the
+// one it decodes. show_existing_frame of a slot that holds no valid
+// frame, of a frame that is not showable or of a key frame shown with it
+// before, or with a display_frame_id other than the frame's, and a
+// current_frame_id that Section 6.8.2 forbids, return a FormatError.
 package av1

@@ -55,14 +55,16 @@ type Tile struct {
 // the first in order of preference (Section 6.4.1): it drops the OBUs
 // outside that operating point, and ignores metadata, padding, reserved
 // OBUs and redundant frame headers, which the decoding process does not
-// need. A temporal delimiter may only come first. A frame header before
-// a sequence header, a sequence header that changes once a frame has
-// started, a frame whose tile groups are missing or out of order, and
-// the other conditions that the syntax and Section 6 make malformed
-// return a FormatError; a tile list OBU, for large scale tile decoding,
-// returns an UnsupportedError, as do the frames that ParseFrameHeader
-// does not support. OBUs that do not fit in data return
-// io.ErrUnexpectedEOF.
+// need. A temporal delimiter may only come first. A sequence header
+// that differs from the one in force only in operating_parameters_info(),
+// as Section 7.5 allows within a coded video sequence, is ignored once a
+// frame has started. A frame header before a sequence header, a
+// sequence header that changes otherwise once a frame has started, a
+// frame whose tile groups are missing or out of order, and the other
+// conditions that the syntax and Section 6 make malformed return a
+// FormatError; a tile list OBU, for large scale tile decoding, returns
+// an UnsupportedError, as do the frames that ParseFrameHeader does not
+// support. OBUs that do not fit in data return io.ErrUnexpectedEOF.
 //
 // The tiles alias data.
 func ParseTemporalUnit(data []byte, seq *SequenceHeader) (*TemporalUnit, error) {
@@ -89,12 +91,15 @@ func ParseTemporalUnit(data []byte, seq *SequenceHeader) (*TemporalUnit, error) 
 			if seqPayload != nil && bytes.Equal(seqPayload, o.Payload) {
 				continue
 			}
-			if frame != nil || len(tu.Frames) > 0 {
-				return nil, FormatError("sequence header changed within a temporal unit")
-			}
 			s, err := ParseSequenceHeader(o.Payload)
 			if err != nil {
 				return nil, err
+			}
+			if frame != nil || len(tu.Frames) > 0 {
+				if !sameSequence(s, tu.Sequence) {
+					return nil, FormatError("sequence header changed within a temporal unit")
+				}
+				continue
 			}
 			tu.Sequence, seqPayload = s, o.Payload
 		case OBUFrameHeader, OBUFrame:

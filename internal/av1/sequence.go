@@ -20,7 +20,10 @@
 
 package av1
 
-import "reflect"
+import (
+	"reflect"
+	"slices"
+)
 
 // SequenceHeader is sequence_header_obu(), Section 5.5. Fields hold the
 // syntax elements, with the minus-one and minus-two offsets added back,
@@ -499,4 +502,20 @@ func (c *ColorConfig) write(w *bitWriter, profile uint8) {
 // neither color_range nor the subsampling.
 func (c *ColorConfig) srgbIdentity() bool {
 	return c.ColorPrimaries == cpBT709 && c.TransferCharacteristics == tcSRGB && c.MatrixCoefficients == mcIdentity
+}
+
+// sameSequence reports whether the sequence headers a and b are the same
+// but for operating_parameters_info() (Section 5.5.5), which Section 7.5
+// lets change between the copies of the sequence header in a coded video
+// sequence.
+func sameSequence(a, b *SequenceHeader) bool {
+	if len(a.OperatingPoints) != len(b.OperatingPoints) {
+		return false
+	}
+	a2, b2 := *a, *b
+	a2.OperatingPoints, b2.OperatingPoints = slices.Clone(a.OperatingPoints), slices.Clone(b.OperatingPoints)
+	for i := range a2.OperatingPoints {
+		a2.OperatingPoints[i].Parameters, b2.OperatingPoints[i].Parameters = OperatingParameters{}, OperatingParameters{}
+	}
+	return reflect.DeepEqual(&a2, &b2)
 }

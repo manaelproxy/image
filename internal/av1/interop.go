@@ -168,6 +168,26 @@ func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Pl
 	}, nil
 }
 
+// Decoder decodes the temporal units of an AV1 bitstream in order, as
+// the decoding process of Section 7 does, for the intra frames of the
+// streams that DecodeFrame decodes: key frames and intra-only frames,
+// shown or not, of up to 1 << 26 luma samples, and frames shown again
+// with show_existing_frame, with the reference frames that the
+// reference frame update and loading processes of Sections 7.20 and
+// 7.21 keep between them. It is built only with the interop build tag.
+type Decoder struct{ d streamDecoder }
+
+// Decode decodes the next temporal unit, data, whose OBUs are in the low
+// overhead bitstream format of Section 5.2, and returns the frames that
+// the output process of Section 7.18 outputs for it, in order, with
+// film grain added where their parameters apply it. The frames may
+// share their samples with the reference frames, and must not be
+// changed. An inter frame returns an UnsupportedError; after an error,
+// what the decoder decodes is unspecified.
+func (d *Decoder) Decode(data []byte) ([]*ycbcr.Planes, error) {
+	return d.d.decodeTemporalUnit(data)
+}
+
 // EncodeVariedTxSize is EncodeVaried with TX_MODE_SELECT, where baseQIdx
 // is not 0, and with the transform size of each block split a random
 // number of times, and a random transform size tree for each block that

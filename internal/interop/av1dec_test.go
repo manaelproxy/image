@@ -25,10 +25,15 @@ package interop
 import (
 	"bytes"
 	"cmp"
+	"crypto/md5"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"hash"
 	"image"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -1527,4 +1532,150 @@ func imageSamples(m image.Image) *ycbcr.Planes {
 		panic(fmt.Sprintf("imageSamples of %T", m))
 	}
 	return p
+}
+
+// argonInterFrames is why TestAV1DecodeArgon skips a stream that codes
+// inter frames: av1.Decoder decodes none of them yet.
+const argonInterFrames = "inter frames, which av1.Decoder does not decode until #52"
+
+// TestAV1DecodeArgon decodes every stream of the Argon conformance suite
+// that scripts/install-argon-streams.sh installs, the AV1 Main profile
+// streams, with av1.Decoder, and checks the MD5 of what it outputs,
+// written as the suite's reference decoder writes it, against the
+// stream's reference MD5. The streams that code no inter frames must
+// match; those that do are skipped, until av1.Decoder decodes them.
+func TestAV1DecodeArgon(t *testing.T) {
+	dir := argonDir(t)
+	streams, md5s := argonStreams(t)
+	for i, name := range streams {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ref, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(md5s[i])))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !argonMD5.Match(ref) {
+				t.Fatalf("%s: %q is not an MD5 as md5sum prints it", md5s[i], ref)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			units, err := argonTemporalUnits(name, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var d av1.Decoder
+			h := md5.New()
+			frames := 0
+			for n, tu := range units {
+				out, err := d.Decode(tu)
+				if errors.Is(err, av1.UnsupportedError("inter frames")) {
+					t.Skip(argonInterFrames)
+				}
+				if err != nil {
+					t.Fatalf("temporal unit %d of %d: %v", n, len(units), err)
+				}
+				for _, p := range out {
+					hashRawVideo(h, p)
+				}
+				frames += len(out)
+			}
+			if got := hex.EncodeToString(h.Sum(nil)); got != string(ref[:32]) {
+				t.Errorf("MD5 of the %d frames output %s, want %s", frames, got, ref[:32])
+			}
+		})
+	}
+}
+
+// argonTemporalUnits splits a stream of the suite, by its path, into its
+// temporal units, each as OBUs in the low overhead bitstream format of
+// Section 5.2 that av1.Decoder takes: before each temporal delimiter,
+// and each OBU of a stream in the format of Annex B written again with
+// obu_size. Annex B delimits temporal units by temporal_unit_size
+// rather than by temporal delimiters, and some of the suite's streams
+// hold more than one temporal delimiter in one of its temporal units,
+// although Section B.3 allows only one, at the start; since
+// temporal_delimiter_obu() does no more than set SeenFrameHeader to 0
+// (Section 5.6),
+// a temporal unit is split before each, as the low overhead format
+// would split it.
+func argonTemporalUnits(name string, data []byte) ([][]byte, error) {
+	var units [][]byte
+	if !argonAnnexB(name) {
+		start := 0
+		for off := 0; off < len(data); {
+			o, n, err := av1.ReadOBU(data[off:])
+			if err != nil {
+				return nil, fmt.Errorf("OBU at %d: %w", off, err)
+			}
+			if o.Header.Type == av1.OBUTemporalDelimiter && off > start {
+				units = append(units, data[start:off])
+				start = off
+			}
+			off += n
+		}
+		return append(units, data[start:]), nil
+	}
+	for off := 0; off < len(data); {
+		tu, n, err := annexBUnit(data[off:])
+		if err != nil {
+			return nil, fmt.Errorf("temporal unit at %d: %w", off, err)
+		}
+		off += n
+		var unit []byte
+		for len(tu) > 0 {
+			fu, n, err := annexBUnit(tu)
+			if err != nil {
+				return nil, fmt.Errorf("frame unit in the temporal unit before %d: %w", off, err)
+			}
+			tu = tu[n:]
+			for len(fu) > 0 {
+				obu, n, err := annexBUnit(fu)
+				if err != nil {
+					return nil, fmt.Errorf("OBU in the temporal unit before %d: %w", off, err)
+				}
+				fu = fu[n:]
+				o, _, err := av1.ReadOBU(obu)
+				if err != nil {
+					return nil, fmt.Errorf("OBU in the temporal unit before %d: %w", off, err)
+				}
+				if o.Header.Type == av1.OBUTemporalDelimiter && len(unit) > 0 {
+					units = append(units, unit)
+					unit = nil
+				}
+				unit = av1.AppendOBU(unit, o.Header, o.Payload)
+			}
+		}
+		units = append(units, unit)
+	}
+	return units, nil
+}
+
+// hashRawVideo hashes the frame p as the suite's reference MD5s hash
+// it, those of the frames that aomdec --all-layers --rawvideo writes: Y
+// and, unless the frame is monochrome, Cb and Cr, each row by row, with
+// a byte to a sample at 8 bits and two, least significant first, at 10.
+func hashRawVideo(w hash.Hash, p *ycbcr.Planes) {
+	plane := func(pix []uint16, stride, width, height int) {
+		buf := make([]byte, 0, 2*width)
+		for y := range height {
+			buf = buf[:0]
+			for _, v := range pix[y*stride:][:width] {
+				if p.BitDepth == 8 {
+					buf = append(buf, byte(v))
+				} else {
+					buf = binary.LittleEndian.AppendUint16(buf, v)
+				}
+			}
+			w.Write(buf)
+		}
+	}
+	plane(p.Y, p.YStride, p.Width, p.Height)
+	if p.Monochrome {
+		return
+	}
+	cw, ch := (p.Width+1)>>1, (p.Height+1)>>1
+	plane(p.Cb, p.CStride, cw, ch)
+	plane(p.Cr, p.CStride, cw, ch)
 }

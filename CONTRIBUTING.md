@@ -75,7 +75,9 @@ FFmpeg computes OVER onto a translucent pixel with a rounded alpha, which the te
 
 AVIF encoding is checked on the files that `avif.Encode` writes from every corpus image at qualities 1, 50, 75 and 100: `avifdec` must read each with the image's alpha, rounded to 8 bits, exactly, and from quality 50 with its colour above a PSNR floor, and at quality 100, where the frames are lossless, must return the Y′CbCr planes that `internal/ycbcr` converts the image to.
 
-The AV1 Main profile streams of the [Argon conformance suite](https://aomedia.org/av1-video-decoder-verification-tool/), AOMedia's conformance streams for AV1, must each split into OBUs, in the length delimited format of Annex B or the low overhead format of Section 5 as its set says, with sequence headers that `internal/av1` reads as `seq_profile` 0, and come with their reference MD5; decoding them against those MD5s is #274.
+The AV1 Main profile streams of the [Argon conformance suite](https://aomedia.org/av1-video-decoder-verification-tool/), AOMedia's conformance streams for AV1, must each split into OBUs, in the length delimited format of Annex B or the low overhead format of Section 5 as its set says, with sequence headers that `internal/av1` reads as `seq_profile` 0, and come with their reference MD5.
+
+Each Argon stream that codes no inter frames is decoded temporal unit by temporal unit, with the reference frames kept between its frames, and every frame it shows, written as `aomdec --all-layers --rawvideo` writes it, must hash to that MD5; the streams with inter frames are skipped until the AV1 decoder decodes them (#52).
 
 ### Gain map checks
 

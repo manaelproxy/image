@@ -3,6 +3,7 @@ package av1
 import (
 	"bytes"
 	"io"
+	"reflect"
 	"testing"
 )
 
@@ -148,6 +149,25 @@ func TestParseTemporalUnit(t *testing.T) {
 		checkTiles(t, &tu.Frames[0], tiles)
 	})
 
+	// Section 7.5 lets operating_parameters_info() change between the
+	// copies of the sequence header in a coded video sequence.
+	t.Run("sequence header with other operating parameters", func(t *testing.T) {
+		g := keyFrame(full, 80)
+		g.AllowScreenContentTools = true
+		derive(full, g)
+		changed := fullSequence()
+		changed.OperatingPoints[0].Parameters.DecoderBufferDelay++
+		b := &unitBuilder{t: t}
+		b.seq(full).frame(full, OBUHeader{}, g, tiles[:1]).seq(changed)
+		tu, err := ParseTemporalUnit(b.data, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tu.Frames) != 1 || !reflect.DeepEqual(tu.Sequence, full) {
+			t.Fatalf("sequence header %+v, frames %+v", tu.Sequence, tu.Frames)
+		}
+	})
+
 	t.Run("hidden key frame shown", func(t *testing.T) {
 		g := keyFrame(full, 80)
 		g.ShowFrame, g.ShowableFrame, g.RefreshFrameFlags, g.AllowScreenContentTools = false, true, 0x04, true
@@ -226,6 +246,11 @@ func TestParseTemporalUnitErrors(t *testing.T) {
 		}, FormatError("")},
 		{"frame before the sequence header", func(b *unitBuilder) { frameOBU(b) }, FormatError("")},
 		{"sequence header changed", func(b *unitBuilder) { frameOBU(b.seq(seq)).seq(other) }, FormatError("")},
+		{"sequence header with other operating points", func(b *unitBuilder) {
+			s := reducedSequence(1000, 600)
+			s.OperatingPoints[0].SeqLevelIdx++
+			frameOBU(b.seq(seq)).seq(s)
+		}, FormatError("")},
 		{"sequence header changed before the tiles", func(b *unitBuilder) {
 			b.seq(seq).frameHeader(seq, OBUHeader{}, f).seq(other)
 		}, FormatError("")},
