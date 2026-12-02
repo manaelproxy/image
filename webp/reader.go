@@ -100,8 +100,8 @@ type payloads struct {
 // checks the headers as DecodeConfig does, and only then decodes the
 // bitstream and the 'ALPH' chunk. Memory use is thus bounded by the size
 // of the input and of the image, at most 16383x16383 pixels. Chunks other
-// than the bitstream and 'ALPH', such as metadata, are skipped without
-// being kept.
+// than the bitstream and 'ALPH' are skipped without being kept, metadata
+// included, which DecodeAll returns.
 //
 // A truncated file returns io.ErrUnexpectedEOF and a malformed one a
 // FormatError. An animated file returns an UnsupportedError, as does a
@@ -192,11 +192,18 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 	return image.Config{ColorModel: h.colorModel(), Width: h.width, Height: h.height}, nil
 }
 
-// DecodeAll reads a WebP file from r and returns its frames. An animated
-// file, RFC 9649, Section 2.7.1.1, returns each frame as it is coded, as
-// image/gif's DecodeAll does: Canvases assembles them into what a viewer
-// displays. A still file returns one frame that covers the canvas, with a
-// Duration of 0 and BlendOverwrite, played once.
+// DecodeAll reads a WebP file from r and returns its frames and its
+// metadata. An animated file, RFC 9649, Section 2.7.1.1, returns each
+// frame as it is coded, as image/gif's DecodeAll does: Canvases assembles
+// them into what a viewer displays. A still file returns one frame that
+// covers the canvas, with a Duration of 0 and BlendOverwrite, played once.
+//
+// The ICC profile, Exif and XMP of the 'ICCP', 'EXIF' and 'XMP ' chunks
+// are returned in the Animation, of a still file as of an animated one,
+// wherever they are in the file and whatever the 'VP8X' flags say, as the
+// 'ALPH' chunk is read whatever its flag says. Each is read only after its
+// size has been checked: one of more than 16 MiB returns an
+// UnsupportedError, and a second chunk of a kind a FormatError.
 //
 // For an animated file, DecodeAll reads r to the end of the RIFF file and
 // checks every chunk and every frame header before it decodes any frame,
@@ -205,7 +212,10 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 // 16383x16383, and there may be at most 65536 of them; a larger animation
 // returns an UnsupportedError before anything is decoded. Memory use is
 // thus bounded by the size of the input and of the frames, and does not
-// depend on the canvas size. A still file is read as Decode reads it.
+// depend on the canvas size. A still file is read as Decode reads it, and
+// then on to the end of the RIFF file, for the 'EXIF' and 'XMP ' chunks
+// that follow the image data, so that a file cut short after its image
+// data returns io.ErrUnexpectedEOF here though Decode reads it.
 // DecodeAllConfig reports the number and the pixels of the frames, so that
 // a caller can check them against a smaller budget first.
 //
@@ -216,11 +226,13 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 func DecodeAll(r io.Reader) (*Animation, error) {
 	var p payloads
 	var as animationScan
-	h, err := scanFile(r, &p, &as)
+	var ms metadataScan
+	h, err := scanFile(r, &p, &as, &ms)
 	if err != nil {
 		return nil, err
 	}
 	a := &Animation{Config: image.Config{ColorModel: color.NRGBAModel, Width: h.width, Height: h.height}}
+	a.ICCProfile, a.Exif, a.XMP = ms.result()
 	if !as.animated {
 		m, err := decodeImage(&h, &p, image.Point{})
 		if err != nil {
@@ -259,10 +271,13 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 // of the frames' data: it reads as many bytes as DecodeAll and allocates a
 // fixed amount, whatever the input. A still file is read as DecodeConfig
 // reads it, and is reported as the one frame that DecodeAll returns for
-// it.
+// it. The metadata chunks it reads past are checked as DecodeAll checks
+// them but not kept, so the 'EXIF' and 'XMP ' chunks after the image data
+// of a still file, which it does not read, are not checked.
 func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 	var as animationScan
-	h, err := scanFile(r, nil, &as)
+	var ms metadataScan
+	h, err := scanFile(r, nil, &as, &ms)
 	if err != nil {
 		return AnimationConfig{}, err
 	}
@@ -296,6 +311,55 @@ type animationScan struct {
 	frame scanner
 }
 
+// Metadata chunk kinds, the indices of metadataScan's arrays.
+const (
+	metadataICCP = iota
+	metadataEXIF
+	metadataXMP
+	metadataKinds
+)
+
+// metadataFourCCs are the FourCCs of the metadata chunk kinds, RFC 9649,
+// Sections 2.7.1.4 and 2.7.1.5.
+var metadataFourCCs = [metadataKinds]riff.FourCC{fourCCICCP, fourCCEXIF, fourCCXMP}
+
+// exifIdentifier is the identifier code of the APP1 segment of a JPEG file
+// that holds Exif, which some encoders write at the start of an 'EXIF'
+// chunk too, before the TIFF byte-order mark.
+const exifIdentifier = "Exif\x00\x00"
+
+// metadataScan holds what scanFile reads of the metadata chunks of a
+// file.
+type metadataScan struct {
+	// seen records the kinds of the chunks read so far, so that a second
+	// chunk of a kind is rejected.
+	seen [metadataKinds]bool
+	// data holds the payloads of the chunks when scanFile keeps the image
+	// data, and is otherwise empty.
+	data [metadataKinds]bytes.Buffer
+}
+
+// result returns the ICC profile, Exif and XMP of ms in the form that
+// Animation documents, each nil when the file holds none.
+func (ms *metadataScan) result() (icc, exif, xmp []byte) {
+	icc = ms.data[metadataICCP].Bytes()
+	exif = ms.data[metadataEXIF].Bytes()
+	xmp = ms.data[metadataXMP].Bytes()
+	// RFC 9649 does not give the form of the Exif metadata, and the
+	// package returns it as Options takes it, from the byte-order mark.
+	// Exif in another form is returned as it is, and not parsed.
+	exif = bytes.TrimPrefix(exif, []byte(exifIdentifier))
+	return nilIfEmpty(icc), nilIfEmpty(exif), nilIfEmpty(xmp)
+}
+
+// nilIfEmpty returns nil for an empty b, and b otherwise.
+func nilIfEmpty(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
+}
+
 // codedFrame is a frame that has been read and checked but not decoded.
 type codedFrame struct {
 	offset   image.Point
@@ -323,6 +387,12 @@ type scanner struct {
 	// anim, when non-nil, receives the frames of an animated file, which
 	// is otherwise rejected with an UnsupportedError.
 	anim *animationScan
+	// meta, when non-nil, receives the metadata chunks, which are
+	// otherwise skipped. With a nil data, they are checked but not kept.
+	meta *metadataScan
+	// padding is set when the payload last copied was of odd size and its
+	// padding byte has not been read.
+	padding bool
 	// inFrame is set for the Frame Data of an 'ANMF' chunk, whose
 	// chunks are read to their end, padding included.
 	inFrame bool
@@ -351,7 +421,7 @@ func (s *scanner) bound() string {
 // arrive, so that a size field in the stream never sets the size of an
 // allocation.
 func scan(r io.Reader, data *payloads) (fileHeader, error) {
-	return scanFile(r, data, nil)
+	return scanFile(r, data, nil, nil)
 }
 
 // scanFile is scan, except that with a non-nil anim an animated file is
@@ -359,7 +429,12 @@ func scan(r io.Reader, data *payloads) (fileHeader, error) {
 // returned header holds the canvas size, and data is left empty: with a
 // non-nil data each frame keeps its own payloads in anim, and with a nil
 // one the frames are only counted.
-func scanFile(r io.Reader, data *payloads, anim *animationScan) (fileHeader, error) {
+//
+// With a non-nil meta, the metadata chunks are read into meta, kept with
+// a non-nil data and otherwise only checked. A still file is then read
+// past its image data to the end of the RIFF file when data is non-nil,
+// for the metadata chunks that follow the image data.
+func scanFile(r io.Reader, data *payloads, anim *animationScan, meta *metadataScan) (fileHeader, error) {
 	var h fileHeader
 	var b [riffHeaderSize]byte
 	if _, err := io.ReadFull(r, b[:]); err != nil {
@@ -373,7 +448,7 @@ func scanFile(r io.Reader, data *payloads, anim *animationScan) (fileHeader, err
 	if size < 4 || size > maxRIFFSize {
 		return h, FormatError(fmt.Sprintf("RIFF file size %d is outside 4 to %d", size, uint32(maxRIFFSize)))
 	}
-	s := &scanner{r: r, remaining: size - 4, data: data, anim: anim}
+	s := &scanner{r: r, remaining: size - 4, data: data, anim: anim, meta: meta}
 
 	id, n, err := s.next()
 	if err != nil {
@@ -387,6 +462,9 @@ func scanFile(r io.Reader, data *payloads, anim *animationScan) (fileHeader, err
 		err = s.extended(&h, n)
 	default:
 		err = FormatError(fmt.Sprintf("first chunk is %q, want 'VP8 ', 'VP8L' or 'VP8X'", string(id[:])))
+	}
+	if err == nil && meta != nil && data != nil && (anim == nil || !anim.animated) {
+		err = s.trailer()
 	}
 	return h, err
 }
@@ -456,13 +534,72 @@ func (s *scanner) imageData(h *fileHeader) error {
 			return nil
 
 		default:
-			// 'ICCP', 'EXIF', 'XMP ' and unknown chunks are not used,
-			// and Section 2.7 tells readers to ignore unknown ones.
-			if err := s.skip(n, 0); err != nil {
+			if err := s.otherChunk(id, n); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// trailer reads the chunks of a still file that follow its bitstream
+// chunk, to the end of the RIFF payload: Section 2.7 places the 'EXIF' and
+// 'XMP ' chunks after the image data. Chunks other than metadata are
+// skipped, image data included, which Decode does not read either.
+func (s *scanner) trailer() error {
+	if s.padding {
+		// The padding byte of the bitstream chunk, which a file that ends
+		// with the chunk may lack.
+		if s.remaining <= 1 {
+			return nil
+		}
+		if err := s.readFull(s.buf[:1]); err != nil {
+			return err
+		}
+	}
+	for s.remaining > 0 {
+		id, n, err := s.next()
+		if err != nil {
+			return err
+		}
+		if err := s.otherChunk(id, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// otherChunk reads a chunk of size n outside the image data: a metadata
+// chunk into s.meta when it is non-nil, and otherwise skips it, as Section
+// 2.7 tells readers to skip unknown chunks.
+func (s *scanner) otherChunk(id riff.FourCC, n uint32) error {
+	if s.meta != nil {
+		for k, fourCC := range metadataFourCCs {
+			if id == fourCC {
+				return s.metadataChunk(k, n)
+			}
+		}
+	}
+	return s.skip(n, 0)
+}
+
+// metadataChunk reads a metadata chunk of kind k and size n, Sections
+// 2.7.1.4 and 2.7.1.5, and keeps its payload when s keeps the image data.
+// The size is checked against the package's bound before anything is
+// read, and the payload is copied as its bytes arrive.
+func (s *scanner) metadataChunk(k int, n uint32) error {
+	m := s.meta
+	name := string(metadataFourCCs[k][:])
+	if m.seen[k] {
+		return FormatError(fmt.Sprintf("more than one %q chunk", name))
+	}
+	m.seen[k] = true
+	if n > maxMetadataSize {
+		return UnsupportedError(fmt.Sprintf("%q chunk of %d bytes, more than %d", name, n, maxMetadataSize))
+	}
+	if s.data == nil {
+		return s.skip(n, 0)
+	}
+	return s.copyPayload(&m.data[k], n, nil, true)
 }
 
 // alphaChunk reads an 'ALPH' chunk of size n for an image of h's canvas
@@ -561,8 +698,8 @@ func (s *scanner) bitstream(h *fileHeader, id riff.FourCC, n uint32, extended bo
 // animation reads the chunks of an animated file after its 'VP8X' chunk,
 // RFC 9649, Sections 2.7 and 2.7.1.1, to the end of the RIFF payload. h
 // holds the canvas size. 'ANIM' must come before the frames, and the
-// image data consists of 'ANMF' chunks only; other chunks, such as
-// 'ICCP', metadata and unknown chunks, are skipped.
+// image data consists of 'ANMF' chunks only; metadata chunks are read as
+// otherChunk reads them, and unknown chunks skipped.
 func (s *scanner) animation(h *fileHeader) error {
 	a := s.anim
 	a.animated = true
@@ -591,7 +728,7 @@ func (s *scanner) animation(h *fileHeader) error {
 		case fourCCALPH, fourCCVP8, fourCCVP8L:
 			return FormatError(fmt.Sprintf("%q chunk outside an ANMF chunk in an animated file", string(id[:])))
 		default:
-			if err := s.skip(n, 0); err != nil {
+			if err := s.otherChunk(id, n); err != nil {
 				return err
 			}
 		}
@@ -785,6 +922,7 @@ func (s *scanner) copyPayload(dst *bytes.Buffer, n uint32, head []byte, readPadd
 		return unexpectedEOF(err)
 	}
 	s.remaining -= uint32(rest)
+	s.padding = n&1 != 0 && !readPadding
 	if readPadding && n&1 != 0 {
 		return s.readFull(s.buf[:1])
 	}

@@ -42,7 +42,7 @@ The module is released as v0.x, so its API may still change between minor versio
 | Alpha (`ALPH` with lossy, VP8L alpha) | Supported | Supported        |
 | Extended format header (`VP8X`)       | Supported | Supported        |
 | Animation (`ANIM`, `ANMF`)            | Supported | Supported        |
-| Metadata (`ICCP`, `EXIF`, `XMP `)     | Skipped   | Written as given |
+| Metadata (`ICCP`, `EXIF`, `XMP `)     | Returned  | Written as given |
 
 The decoder and the encoder are written from the specifications, for the container and for the VP8 and VP8L bitstreams and the `ALPH` data alike; each frame of an animation is decoded as a still image would be. [`golang.org/x/image/webp`](https://pkg.go.dev/golang.org/x/image/webp) serves only as an independent control in the interoperability tests and benchmarks.
 
@@ -271,13 +271,17 @@ Lossless WebP also keeps the colour of fully transparent pixels, as `image/png` 
 
 ### Metadata
 
-The `webp` encoders write the ICC profile, Exif and XMP metadata that the caller gives, so that an image converted to WebP keeps its colours and its metadata. Keeping the metadata is the library's job and dropping it the caller's choice: a caller leaves out what it does not want. The WebP decoder skips the metadata, as the [scope table](#webp) says.
+The `webp` encoders write the ICC profile, Exif and XMP metadata that the caller gives, and `webp.DecodeAll` returns those that a file holds, so that an image converted to WebP keeps its colours and its metadata, and a WebP file read is written again with them. Keeping the metadata is the library's job and dropping it the caller's choice: a caller leaves out what it does not want.
 
 Each item is a `[]byte` field named `ICCProfile`, `Exif` or `XMP`, as `hdrpng` and `ultrahdr` name the ICC profile. `webp.Options` holds them for `Encode`, whose `image.Image` cannot carry them, and `webp.Animation` for `EncodeAll`, which returns a `FormatError` when they are set in its `Options`, so that an animation has one source of metadata.
 
-The metadata is passed through: it is written as it is given, and not parsed, applied or rewritten, and the pixels are not converted to or from the ICC profile. `Exif` is the TIFF-structured Exif data starting with its byte-order mark, `II*\0` or `MM\0*`, as PNG's `eXIf` chunk holds it, without the `Exif\0\0` identifier that JPEG puts before it. `XMP` is the serialized XMP packet in UTF-8.
+`webp.DecodeAll` returns the metadata in the `Animation`, of a still file as of an animated one, and `Decode` and `DecodeConfig` skip it, since an `image.Image` cannot carry it. It reads a still file to its end for the `EXIF` and `XMP ` chunks that follow the image data, so a file cut short after its image data returns `io.ErrUnexpectedEOF` from `DecodeAll` though `Decode` reads it. The chunks are taken as the file holds them, wherever they are and whatever the `VP8X` flags say, as the `ALPH` chunk is. A second chunk of a kind returns a `FormatError`, and a chunk of more than 16 MiB an `UnsupportedError`, before anything is allocated for it.
 
-An empty field means no metadata. The encoders return a `FormatError` for Exif that does not start with a byte-order mark, and an `UnsupportedError` for an item of more than 16 MiB, the bound that `hdrpng` applies to ICC profiles, before writing anything.
+The metadata is passed through: it is written and returned as it is, and not parsed, applied or rewritten, and the pixels are not converted to or from the ICC profile. `Exif` is the TIFF-structured Exif data starting with its byte-order mark, `II*\0` or `MM\0*`, as PNG's `eXIf` chunk holds it, without the `Exif\0\0` identifier that JPEG puts before it. `XMP` is the serialized XMP packet in UTF-8.
+
+The decoder removes that identifier when an encoder has written it at the start of an `EXIF` chunk, and returns Exif in any other form as it is, which the encoders then reject.
+
+An empty field means no metadata, and the decoder returns nil for a missing or empty chunk. The encoders return a `FormatError` for Exif that does not start with a byte-order mark, and an `UnsupportedError` for an item of more than 16 MiB, the bound that `hdrpng` applies to ICC profiles, before writing anything.
 
 No package applies an Exif or XMP orientation to the pixels, and the encoders write the metadata as it is given, so a caller that rotates the pixels passes Exif and XMP whose orientation it has reset, or none.
 

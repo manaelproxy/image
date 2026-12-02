@@ -1057,3 +1057,250 @@ func TestDecodeAllConfigAllocation(t *testing.T) {
 		})
 	}
 }
+
+// checkDecodedMetadata checks that a holds the ICC profile, Exif and XMP
+// icc, exif and xmp, and nil for each that is empty.
+func checkDecodedMetadata(t *testing.T, a *Animation, icc, exif, xmp []byte) {
+	t.Helper()
+	for _, item := range []struct {
+		name      string
+		got, want []byte
+	}{{"ICCProfile", a.ICCProfile, icc}, {"Exif", a.Exif, exif}, {"XMP", a.XMP, xmp}} {
+		if len(item.want) == 0 {
+			if item.got != nil {
+				t.Errorf("%s = %q, want nil", item.name, item.got)
+			}
+		} else if !bytes.Equal(item.got, item.want) {
+			t.Errorf("%s = %q, want %q", item.name, item.got, item.want)
+		}
+	}
+}
+
+// oddVP8L returns a 'VP8L' chunk of odd size, whose padding byte the
+// tests place before metadata chunks or leave out.
+func oddVP8L(t *testing.T) chunk {
+	t.Helper()
+	for w := 1; ; w++ {
+		c := chunksOf(t, encode(t, gradient(w, 3, 0xff), &Options{Lossless: true}))[0]
+		if len(c.data)%2 != 0 {
+			return c
+		}
+	}
+}
+
+// TestDecodeAllMetadata checks that DecodeAll returns the metadata chunks
+// of still and animated files wherever RFC 9649 puts them and wherever
+// else they are, whatever the 'VP8X' flags say, with the "Exif\x00\x00"
+// identifier removed and nothing else changed, and that it ignores those
+// inside the Frame Data of an 'ANMF' chunk. Decode returns the same image
+// as without them.
+func TestDecodeAllMetadata(t *testing.T) {
+	bs := newTestBitstreams(t)
+	const all = vp8xICCFlag | vp8xExifFlag | vp8xXMPFlag
+	icc := chunk{"ICCP", testICCProfile}
+	exif := chunk{"EXIF", testExifBig}
+	xmp := chunk{"XMP ", testXMP}
+	vp8x := vp8xChunk(all, 30, 20)
+	anim := vp8xChunk(all|vp8xAnimationFlag, 30, 20)
+	animc := animChunk(color.NRGBA{}, 0)
+	frame := anmfChunk(0, 0, 30, 20, 100, 0, bs.vp8l)
+	odd := oddVP8L(t)
+	w, h := vp8lSize(t, odd)
+	oddVP8X := vp8xChunk(all, w, h)
+	withoutLastPadding := func(data []byte, countPadding bool) []byte {
+		// The file without the padding byte of its last chunk, which the
+		// RIFF File Size counts or not.
+		data = data[:len(data)-1]
+		if !countPadding {
+			binary.LittleEndian.PutUint32(data[4:], uint32(len(data)-8))
+		}
+		return data
+	}
+	for _, tc := range []struct {
+		name           string
+		data           []byte
+		icc, exif, xmp []byte
+	}{
+		{"extended", riffFile(vp8x, icc, bs.vp8, exif, xmp), testICCProfile, testExifBig, testXMP},
+		{"extended-alpha", riffFile(vp8x, icc, bs.alph, bs.vp8, exif, xmp), testICCProfile, testExifBig, testXMP},
+		{"extended-lossless", riffFile(vp8x, icc, bs.vp8l, exif, xmp), testICCProfile, testExifBig, testXMP},
+		{"flags-unset", riffFile(vp8xChunk(0, 30, 20), icc, bs.vp8, exif, xmp), testICCProfile, testExifBig, testXMP},
+		{"flags-without-chunks", riffFile(vp8x, bs.vp8), nil, nil, nil},
+		{"out-of-order", riffFile(vp8x, xmp, exif, bs.vp8, icc), testICCProfile, testExifBig, testXMP},
+		{"among-unknown-chunks", riffFile(vp8x, chunk{"ABCD", []byte{1}}, icc, bs.vp8, chunk{"ABCD", nil}, exif, chunk{"EFGH", []byte{2, 3, 4}}, xmp), testICCProfile, testExifBig, testXMP},
+		{"simple-lossy", riffFile(bs.vp8, exif, xmp), nil, testExifBig, testXMP},
+		{"simple-lossless", riffFile(bs.vp8l, icc), testICCProfile, nil, nil},
+		{"after-odd-bitstream", riffFile(oddVP8X, odd, exif, xmp), nil, testExifBig, testXMP},
+		{"odd-bitstream-last", riffFile(oddVP8X, icc, odd), testICCProfile, nil, nil},
+		{"odd-bitstream-without-padding", withoutLastPadding(riffFile(oddVP8X, icc, odd), false), testICCProfile, nil, nil},
+		{"odd-bitstream-padding-counted-missing", withoutLastPadding(riffFile(oddVP8X, icc, odd), true), testICCProfile, nil, nil},
+		{"after-image-data", riffFile(vp8x, bs.vp8, bs.vp8l, bs.alph, exif), nil, testExifBig, nil},
+		{"exif-identifier", riffFile(vp8x, bs.vp8, chunk{"EXIF", cat([]byte("Exif\x00\x00"), testExifLittle)}), nil, testExifLittle, nil},
+		{"exif-identifier-only", riffFile(vp8x, bs.vp8, chunk{"EXIF", []byte("Exif\x00\x00")}), nil, nil, nil},
+		{"exif-without-byte-order-mark", riffFile(vp8x, bs.vp8, chunk{"EXIF", []byte("exif")}), nil, []byte("exif"), nil},
+		{"empty-chunks", riffFile(vp8x, chunk{"ICCP", nil}, bs.vp8, chunk{"EXIF", nil}, chunk{"XMP ", nil}), nil, nil, nil},
+		{"animated", riffFile(anim, icc, animc, frame, frame, exif, xmp), testICCProfile, testExifBig, testXMP},
+		{"animated-between-frames", riffFile(anim, animc, frame, xmp, frame, icc, exif), testICCProfile, testExifBig, testXMP},
+		{"animated-in-frame-data", riffFile(anim, animc, anmfChunk(0, 0, 30, 20, 100, 0, bs.vp8l, icc, exif, xmp)), nil, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := DecodeAll(bytes.NewReader(tc.data))
+			if err != nil {
+				t.Fatalf("DecodeAll: %v", err)
+			}
+			checkDecodedMetadata(t, a, tc.icc, tc.exif, tc.xmp)
+			checkAllConfig(t, tc.data, a)
+			if len(a.Frames) == 1 && a.LoopCount == 1 {
+				m := decodeBoth(t, tc.data)
+				if d, err := imagetest.Compare(a.Frames[0].Image, m, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+					t.Errorf("DecodeAll and Decode returned different images: %v %v", d, err)
+				}
+			}
+		})
+	}
+}
+
+// vp8lSize returns the size of the image of a 'VP8L' chunk.
+func vp8lSize(t *testing.T, c chunk) (width, height int) {
+	t.Helper()
+	m, err := Decode(bytes.NewReader(riffFile(c)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m.Bounds().Dx(), m.Bounds().Dy()
+}
+
+// TestDecodeAllMetadataInvalid checks that DecodeAll returns a FormatError
+// for a second metadata chunk of a kind and an UnsupportedError for one of
+// more than 16 MiB, that DecodeAllConfig returns the same error for the
+// chunks it reads, and that Decode, which skips them, decodes the image.
+func TestDecodeAllMetadataInvalid(t *testing.T) {
+	bs := newTestBitstreams(t)
+	vp8x := vp8xChunk(0, 30, 20)
+	anim := vp8xChunk(vp8xAnimationFlag, 30, 20)
+	animc := animChunk(color.NRGBA{}, 0)
+	frame := anmfChunk(0, 0, 30, 20, 100, 0, bs.vp8l)
+	icc := chunk{"ICCP", testICCProfile}
+	exif := chunk{"EXIF", testExifBig}
+	xmp := chunk{"XMP ", testXMP}
+	large := func(id string) chunk {
+		return chunk{id, make([]byte, maxMetadataSize+1)}
+	}
+
+	var formatError FormatError
+	var unsupported UnsupportedError
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want any
+		// afterImage is set when the error is in a chunk after the image
+		// data of a still file, which DecodeAllConfig does not read.
+		afterImage bool
+	}{
+		{"two-iccp", riffFile(vp8x, icc, icc, bs.vp8), &formatError, false},
+		{"two-iccp-empty", riffFile(vp8x, chunk{"ICCP", nil}, bs.vp8, chunk{"ICCP", nil}), &formatError, true},
+		{"two-exif", riffFile(vp8x, bs.vp8, exif, xmp, exif), &formatError, true},
+		{"two-xmp", riffFile(bs.vp8, xmp, xmp), &formatError, true},
+		{"two-exif-animated", riffFile(anim, exif, animc, frame, exif), &formatError, false},
+		{"two-xmp-animated", riffFile(anim, animc, frame, xmp, xmp), &formatError, false},
+		{"iccp-too-large", riffFile(vp8x, large("ICCP"), bs.vp8), &unsupported, false},
+		{"exif-too-large", riffFile(vp8x, bs.vp8, large("EXIF")), &unsupported, true},
+		{"xmp-too-large-animated", riffFile(anim, animc, frame, large("XMP ")), &unsupported, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodeAll(bytes.NewReader(tc.data))
+			if !errors.As(err, tc.want) {
+				t.Errorf("DecodeAll error = %v (%T), want %T", err, err, tc.want)
+			}
+			_, cerr := DecodeAllConfig(bytes.NewReader(tc.data))
+			if tc.afterImage {
+				if cerr != nil {
+					t.Errorf("DecodeAllConfig error = %v, want nil", cerr)
+				}
+			} else if cerr != err {
+				t.Errorf("DecodeAllConfig error = %v, want %v as from DecodeAll", cerr, err)
+			}
+			if a, _ := DecodeAll(bytes.NewReader(tc.data)); a != nil {
+				t.Errorf("DecodeAll returned an animation with the error")
+			}
+			if string(tc.data[riffHeaderSize:][:4]) == "VP8X" && tc.data[riffHeaderSize+chunkHeaderSize]&vp8xAnimationFlag != 0 {
+				// Decode rejects an animated file before the metadata.
+				return
+			}
+			decodeBoth(t, tc.data)
+		})
+	}
+
+	// The largest metadata is read.
+	data := riffFile(vp8x, chunk{"ICCP", make([]byte, maxMetadataSize)}, bs.vp8, chunk{"EXIF", cat(testExifBig, make([]byte, maxMetadataSize-len(testExifBig)))})
+	a, err := DecodeAll(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("DecodeAll with metadata of %d bytes: %v", maxMetadataSize, err)
+	}
+	if len(a.ICCProfile) != maxMetadataSize || len(a.Exif) != maxMetadataSize {
+		t.Errorf("DecodeAll returned metadata of %d and %d bytes, want %d", len(a.ICCProfile), len(a.Exif), maxMetadataSize)
+	}
+}
+
+// TestDecodeAllMetadataTruncated checks that every proper prefix of a
+// still file with metadata after its image data returns
+// io.ErrUnexpectedEOF from DecodeAll, though Decode reads those that hold
+// the image data, and that an error from the reader is returned as is.
+func TestDecodeAllMetadataTruncated(t *testing.T) {
+	errRead := errors.New("read failed")
+	for name, o := range map[string]*Options{
+		"lossy":    {ICCProfile: testICCProfile, Exif: testExifBig, XMP: testXMP},
+		"lossless": {Lossless: true, Exif: testExifLittle, XMP: testXMP},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := encode(t, gradient(9, 5, 0x80), o)
+			for n := range len(data) {
+				if _, err := DecodeAll(bytes.NewReader(data[:n])); err != io.ErrUnexpectedEOF {
+					t.Errorf("DecodeAll of %d of %d bytes: error = %v, want io.ErrUnexpectedEOF", n, len(data), err)
+				}
+				if _, err := DecodeAll(&errorReader{data[:n], errRead}); err != errRead {
+					t.Errorf("DecodeAll failing after %d bytes: error = %v, want %v", n, err, errRead)
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeAllMetadataAllocation checks that DecodeAll allocates for a
+// metadata chunk in proportion to the bytes it reads, not to its Chunk
+// Size: chunks that claim 16 MiB, or 4 GB, with a few bytes of payload.
+func TestDecodeAllMetadataAllocation(t *testing.T) {
+	bs := newTestBitstreams(t)
+	claim := func(head []chunk, id string, n uint32) []byte {
+		data := riffFile(head...)
+		binary.LittleEndian.PutUint32(data[4:], maxRIFFSize)
+		return cat(data, []byte(id), le32(n), make([]byte, 64))
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{"exif-claims-16mib", claim([]chunk{vp8xChunk(0, 30, 20), bs.vp8}, "EXIF", maxMetadataSize), io.ErrUnexpectedEOF},
+		{"iccp-claims-4gb", claim([]chunk{vp8xChunk(0, 30, 20)}, "ICCP", maxRIFFSize-64), UnsupportedError("")},
+		{"xmp-claims-16mib-animated", claim([]chunk{vp8xChunk(vp8xAnimationFlag, 30, 20), animChunk(color.NRGBA{}, 0), anmfChunk(0, 0, 30, 20, 0, 0, bs.vp8l)}, "XMP ", maxMetadataSize), io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := DecodeAll(bytes.NewReader(tc.data))
+			runtime.ReadMemStats(&after)
+			if _, ok := tc.want.(UnsupportedError); ok {
+				var unsupported UnsupportedError
+				if !errors.As(err, &unsupported) {
+					t.Errorf("DecodeAll error = %v, want an UnsupportedError", err)
+				}
+			} else if err != tc.want {
+				t.Errorf("DecodeAll error = %v, want %v", err, tc.want)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
+				t.Errorf("DecodeAll allocated %d bytes for a %d-byte file", n, len(tc.data))
+			}
+		})
+	}
+}

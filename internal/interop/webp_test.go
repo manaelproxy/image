@@ -29,6 +29,7 @@ import (
 	"image/color"
 	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -603,6 +604,104 @@ func TestWebPEncodeMetadata(t *testing.T) {
 				for i := range want {
 					if d, err := imagetest.Compare(got[i], want[i], imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
 						t.Errorf("canvas %d differs from the one without metadata: %v %v", i, d, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// webpmuxSetMetadata returns data with the ICC profile, Exif and XMP that
+// webpmux sets in it, each of those that is not empty.
+func webpmuxSetMetadata(tb testing.TB, data, icc, exif, xmp []byte) []byte {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeFile(tb, dir, "0.webp", data)
+	in := "0.webp"
+	for i, item := range []struct {
+		what string
+		data []byte
+	}{{"icc", icc}, {"exif", exif}, {"xmp", xmp}} {
+		if len(item.data) == 0 {
+			continue
+		}
+		writeFile(tb, dir, item.what+".bin", item.data)
+		out := strconv.Itoa(i+1) + ".webp"
+		webpmux.run(tb, dir, "-set", item.what, item.what+".bin", in, "-o", out)
+		in = out
+	}
+	return readFile(tb, filepath.Join(dir, in))
+}
+
+// TestWebPDecodeMetadata sets each set of metadata with webpmux in still
+// files that cwebp encodes, lossily and losslessly, with and without
+// alpha, and in an animation that img2webp encodes, and also Exif with
+// the "Exif\0\0" identifier before it. webp.DecodeAll must return each
+// item byte for byte, the Exif without the identifier, and the frames
+// that it decodes from the file without metadata.
+func TestWebPDecodeMetadata(t *testing.T) {
+	cases := append([]struct {
+		name           string
+		icc, exif, xmp []byte
+	}{}, webpMetadataCases...)
+	cases = append(cases, struct {
+		name           string
+		icc, exif, xmp []byte
+	}{"exif-identifier", nil, append([]byte("Exif\x00\x00"), webpTestExif...), nil})
+
+	type file struct {
+		name string
+		data []byte
+	}
+	var files []file
+	for _, opaque := range []bool{true, false} {
+		for _, c := range imagetest.Corpus() {
+			if imagetest.Opaque(c.Image) != opaque {
+				continue
+			}
+			files = append(files,
+				file{c.Name + "/lossless", cwebpEncode(t, c.Image, "-lossless", "-exact")},
+				file{c.Name + "/q75", cwebpEncode(t, c.Image, "-q", "75")})
+			break
+		}
+	}
+	s := imagetest.Sequences()[0]
+	files = append(files, file{s.Name + "/animation", img2webpEncode(t, &s)})
+
+	for _, f := range files {
+		want, err := webp.DecodeAll(bytes.NewReader(f.data))
+		if err != nil {
+			t.Fatalf("%s: DecodeAll of the file without metadata: %v", f.name, err)
+		}
+		if want.ICCProfile != nil || want.Exif != nil || want.XMP != nil {
+			t.Fatalf("%s: DecodeAll returned metadata from a file without it", f.name)
+		}
+		for _, mc := range cases {
+			t.Run(f.name+"/"+mc.name, func(t *testing.T) {
+				data := webpmuxSetMetadata(t, f.data, mc.icc, mc.exif, mc.xmp)
+				got, err := webp.DecodeAll(bytes.NewReader(data))
+				if err != nil {
+					t.Fatalf("DecodeAll: %v", err)
+				}
+				wantExif := bytes.TrimPrefix(mc.exif, []byte("Exif\x00\x00"))
+				for _, item := range []struct {
+					what      string
+					got, want []byte
+				}{{"ICC profile", got.ICCProfile, mc.icc}, {"Exif", got.Exif, wantExif}, {"XMP", got.XMP, mc.xmp}} {
+					if !bytes.Equal(item.got, item.want) {
+						t.Errorf("%s = %q, want %q", item.what, item.got, item.want)
+					}
+				}
+				if len(got.Frames) != len(want.Frames) {
+					t.Fatalf("%d frames, want %d", len(got.Frames), len(want.Frames))
+				}
+				for i := range want.Frames {
+					g, w := got.Frames[i], want.Frames[i]
+					if g.Duration != w.Duration || g.Blend != w.Blend || g.Dispose != w.Dispose {
+						t.Errorf("frame %d: %v %d %d, want %v %d %d", i, g.Duration, g.Blend, g.Dispose, w.Duration, w.Blend, w.Dispose)
+					}
+					if d, err := imagetest.Compare(g.Image, w.Image, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
+						t.Errorf("frame %d differs from the file without metadata: %v %v", i, d, err)
 					}
 				}
 			})
