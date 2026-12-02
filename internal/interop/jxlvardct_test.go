@@ -459,7 +459,8 @@ func checkHF(hf *jxl.HF, fr *jxl.Frame, extra int) error {
 // TestJXLVarDCTHFMalformed decodes the HF of truncated and corrupted
 // copies of lossy files that cjxl writes, in one pass and in several,
 // which must return a documented error, or decode to coefficients that
-// checkHF accepts, and not panic; a truncated copy must return
+// checkHF accepts and reconstruct to colour channels of the size of the
+// frame, and not panic; a truncated copy must return
 // io.ErrUnexpectedEOF.
 func TestJXLVarDCTHFMalformed(t *testing.T) {
 	for _, c := range imagetest.Corpus() {
@@ -493,6 +494,16 @@ func TestJXLVarDCTHFMalformed(t *testing.T) {
 						if hf != nil {
 							if err := checkHF(hf, fr, len(h.Metadata.ExtraChannels)); err != nil {
 								t.Error(err)
+							}
+							out, err := reconstructColor(&parsedJXL{codestream: cs, headers: h}, fr)
+							switch {
+							case err == nil:
+								if w, ht := int(fr.Dimensions.Width), int(fr.Dimensions.Height); out[0].Width != w || out[0].Height != ht {
+									t.Errorf("colour channels of %d × %d for a frame of %d × %d", out[0].Width, out[0].Height, w, ht)
+								}
+							case errors.As(err, &fe):
+							default:
+								t.Errorf("ReconstructColor returned %v", err)
 							}
 						}
 					case errors.As(err, &fe), errors.As(err, &ue):
@@ -787,4 +798,174 @@ func decodeJPEGScan(data []byte, width, height int, sampling func(int) (int, int
 		}
 	}
 	return out, nil
+}
+
+// reconstructColor decodes the LF and the HF of frame fr of p and
+// reconstructs its colour channels.
+func reconstructColor(p *parsedJXL, fr *jxl.Frame) ([3]jxl.Plane, error) {
+	lf, err := jxl.DecodeLF(p.codestream, p.headers, fr)
+	if err != nil {
+		return [3]jxl.Plane{}, err
+	}
+	hf, err := jxl.DecodeHF(p.codestream, p.headers, fr, lf)
+	if err != nil {
+		return [3]jxl.Plane{}, err
+	}
+	return jxl.ReconstructColor(p.headers, fr, lf, hf)
+}
+
+// djxlColor returns the samples that djxl decodes data to, in the colour
+// space given by the arguments args.
+func djxlColor(t *testing.T, data []byte, args ...string) *npyImage {
+	t.Helper()
+	dir := t.TempDir()
+	writeFile(t, dir, "in.jxl", data)
+	djxl.run(t, dir, append(append([]string{"--quiet"}, args...), "in.jxl", "out.npy")...)
+	return readNPY(t, readFile(t, filepath.Join(dir, "out.npy")))
+}
+
+// checkColor checks the colour channels got against the samples that
+// djxl decodes, of which a grey image has one channel, the same for R, G
+// and B: no sample may differ by more than tolerance.
+func checkColor(t *testing.T, got [3]jxl.Plane, want *npyImage, tolerance float64) {
+	t.Helper()
+	if got[0].Width != want.width || got[0].Height != want.height {
+		t.Fatalf("%d × %d, djxl decodes %d × %d", got[0].Width, got[0].Height, want.width, want.height)
+	}
+	var largest, sum float64
+	for i := range want.width * want.height {
+		for c := range got {
+			d := math.Abs(float64(got[c].Pix[i] - want.pix[i*want.channels+min(c, want.channels-1)]))
+			if d > tolerance {
+				t.Fatalf("channel %d, pixel %d, %d: %g, djxl decodes %g", c, i%want.width, i/want.width, got[c].Pix[i], want.pix[i*want.channels+min(c, want.channels-1)])
+			}
+			largest = max(largest, d)
+			sum += d
+		}
+	}
+	t.Logf("largest difference %.3g, mean %.3g", largest, sum/float64(3*want.width*want.height))
+}
+
+// TestJXLVarDCTColorCjxl reconstructs the colour channels of the lossy
+// VarDCT frames that cjxl writes from the corpus images, with the
+// restoration filters turned off, which jxl.ReconstructColor does not
+// apply, and compares them with the linear sRGB that djxl decodes the
+// files to. A sample may differ by 10^-4, a hundredth of the step of
+// an 8-bit sample near black: libjxl computes in float32 in another
+// order, approximates the division of the quant biases, and the cube of
+// the inverse XYB transform makes small differences larger in bright
+// pixels; the largest difference found is about 2 × 10^-5.
+func TestJXLVarDCTColorCjxl(t *testing.T) {
+	for _, c := range jxlVarDCTImages() {
+		t.Run(c.Name, func(t *testing.T) {
+			in := jxlModularInput(t, c.Image, false)
+			for _, vc := range jxlVarDCTCases {
+				t.Run(vc.name, func(t *testing.T) {
+					data := cjxlEncode(t, t.TempDir(), in, append([]string{"--patches=0", "--gaborish=0", "--epf=0"}, vc.opts...)...)
+					p, err := parseJXL(data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					fr := p.frames[len(p.frames)-1]
+					got, err := reconstructColor(p, fr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					checkColor(t, got, djxlColor(t, data, "--color_space=RGB_D65_SRG_Rel_Lin"), 1e-4)
+				})
+			}
+		})
+	}
+}
+
+// jxlVarDCTConformance are the bitstreams of the libjxl conformance suite
+// whose VarDCT frame uses no restoration filter, and so can be compared
+// with djxl: JPEG files recompressed by cjxl, of YCbCr in colour and of
+// one channel in grey.
+var jxlVarDCTConformance = []string{"bench_oriented_brg", "cafe", "grayscale_jpeg"}
+
+// orient returns p as orientation o of the image headers turns it, as
+// djxl does (Sneyers et al. 2025, Section 3.1.2; the Exif values of
+// orientation).
+func orient(p jxl.Plane, o uint32) jxl.Plane {
+	w, h := p.Width, p.Height
+	at := func(x, y int) float32 { return p.Pix[y*w+x] }
+	ow, oh := w, h
+	if o >= 5 {
+		ow, oh = h, w
+	}
+	out := jxl.Plane{Width: ow, Height: oh, Pix: make([]float32, ow*oh)}
+	for y := range oh {
+		for x := range ow {
+			var v float32
+			switch o {
+			case 1:
+				v = at(x, y)
+			case 2:
+				v = at(w-1-x, y)
+			case 3:
+				v = at(w-1-x, h-1-y)
+			case 4:
+				v = at(x, h-1-y)
+			case 5:
+				v = at(y, x)
+			case 6:
+				v = at(y, h-1-x)
+			case 7:
+				v = at(w-1-y, h-1-x)
+			case 8:
+				v = at(w-1-y, x)
+			}
+			out.Pix[y*ow+x] = v
+		}
+	}
+	return out
+}
+
+// TestJXLVarDCTColorJPEG reconstructs the colour channels of the VarDCT
+// frames that cjxl writes when it recompresses the JPEG files that
+// image/jpeg writes from the corpus images, 4:2:0 YCbCr in colour and
+// one channel in grey, and of the recompressed JPEG files of the
+// conformance suite, and compares them with the samples that djxl
+// decodes them to, oriented as the image headers say. These frames skip
+// the smoothing of the LF image and use no restoration filter. A sample
+// may differ by 2 × 10^-5: the YCbCr is converted without a cube, so the
+// largest difference found is about 5 × 10^-6.
+func TestJXLVarDCTColorJPEG(t *testing.T) {
+	check := func(t *testing.T, data []byte) {
+		p, err := parseJXL(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr := p.frames[len(p.frames)-1]
+		if fr.Header.Encoding != jxl.VarDCT || fr.Header.Filter.Gaborish || fr.Header.Filter.EPFIterations != 0 {
+			t.Fatalf("frame of encoding %v, Gaborish %v and %d EPF iterations", fr.Header.Encoding, fr.Header.Filter.Gaborish, fr.Header.Filter.EPFIterations)
+		}
+		got, err := reconstructColor(p, fr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for c := range got {
+			got[c] = orient(got[c], p.headers.Metadata.Orientation)
+		}
+		checkColor(t, got, djxlColor(t, data), 2e-5)
+	}
+	for _, c := range imagetest.Corpus() {
+		t.Run(c.Name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := jpeg.Encode(&buf, c.Image, &jpeg.Options{Quality: 90}); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			writeFile(t, dir, "in.jpg", buf.Bytes())
+			cjxl.run(t, dir, "--quiet", "--lossless_jpeg=1", "--allow_jpeg_reconstruction=0", "in.jpg", "out.jxl")
+			check(t, readFile(t, filepath.Join(dir, "out.jxl")))
+		})
+	}
+	dir := jxlConformanceDir(t)
+	for _, name := range jxlVarDCTConformance {
+		t.Run(name, func(t *testing.T) {
+			check(t, readFile(t, filepath.Join(dir, "testcases", name, "input.jxl")))
+		})
+	}
 }

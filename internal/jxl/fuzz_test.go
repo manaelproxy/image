@@ -403,11 +403,13 @@ func FuzzDecodeModular(f *testing.F) {
 }
 
 // FuzzDecodeVarDCT decodes the LF and then the HF of each VarDCT frame
-// of a codestream, of up to 4 frames. The LF groups must tile the frame
+// of a codestream, of up to 4 frames, and reconstructs its colour
+// channels. The LF groups must tile the frame
 // and their varblocks cover each block once, and the groups must hold
 // the coefficients of these varblocks, with the lowest frequencies 0,
-// and the extra channels of the image. It skips frames of more than
-// maxFuzzSamples samples, as FuzzDecodeModular does.
+// and the extra channels of the image; the colour channels reconstructed
+// from them must be of the size of the frame. It skips frames of more
+// than maxFuzzSamples samples, as FuzzDecodeModular does.
 func FuzzDecodeVarDCT(f *testing.F) {
 	codestreams, _ := fixtureCodestreams(f)
 	for _, cs := range codestreams {
@@ -454,6 +456,16 @@ func FuzzDecodeVarDCT(f *testing.F) {
 					case "nil":
 						if err := checkHF(hf, h, fr); err != nil {
 							t.Fatal(err)
+						}
+						out, err := ReconstructColor(h, fr, lf, hf)
+						switch k := errorKind(err); k {
+						case "nil":
+							if err := checkColor(out, fr); err != nil {
+								t.Fatal(err)
+							}
+						case "format":
+						default:
+							t.Fatalf("ReconstructColor returned %v", err)
 						}
 					case "format", "eof":
 					default:

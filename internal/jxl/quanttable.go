@@ -248,8 +248,11 @@ func abs32(v float32) float32 { return math.Float32frombits(math.Float32bits(v) 
 // lib/jxl/quant_weights.cc): at least 10^-8 and less than 10^8. libjxl's
 // decoder also takes a weight that is not a number, which a band that
 // overflows a float32 gives; it is malformed here. A table of the
-// library is valid.
+// library is valid, as TestLibraryQuantTables checks.
 func (e *quantEncoding) checkWeights(i int) error {
+	if e.mode == quantLibrary {
+		return nil
+	}
 	w, err := e.weights(i)
 	if err != nil {
 		return err
@@ -262,15 +265,16 @@ func (e *quantEncoding) checkWeights(i int) error {
 	return nil
 }
 
-// weights returns the weights that the coded encoding e of quantisation
-// table i gives each coefficient of X, Y and B in turn, row by row in
-// the matrix of the table, or nil for a table of the library
-// (ComputeQuantTable in libjxl's lib/jxl/quant_weights.cc), in float32 as
-// libjxl computes them, but for a power, which libjxl approximates. It
-// returns a FormatError for distance bands that fall below 10^-8.
+// weights returns the weights that the encoding e of quantisation table
+// i gives each coefficient of X, Y and B in turn, row by row in the
+// matrix of the table, those of the library's table i for a table of the
+// library (ComputeQuantTable in libjxl's lib/jxl/quant_weights.cc), in
+// float32 as libjxl computes them, but for a power, which libjxl
+// approximates. It returns a FormatError for distance bands that fall
+// below 10^-8.
 func (e *quantEncoding) weights(i int) ([]float32, error) {
 	if e.mode == quantLibrary {
-		return nil, nil
+		e = &libraryQuantTables[i]
 	}
 	rows, cols := 8*int(quantTableBlocks[i][0]), 8*int(quantTableBlocks[i][1])
 	w := make([]float32, 3*rows*cols)
@@ -501,4 +505,116 @@ func (e *quantEncoding) afvWeights(w []float32) error {
 		}
 	}
 	return nil
+}
+
+// dequantMatrix returns the dequantisation matrix of quantisation table
+// i of encoding e: the reciprocal of each of its weights, which
+// multiplies a quantised coefficient (ComputeQuantTable in libjxl's
+// lib/jxl/quant_weights.cc).
+func (e *quantEncoding) dequantMatrix(i int) ([]float32, error) {
+	w, err := e.weights(i)
+	if err != nil {
+		return nil, err
+	}
+	for j, v := range w {
+		w[j] = 1 / v
+	}
+	return w, nil
+}
+
+// libraryBands returns the distance bands of X, Y and B, each a first
+// band and how each next one changes from it, which have the same number
+// of bands.
+func libraryBands(x, y, b []float32) distanceBands {
+	d := distanceBands{n: len(x)}
+	copy(d.bands[0][:], x)
+	copy(d.bands[1][:], y)
+	copy(d.bands[2][:], b)
+	return d
+}
+
+// libraryLargeBands returns the distance bands of the library's tables of
+// the DCTs of 64 to 256, which share how each band changes and scale the
+// first bands of X, Y and B, those of the square tables if square is
+// true and of the rectangular ones otherwise, by scale.
+func libraryLargeBands(square bool, scale float64) distanceBands {
+	first := [3]float64{23629.073922049845, 8611.3238710010046, 4492.2486445538634}
+	if square {
+		first = [3]float64{26629.073922049845, 9311.3238710010046, 4992.2486445538634}
+	}
+	return libraryBands(
+		[]float32{float32(scale * first[0]), -1.025, -0.78, -0.65012, -0.19041574084286472, -0.20819395464, -0.421064, -0.32733845535848671},
+		[]float32{float32(scale * first[1]), -0.3041958212306401, -0.3633036457487539, -0.35660379990111464, -0.3443074455424403, -0.33699592683512467, -0.30180866526242109, -0.27321683125358037},
+		[]float32{float32(scale * first[2]), -1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5},
+	)
+}
+
+// The distance bands of the library's tables of DCT4 and DCT4x8, which
+// its AFV table takes too.
+var (
+	libraryDCT4Bands   = libraryBands([]float32{2200, 0, 0, 0}, []float32{392, 0, 0, 0}, []float32{112, -0.25, -0.25, -0.5})
+	libraryDCT4x8Bands = libraryBands(
+		[]float32{2198.050556016380522, -0.96269623020744692, -0.76194253026666783, -0.6551140670773547},
+		[]float32{764.3655248643528689, -0.92630200888366945, -0.9675229603596517, -0.27845290869168118},
+		[]float32{527.107573587542228, -1.4594385811273854, -1.450082094097871593, -1.5843722511996204},
+	)
+)
+
+// libraryQuantTables are the quantisation tables of the library, which a
+// table coded as the library's takes, as every table does when HfGlobal
+// codes all_default (DequantMatricesLibraryDef and
+// DequantMatrices::LibraryInit in libjxl's lib/jxl/quant_weights.cc):
+// distance bands for each DCT, and weights for the other transforms of
+// 8 × 8 blocks, in the units that a coded encoding has once it is read.
+// The DCTs of 128 and 256 scale the first bands of those of 64.
+var libraryQuantTables = [numQuantTables]quantEncoding{
+	{mode: quantDCT, bands: libraryBands(
+		[]float32{3150, 0, -0.4, -0.4, -0.4, -2},
+		[]float32{560, 0, -0.3, -0.3, -0.3, -0.3},
+		[]float32{512, -2, -1, 0, -1, -2},
+	)},
+	{mode: quantIdentity, identity: [3][3]float32{{280, 3160, 3160}, {60, 864, 864}, {18, 200, 200}}},
+	{mode: quantDCT2, dct2: [3][6]float32{
+		{3840, 2560, 1280, 640, 480, 300},
+		{960, 640, 320, 180, 140, 120},
+		{640, 320, 128, 64, 32, 16},
+	}},
+	{mode: quantDCT4, bands: libraryDCT4Bands, dct4Mul: [3][2]float32{{1, 1}, {1, 1}, {1, 1}}},
+	{mode: quantDCT, bands: libraryBands(
+		[]float32{8996.8725711814115328, -1.3000777393353804, -0.49424529824571225, -0.439093774457103443, -0.6350101832695744, -0.90177264050827612, -1.6162099239887414},
+		[]float32{3191.48366296844234752, -0.67424582104194355, -0.80745813428471001, -0.44925837484843441, -0.35865440981033403, -0.31322389111877305, -0.37615025315725483},
+		[]float32{1157.50408145487200256, -2.0531423165804414, -1.4, -0.50687130033378396, -0.42708730624733904, -1.4856834539296244, -4.9209142884401604},
+	)},
+	{mode: quantDCT, bands: libraryBands(
+		[]float32{15718.40830982518931456, -1.025, -0.98, -0.9012, -0.4, -0.48819395464, -0.421064, -0.27},
+		[]float32{7305.7636810695983104, -0.8041958212306401, -0.7633036457487539, -0.55660379990111464, -0.49785304658857626, -0.43699592683512467, -0.40180866526242109, -0.27321683125358037},
+		[]float32{3803.53173721215041536, -3.060733579805728, -2.0413270132490346, -2.0235650159727417, -0.5495389509954993, -0.4, -0.4, -0.3},
+	)},
+	{mode: quantDCT, bands: libraryBands(
+		[]float32{7240.7734393502, -0.7, -0.7, -0.2, -0.2, -0.2, -0.5},
+		[]float32{1448.15468787004, -0.5, -0.5, -0.5, -0.2, -0.2, -0.2},
+		[]float32{506.854140754517, -1.4, -0.2, -0.5, -0.5, -1.5, -3.6},
+	)},
+	{mode: quantDCT, bands: libraryBands(
+		[]float32{16283.2494710648897, -1.7812845336559429, -1.6309059012653515, -1.0382179034313539, -0.85, -0.7, -0.9, -1.2360638576849587},
+		[]float32{5089.15750884921511936, -0.320049391452786891, -0.35362849922161446, -0.30340000000000003, -0.61, -0.5, -0.5, -0.6},
+		[]float32{3397.77603275308720128, -0.321327362693153371, -0.34507619223117997, -0.70340000000000003, -0.9, -1.0, -1.0, -1.1754605576265209},
+	)},
+	{mode: quantDCT, bands: libraryBands(
+		[]float32{13844.97076442300573, -0.97113799999999995, -0.658, -0.42026, -0.22712, -0.2206, -0.226, -0.6},
+		[]float32{4798.964084220744293, -0.61125308982767057, -0.83770786552491361, -0.79014862079498627, -0.2692727459704829, -0.38272769465388551, -0.22924222653091453, -0.20719098826199578},
+		[]float32{1807.236946760964614, -1.2, -1.2, -0.7, -0.7, -0.7, -0.4, -0.5},
+	)},
+	{mode: quantDCT4x8, bands: libraryDCT4x8Bands, dct4x8Mul: [3]float32{1, 1, 1}},
+	{mode: quantAFV, bands: libraryDCT4x8Bands, afvBands: libraryDCT4Bands, afv: [3][9]float32{
+		{3072, 3072, 256, 256, 256, 414, 0, 0, 0},
+		{1024, 1024, 50, 50, 50, 58, 0, 0, 0},
+		{384, 384, 12, 12, 12, 22, -0.25, -0.25, -0.25},
+	}},
+	{mode: quantDCT, bands: libraryLargeBands(true, 0.9)},
+	{mode: quantDCT, bands: libraryLargeBands(false, 0.65)},
+	{mode: quantDCT, bands: libraryLargeBands(true, 1.8)},
+	{mode: quantDCT, bands: libraryLargeBands(false, 1.3)},
+	{mode: quantDCT, bands: libraryLargeBands(true, 3.6)},
+	{mode: quantDCT, bands: libraryLargeBands(false, 2.6)},
 }

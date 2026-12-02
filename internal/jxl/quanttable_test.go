@@ -192,3 +192,47 @@ func TestBandWeights(t *testing.T) {
 		t.Errorf("highest frequency %g, want about 32", got)
 	}
 }
+
+// TestLibraryQuantTables checks that every table of the library gives
+// weights between 10^-8 and 10^8, as a coded table must, the lowest
+// frequency of each DCT the first of its distance bands, and the
+// dequantisation matrix of each their reciprocals.
+func TestLibraryQuantTables(t *testing.T) {
+	for i := range libraryQuantTables {
+		e := &quantEncoding{mode: quantLibrary}
+		w, err := e.weights(i)
+		if err != nil {
+			t.Fatalf("table %d: %v", i, err)
+		}
+		size := 64 * int(quantTableBlocks[i][0]) * int(quantTableBlocks[i][1])
+		if len(w) != 3*size {
+			t.Fatalf("table %d: %d weights, want %d", i, len(w), 3*size)
+		}
+		for j, v := range w {
+			if !(v >= almostZero && v < 1/almostZero) {
+				t.Fatalf("table %d: weight %d is %g", i, j, v)
+			}
+		}
+		if lib := &libraryQuantTables[i]; lib.mode == quantDCT {
+			for c := range 3 {
+				if w[c*size] != lib.bands.bands[c][0] {
+					t.Errorf("table %d, channel %d: lowest frequency %g, want %g", i, c, w[c*size], lib.bands.bands[c][0])
+				}
+			}
+		}
+		m, err := e.dequantMatrix(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for j := range m {
+			if m[j] != 1/w[j] {
+				t.Fatalf("table %d: dequantisation %d is %g, want 1/%g", i, j, m[j], w[j])
+			}
+		}
+	}
+	// The DCT8 table: the first bands of X, Y and B.
+	w, _ := (&quantEncoding{}).weights(0)
+	if w[0] != 3150 || w[64] != 560 || w[128] != 512 {
+		t.Errorf("DCT8 lowest frequencies %g, %g and %g, want 3150, 560 and 512", w[0], w[64], w[128])
+	}
+}
