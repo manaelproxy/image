@@ -140,9 +140,16 @@ func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV
 // set, the inter blocks that predict from a reference frame of another
 // size, which is_scaled(), and the inter blocks whose motion vector
 // prediction finds a motion vector in MotionFieldMvs, which a frame with
-// use_ref_frame_mvs projects from its reference frames; it counts a
-// block that uses intra block copy or a transform size tree of an inter
-// frame under IntraBC and TxfmSplit.
+// use_ref_frame_mvs projects from its reference frames. Of the inter
+// blocks, InterModes counts those that predict from one reference frame
+// by YMode from NEARESTMV to NEWMV, and CompoundModes the compound ones
+// by YMode from NEAREST_NEARESTMV to NEW_NEWMV, of which Distance
+// counts those that predict with COMPOUND_DISTANCE, Unidirectional
+// those whose two reference frames are both from LAST_FRAME to
+// GOLDEN_FRAME or both from BWDREF_FRAME to ALTREF_FRAME, and SkipMode
+// those that use skip mode. It counts a block that uses intra block
+// copy or a transform size tree of an inter frame under IntraBC and
+// TxfmSplit.
 type IntraToolUse struct {
 	FilterIntra, CFL, EdgeFilter, Palette, IntraBC int
 	Segment, DeltaQ, DeltaLF                       int
@@ -154,6 +161,8 @@ type IntraToolUse struct {
 	InterModes                                     [4]int
 	DualFilter, SegPredicted                       int
 	Scaled, Temporal                               int
+	CompoundModes                                  [8]int
+	Distance, Unidirectional, SkipMode             int
 }
 
 // exported returns the counts of u as IntraToolUse.
@@ -164,7 +173,8 @@ func (u *intraToolUse) exported() IntraToolUse {
 		TxDepth: u.txDepth, TxfmSplit: u.txfmSplit, CDEF: u.cdef,
 		Wiener: u.wiener, SelfGuided: u.sgrproj,
 		Inter: u.inter, InterModes: u.interModes, DualFilter: u.dualFilter, SegPredicted: u.segPredicted, Scaled: u.scaled,
-		Temporal: u.temporal,
+		Temporal: u.temporal, CompoundModes: u.compoundModes, Distance: u.distance, Unidirectional: u.unidirectional,
+		SkipMode: u.skipMode,
 	}
 }
 
@@ -740,8 +750,8 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 		for range 64 {
 			y := t.miRowStart*4 + r.IntN((b.miRow-t.miRowStart)*4+1)
 			x := t.miColStart*4 + r.IntN((t.miColEnd-t.miColStart)*4)
-			b.mv = motionVector{int32(y-b.miRow*4) * 8, int32(x-b.miCol*4) * 8}
-			d0, d1 := b.mv[0]-pred[0], b.mv[1]-pred[1]
+			b.mv[0] = motionVector{int32(y-b.miRow*4) * 8, int32(x-b.miCol*4) * 8}
+			d0, d1 := b.mv[0][0]-pred[0], b.mv[0][1]-pred[1]
 			if t.isMVValid() && max(d0, -d0) <= 1<<14 && max(d1, -d1) <= 1<<14 {
 				b.useIntrabc = true
 				return
@@ -802,13 +812,21 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 // take their headers in turn from a fixed list, each predicting with the
 // frame before it as its primary reference frame: switchable and fixed
 // interpolation filters, motion vectors of each precision, palettes,
-// global motion by a translation and of other types, the deltas of the
+// global motion by a translation and of other types, with and without
+// force_integer_mv, the deltas of the
 // loop filter by reference frame and mode, segments that set the
 // reference frame, skip and global motion, lossless segments, and
 // segment ids predicted from the frame before, among them from one that
 // kept those of the frame before it. Three frames in four take
 // candidates for their motion vectors from the motion vectors of their
-// reference frames, with use_ref_frame_mvs. The frames are split
+// reference frames, with use_ref_frame_mvs, and three in four allow
+// compound prediction, two in three of them with skip mode where
+// skip_mode_params() allows it: a compound block takes a random pair of
+// reference frames that the syntax can code, mode, entry of the stack
+// and motion vectors, and averages its two predictions or weights them
+// by their distances, and a block of skip mode those of skip mode. The
+// sequence enables masked compound prediction, which no block uses, so
+// that comp_group_idx is coded. The frames are split
 // into 2 × 2 tiles where they have the superblocks for them. It returns
 // the sequence header, the temporal units, and what the frames decode
 // to, the reconstruction that writing them leaves. It is built only with
@@ -890,6 +908,7 @@ func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 	seq.EnableDualFilter, seq.EnableCDEF, seq.EnableInterintraCompound = true, true, true
 	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = true, true
 	seq.EnableRefFrameMVs = true
+	seq.EnableJntComp, seq.EnableMaskedCompound = true, true
 	seq.EnableSuperres = mode == variedScaled
 	key := encoderFrameHeader(seq, baseQIdx, 1, 1, superresNum)
 	key.DisableFrameEndUpdateCDF = false
@@ -989,6 +1008,8 @@ func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 			}
 		}
 		h.UseRefFrameMVs = r.IntN(4) > 0
+		h.ReferenceSelect = r.IntN(4) > 0
+		h.SkipModePresent = h.ReferenceSelect && r.IntN(3) > 0
 		h.InterpolationFilter, h.TxMode = Switchable, TxModeSelect
 		h.Segmentation = SegmentationParams{}
 		switch (k - 1) % 7 {
@@ -1015,10 +1036,16 @@ func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 			s.FeatureEnabled[6][segLvlAltLFYV], s.FeatureData[6][segLvlAltLFYV] = true, int16(r.IntN(2*maxLoopFilter+1)-maxLoopFilter)
 		case 3:
 			h.Segmentation = SegmentationParams{Enabled: true, UpdateMap: true, TemporalUpdate: true}
-			h.ReferenceSelect, h.IsMotionModeSwitchable = true, true
+			h.IsMotionModeSwitchable = true
 		case 4:
 			h.Segmentation = SegmentationParams{Enabled: true}
 			h.AllowScreenContentTools, h.ForceIntegerMV = true, true
+			// Global motion that force_integer_mv keeps from warping, so
+			// that blocks of GLOBALMV and GLOBAL_GLOBALMV take the motion
+			// vectors it gives the centre of the block.
+			h.GmType[last2Frame], h.GmParams[last2Frame] = RotZoom, [6]int32{5 << 10, -3 << 10, one - 2*15, 2 * 6, -2 * 6, one - 2*15}
+			h.GmType[bwdrefFrame], h.GmParams[bwdrefFrame] = Translation, [6]int32{int32(r.IntN(33)-16) << 13, int32(r.IntN(33)-16) << 13, one, 0, 0, one}
+			h.GmType[altrefFrame], h.GmParams[altrefFrame] = Affine, [6]int32{-9 << 10, 4 << 10, one - 2*30, 2 * 7, 2 * 3, one + 2*11}
 		case 5:
 			// The segment ids that the frame before kept from its own.
 			h.Segmentation = SegmentationParams{Enabled: true, UpdateMap: true, TemporalUpdate: true}
@@ -1184,6 +1211,17 @@ func (c *variedInterChooser) modes(t *tileCoder) {
 		return
 	}
 	b.paletteSizeY, b.paletteSizeUV, b.useFilterIntra = 0, 0, false
+	switch {
+	case r.IntN(4) == 0 && variedSkipMode(t):
+		c.interTxSize(t)
+		return
+	case r.IntN(2) == 0 && c.compound(t):
+		for dir := range b.interpFilter {
+			b.interpFilter[dir] = InterpolationFilter(r.IntN(interpFilters))
+		}
+		c.interTxSize(t)
+		return
+	}
 	forced := h.segFeatureActive(seg, segLvlSkip) || h.segFeatureActive(seg, segLvlGlobalMV)
 	switch {
 	case h.segFeatureActive(seg, segLvlRefFrame):
@@ -1210,39 +1248,143 @@ func (c *variedInterChooser) modes(t *tileCoder) {
 	case nearMV:
 		b.refMvIdx = 1 + r.IntN(min(3, max(1, s.n-1)))
 	}
-	b.mv = t.interPredMV()
+	b.mv[0] = t.interPredMV(0)
 	if b.yMode == newMV {
-		unit := int32(1)
-		switch {
-		case h.ForceIntegerMV:
-			unit = 8
-		case !h.AllowHighPrecisionMV:
-			unit = 2
-		}
-		// One difference in four is of up to 1024 units, so that the
-		// motion vectors that a frame saves move the positions that the
-		// projection process projects them to, and some are too large to
-		// be saved.
-		span := int32(64)
-		if r.IntN(4) == 0 {
-			span = 1024
-		}
-		for {
-			mv := b.mv
-			for i := range mv {
-				if r.IntN(3) > 0 {
-					mv[i] += unit * (r.Int32N(2*span+1) - span)
-				}
-			}
-			if max(mv[0], -mv[0]) < 1<<14 && max(mv[1], -mv[1]) < 1<<14 {
-				b.mv = mv
-				break
-			}
-		}
+		b.mv[0] = c.mvDiff(t, b.mv[0])
 	}
 	for dir := range b.interpFilter {
 		b.interpFilter[dir] = InterpolationFilter(r.IntN(interpFilters))
 	}
+	c.interTxSize(t)
+}
+
+// mvDiff returns pred plus a random difference in units of the motion
+// vector precision of the frame, one component of it perhaps zero, that
+// keeps the motion vector inside the range that is_mv_valid() allows.
+// One difference in four is of up to 1024 units, so that the motion
+// vectors that a frame saves move the positions that the projection
+// process projects them to, and some are too large to be saved, and the
+// others of up to 64.
+func (c *variedInterChooser) mvDiff(t *tileCoder, pred motionVector) motionVector {
+	h, r := t.f.hdr, c.r
+	unit := int32(1)
+	switch {
+	case h.ForceIntegerMV:
+		unit = 8
+	case !h.AllowHighPrecisionMV:
+		unit = 2
+	}
+	span := int32(64)
+	if r.IntN(4) == 0 {
+		span = 1024
+	}
+	for {
+		mv := pred
+		for i := range mv {
+			if r.IntN(3) > 0 {
+				mv[i] += unit * (r.Int32N(2*span+1) - span)
+			}
+		}
+		if max(mv[0], -mv[0]) < 1<<14 && max(mv[1], -mv[1]) < 1<<14 {
+			return mv
+		}
+	}
+}
+
+// variedCompoundPairs are the pairs of reference frames that
+// read_ref_frames() can code for a compound block: the four of
+// comp_ref_type UNIDIR_COMP_REFERENCE, then each of LAST_FRAME to
+// GOLDEN_FRAME with each of BWDREF_FRAME to ALTREF_FRAME.
+var variedCompoundPairs = func() [][2]int8 {
+	pairs := [][2]int8{{lastFrame, last2Frame}, {lastFrame, last3Frame}, {lastFrame, goldenFrame}, {bwdrefFrame, altrefFrame}}
+	for ref0 := int8(lastFrame); ref0 <= goldenFrame; ref0++ {
+		for ref1 := int8(bwdrefFrame); ref1 <= altrefFrame; ref1++ {
+			pairs = append(pairs, [2]int8{ref0, ref1})
+		}
+	}
+	return pairs
+}()
+
+// variedSkipMode gives the current block, an inter block whose segment
+// is chosen, skip mode if the frame and the segment that read_skip_mode()
+// reads allow it, and reports whether it did: the block is skipped, of
+// the segment that read_segment_id() predicts if its segment follows
+// skip, and takes the reference frames of SkipModeFrame, the mode
+// NEAREST_NEARESTMV and its motion vectors, and COMPOUND_AVERAGE.
+func variedSkipMode(t *tileCoder) bool {
+	h, b := t.f.hdr, &t.b
+	s := &h.Segmentation
+	preSeg := 0
+	if s.Enabled && (!s.UpdateMap || s.SegIDPreSkip) {
+		preSeg = b.segmentID
+	}
+	if !h.SkipModePresent || blockWidth(b.miSize) < 8 || blockHeight(b.miSize) < 8 ||
+		h.segFeatureActive(preSeg, segLvlSkip) || h.segFeatureActive(preSeg, segLvlRefFrame) || h.segFeatureActive(preSeg, segLvlGlobalMV) {
+		return false
+	}
+	b.skipMode, b.skip, b.isInter = true, true, true
+	if s.Enabled && s.UpdateMap && !s.SegIDPreSkip {
+		id, _ := t.segmentPred()
+		b.segIDPredicted = false
+		t.setSegment(id)
+	}
+	if !t.deltasCoded() {
+		b.deltaQ, b.deltaLF = 0, [frameLFCount]int{}
+	}
+	b.refFrame = [2]int8{int8(h.SkipModeFrame[0]), int8(h.SkipModeFrame[1])}
+	t.findMVStack()
+	b.yMode, b.refMvIdx, b.compoundIdx = nearestNearestMV, 0, 1
+	b.mv = [2]motionVector{t.interPredMV(0), t.interPredMV(1)}
+	return true
+}
+
+// compound gives the current block, an inter block, compound prediction
+// if the frame and its segment allow it, and reports whether it did: a
+// random pair of reference frames, mode, entry of the motion vector
+// stack and differences for the lists of NEWMV, and COMPOUND_DISTANCE or
+// COMPOUND_AVERAGE at random where enable_jnt_comp allows the first. A
+// block of GLOBAL_GLOBALMV that the block warp process would predict
+// takes NEAREST_NEARESTMV.
+func (c *variedInterChooser) compound(t *tileCoder) bool {
+	h, b, r := t.f.hdr, &t.b, c.r
+	seg := b.segmentID
+	if !h.ReferenceSelect || min(numW4[b.miSize], numH4[b.miSize]) < 2 ||
+		h.segFeatureActive(seg, segLvlRefFrame) || h.segFeatureActive(seg, segLvlSkip) || h.segFeatureActive(seg, segLvlGlobalMV) {
+		return false
+	}
+	b.refFrame = variedCompoundPairs[r.IntN(len(variedCompoundPairs))]
+	t.findMVStack()
+	s := &t.stack
+	b.yMode = nearestNearestMV + predMode(r.IntN(compoundModes))
+	if t.globalWarp() {
+		b.yMode = nearestNearestMV
+	}
+	b.refMvIdx = 0
+	switch {
+	case b.yMode == newNewMV:
+		b.refMvIdx = r.IntN(min(2, max(0, s.n-1)) + 1)
+	case hasNearMV(b.yMode):
+		b.refMvIdx = 1 + r.IntN(min(3, max(1, s.n-1)))
+	}
+	for list := range b.mv {
+		b.mv[list] = t.interPredMV(list)
+		if listMode(b.yMode, list) == newMV {
+			b.mv[list] = c.mvDiff(t, b.mv[list])
+		}
+	}
+	b.compoundIdx = 1
+	if t.f.seq.EnableJntComp {
+		b.compoundIdx = r.IntN(2)
+	}
+	return true
+}
+
+// interTxSize gives the current block, an inter block, the transform
+// sizes that read_block_tx_size() codes for it: a random tree where the
+// frame has TX_MODE_SELECT and the block is larger than 4 × 4, neither
+// skipped nor lossless, and otherwise the largest size it allows.
+func (c *variedInterChooser) interTxSize(t *tileCoder) {
+	h, b := t.f.hdr, &t.b
 	b.txSize = maxTxSizeRect[b.miSize]
 	if b.lossless {
 		b.txSize = tx4x4

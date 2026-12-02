@@ -3,7 +3,7 @@ package av1
 import "manael.org/x/image/internal/ycbcr"
 
 // refPredictInter is the prediction of predictInter, written as Sections
-// 7.11.3.2 to 7.11.3.4 give it, without compound prediction: the motion
+// 7.11.3.1 to 7.11.3.4 give it, without compound prediction: the motion
 // vector scaling process from a reference frame ref of its own size to a
 // frame of frameW × frameH luma samples, and the block inter prediction
 // process with every tap of Subpel_Filters, horizontal filter typ[ 1 ]
@@ -11,10 +11,91 @@ import "manael.org/x/image/internal/ycbcr"
 // at x, y, with the motion vector mv. It returns the samples, clipped as
 // CurrFrame holds them, in rows of w.
 func refPredictInter(ref *ycbcr.Planes, frameW, frameH, plane, x, y, w, h int, mv motionVector, typ [2]InterpolationFilter, bitDepth int) []uint16 {
+	// Section 7.11.3.2 with isCompound equal to 0.
 	interRound0, interRound1 := 3, 11
 	if bitDepth == 12 {
 		interRound0, interRound1 = 5, 9
 	}
+	preds := refBlockInterPrediction(ref, frameW, frameH, plane, x, y, w, h, mv, typ, interRound0, interRound1)
+	out := make([]uint16, w*h)
+	for i, p := range preds {
+		out[i] = uint16(min(max(p, 0), 1<<bitDepth-1))
+	}
+	return out
+}
+
+// refPredictCompound is the prediction of predictInter for a compound
+// block, written as Sections 7.11.3.1, 7.11.3.2 and 7.11.3.15 give it:
+// the predictions of refBlockInterPrediction from refs[ 0 ] and refs[ 1 ]
+// with mvs[ 0 ] and mvs[ 1 ], whose order hints are hints, into a frame
+// of order hint orderHint, blended by COMPOUND_DISTANCE if distance is
+// set and by COMPOUND_AVERAGE if not.
+func refPredictCompound(seq *SequenceHeader, refs [2]*ycbcr.Planes, hints [2]uint32, orderHint uint32, frameW, frameH, plane, x, y, w, h int,
+	mvs [2]motionVector, typ [2]InterpolationFilter, bitDepth int, distance bool) []uint16 {
+	// Section 7.11.3.2 with isCompound equal to 1.
+	interRound0, interRound1 := 3, 7
+	if bitDepth == 12 {
+		interRound0 += 2
+	}
+	interPostRound := 2*7 - (interRound0 + interRound1)
+	var preds [2][]int32
+	for refList := range 2 {
+		preds[refList] = refBlockInterPrediction(refs[refList], frameW, frameH, plane, x, y, w, h, mvs[refList], typ, interRound0, interRound1)
+	}
+	// Section 7.11.3.15.
+	const maxFrameDistance = 31
+	quantDistWeight := [4][2]int{{2, 3}, {2, 5}, {2, 7}, {1, maxFrameDistance}}
+	quantDistLookup := [4][2]int32{{9, 7}, {11, 5}, {12, 4}, {13, 3}}
+	var dist [2]int
+	for refList := range 2 {
+		d := relativeDist(seq, hints[refList], orderHint)
+		dist[refList] = min(max(0, max(d, -d)), maxFrameDistance)
+	}
+	d0, d1 := dist[1], dist[0]
+	order := 0
+	if d0 <= d1 {
+		order = 1
+	}
+	var fwdWeight, bckWeight int32
+	if d0 == 0 || d1 == 0 {
+		fwdWeight = quantDistLookup[3][order]
+		bckWeight = quantDistLookup[3][1-order]
+	} else {
+		i := 0
+		for i = 0; i < 3; i++ {
+			c0 := quantDistWeight[i][order]
+			c1 := quantDistWeight[i][1-order]
+			if order == 1 {
+				if d0*c0 > d1*c1 {
+					break
+				}
+			} else {
+				if d0*c0 < d1*c1 {
+					break
+				}
+			}
+		}
+		fwdWeight = quantDistLookup[i][order]
+		bckWeight = quantDistLookup[i][1-order]
+	}
+	out := make([]uint16, w*h)
+	for i := range out {
+		var v int32
+		if distance {
+			v = round2(fwdWeight*preds[0][i]+bckWeight*preds[1][i], 4+interPostRound)
+		} else {
+			v = round2(preds[0][i]+preds[1][i], 1+interPostRound)
+		}
+		out[i] = uint16(min(max(v, 0), 1<<bitDepth-1))
+	}
+	return out
+}
+
+// refBlockInterPrediction is the motion vector scaling process of
+// Section 7.11.3.3 and the block inter prediction process of Section
+// 7.11.3.4, as refPredictInter describes them, with the rounding
+// variables interRound0 and interRound1. It returns pred, in rows of w.
+func refBlockInterPrediction(ref *ycbcr.Planes, frameW, frameH, plane, x, y, w, h int, mv motionVector, typ [2]InterpolationFilter, interRound0, interRound1 int) []int32 {
 	subX, subY := 0, 0
 	pix, stride := ref.Y, ref.YStride
 	if plane > 0 {
@@ -68,7 +149,7 @@ func refPredictInter(ref *ycbcr.Planes, frameW, frameH, plane, x, y, w, h int, m
 		}
 	}
 	interpFilter = small(typ[0], h)
-	pred := make([]uint16, w*h)
+	pred := make([]int32, w*h)
 	for r := range h {
 		for c := range w {
 			var s int32
@@ -76,7 +157,7 @@ func refPredictInter(ref *ycbcr.Planes, frameW, frameH, plane, x, y, w, h int, m
 			for t := range 8 {
 				s += subpelFilters[interpFilter][(p>>6)&15][t] * intermediate[(p>>10)+t][c]
 			}
-			pred[r*w+c] = uint16(clip3(0, 1<<bitDepth-1, int(round2(s, interRound1))))
+			pred[r*w+c] = round2(s, interRound1)
 		}
 	}
 	return pred

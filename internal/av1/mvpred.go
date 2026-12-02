@@ -21,14 +21,10 @@
 package av1
 
 // The motion vector prediction of Section 7.10.2 and the motion vector
-// syntax of Sections 5.11.31 and 5.11.32, for a block predicted from one
-// reference: an inter block of an inter frame, or a block of an intra
-// frame that uses intra block copy, whose RefFrame[ 0 ] is INTRA_FRAME.
-// The decoder decodes no compound block, so that the find MV stack
-// process runs with isCompound equal to 0, and no block that it reads
-// has a second reference frame after INTRA_FRAME: the processes look
-// only at the first list of each candidate, which is the only one whose
-// RefFrames can match.
+// syntax of Sections 5.11.31 and 5.11.32, for an inter block of an inter
+// frame, which predicts from one reference frame or, with compound
+// prediction, from two, or a block of an intra frame that uses intra
+// block copy, whose RefFrame[ 0 ] is INTRA_FRAME.
 
 const (
 	maxRefMVStackSize = 8   // MAX_REF_MV_STACK_SIZE
@@ -40,30 +36,38 @@ const (
 // its row, then its column component, as Mv[ ] holds them.
 type motionVector [2]int32
 
-// miRef is what the motion vector prediction and the inter prediction
-// read of a mode info unit of a frame with inter blocks: whether
-// RefFrames has been written there in the frame, IsInters, RefFrames,
-// Mvs for the first list, and InterpFilters. A motion vector of a block
-// is less than 1 << 14 in magnitude, as is_mv_valid() requires.
+// miRef is what the motion vector prediction, the inter prediction and
+// the contexts of the mode info read of a mode info unit of a frame
+// with inter blocks: whether RefFrames has been written there in the
+// frame, IsInters, SkipModes, CompGroupIdxs and CompoundIdxs, RefFrames,
+// Mvs by list, and InterpFilters. A motion vector of a block is less
+// than 1 << 14 in magnitude, as is_mv_valid() requires. Of a block that
+// predicts from one reference frame, the second list of Mvs is 0, where
+// decode_block() leaves it as it was: nothing reads it, since the
+// second list of RefFrames is not a reference frame.
 type miRef struct {
-	written, isInter bool
-	refFrame         [2]int8
-	mv               [2]int16
-	filter           [2]InterpolationFilter
+	written, isInter          bool
+	skipMode                  bool
+	compGroupIdx, compoundIdx uint8
+	refFrame                  [2]int8
+	mv                        [2][2]int16
+	filter                    [2]InterpolationFilter
 }
 
 // refStack is the state of the find MV stack process of Section 7.10.2
-// for the current block: RefStackMv for the first list, WeightStack and
-// NumMvFound, GlobalMvs[ 0 ], and the contexts that it derives,
-// NewMvContext, RefMvContext, ZeroMvContext and DrlCtxStack.
+// for the current block: RefStackMv, WeightStack and NumMvFound,
+// GlobalMvs, and the contexts that it derives, NewMvContext,
+// RefMvContext, ZeroMvContext and DrlCtxStack. Of a block that predicts
+// from one reference frame, only the first list of RefStackMv and
+// GlobalMvs is set.
 //
 // temporal is set once the temporal sample process of Section 7.10.2.6
 // finds a motion vector in MotionFieldMvs.
 type refStack struct {
-	mvs                             [maxRefMVStackSize]motionVector
+	mvs                             [maxRefMVStackSize][2]motionVector
 	weights                         [maxRefMVStackSize]int
 	n                               int
-	globalMV                        motionVector
+	globalMVs                       [2]motionVector
 	newMVCtx, refMVCtx, zeroMVCtx   int
 	drlCtx                          [maxRefMVStackSize]int
 	foundMatch                      bool
@@ -73,13 +77,22 @@ type refStack struct {
 	temporal                        bool
 }
 
-// findMVStack is the find MV stack process of Section 7.10.2, with
-// isCompound equal to 0, for the current block, whose RefFrame[ 0 ] is
-// set. It leaves the stack and the contexts in t.stack.
+// isCompound is isCompound of inter_block_mode_info() for the current
+// block, whose RefFrame is set: whether it predicts from two reference
+// frames.
+func (t *tileCoder) isCompound() bool { return t.b.refFrame[1] > intraFrame }
+
+// findMVStack is the find MV stack process of Section 7.10.2 for the
+// current block, whose RefFrame is set, with isCompound as it gives. It
+// leaves the stack and the contexts in t.stack.
 func (t *tileCoder) findMVStack() {
 	b := &t.b
 	s := &t.stack
-	*s = refStack{globalMV: t.setupGlobalMV()}
+	*s = refStack{}
+	s.globalMVs[0] = t.setupGlobalMV(0)
+	if t.isCompound() {
+		s.globalMVs[1] = t.setupGlobalMV(1)
+	}
 	bw4, bh4 := int(numW4[b.miSize]), int(numH4[b.miSize])
 	t.scanRow(-1)
 	s.foundAboveMatch, s.foundMatch = s.foundMatch, false
@@ -138,12 +151,12 @@ func (t *tileCoder) findMVStack() {
 }
 
 // setupGlobalMV is the setup global MV process of Section 7.10.2.1 for
-// the first list of the current block: the motion vector that the
-// global motion of RefFrame[ 0 ] gives the centre of the block, or zero
-// for INTRA_FRAME.
-func (t *tileCoder) setupGlobalMV() motionVector {
+// the list refList of the current block: the motion vector that the
+// global motion of RefFrame[ refList ] gives the centre of the block, or
+// zero for INTRA_FRAME.
+func (t *tileCoder) setupGlobalMV(refList int) motionVector {
 	h, b := t.f.hdr, &t.b
-	ref := b.refFrame[0]
+	ref := b.refFrame[refList]
 	if ref <= intraFrame || h.GmType[ref] == Identity {
 		return motionVector{}
 	}
@@ -234,12 +247,12 @@ func (t *tileCoder) scanPoint(deltaRow, deltaCol int) {
 	}
 }
 
-// temporalScan is the temporal scan process of Section 7.10.2.5 with
-// isCompound equal to 0: it looks up MotionFieldMvs at every other 8 ×
-// 8 block of the current block, or every fourth in a direction of 64
-// samples or more, up to 64 samples in, and, for a block from 8 × 8 to
-// smaller than 64 × 64, at three positions below and to the right of it
-// that are in the same 64 × 64 block.
+// temporalScan is the temporal scan process of Section 7.10.2.5: it
+// looks up MotionFieldMvs at every other 8 × 8 block of the current
+// block, or every fourth in a direction of 64 samples or more, up to 64
+// samples in, and, for a block from 8 × 8 to smaller than 64 × 64, at
+// three positions below and to the right of it that are in the same 64
+// × 64 block.
 func (t *tileCoder) temporalScan() {
 	b := &t.b
 	bw4, bh4 := int(numW4[b.miSize]), int(numH4[b.miSize])
@@ -267,11 +280,11 @@ func (t *tileCoder) temporalScan() {
 	}
 }
 
-// addTplRefMV is the temporal sample process of Section 7.10.2.6 with
-// isCompound equal to 0: it adds the motion vector of MotionFieldMvs for
-// RefFrame[ 0 ] at the 8 × 8 block deltaRow and deltaCol units of 4 × 4
-// samples from the current block, with a weight of 2, and sets
-// ZeroMvContext from that at the block's own position.
+// addTplRefMV is the temporal sample process of Section 7.10.2.6: it
+// adds the motion vectors of MotionFieldMvs for RefFrame[ 0 ], and of a
+// compound block for RefFrame[ 1 ] too, at the 8 × 8 block deltaRow and
+// deltaCol units of 4 × 4 samples from the current block, with a weight
+// of 2, and sets ZeroMvContext from them at the block's own position.
 func (t *tileCoder) addTplRefMV(deltaRow, deltaCol int) {
 	b, s := &t.b, &t.stack
 	mvRow, mvCol := (b.miRow+deltaRow)|1, (b.miCol+deltaCol)|1
@@ -282,18 +295,27 @@ func (t *tileCoder) addTplRefMV(deltaRow, deltaCol int) {
 	if origin {
 		s.zeroMVCtx = 1
 	}
-	cand, ok := t.f.motionField.mv(b.refFrame[0], mvRow>>1, mvCol>>1)
-	if !ok {
-		return
+	lists := 1 + b2i(t.isCompound())
+	var cand [2]motionVector
+	for list := range lists {
+		mv, ok := t.f.motionField.mv(b.refFrame[list], mvRow>>1, mvCol>>1)
+		if !ok {
+			return
+		}
+		cand[list] = mv
 	}
-	cand = t.lowerMVPrecision(cand)
+	far := false
+	for list := range lists {
+		cand[list] = t.lowerMVPrecision(cand[list])
+		c, g := cand[list], s.globalMVs[list]
+		far = far || max(c[0]-g[0], g[0]-c[0]) >= 16 || max(c[1]-g[1], g[1]-c[1]) >= 16
+	}
 	if origin {
-		g := s.globalMV
-		s.zeroMVCtx = b2i(max(cand[0]-g[0], g[0]-cand[0]) >= 16 || max(cand[1]-g[1], g[1]-cand[1]) >= 16)
+		s.zeroMVCtx = b2i(far)
 	}
 	s.temporal = true
 	for idx := range s.n {
-		if s.mvs[idx] == cand {
+		if s.mvs[idx][0] == cand[0] && (lists == 1 || s.mvs[idx][1] == cand[1]) {
 			s.weights[idx] += 2
 			return
 		}
@@ -305,38 +327,99 @@ func (t *tileCoder) addTplRefMV(deltaRow, deltaCol int) {
 }
 
 // addRefMVCandidate is the add reference motion vector process of
-// Section 7.10.2.7, with the search stack process of Section 7.10.2.8,
-// for the first list of the candidate, the only one whose reference
-// frame can be RefFrame[ 0 ].
+// Section 7.10.2.7: for a block that predicts from one reference frame,
+// the search stack process of Section 7.10.2.8 for each list of the
+// candidate whose reference frame is RefFrame[ 0 ], and for a compound
+// block the compound search stack process of Section 7.10.2.9 if the
+// candidate predicts from the same two reference frames.
 func (t *tileCoder) addRefMVCandidate(mvRow, mvCol, weight int) {
-	f, b, s := t.f, &t.b, &t.stack
+	f, b := t.f, &t.b
 	i := t.mi(mvRow, mvCol)
 	r := &f.refs[i]
-	if !r.isInter || r.refFrame[0] != b.refFrame[0] {
+	if !r.isInter {
 		return
 	}
+	if t.isCompound() {
+		if r.refFrame == b.refFrame {
+			t.compoundSearchStack(i, weight)
+		}
+		return
+	}
+	for candList, ref := range r.refFrame {
+		if ref == b.refFrame[0] {
+			t.searchStack(i, candList, weight)
+		}
+	}
+}
+
+// searchStack is the search stack process of Section 7.10.2.8 for the
+// list candList of the candidate at mode info unit i.
+func (t *tileCoder) searchStack(i, candList, weight int) {
+	f, b, s := t.f, &t.b, &t.stack
+	r := &f.refs[i]
 	candMode, candSize := f.yModes[i], f.miSizes[i]
 	large := min(blockWidth(candSize), blockHeight(candSize)) >= 8
-	cand := motionVector{int32(r.mv[0]), int32(r.mv[1])}
-	if candMode == globalMV && f.hdr.GmType[b.refFrame[0]] > Translation && large {
-		cand = s.globalMV
+	cand := motionVector{int32(r.mv[candList][0]), int32(r.mv[candList][1])}
+	if (candMode == globalMV || candMode == globalGlobalMV) && f.hdr.GmType[b.refFrame[0]] > Translation && large {
+		cand = s.globalMVs[0]
 	}
 	cand = t.lowerMVPrecision(cand)
-	// has_newmv() of a single reference mode.
-	if candMode == newMV {
+	if hasNewMV(candMode) {
 		s.newMVCount++
 	}
 	s.foundMatch = true
 	for idx := range s.n {
-		if s.mvs[idx] == cand {
+		if s.mvs[idx][0] == cand {
 			s.weights[idx] += weight
 			return
 		}
 	}
 	if s.n < maxRefMVStackSize {
+		s.mvs[s.n][0], s.weights[s.n] = cand, weight
+		s.n++
+	}
+}
+
+// compoundSearchStack is the compound search stack process of Section
+// 7.10.2.9 for the candidate at mode info unit i.
+func (t *tileCoder) compoundSearchStack(i, weight int) {
+	f, b, s := t.f, &t.b, &t.stack
+	r := &f.refs[i]
+	candMode := f.yModes[i]
+	var cand [2]motionVector
+	for list := range cand {
+		cand[list] = motionVector{int32(r.mv[list][0]), int32(r.mv[list][1])}
+		if candMode == globalGlobalMV && f.hdr.GmType[b.refFrame[list]] > Translation {
+			cand[list] = s.globalMVs[list]
+		}
+		cand[list] = t.lowerMVPrecision(cand[list])
+	}
+	s.foundMatch = true
+	found := false
+	for idx := range s.n {
+		if s.mvs[idx] == cand {
+			s.weights[idx] += weight
+			found = true
+			break
+		}
+	}
+	if !found && s.n < maxRefMVStackSize {
 		s.mvs[s.n], s.weights[s.n] = cand, weight
 		s.n++
 	}
+	if hasNewMV(candMode) {
+		s.newMVCount++
+	}
+}
+
+// hasNewMV is has_newmv( mode ) of Section 7.10.2.9: whether the inter
+// mode codes a motion vector difference for one of its lists.
+func hasNewMV(mode predMode) bool {
+	switch mode {
+	case newMV, newNewMV, nearNewMV, newNearMV, nearestNewMV, newNearestMV:
+		return true
+	}
+	return false
 }
 
 // lowerMVPrecision is the lower precision process of Section 7.10.2.10:
@@ -368,7 +451,9 @@ func (t *tileCoder) lowerMVPrecision(mv motionVector) motionVector {
 }
 
 // sort is the sorting process of Section 7.10.2.11: a stable sort of the
-// entries from start to before end by decreasing weight.
+// entries from start to before end by decreasing weight. swap_stack()
+// swaps the second list of RefStackMv only for a compound block, but
+// the second list of any other block is not read.
 func (s *refStack) sort(start, end int) {
 	for end > start {
 		newEnd := start
@@ -383,16 +468,29 @@ func (s *refStack) sort(start, end int) {
 	}
 }
 
-// extraSearch is the extra search process of Section 7.10.2.12 with
-// isCompound equal to 0, with the add extra mv candidate process of
-// Section 7.10.2.13: it adds the motion vectors of the blocks above and
-// to the left that predict from another reference frame, and fills the
-// stack up to two entries with GlobalMvs[ 0 ], without counting them.
+// extraMVs holds RefIdMvs and RefIdCount, or RefDiffMvs and
+// RefDiffCount, of the extra search process of Section 7.10.2.12 for a
+// compound block, by list.
+type extraMVs struct {
+	mvs [2][2]motionVector
+	n   [2]int
+}
+
+// extraSearch is the extra search process of Section 7.10.2.12, with
+// the add extra mv candidate process of Section 7.10.2.13: it looks at
+// the blocks above and to the left that predict from other reference
+// frames. For a block that predicts from one reference frame it adds
+// their motion vectors, and fills the stack up to two entries with
+// GlobalMvs[ 0 ] without counting them; for a compound block it adds
+// two pairs, of those of each list's reference frame first, those of
+// other reference frames next and GlobalMvs last, or one, other than
+// the one entry of the stack.
 func (t *tileCoder) extraSearch() {
 	f, b, s := t.f, &t.b, &t.stack
 	w4 := min(16, int(numW4[b.miSize]), f.miCols-b.miCol)
 	h4 := min(16, int(numH4[b.miSize]), f.miRows-b.miRow)
 	num4x4 := min(w4, h4)
+	var id, diff extraMVs
 	for pass := range 2 {
 		for idx := 0; idx < num4x4 && s.n < 2; {
 			mvRow, mvCol := b.miRow-1, b.miCol+idx
@@ -402,7 +500,7 @@ func (t *tileCoder) extraSearch() {
 			if !t.isInside(mvRow, mvCol) {
 				break
 			}
-			t.addExtraMVCandidate(mvRow, mvCol)
+			t.addExtraMVCandidate(mvRow, mvCol, &id, &diff)
 			if pass == 0 {
 				idx += int(numW4[f.miSizes[t.mi(mvRow, mvCol)]])
 			} else {
@@ -410,39 +508,98 @@ func (t *tileCoder) extraSearch() {
 			}
 		}
 	}
-	for idx := s.n; idx < 2; idx++ {
-		s.mvs[idx] = s.globalMV
+	if !t.isCompound() {
+		for idx := s.n; idx < 2; idx++ {
+			s.mvs[idx][0] = s.globalMVs[0]
+		}
+		return
+	}
+	var combined [2][2]motionVector
+	for list := range 2 {
+		n := 0
+		for idx := range id.n[list] {
+			combined[n][list] = id.mvs[list][idx]
+			n++
+		}
+		for idx := 0; idx < diff.n[list] && n < 2; idx++ {
+			combined[n][list] = diff.mvs[list][idx]
+			n++
+		}
+		for ; n < 2; n++ {
+			combined[n][list] = s.globalMVs[list]
+		}
+	}
+	if s.n == 1 {
+		if combined[0] == s.mvs[0] {
+			s.mvs[s.n] = combined[1]
+		} else {
+			s.mvs[s.n] = combined[0]
+		}
+		s.weights[s.n] = 2
+		s.n++
+		return
+	}
+	for idx := range 2 {
+		s.mvs[s.n], s.weights[s.n] = combined[idx], 2
+		s.n++
 	}
 }
 
 // addExtraMVCandidate is the add extra mv candidate process of Section
-// 7.10.2.13 with isCompound equal to 0, for the first list of the
-// candidate, the only one that can predict from a reference frame.
-func (t *tileCoder) addExtraMVCandidate(mvRow, mvCol int) {
+// 7.10.2.13 for the candidate at mvRow and mvCol: for a compound block
+// it adds the motion vector of each list of the candidate that predicts
+// from a reference frame to id, for each list of the block whose
+// reference frame it is, and to diff for the other, negated if the two
+// reference frames lie on different sides of the frame; for any other
+// block it adds them, negated so, to the stack.
+func (t *tileCoder) addExtraMVCandidate(mvRow, mvCol int, id, diff *extraMVs) {
 	h, b, s := t.f.hdr, &t.b, &t.stack
 	r := &t.f.refs[t.mi(mvRow, mvCol)]
-	candRef := r.refFrame[0]
-	if candRef <= intraFrame {
-		return
-	}
-	cand := motionVector{int32(r.mv[0]), int32(r.mv[1])}
-	if h.RefFrameSignBias[candRef] != h.RefFrameSignBias[b.refFrame[0]] {
-		cand = motionVector{-cand[0], -cand[1]}
-	}
-	for idx := range s.n {
-		if s.mvs[idx] == cand {
-			return
+	for candList, candRef := range r.refFrame {
+		if candRef <= intraFrame {
+			continue
+		}
+		mv := motionVector{int32(r.mv[candList][0]), int32(r.mv[candList][1])}
+		if t.isCompound() {
+			for list, ref := range b.refFrame {
+				cand := mv
+				switch {
+				case candRef == ref && id.n[list] < 2:
+					id.mvs[list][id.n[list]] = cand
+					id.n[list]++
+				case diff.n[list] < 2:
+					if h.RefFrameSignBias[candRef] != h.RefFrameSignBias[ref] {
+						cand = motionVector{-cand[0], -cand[1]}
+					}
+					diff.mvs[list][diff.n[list]] = cand
+					diff.n[list]++
+				}
+			}
+			continue
+		}
+		if h.RefFrameSignBias[candRef] != h.RefFrameSignBias[b.refFrame[0]] {
+			mv = motionVector{-mv[0], -mv[1]}
+		}
+		found := false
+		for idx := range s.n {
+			if s.mvs[idx][0] == mv {
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.mvs[s.n][0], s.weights[s.n] = mv, 2
+			s.n++
 		}
 	}
-	s.mvs[s.n], s.weights[s.n] = cand, 2
-	s.n++
 }
 
 // contextAndClamp is the context and clamping process of Section
-// 7.10.2.14 with isCompound equal to 0: it sets DrlCtxStack, clamps the
-// motion vectors found, and sets NewMvContext and RefMvContext.
+// 7.10.2.14: it sets DrlCtxStack, clamps the motion vectors found of
+// each list of the block, and sets NewMvContext and RefMvContext.
 func (t *tileCoder) contextAndClamp(numNew int) {
 	s := &t.stack
+	lists := 1 + b2i(t.isCompound())
 	for idx := range s.n {
 		z := 0
 		if idx+1 < s.n {
@@ -455,7 +612,9 @@ func (t *tileCoder) contextAndClamp(numNew int) {
 			}
 		}
 		s.drlCtx[idx] = z
-		s.mvs[idx] = t.clampMV(s.mvs[idx])
+		for list := range lists {
+			s.mvs[idx][list] = t.clampMV(s.mvs[idx][list])
+		}
 	}
 	switch s.closeMatches {
 	case 0:
@@ -507,13 +666,14 @@ func (t *tileCoder) hasOverlappableCandidates() bool {
 	return false
 }
 
-// readMV codes read_mv( 0 ), Section 5.11.31, with the CDFs of MvCtx ctx,
-// and returns Mv[ 0 ]: pred plus the difference that it codes, which when
-// writing is that between b.mv and pred.
-func (t *tileCoder) readMV(ctx int, pred motionVector) motionVector {
+// readMV codes read_mv( ref ), Section 5.11.31, with the CDFs of MvCtx
+// ctx, and returns Mv[ ref ]: pred plus the difference that it codes,
+// which when writing is that between b.mv[ ref ] and pred.
+func (t *tileCoder) readMV(ctx, ref int, pred motionVector) motionVector {
 	var diff motionVector
 	if t.enc != nil {
-		diff = motionVector{t.b.mv[0] - pred[0], t.b.mv[1] - pred[1]}
+		mv := t.b.mv[ref]
+		diff = motionVector{mv[0] - pred[0], mv[1] - pred[1]}
 	}
 	c := &t.cdf.mv[ctx]
 	// mv_joint: bit 0 for a column difference, bit 1 for a row one.

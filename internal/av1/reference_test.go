@@ -22,6 +22,7 @@ package av1
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"manael.org/x/image/internal/ycbcr"
@@ -202,9 +203,10 @@ func (c *streamCase) data(tb testing.TB) [][]byte {
 }
 
 // streamCases returns streams of key frames and intra-only frames, shown
-// at once or with show_existing_frame, of inter frames, and of frames
-// that break the requirements of Section 6.8.2 on the frames that
-// show_existing_frame shows and on the frame ids.
+// at once or with show_existing_frame, of inter frames, compound
+// prediction among them, and of frames that break the requirements of
+// Section 6.8.2 on the frames that show_existing_frame shows and on the
+// frame ids.
 func streamCases(tb testing.TB) []streamCase {
 	seq, fr := codedFrames(tb, 3, func(*SequenceHeader) {})
 	idSeq := *seq
@@ -305,6 +307,7 @@ func streamCases(tb testing.TB) []streamCase {
 		interFrames(tb),
 		scaledInterFrames(tb),
 		temporalInterFrames(tb).streamCase,
+		compoundInterFrames(tb),
 		// The tiles of an intra frame decode to other blocks in an
 		// inter frame, which end before the data.
 		{"intra tiles in an inter frame", []func(*unitBuilder){
@@ -340,6 +343,36 @@ func interFrames(tb testing.TB) streamCase {
 		b.inter(h)
 	}
 	c := streamCase{name: "inter frames", want: b.want}
+	for _, data := range b.units {
+		c.units = append(c.units, func(u *unitBuilder) { u.data = append(u.data, data...) })
+	}
+	return c
+}
+
+// compoundInterFrames returns a stream case of a key frame and three
+// inter frames, whose tiles interChooser writes with compound prediction
+// and skip mode: a frame of order hint 1, a frame of order hint 6 that
+// is not shown, and a frame of order hint 3 that predicts from both, so
+// that its compound blocks predict from reference frames on both sides
+// of it, weighted by their distances among them, and skip mode from the
+// nearest of each.
+func compoundInterFrames(tb testing.TB) streamCase {
+	seq := interSequence(48, 32, 8, false, func(s *SequenceHeader) {
+		s.EnableJntComp, s.EnableMaskedCompound, s.EnableRefFrameMVs = true, true, true
+	})
+	b := newInterStreamBuilder(tb, seq, TileInfo{UniformSpacing: true}, 13)
+	h := b.interHeader()
+	h.RefreshFrameFlags, h.ReferenceSelect = 0x02, true
+	b.inter(h)
+	h = b.interHeader()
+	h.OrderHint, h.ShowFrame, h.ShowableFrame, h.RefreshFrameFlags = 6, false, false, 0x04
+	h.PrimaryRefFrame, h.ReferenceSelect, h.SkipModePresent = 1, true, true
+	b.inter(h)
+	h = b.interHeader()
+	h.OrderHint, h.RefreshFrameFlags, h.PrimaryRefFrame = 3, 0x08, 1
+	h.ReferenceSelect, h.SkipModePresent, h.UseRefFrameMVs = true, true, true
+	b.inter(h)
+	c := streamCase{name: "compound prediction", want: b.want}
 	for _, data := range b.units {
 		c.units = append(c.units, func(u *unitBuilder) { u.data = append(u.data, data...) })
 	}
@@ -642,9 +675,11 @@ func TestRefStateSave(t *testing.T) {
 // translation, the deltas of the loop filter by reference frame and
 // mode, segments that set the reference frame, skip and global motion,
 // lossless segments, segment ids predicted from the previous frame,
-// several tiles, and motion vector candidates projected from the motion
+// several tiles, motion vector candidates projected from the motion
 // vectors of the reference frames with use_ref_frame_mvs, at each
-// precision.
+// precision, and compound blocks and skip mode, from reference frames
+// before the frame and from one after it, which a frame not shown
+// holds.
 func TestStreamDecoderInter(t *testing.T) {
 	one := int32(1 << warpedModelPrecBits)
 	tiles := TileInfo{UniformSpacing: true, TileColsLog2: 1, TileRowsLog2: 1, ContextUpdateTileID: 2, TileSizeBytes: 4}
@@ -685,6 +720,38 @@ func TestStreamDecoderInter(t *testing.T) {
 			})
 		}
 		return frames
+	}
+	// The compound frames: frames of order hints 1 and 6, the second not
+	// shown, then frames of order hints 3 to 5 that predict from both,
+	// with skip mode between the nearest frames before and after them,
+	// and the last with the frame of order hint 6 as BWDREF_FRAME.
+	compound := func(s *SequenceHeader) {
+		s.EnableJntComp, s.EnableMaskedCompound, s.EnableRefFrameMVs = true, true, true
+	}
+	compoundFrames := []func(*FrameHeader){
+		func(h *FrameHeader) { h.RefreshFrameFlags, h.ReferenceSelect = 0x02, true },
+		func(h *FrameHeader) {
+			h.OrderHint, h.ShowFrame, h.ShowableFrame, h.RefreshFrameFlags = 6, false, false, 0x04
+			h.PrimaryRefFrame, h.ReferenceSelect, h.SkipModePresent = 1, true, true
+		},
+		func(h *FrameHeader) {
+			h.RefreshFrameFlags, h.PrimaryRefFrame = 0x08, 1
+			h.ReferenceSelect, h.SkipModePresent, h.UseRefFrameMVs = true, true, true
+		},
+		func(h *FrameHeader) {
+			h.RefreshFrameFlags, h.PrimaryRefFrame = 0x10, 3
+			h.ReferenceSelect, h.SkipModePresent, h.AllowHighPrecisionMV = true, true, true
+			h.GmType[lastFrame], h.GmParams[lastFrame] = Translation, [6]int32{3 << 13, -5 << 13, one, 0, 0, one}
+			h.GmType[last3Frame], h.GmParams[last3Frame] = Translation, [6]int32{-2 << 13, 1 << 13, one, 0, 0, one}
+			h.GmType[bwdrefFrame], h.GmParams[bwdrefFrame] = RotZoom, [6]int32{3 << 10, -7 << 10, one + 2*20, 2 * 5, -2 * 5, one + 2*20}
+		},
+		func(h *FrameHeader) {
+			h.RefreshFrameFlags, h.RefFrameIdx = 0x20, [refsPerFrame]uint8{4, 3, 1, 0, 2, 5, 6}
+			h.ReferenceSelect, h.SkipModePresent, h.UseRefFrameMVs = true, true, true
+			h.InterpolationFilter, h.AllowScreenContentTools, h.ForceIntegerMV = EightTapSmooth, true, true
+			h.GmType[lastFrame], h.GmParams[lastFrame] = RotZoom, [6]int32{-1 << 10, 2 << 10, one + 2*9, -2 * 4, 2 * 4, one + 2*9}
+			h.GmType[bwdrefFrame], h.GmParams[bwdrefFrame] = Translation, [6]int32{2 << 13, 3 << 13, one, 0, 0, one}
+		},
 	}
 	for _, tc := range []struct {
 		name   string
@@ -738,10 +805,16 @@ func TestStreamDecoderInter(t *testing.T) {
 			func(h *FrameHeader) { h.UseRefFrameMVs, h.AllowScreenContentTools, h.ForceIntegerMV = true, true, true },
 			func(h *FrameHeader) { h.UseRefFrameMVs = true },
 		)},
+		{"compound", interSequence(72, 56, 8, false, compound), TileInfo{UniformSpacing: true}, compoundFrames},
+		{"compound 10 bits", interSequence(64, 48, 10, false, compound), TileInfo{UniformSpacing: true}, compoundFrames},
+		{"compound monochrome", interSequence(64, 48, 8, true, compound), TileInfo{UniformSpacing: true}, compoundFrames},
+		{"compound tiles", interSequence(136, 72, 8, false, compound), tiles, compoundFrames},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var u intraToolUse
 			for seed := range uint64(4) {
 				b := newInterStreamBuilder(t, tc.seq, tc.tiles, seed)
+				b.d.uses = &u
 				for _, m := range tc.frames {
 					h := b.interHeader()
 					m(h)
@@ -754,6 +827,18 @@ func TestStreamDecoderInter(t *testing.T) {
 					if diff := diffPlanes(b.decoded[i], b.want[i]); diff != "" {
 						t.Fatalf("seed %d, frame %d: %s", seed, i, diff)
 					}
+				}
+			}
+			if strings.HasPrefix(tc.name, "compound") {
+				t.Logf("compound blocks by mode %v, %d with distance weights, %d unidirectional, %d with skip mode",
+					u.compoundModes, u.distance, u.unidirectional, u.skipMode)
+				for i, n := range u.compoundModes {
+					if n == 0 {
+						t.Errorf("no compound block of YMode %d", nearestNearestMV+predMode(i))
+					}
+				}
+				if u.distance == 0 || u.unidirectional == 0 || u.skipMode == 0 {
+					t.Error("no compound block with distance weights, unidirectional or with skip mode")
 				}
 			}
 		})

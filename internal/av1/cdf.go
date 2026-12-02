@@ -118,6 +118,33 @@ func (c *cdfs) each(fn func([]uint16)) {
 			fn(c.singleRef[i][j][:])
 		}
 	}
+	for i := range c.compRefType {
+		fn(c.compRefType[i][:])
+	}
+	for i := range c.uniCompRef {
+		for j := range c.uniCompRef[i] {
+			fn(c.uniCompRef[i][j][:])
+		}
+	}
+	for i := range c.compRef {
+		for j := range c.compRef[i] {
+			fn(c.compRef[i][j][:])
+		}
+	}
+	for i := range c.compBwdRef {
+		for j := range c.compBwdRef[i] {
+			fn(c.compBwdRef[i][j][:])
+		}
+	}
+	for i := range c.compoundMode {
+		fn(c.compoundMode[i][:])
+	}
+	for i := range c.compGroupIdx {
+		fn(c.compGroupIdx[i][:])
+	}
+	for i := range c.compoundIdx {
+		fn(c.compoundIdx[i][:])
+	}
 	for i := range c.newMV {
 		fn(c.newMV[i][:])
 	}

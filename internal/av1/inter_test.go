@@ -10,8 +10,7 @@ import (
 // the inter prediction tools that the decoder does not decode returns
 // the UnsupportedError that names it for tiles of random data, whose
 // first blocks use the tool for some of the seeds, and no other
-// UnsupportedError but that of compound prediction, which skip mode
-// requires the frame to allow.
+// UnsupportedError.
 func TestInterUnsupported(t *testing.T) {
 	one := int32(1 << warpedModelPrecBits)
 	for _, tc := range []struct {
@@ -22,15 +21,16 @@ func TestInterUnsupported(t *testing.T) {
 		// prior, if set, writes an inter frame of order hint 1 into slot
 		// 1 before the frame.
 		prior bool
-		// also is another UnsupportedError that the frame may return.
-		also  UnsupportedError
 		frame func(*FrameHeader)
 	}{
-		{want: "compound prediction", frame: func(h *FrameHeader) { h.ReferenceSelect = true }},
-		{want: "skip mode", prior: true, also: "compound prediction", frame: func(h *FrameHeader) {
-			h.ReferenceSelect, h.SkipModePresent = true, true
-			h.RefFrameIdx[1] = 1
-		}},
+		{
+			want: "masked compound prediction", prior: true,
+			seq: func(s *SequenceHeader) { s.EnableMaskedCompound = true },
+			frame: func(h *FrameHeader) {
+				h.ReferenceSelect, h.SkipModePresent = true, true
+				h.RefFrameIdx[1] = 1
+			},
+		},
 		{want: "inter-intra prediction", seq: func(s *SequenceHeader) { s.EnableInterintraCompound = true }},
 		{want: "overlapped block motion compensation", frame: func(h *FrameHeader) { h.IsMotionModeSwitchable = true }},
 		{name: "local warped motion", want: "warped motion", seq: func(s *SequenceHeader) { s.EnableWarpedMotion = true }, frame: func(h *FrameHeader) {
@@ -88,7 +88,7 @@ func TestInterUnsupported(t *testing.T) {
 				switch {
 				case errors.Is(err, tc.want):
 					found = true
-				case errors.As(err, &ue) && ue != tc.also:
+				case errors.As(err, &ue):
 					t.Fatalf("seed %d: %v, want %v", seed, err, tc.want)
 				}
 			}

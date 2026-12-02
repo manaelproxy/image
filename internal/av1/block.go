@@ -163,16 +163,34 @@ const (
 	interpFilterContexts       = 16 // INTERP_FILTER_CONTEXTS
 	interpFilters              = 3  // INTERP_FILTERS
 	segmentIDPredictedContexts = 3  // SEGMENT_ID_PREDICTED_CONTEXTS
+	compRefTypeContexts        = 5  // COMP_REF_TYPE_CONTEXTS
+	fwdRefs                    = 4  // FWD_REFS
+	bwdRefs                    = 3  // BWD_REFS
+	uniDirCompRefs             = 4  // UNIDIR_COMP_REFS
+	compoundModes              = 8  // COMPOUND_MODES
+	compoundModeContexts       = 8  // COMPOUND_MODE_CONTEXTS
+	compNewMVCtxs              = 5  // COMP_NEWMV_CTXS
+	compGroupIdxContexts       = 6  // COMP_GROUP_IDX_CONTEXTS
+	compoundIdxContexts        = 6  // COMPOUND_IDX_CONTEXTS
 )
 
 // The modes of an inter block that YMode takes, Section 6.10.22, after
-// the intra modes. The compound modes that follow them are those of
-// blocks that the decoder does not decode.
+// the intra modes: those of a block that predicts from one reference
+// frame, then the compound modes, which compound_mode codes in this
+// order from NEAREST_NEARESTMV.
 const (
-	nearestMV predMode = 13 // NEARESTMV
-	nearMV    predMode = 14 // NEARMV
-	globalMV  predMode = 15 // GLOBALMV
-	newMV     predMode = 16 // NEWMV
+	nearestMV        predMode = 13 // NEARESTMV
+	nearMV           predMode = 14 // NEARMV
+	globalMV         predMode = 15 // GLOBALMV
+	newMV            predMode = 16 // NEWMV
+	nearestNearestMV predMode = 17 // NEAREST_NEARESTMV
+	nearNearMV       predMode = 18 // NEAR_NEARMV
+	nearestNewMV     predMode = 19 // NEAREST_NEWMV
+	newNearestMV     predMode = 20 // NEW_NEARESTMV
+	nearNewMV        predMode = 21 // NEAR_NEWMV
+	newNearMV        predMode = 22 // NEW_NEARMV
+	globalGlobalMV   predMode = 23 // GLOBAL_GLOBALMV
+	newNewMV         predMode = 24 // NEW_NEWMV
 )
 
 // mvCDFs holds the CDFs of the motion vector syntax of read_mv() and
@@ -251,7 +269,10 @@ type cdfs struct {
 	mv [mvContexts]mvCDFs
 	// The CDFs of the syntax of the mode info of an inter frame: y_mode
 	// by Size_Group, is_inter, comp_mode, skip_mode, single_ref_p1 to
-	// single_ref_p6 by the context and then the element, new_mv,
+	// single_ref_p6 by the context and then the element, comp_ref_type,
+	// uni_comp_ref to uni_comp_ref_p2, comp_ref to comp_ref_p2 and
+	// comp_bwdref and comp_bwdref_p1, each by the context and then the
+	// element, compound_mode, comp_group_idx, compound_idx, new_mv,
 	// zero_mv, ref_mv, drl_mode, interp_filter, use_obmc, interintra
 	// and seg_id_predicted.
 	yMode              [blockSizeGroups][intraModes + 1]uint16
@@ -259,6 +280,13 @@ type cdfs struct {
 	compMode           [compInterContexts][3]uint16
 	skipMode           [skipModeContexts][3]uint16
 	singleRef          [refContexts][singleRefs - 1][3]uint16
+	compRefType        [compRefTypeContexts][3]uint16
+	uniCompRef         [refContexts][uniDirCompRefs - 1][3]uint16
+	compRef            [refContexts][fwdRefs - 1][3]uint16
+	compBwdRef         [refContexts][bwdRefs - 1][3]uint16
+	compoundMode       [compoundModeContexts][compoundModes + 1]uint16
+	compGroupIdx       [compGroupIdxContexts][3]uint16
+	compoundIdx        [compoundIdxContexts][3]uint16
 	newMV              [newMVContexts][3]uint16
 	zeroMV             [zeroMVContexts][3]uint16
 	refMV              [refMVContexts][3]uint16

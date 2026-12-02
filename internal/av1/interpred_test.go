@@ -92,7 +92,7 @@ func TestPredictInter(t *testing.T) {
 		f := &frameState{
 			hdr: &FrameHeader{FrameWidth: frameW, FrameHeight: frameH}, bitDepth: bitDepth,
 			subX: 1, subY: 1, numPlanes: 3, miCols: 1, miRows: 1,
-			refs: []miRef{{written: true, isInter: true, refFrame: [2]int8{altrefFrame, noneFrame}, mv: [2]int16{int16(mv[0]), int16(mv[1])}, filter: typ}},
+			refs: []miRef{{written: true, isInter: true, refFrame: [2]int8{altrefFrame, noneFrame}, mv: [2][2]int16{{int16(mv[0]), int16(mv[1])}}, filter: typ}},
 		}
 		f.refPlanes[altrefFrame-lastFrame] = ref
 		for p := range f.cur {
@@ -109,6 +109,78 @@ func TestPredictInter(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestPredictInterCompound checks predictInter for compound blocks
+// against refPredictCompound, the prediction written as the
+// specification gives it, for regions of each plane of 8 to 32 samples,
+// COMPOUND_AVERAGE and COMPOUND_DISTANCE, with reference frames before
+// and after the frame, at the frame's order hint, and beyond
+// MAX_FRAME_DISTANCE, so that each of Quant_Dist_Lookup weights them,
+// motion vectors that reach past the edges of the reference frames, and
+// references of the frame's size and of other sizes, at 8, 10 and 12
+// bits.
+func TestPredictInterCompound(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 6))
+	seq := &SequenceHeader{EnableOrderHint: true, OrderHintBits: 7}
+	sizes := []int{8, 16, 32}
+	weights := map[int32]int{}
+	for i := range 2000 {
+		bitDepth := []int{8, 10, 12}[i%3]
+		distance := i%2 == 1
+		frameW, frameH := 24+r.IntN(80), 24+r.IntN(80)
+		orderHint := uint32(r.IntN(128))
+		f := &frameState{
+			seq: seq, hdr: &FrameHeader{FrameWidth: frameW, FrameHeight: frameH, OrderHint: orderHint}, bitDepth: bitDepth,
+			subX: 1, subY: 1, numPlanes: 3, miCols: 1, miRows: 1,
+		}
+		var refs [2]*ycbcr.Planes
+		var hints [2]uint32
+		var mvs [2]motionVector
+		cand := miRef{written: true, isInter: true, refFrame: compoundPairs[r.IntN(len(compoundPairs))], compoundIdx: uint8(b2i(!distance))}
+		cand.filter = [2]InterpolationFilter{InterpolationFilter(r.IntN(4)), InterpolationFilter(r.IntN(4))}
+		for list, ref := range cand.refFrame {
+			refW, refH := frameW, frameH
+			if r.IntN(4) == 0 {
+				refW = min(max(frameW/2+r.IntN(frameW*3/2), (frameW+15)/16), 2*frameW)
+				refH = min(max(frameH/2+r.IntN(frameH*3/2), (frameH+15)/16), 2*frameH)
+			}
+			refs[list] = randomPlanes(r, refW, refH, bitDepth)
+			f.refPlanes[ref-lastFrame] = refs[list]
+			// Reference frames up to 40 frames away, on either side.
+			hints[list] = uint32(int(orderHint)+r.IntN(81)-40) & 127
+			f.hdr.OrderHints[ref] = hints[list]
+			mvs[list] = motionVector{int32(r.IntN(1024) - 512), int32(r.IntN(1024) - 512)}
+			cand.mv[list] = [2]int16{int16(mvs[list][0]), int16(mvs[list][1])}
+		}
+		f.refs = []miRef{cand}
+		for p := range f.cur {
+			f.cur[p] = plane{pix: make([]uint16, 128*128), stride: 128}
+		}
+		pl := r.IntN(3)
+		w, h := sizes[r.IntN(len(sizes))], sizes[r.IntN(len(sizes))]
+		x, y := r.IntN(64), r.IntN(64)
+		tc := &tileCoder{f: f}
+		tc.b.compoundIdx = int(cand.compoundIdx)
+		tc.predictInter(pl, x, y, w, h, 0, 0)
+		want := refPredictCompound(seq, refs, hints, orderHint, frameW, frameH, pl, x, y, w, h, mvs, cand.filter, bitDepth, distance)
+		for row := range h {
+			for col := range w {
+				if got := f.cur[pl].pix[(y+row)*128+x+col]; got != want[row*w+col] {
+					t.Fatalf("case %d, plane %d, %d × %d at %d, %d, references %v of order hints %v into %d, mvs %v, filters %v, %d bits, distance %v: sample %d, %d is %d, want %d",
+						i, pl, w, h, x, y, cand.refFrame, hints, orderHint, mvs, cand.filter, bitDepth, distance, col, row, got, want[row*w+col])
+				}
+			}
+		}
+		if distance {
+			fwd, _ := tc.distanceWeights(&cand)
+			weights[fwd]++
+		}
+	}
+	// Each entry of Quant_Dist_Lookup, in either order.
+	if len(weights) != 8 {
+		t.Errorf("FwdWeight took the values %v, want each of the 8 of Quant_Dist_Lookup", weights)
 	}
 }
 
@@ -150,7 +222,7 @@ func TestPredictInterBlock(t *testing.T) {
 			for i := range f.refs {
 				f.refs[i] = miRef{
 					written: true, isInter: true, refFrame: [2]int8{int8(lastFrame + r.IntN(refsPerFrame)), noneFrame},
-					mv:     [2]int16{int16(r.IntN(256) - 128), int16(r.IntN(256) - 128)},
+					mv:     [2][2]int16{{int16(r.IntN(256) - 128), int16(r.IntN(256) - 128)}},
 					filter: [2]InterpolationFilter{InterpolationFilter(r.IntN(4)), InterpolationFilter(r.IntN(4))},
 				}
 			}
@@ -172,7 +244,7 @@ func TestPredictInterBlock(t *testing.T) {
 							candRow, candCol = tc.row, tc.col
 						}
 						cand := &f.refs[candRow*miCols+candCol]
-						mv := motionVector{int32(cand.mv[0]), int32(cand.mv[1])}
+						mv := motionVector{int32(cand.mv[0][0]), int32(cand.mv[0][1])}
 						want := refPredictInter(f.refPlanes[cand.refFrame[0]-lastFrame], 32, 32, p, x0+px, y0+py, tc.wantW, tc.wantH, mv, cand.filter, 8)
 						for row := range tc.wantH {
 							for col := range tc.wantW {

@@ -125,7 +125,7 @@ func TestSetupGlobalMV(t *testing.T) {
 			hdr.GmType[lastFrame], hdr.GmParams[lastFrame] = tc.typ, tc.gm
 			c := &tileCoder{f: &frameState{hdr: hdr}, b: tc.block}
 			c.b.refFrame = [2]int8{tc.ref, noneFrame}
-			if got := c.setupGlobalMV(); got != tc.want {
+			if got := c.setupGlobalMV(0); got != tc.want {
 				t.Errorf("%v, want %v", got, tc.want)
 			}
 		})

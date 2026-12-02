@@ -9,10 +9,12 @@ import (
 
 // interChooser is randomChooser extended to the blocks of inter frames:
 // each is intra, with the choices of randomChooser, or an inter block
-// predicting from a random reference frame with a random mode, entry of
-// the motion vector stack, motion vector difference and interpolation
-// filters, with the segment, the transform sizes and the levels chosen
-// at random among those the syntax can code.
+// predicting from a random reference frame, or a random pair of them
+// where the frame allows compound prediction, with a random mode, entry
+// of the motion vector stack, motion vector differences, interpolation
+// filters and compound_idx, or with skip mode where the frame allows
+// it, with the segment, the transform sizes and the levels chosen at
+// random among those the syntax can code.
 type interChooser struct{ randomChooser }
 
 func (c *interChooser) modes(t *tileCoder) {
@@ -42,6 +44,17 @@ func (c *interChooser) modes(t *tileCoder) {
 		return
 	}
 	b.paletteSizeY, b.paletteSizeUV, b.useFilterIntra = 0, 0, false
+	if r.IntN(4) == 0 && chooseSkipMode(t) {
+		interTxSize(r, t)
+		return
+	}
+	if r.IntN(2) == 0 && chooseCompound(r, t, 64) {
+		for dir := range b.interpFilter {
+			b.interpFilter[dir] = InterpolationFilter(r.IntN(interpFilters))
+		}
+		interTxSize(r, t)
+		return
+	}
 	forced := h.segFeatureActive(seg, segLvlSkip) || h.segFeatureActive(seg, segLvlGlobalMV)
 	switch {
 	case h.segFeatureActive(seg, segLvlRefFrame):
@@ -68,35 +81,128 @@ func (c *interChooser) modes(t *tileCoder) {
 	case nearMV:
 		b.refMvIdx = 1 + r.IntN(min(3, max(1, s.n-1)))
 	}
-	b.mv = t.interPredMV()
+	b.mv[0] = t.interPredMV(0)
 	if b.yMode == newMV {
-		// A difference of up to 64 units of the precision of the frame,
-		// which must keep the motion vector inside the range that
-		// is_mv_valid() allows.
-		unit := int32(1)
-		switch {
-		case h.ForceIntegerMV:
-			unit = 8
-		case !h.AllowHighPrecisionMV:
-			unit = 2
-		}
-		for {
-			mv := b.mv
-			for i := range mv {
-				if r.IntN(3) > 0 {
-					mv[i] += unit * int32(r.IntN(129)-64)
-				}
-			}
-			if max(mv[0], -mv[0]) < 1<<14 && max(mv[1], -mv[1]) < 1<<14 {
-				b.mv = mv
-				break
-			}
-		}
+		b.mv[0] = randomMVDiff(r, t, b.mv[0], 64)
 	}
 	for dir := range b.interpFilter {
 		b.interpFilter[dir] = InterpolationFilter(r.IntN(interpFilters))
 	}
 	interTxSize(r, t)
+}
+
+// randomMVDiff returns pred plus a random difference of up to span
+// units of the motion vector precision of the frame in each component,
+// one of them perhaps zero, which keeps the motion vector inside the
+// range that is_mv_valid() allows.
+func randomMVDiff(r *rand.Rand, t *tileCoder, pred motionVector, span int32) motionVector {
+	h := t.f.hdr
+	unit := int32(1)
+	switch {
+	case h.ForceIntegerMV:
+		unit = 8
+	case !h.AllowHighPrecisionMV:
+		unit = 2
+	}
+	for {
+		mv := pred
+		for i := range mv {
+			if r.IntN(3) > 0 {
+				mv[i] += unit * (r.Int32N(2*span+1) - span)
+			}
+		}
+		if max(mv[0], -mv[0]) < 1<<14 && max(mv[1], -mv[1]) < 1<<14 {
+			return mv
+		}
+	}
+}
+
+// compoundPairs are the pairs of reference frames that read_ref_frames()
+// can code for a compound block: the four of comp_ref_type
+// UNIDIR_COMP_REFERENCE, then each of LAST_FRAME to GOLDEN_FRAME with
+// each of BWDREF_FRAME to ALTREF_FRAME.
+var compoundPairs = func() [][2]int8 {
+	pairs := [][2]int8{{lastFrame, last2Frame}, {lastFrame, last3Frame}, {lastFrame, goldenFrame}, {bwdrefFrame, altrefFrame}}
+	for ref0 := int8(lastFrame); ref0 <= goldenFrame; ref0++ {
+		for ref1 := int8(bwdrefFrame); ref1 <= altrefFrame; ref1++ {
+			pairs = append(pairs, [2]int8{ref0, ref1})
+		}
+	}
+	return pairs
+}()
+
+// chooseSkipMode gives the current block, an inter block whose segment
+// is chosen, skip mode if the frame and the segment that read_skip_mode()
+// reads allow it, and reports whether it did: the block is skipped, of
+// the segment that read_segment_id() predicts if its segment follows
+// skip, and takes the reference frames of SkipModeFrame, the mode
+// NEAREST_NEARESTMV and its motion vectors, and COMPOUND_AVERAGE.
+func chooseSkipMode(t *tileCoder) bool {
+	h, b := t.f.hdr, &t.b
+	s := &h.Segmentation
+	preSeg := 0
+	if s.Enabled && (!s.UpdateMap || s.SegIDPreSkip) {
+		preSeg = b.segmentID
+	}
+	if !h.SkipModePresent || blockWidth(b.miSize) < 8 || blockHeight(b.miSize) < 8 ||
+		h.segFeatureActive(preSeg, segLvlSkip) || h.segFeatureActive(preSeg, segLvlRefFrame) || h.segFeatureActive(preSeg, segLvlGlobalMV) {
+		return false
+	}
+	b.skipMode, b.skip, b.isInter = true, true, true
+	if s.Enabled && s.UpdateMap && !s.SegIDPreSkip {
+		id, _ := t.segmentPred()
+		b.segIDPredicted = false
+		t.setSegment(id)
+	}
+	if !t.deltasCoded() {
+		b.deltaQ, b.deltaLF = 0, [frameLFCount]int{}
+	}
+	b.refFrame = [2]int8{int8(h.SkipModeFrame[0]), int8(h.SkipModeFrame[1])}
+	t.findMVStack()
+	b.yMode, b.refMvIdx, b.compoundIdx = nearestNearestMV, 0, 1
+	b.mv = [2]motionVector{t.interPredMV(0), t.interPredMV(1)}
+	return true
+}
+
+// chooseCompound gives the current block, an inter block, compound
+// prediction if the frame and its segment allow it, and reports whether
+// it did: a random pair of reference frames, mode, entry of the motion
+// vector stack and differences of up to span units for the lists of
+// NEWMV, and COMPOUND_DISTANCE or COMPOUND_AVERAGE at random where
+// enable_jnt_comp allows the first. A block of GLOBAL_GLOBALMV that the
+// block warp process would predict takes NEAREST_NEARESTMV.
+func chooseCompound(r *rand.Rand, t *tileCoder, span int32) bool {
+	h, b := t.f.hdr, &t.b
+	seg := b.segmentID
+	if !h.ReferenceSelect || min(numW4[b.miSize], numH4[b.miSize]) < 2 ||
+		h.segFeatureActive(seg, segLvlRefFrame) || h.segFeatureActive(seg, segLvlSkip) || h.segFeatureActive(seg, segLvlGlobalMV) {
+		return false
+	}
+	b.refFrame = compoundPairs[r.IntN(len(compoundPairs))]
+	t.findMVStack()
+	s := &t.stack
+	b.yMode = nearestNearestMV + predMode(r.IntN(compoundModes))
+	if t.globalWarp() {
+		b.yMode = nearestNearestMV
+	}
+	b.refMvIdx = 0
+	switch {
+	case b.yMode == newNewMV:
+		b.refMvIdx = r.IntN(min(2, max(0, s.n-1)) + 1)
+	case hasNearMV(b.yMode):
+		b.refMvIdx = 1 + r.IntN(min(3, max(1, s.n-1)))
+	}
+	for list := range b.mv {
+		b.mv[list] = t.interPredMV(list)
+		if listMode(b.yMode, list) == newMV {
+			b.mv[list] = randomMVDiff(r, t, b.mv[list], span)
+		}
+	}
+	b.compoundIdx = 1
+	if t.f.seq.EnableJntComp {
+		b.compoundIdx = r.IntN(2)
+	}
+	return true
 }
 
 // interSegment gives the current block of an inter frame, whose skip

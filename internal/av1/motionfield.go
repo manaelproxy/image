@@ -62,9 +62,8 @@ type savedMV struct {
 //
 // The process looks at both lists of RefFrames, and keeps the last
 // whose reference frame comes before the frame in order, with a motion
-// vector of at most REFMVS_LIMIT in each component. The decoder decodes
-// no compound block, so that only the first list can hold a reference
-// frame.
+// vector of at most REFMVS_LIMIT in each component: of a compound block
+// whose two reference frames both qualify, the second.
 func (f *frameState) savedMotionField() []savedMV {
 	h := f.hdr
 	if h.frameIsIntra() {
@@ -76,9 +75,12 @@ func (f *frameState) savedMotionField() []savedMV {
 		for x8 := range w8 {
 			s := savedMV{ref: noneFrame}
 			r := &f.refs[(2*y8+1)*f.miCols+2*x8+1]
-			if ref := r.refFrame[0]; ref > intraFrame && relativeDist(f.seq, h.OrderHints[ref], h.OrderHint) < 0 &&
-				max(r.mv[0], -r.mv[0]) <= refMVsLimit && max(r.mv[1], -r.mv[1]) <= refMVsLimit {
-				s = savedMV{mv: r.mv, ref: ref}
+			for list, ref := range r.refFrame {
+				mv := r.mv[list]
+				if ref > intraFrame && relativeDist(f.seq, h.OrderHints[ref], h.OrderHint) < 0 &&
+					max(mv[0], -mv[0]) <= refMVsLimit && max(mv[1], -mv[1]) <= refMVsLimit {
+					s = savedMV{mv: mv, ref: ref}
+				}
 			}
 			saved[y8*w8+x8] = s
 		}

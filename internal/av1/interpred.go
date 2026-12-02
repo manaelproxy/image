@@ -21,14 +21,16 @@
 package av1
 
 // The inter prediction of an inter block of an inter frame from its
-// reference frame: compute_prediction() of Section 5.11.33 and the
+// reference frames: compute_prediction() of Section 5.11.33 and the
 // inter prediction process of Section 7.11.3 for a block that predicts
-// from one reference frame by a translation, with neither a mask nor
-// OBMC, from a reference frame of the frame's size or of another, which
-// the motion vector scaling process scales. The block inter prediction
-// process reads only the reference frames, which nothing writes once
-// they are saved, so that the tiles of a frame, decoded at the same
-// time, read the same samples.
+// by a translation from one reference frame, or from two whose
+// predictions it averages or weights by the distances of the reference
+// frames from the frame, without a mask or OBMC, from reference frames
+// of the frame's size or of another, which the motion vector scaling
+// process scales. The block inter prediction process reads only the
+// reference frames, which nothing writes once they are saved, so that
+// the tiles of a frame, decoded at the same time, read the same
+// samples.
 
 // predictInterBlock is the inter prediction of compute_prediction(),
 // Section 5.11.33, for the current block, an inter block of an inter
@@ -73,20 +75,116 @@ func (t *tileCoder) predictInterBlock() {
 // predictInter is the inter prediction process of Section 7.11.3.1 for
 // the region of plane of w × h samples at x, y of CurrFrame, with the
 // motion vector information at mode info position candRow, candCol, of
-// a block that predicts from one reference frame without warp: the
-// rounding variables derivation process of Section 7.11.3.2 without
-// compound prediction, after which InterPostRound is 0, the motion
-// vector scaling process of Section 7.11.3.3, and the block inter
-// prediction process of Section 7.11.3.4, whose prediction is clipped
-// into CurrFrame.
+// a block that predicts without warp from one reference frame, or from
+// two whose predictions the current block blends with compound_type
+// COMPOUND_AVERAGE or COMPOUND_DISTANCE: the rounding variables
+// derivation process of Section 7.11.3.2, the motion vector scaling
+// process of Section 7.11.3.3 and the block inter prediction process of
+// Section 7.11.3.4 for each reference frame, and the distance weights
+// process of Section 7.11.3.15. The prediction is clipped into
+// CurrFrame.
 func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
-	f, hdr := t.f, t.f.hdr
+	f, b := t.f, &t.b
 	cand := &f.refs[t.mi(candRow, candCol)]
+	// The rounding variables derivation process of Section 7.11.3.2.
+	isCompound := cand.refFrame[1] > intraFrame
 	round0, round1 := 3, 11
-	if f.bitDepth == 12 {
-		round0, round1 = 5, 9
+	if isCompound {
+		round1 = 7
 	}
-	ref := f.refPlanes[cand.refFrame[0]-lastFrame]
+	if f.bitDepth == 12 {
+		round0 += 2
+		if !isCompound {
+			round1 -= 2
+		}
+	}
+	postRound := 2*filterBits - (round0 + round1)
+	cur := &f.cur[plane]
+	maxV := int32(1)<<f.bitDepth - 1
+	if !isCompound {
+		// InterPostRound is 0.
+		t.blockInterPrediction(plane, x, y, w, h, cand, 0, round0, round1, nil)
+		return
+	}
+	for list := range t.predBuf {
+		if len(t.predBuf[list]) < w*h {
+			t.predBuf[list] = make([]int32, maxBlockSamples)
+		}
+		t.blockInterPrediction(plane, x, y, w, h, cand, list, round0, round1, t.predBuf[list][:w*h])
+	}
+	p0, p1 := t.predBuf[0][:w*h], t.predBuf[1][:w*h]
+	if b.compoundIdx == 1 {
+		// COMPOUND_AVERAGE.
+		for r := range h {
+			dst := cur.pix[(y+r)*cur.stride+x:][:w]
+			for c := range dst {
+				i := r*w + c
+				dst[c] = uint16(min(max(round2(p0[i]+p1[i], 1+postRound), 0), maxV))
+			}
+		}
+		return
+	}
+	// COMPOUND_DISTANCE, with the weights of the distance weights
+	// process of Section 7.11.3.15.
+	fwd, bck := t.distanceWeights(cand)
+	for r := range h {
+		dst := cur.pix[(y+r)*cur.stride+x:][:w]
+		for c := range dst {
+			i := r*w + c
+			dst[c] = uint16(min(max(round2(fwd*p0[i]+bck*p1[i], 4+postRound), 0), maxV))
+		}
+	}
+}
+
+// maxBlockSamples is the number of samples of the largest block, 128 ×
+// 128.
+const maxBlockSamples = 128 * 128
+
+// quantDistWeight and quantDistLookup are Quant_Dist_Weight and
+// Quant_Dist_Lookup of Section 7.11.3.15.
+var (
+	quantDistWeight = [4][2]int{{2, 3}, {2, 5}, {2, 7}, {1, maxFrameDistance}}
+	quantDistLookup = [4][2]int32{{9, 7}, {11, 5}, {12, 4}, {13, 3}}
+)
+
+// distanceWeights is the distance weights process of Section 7.11.3.15
+// for a block that predicts from the reference frames of cand: it
+// returns FwdWeight and BckWeight, which weight the prediction from the
+// first reference frame by the distance of the second from the frame,
+// and that from the second by the distance of the first, in steps of
+// 1/16.
+func (t *tileCoder) distanceWeights(cand *miRef) (fwd, bck int32) {
+	f, h := t.f, t.f.hdr
+	var dist [2]int
+	for list, ref := range cand.refFrame {
+		d := relativeDist(f.seq, h.OrderHints[ref], h.OrderHint)
+		dist[list] = min(max(d, -d), maxFrameDistance)
+	}
+	d0, d1 := dist[1], dist[0]
+	order := b2i(d0 <= d1)
+	i := 3
+	if d0 != 0 && d1 != 0 {
+		for i = 0; i < 3; i++ {
+			c0, c1 := quantDistWeight[i][order], quantDistWeight[i][1-order]
+			if order == 1 && d0*c0 > d1*c1 || order == 0 && d0*c0 < d1*c1 {
+				break
+			}
+		}
+	}
+	return quantDistLookup[i][order], quantDistLookup[i][1-order]
+}
+
+// blockInterPrediction is the motion vector scaling process of Section
+// 7.11.3.3 and the block inter prediction process of Section 7.11.3.4
+// for the region of plane of w × h samples at x, y of CurrFrame, from
+// the list refList of the motion vector information cand, with the
+// rounding variables InterRound0 and InterRound1 round0 and round1. It
+// writes the w × h samples of pred, by rows, to pred, or if pred is nil,
+// as for a block that predicts from one reference frame, clipped into
+// CurrFrame.
+func (t *tileCoder) blockInterPrediction(plane, x, y, w, h int, cand *miRef, refList, round0, round1 int, pred []int32) {
+	f, hdr := t.f, t.f.hdr
+	ref := f.refPlanes[cand.refFrame[refList]-lastFrame]
 	refPix, refStride := ref.Y, ref.YStride
 	switch plane {
 	case 1:
@@ -94,6 +192,7 @@ func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 	case 2:
 		refPix, refStride = ref.Cr, ref.CStride
 	}
+	mv := cand.mv[refList]
 
 	// The motion vector scaling process of Section 7.11.3.3, which
 	// steps through a reference frame of another size than the frame
@@ -105,8 +204,8 @@ func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 	subX, subY := f.planeSubsampling(plane)
 	xScale, yScale := refScale(hdr, ref.Width, ref.Height)
 	const halfSample = 1 << (subpelBits - 1)
-	origX := x<<subpelBits + int(2*int32(cand.mv[1]))>>subX + halfSample
-	origY := y<<subpelBits + int(2*int32(cand.mv[0]))>>subY + halfSample
+	origX := x<<subpelBits + int(2*int32(mv[1]))>>subX + halfSample
+	origY := y<<subpelBits + int(2*int32(mv[0]))>>subY + halfSample
 	baseX := origX*xScale - halfSample<<refScaleShift
 	baseY := origY*yScale - halfSample<<refScaleShift
 	const off = 1 << (scaleSubpelBits - subpelBits) / 2
@@ -148,6 +247,19 @@ func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 		p := startY&(1<<scaleSubpelBits-1) + stepY*r
 		taps := &filterY[p>>6&15]
 		src := inter[(p>>scaleSubpelBits)*w:]
+		if pred != nil {
+			dst := pred[r*w:][:w]
+			for c := range dst {
+				var s int32
+				for k, tap := range taps {
+					if tap != 0 {
+						s += tap * src[k*w+c]
+					}
+				}
+				dst[c] = round2(s, round1)
+			}
+			continue
+		}
 		dst := cur.pix[(y+r)*cur.stride+x:][:w]
 		for c := range dst {
 			var s int32
