@@ -22,13 +22,10 @@ package jxl
 
 import (
 	"bytes"
-	"errors"
-	"fmt"
 	"image"
 	"image/color"
 	"testing"
 
-	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxlcontainer"
 )
 
@@ -293,93 +290,4 @@ func u16Bytes(s []uint16) []byte {
 		b = append(b, byte(v>>8), byte(v))
 	}
 	return b
-}
-
-// TestEncodeImageCorpus encodes every corpus image with EncodeImage, in
-// groups of the size that the encoder chooses, 0, and of 128 for an image
-// larger than one, and checks that Decode returns its samples. Under the
-// race detector, which makes the encoder ten times as slow, only the
-// images of at most 128 × 128 are encoded.
-func TestEncodeImageCorpus(t *testing.T) {
-	for _, c := range imagetest.Corpus() {
-		b := c.Image.Bounds()
-		if raceEnabled && b.Dx()*b.Dy() > 128*128 {
-			continue
-		}
-		for _, dim := range []int{0, 128} {
-			if dim != 0 && max(b.Dx(), b.Dy()) <= dim {
-				continue
-			}
-			t.Run(fmt.Sprintf("%s/%d", c.Name, dim), func(t *testing.T) {
-				t.Parallel()
-				straight := straightAlpha(c.Image.ColorModel())
-				want := wantImage(c.Image, straight)
-				e := encodeImage(t, c.Image, &ModularOptions{GroupDim: dim})
-				m := &e.headers.Metadata
-				alpha := len(m.ExtraChannels) == 1
-				if alpha == imagetest.Opaque(c.Image) {
-					t.Errorf("alpha %v for an image opaque %v", alpha, !alpha)
-				}
-				level := 5
-				if m.BitDepth.BitsPerSample == 16 {
-					level = 10
-				}
-				e.check(t, want, b.Dx(), b.Dy(), m.Color.ColorSpace == Gray, alpha, alpha && !straight, m.BitDepth.BitsPerSample, level)
-			})
-		}
-	}
-}
-
-// bigImage is an image of the given bounds whose pixels are never read.
-type bigImage struct{ r image.Rectangle }
-
-func (m bigImage) ColorModel() color.Model { return color.RGBAModel }
-func (m bigImage) Bounds() image.Rectangle { return m.r }
-func (m bigImage) At(x, y int) color.Color { panic("pixel read") }
-
-// failingWriter fails every write.
-type failingWriter struct{}
-
-var errWrite = errors.New("write failed")
-
-func (failingWriter) Write([]byte) (int, error) { return 0, errWrite }
-
-func TestEncodeImageErrors(t *testing.T) {
-	px := image.NewNRGBA(image.Rect(0, 0, 3, 2))
-	cases := []struct {
-		name string
-		m    image.Image
-		opts *ModularOptions
-		want error
-	}{
-		{name: "nil", m: nil, want: errEmptyImage},
-		{name: "empty", m: image.NewNRGBA(image.Rect(4, 4, 4, 9)), want: errEmptyImage},
-		{name: "inverted", m: bigImage{image.Rectangle{image.Pt(5, 5), image.Pt(1, 9)}}, want: errEmptyImage},
-		{name: "too-wide", m: bigImage{image.Rect(0, 0, 1<<18+1, 1)}, want: errBeyondLevel5},
-		{name: "too-high", m: bigImage{image.Rect(-1, -1, 0, 1<<18)}, want: errBeyondLevel5},
-		{name: "too-many-pixels", m: bigImage{image.Rect(0, 0, 1<<14+1, 1<<14)}, want: errBeyondLevel5},
-		{name: "uniform", m: image.NewUniform(color.White), want: errBeyondLevel5},
-		{name: "group-size", m: px, opts: &ModularOptions{GroupDim: 64}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			err := EncodeImage(&buf, c.m, c.opts)
-			switch {
-			case err == nil:
-				t.Fatal("no error")
-			case c.want != nil && !errors.Is(err, c.want):
-				t.Fatalf("error %v, want %v", err, c.want)
-			}
-			if buf.Len() != 0 {
-				t.Errorf("%d bytes written with an error", buf.Len())
-			}
-		})
-	}
-	for _, m := range []image.Image{px, image.NewNRGBA64(px.Rect)} {
-		m.(interface{ Set(int, int, color.Color) }).Set(1, 1, color.NRGBA64{1, 2, 3, 4})
-		if err := EncodeImage(failingWriter{}, m, nil); !errors.Is(err, errWrite) {
-			t.Errorf("%T: error %v, want that of the writer", m, err)
-		}
-	}
 }

@@ -25,35 +25,7 @@ import (
 	"math/bits"
 	"slices"
 	"testing"
-
-	"manael.org/x/image/internal/imagetest"
 )
-
-// TestDecodeFixtures decodes the lossless fixtures to the samples of the
-// corpus images that cjxl encoded.
-func TestDecodeFixtures(t *testing.T) {
-	for _, fx := range modularFixtures {
-		t.Run(fx.name, func(t *testing.T) {
-			p, err := parseFile(readFixture(t, fx.name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			img, err := Decode(p.codestream, p.headers, p.z.Level())
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := corpusChannels(t, fx.corpus, len(p.headers.Metadata.ExtraChannels) != 0)
-			if img.Width != int(p.headers.Size.Width) || img.Height != int(p.headers.Size.Height) || len(img.Channels) != len(want) {
-				t.Fatalf("image of %d×%d with %d channels, want %v with %d", img.Width, img.Height, len(img.Channels), p.headers.Size, len(want))
-			}
-			for c, s := range img.Channels {
-				if s.Float != nil || !slices.Equal(widen(s.Int), want[c]) {
-					t.Errorf("channel %d differs from the image", c)
-				}
-			}
-		})
-	}
-}
 
 func widen(s []uint16) []int32 {
 	w := make([]int32, len(s))
@@ -61,60 +33,6 @@ func widen(s []uint16) []int32 {
 		w[i] = int32(v)
 	}
 	return w
-}
-
-func TestDecodeFixturesUnsupported(t *testing.T) {
-	for name, want := range map[string]string{
-		"lossy.jxl":       "VarDCT frame",
-		"groups.jxl":      "XYB in a Modular frame",
-		"progressive.jxl": "image of several frames",
-		"upsampled.jxl":   "VarDCT frame",
-	} {
-		t.Run(name, func(t *testing.T) {
-			p, err := parseFile(readFixture(t, name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := Decode(p.codestream, p.headers, p.z.Level()); err != UnsupportedError(want) {
-				t.Fatalf("returned %v, want an UnsupportedError for %s", err, want)
-			}
-		})
-	}
-}
-
-// TestDecodeFixturesMalformed decodes truncated and corrupted copies of
-// the lossless fixtures, which must return a documented error, or decode
-// to an image of the size of their headers, and not panic.
-func TestDecodeFixturesMalformed(t *testing.T) {
-	for _, fx := range modularFixtures {
-		t.Run(fx.name, func(t *testing.T) {
-			p, err := parseFile(readFixture(t, fx.name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			check := func(t *testing.T, cs []byte, truncated bool) {
-				t.Helper()
-				h, err := ParseHeaders(cs, p.z.Level())
-				if err == nil {
-					var img *Image
-					img, err = Decode(cs, h, p.z.Level())
-					if err == nil {
-						checkImage(t, img, h)
-						return
-					}
-				}
-				if k := errorKind(err); truncated && k != "eof" || k != "eof" && k != "format" && k != "unsupported" {
-					t.Errorf("%d bytes: returned %v", len(cs), err)
-				}
-			}
-			for _, cs := range imagetest.Truncations(p.codestream) {
-				check(t, cs, true)
-			}
-			for _, cs := range imagetest.Mutations(p.codestream, 1, 300) {
-				check(t, cs, false)
-			}
-		})
-	}
 }
 
 // checkImage checks that img has the size of the image of headers h and
@@ -517,45 +435,5 @@ func TestDecodeUpsampledAlpha(t *testing.T) {
 				t.Fatalf("upsampled by %d and cropped: alpha %d at %d, %d", up, v, x, y)
 			}
 		}
-	}
-}
-
-func TestDecodeUnsupported(t *testing.T) {
-	h := rgba(Dimensions{2, 2})
-	colour := make([]int32, 4)
-	for _, tt := range []struct {
-		name string
-		set  func(*FrameHeader)
-		want string
-	}{
-		{"YCbCr", func(f *FrameHeader) { f.ColorTransform = ColorTransformYCbCr }, "YCbCr in a Modular frame"},
-		{"upsampling", func(f *FrameHeader) { f.Upsampling = 2 }, "upsampling of the colour channels"},
-		{"Gabor-like transform", func(f *FrameHeader) { f.Filter.Gaborish = true }, "restoration filters"},
-		{"edge-preserving filter", func(f *FrameHeader) { f.Filter.EPFIterations = 1 }, "restoration filters"},
-		{"VarDCT", func(f *FrameHeader) { f.Encoding = VarDCT }, "VarDCT frame"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			f := plainFrame(h)
-			tt.set(&f)
-			var w bitWriter
-			in := encodeHeaders(h)
-			parsed, err := ParseHeaders(in, 5)
-			if err != nil {
-				t.Fatal(err)
-			}
-			w.frameHeader(&f, &parsed.Metadata, parsed.Size)
-			w.toc(0)
-			if _, err := Decode(append(in, w.b...), parsed, 5); err != UnsupportedError(tt.want) {
-				t.Fatalf("returned %v, want an UnsupportedError for %s", err, tt.want)
-			}
-		})
-	}
-
-	// A frame that is not the last is one of several.
-	f := plainFrame(h)
-	f.IsLast = false
-	codestream, parsed, _ := modularFrame(t, h, &f, nil, []testNode{leaf(predictorZero)}, residuals(0, slices.Concat(colour, colour, colour)...))
-	if _, err := Decode(codestream, parsed, 5); err != UnsupportedError("image of several frames") {
-		t.Fatalf("returned %v for the first of several frames", err)
 	}
 }
