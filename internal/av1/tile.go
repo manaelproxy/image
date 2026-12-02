@@ -269,12 +269,18 @@ type block struct {
 	filterIntraMode filterIntraMode
 	// useIntrabc is use_intrabc, and isInter is is_inter, which in an
 	// intra frame is use_intrabc. refFrame is RefFrame, INTRA_FRAME and
-	// NONE but for an inter block of an inter frame, and mv is Mv[ 0 ],
-	// the motion vector of an inter block.
+	// NONE but for an inter block of an inter frame, and mv is Mv, the
+	// motion vectors of an inter block by list, of which only the first
+	// is set unless the block is compound.
 	useIntrabc bool
 	isInter    bool
 	refFrame   [2]int8
-	mv         motionVector
+	mv         [2]motionVector
+	// skipMode is skip_mode, and compGroupIdx and compoundIdx are
+	// comp_group_idx and compound_idx: of a compound block, 0 and 1 for
+	// COMPOUND_AVERAGE, and 0 and 0 for COMPOUND_DISTANCE.
+	skipMode                  bool
+	compGroupIdx, compoundIdx int
 	// refMvIdx is RefMvIdx, interpFilter is interp_filter by dir, and
 	// segIDPredicted is seg_id_predicted, which the writing direction
 	// codes where the syntax codes it.
@@ -374,6 +380,10 @@ type tileCoder struct {
 	// allocated only in an inter frame or one that allows intra block
 	// copy.
 	interBuf []int32
+	// predBuf holds preds of the inter prediction process of a compound
+	// block, by list, allocated for the largest block at its first
+	// compound block.
+	predBuf [2][]int32
 	// stack is the state of the find MV stack process for the current
 	// block.
 	stack refStack
@@ -1325,8 +1335,9 @@ type intraToolUse struct {
 	// RESTORE_WIENER and RESTORE_SGRPROJ.
 	cdef            int
 	wiener, sgrproj int
-	// inter counts the inter blocks of an inter frame, interModes them
-	// by YMode from NEARESTMV to NEWMV, and dualFilter those whose two
+	// inter counts the inter blocks of an inter frame, interModes those
+	// that predict from one reference frame by YMode from NEARESTMV to
+	// NEWMV, and dualFilter those whose two
 	// interpolation filters differ; segPredicted counts the blocks whose
 	// seg_id_predicted is set. scaled counts the inter blocks that
 	// predict from a reference frame that is_scaled(), and temporal
@@ -1338,6 +1349,15 @@ type intraToolUse struct {
 	segPredicted int
 	scaled       int
 	temporal     int
+	// compoundModes counts the compound blocks by YMode from
+	// NEAREST_NEARESTMV to NEW_NEWMV, distance those of them that
+	// predict with COMPOUND_DISTANCE, unidirectional those whose two
+	// reference frames are on the same side of the frame by
+	// comp_ref_type, and skipMode those that use skip mode.
+	compoundModes  [compoundModes]int
+	distance       int
+	unidirectional int
+	skipMode       int
 }
 
 // add adds the counts of o to u.
@@ -1364,6 +1384,12 @@ func (u *intraToolUse) add(o *intraToolUse) {
 	u.segPredicted += o.segPredicted
 	u.scaled += o.scaled
 	u.temporal += o.temporal
+	for i := range u.compoundModes {
+		u.compoundModes[i] += o.compoundModes[i]
+	}
+	u.distance += o.distance
+	u.unidirectional += o.unidirectional
+	u.skipMode += o.skipMode
 }
 
 // decodeParams are the parameters of decodeTilesWith that the tests

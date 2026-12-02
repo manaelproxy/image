@@ -287,7 +287,8 @@
 //
 // The tile syntax decodes the blocks of an inter frame that are intra,
 // as in an intra frame but for the CDF of y_mode, or predicted by a
-// translation from one reference frame: it reads
+// translation from one reference frame or, with compound prediction,
+// from two: it reads
 // inter_frame_mode_info() and the syntax below it (Sections 5.11.18 to
 // 5.11.32), with the segment ids that inter_segment_id() predicts from
 // the previous frame, the segmentation features that set the reference
@@ -305,6 +306,20 @@
 // whose luma it covers, as compute_prediction() does (Section 5.11.33).
 // The processes of intra block copy are the same, with the values that
 // an intra frame gives them.
+//
+// A compound block predicts from the two reference frames that
+// read_ref_frames() codes, both from LAST_FRAME to GOLDEN_FRAME, both
+// from BWDREF_FRAME to ALTREF_FRAME, or one from each, with a compound
+// mode from NEAREST_NEARESTMV to NEW_NEWMV, which takes the motion
+// vector of each list from a stack of pairs that the find MV stack
+// process builds, and adds a difference to those of NEWMV. Skip mode
+// predicts so, with NEAREST_NEARESTMV and without a residual, from the
+// two reference frames that skip_mode_params() chooses. The inter
+// prediction process keeps the two predictions at more precision, with
+// the rounding variables of a compound block, and blends them by
+// COMPOUND_AVERAGE, or by COMPOUND_DISTANCE with the weights that the
+// distance weights process of Section 7.11.3.15 gives from the order
+// hints of the reference frames.
 //
 // A reference frame may be of another size than the frame, as
 // frame_size_with_refs() and superres let a stream code it (Section
@@ -334,11 +349,12 @@
 //
 // The tools that the decoder does not decode yet return an
 // UnsupportedError that names each where the syntax reads it: a block
-// that codes compound prediction, skip mode, inter-intra prediction or
-// overlapped block motion compensation, and one that would be predicted
-// by warped motion, local or global, or whose syntax depends on the warp
-// samples of Section 7.10.4. The writing direction codes inter frames
-// too, which only the tests write: it codes none of these tools.
+// that codes masked compound prediction, with comp_group_idx, inter-intra
+// prediction or overlapped block motion compensation, and one that
+// would be predicted by warped motion, local or global, or whose syntax
+// depends on the warp samples of Section 7.10.4. The writing direction
+// codes inter frames too, which only the tests write: it codes none of
+// these tools.
 //
 // # Encoding
 //
@@ -469,7 +485,8 @@
 // index it reads, of 3 bits, names one of the eight slots.
 //
 // The tiles of an inter frame read no count either: the motion vector
-// stack holds at most MAX_REF_MV_STACK_SIZE entries, and a motion
+// stack holds at most MAX_REF_MV_STACK_SIZE entries, or pairs of them,
+// and a motion
 // vector that is_mv_valid() rejects, of 1 << 14 or more in magnitude,
 // is a FormatError, so that the mode info keeps each in 16 bits. The
 // block inter prediction clamps every sample it reads to the reference

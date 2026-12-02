@@ -44,7 +44,7 @@ func (t *tileCoder) intrabcModeInfo() {
 	b.angleDeltaY, b.angleDeltaUV = 0, 0
 	b.paletteSizeY, b.paletteSizeUV = 0, 0
 	b.useFilterIntra = false
-	b.mv = t.readMV(mvIntrabcContext, t.predMV())
+	b.mv[0] = t.readMV(mvIntrabcContext, 0, t.predMV())
 	if !t.isMVValid() {
 		if t.enc != nil {
 			panic("av1: encoder chose an intra block copy motion vector the syntax cannot code")
@@ -65,9 +65,9 @@ func (t *tileCoder) predMV() motionVector {
 	b.refFrame = [2]int8{intraFrame, noneFrame}
 	t.findMVStack()
 	stack := &t.stack.mvs
-	pred := stack[0]
+	pred := stack[0][0]
 	if pred == (motionVector{}) {
-		pred = stack[1]
+		pred = stack[1][0]
 	}
 	if pred == (motionVector{}) {
 		sbSize4 := t.f.sbSize4
@@ -88,7 +88,7 @@ func (t *tileCoder) predMV() motionVector {
 // wavefront.
 func (t *tileCoder) isMVValid() bool {
 	f, b := t.f, &t.b
-	mv := b.mv
+	mv := b.mv[0]
 	if max(mv[0], -mv[0]) >= 1<<14 || max(mv[1], -mv[1]) >= 1<<14 {
 		return false
 	}
@@ -170,8 +170,8 @@ func (t *tileCoder) predictIntrabcRegion(plane, x, y, w, h int) {
 	subX, subY := f.planeSubsampling(plane)
 	xScale, yScale := refScale(hdr, hdr.UpscaledWidth, hdr.FrameHeight)
 	const halfSample = 1 << (subpelBits - 1)
-	origX := x<<subpelBits + int(2*b.mv[1])>>subX + halfSample
-	origY := y<<subpelBits + int(2*b.mv[0])>>subY + halfSample
+	origX := x<<subpelBits + int(2*b.mv[0][1])>>subX + halfSample
+	origY := y<<subpelBits + int(2*b.mv[0][0])>>subY + halfSample
 	baseX := origX*xScale - halfSample<<refScaleShift
 	baseY := origY*yScale - halfSample<<refScaleShift
 	const off = 1 << (scaleSubpelBits - subpelBits) / 2

@@ -337,8 +337,9 @@ func (f *frameState) filterLevel(row, col, plane, pass int) int {
 		}
 		lvl += int(h.LoopFilter.RefDeltas[ref]) << nShift
 		if ref != intraFrame {
-			// modeType is 1 for an inter mode other than GLOBALMV.
-			modeType := b2i(f.yModes[mi] != globalMV)
+			// modeType is 1 for an inter mode other than GLOBALMV and
+			// GLOBAL_GLOBALMV.
+			modeType := b2i(f.yModes[mi] != globalMV && f.yModes[mi] != globalGlobalMV)
 			lvl += int(h.LoopFilter.ModeDeltas[modeType]) << nShift
 		}
 		lvl = min(max(lvl, 0), maxLoopFilter)

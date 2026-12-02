@@ -70,9 +70,9 @@ func TestIsMVValid(t *testing.T) {
 		{"no-chroma", 17, 1, block4x4, false, -64, -4, true, false},
 	} {
 		tc.b = block{miRow: c.r, miCol: c.c, miSize: c.size, hasChroma: c.hasChroma}
-		tc.b.mv = motionVector{int32(c.dRow * 8), int32(c.dCol * 8)}
+		tc.b.mv[0] = motionVector{int32(c.dRow * 8), int32(c.dCol * 8)}
 		if c.fractionalMV {
-			tc.b.mv[1] += 4
+			tc.b.mv[0][1] += 4
 		}
 		if got := tc.isMVValid(); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
@@ -94,7 +94,7 @@ func TestPredictInterBilinear(t *testing.T) {
 	at := func(y, x int) int { return int(cp.pix[y*cp.stride+x]) }
 	// The 8 × 8 chroma of the block at luma 32, 32, from luma 13, 11
 	// samples up and to the left: chroma 6.5, 5.5.
-	tc.b = block{miRow: 8, miCol: 8, miSize: block16x16, hasChroma: true, mv: motionVector{-13 * 8, -11 * 8}}
+	tc.b = block{miRow: 8, miCol: 8, miSize: block16x16, hasChroma: true, mv: [2]motionVector{{-13 * 8, -11 * 8}}}
 	want := make([]int, 64)
 	for y := range 8 {
 		for x := range 8 {

@@ -154,9 +154,9 @@ func TestEstimateMotionField(t *testing.T) {
 
 // TestSavedMotionField checks savedMotionField against
 // refMotionFieldStorage, a transcription of Section 7.19, for frames of
-// random sizes whose blocks predict from reference frames before and
-// after them, by motion vectors up to and past REFMVS_LIMIT, or are
-// intra.
+// random sizes whose blocks predict from one or two reference frames
+// before and after them, by motion vectors up to and past REFMVS_LIMIT,
+// or are intra.
 func TestSavedMotionField(t *testing.T) {
 	saved := 0
 	for seed := range uint64(100) {
@@ -183,15 +183,20 @@ func TestSavedMotionField(t *testing.T) {
 				m.refFrame = [2]int8{intraFrame, noneFrame}
 				if r.IntN(4) > 0 {
 					m.refFrame[0] = int8(lastFrame + r.IntN(refsPerFrame))
-					if r.IntN(2) == 0 {
+					switch r.IntN(3) {
+					case 0:
 						m.refFrame[1] = intraFrame
+					case 1:
+						m.refFrame[1] = int8(lastFrame + (int(m.refFrame[0]-lastFrame)+1+r.IntN(refsPerFrame-1))%refsPerFrame)
 					}
 				}
-				for i := range m.mv {
-					m.mv[i] = int16(r.IntN(2*refMVsLimit+11) - refMVsLimit - 5)
+				for list := range m.mv {
+					for i := range m.mv[list] {
+						m.mv[list][i] = int16(r.IntN(2*refMVsLimit+11) - refMVsLimit - 5)
+						mvs[row][col][list][i] = int32(m.mv[list][i])
+					}
 				}
 				refFrames[row][col] = m.refFrame
-				mvs[row][col][0] = [2]int32{int32(m.mv[0]), int32(m.mv[1])}
 			}
 		}
 		wantRefs, wantMvs := refMotionFieldStorage(seq, hdr, refOrderHint, refFrames, mvs)

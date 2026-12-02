@@ -328,15 +328,15 @@ func randomScreenContent(r *rand.Rand, t *tileCoder) {
 	if t.f.hdr.AllowIntraBC && r.IntN(2) == 0 {
 		pred := t.predMV()
 		for range 64 {
-			b.mv = pred
+			b.mv[0] = pred
 			if r.IntN(4) > 0 {
 				// A source block anywhere in the tile up to the current
 				// block's bottom row.
 				y := t.miRowStart*4 + r.IntN((b.miRow-t.miRowStart)*4+1)
 				x := t.miColStart*4 + r.IntN((t.miColEnd-t.miColStart)*4)
-				b.mv = motionVector{int32(y-b.miRow*4) * 8, int32(x-b.miCol*4) * 8}
+				b.mv[0] = motionVector{int32(y-b.miRow*4) * 8, int32(x-b.miCol*4) * 8}
 			}
-			d0, d1 := b.mv[0]-pred[0], b.mv[1]-pred[1]
+			d0, d1 := b.mv[0][0]-pred[0], b.mv[0][1]-pred[1]
 			if t.isMVValid() && max(d0, -d0) <= 1<<14 && max(d1, -d1) <= 1<<14 {
 				b.useIntrabc = true
 				return

@@ -23,12 +23,15 @@ package av1
 // The mode info of a block of an inter frame, inter_frame_mode_info()
 // of Section 5.11.18 and the syntax below it, with the contexts of
 // Section 8.3.2. A block is intra, or predicted by a translation from one
-// reference frame: the syntax of the tools that later parts of the
-// decoder add, compound prediction, skip mode, inter-intra prediction,
-// overlapped block motion compensation and warped motion, is read where
-// it is coded, and a block that uses one of them returns an
-// UnsupportedError. Of these, the writing direction codes that none is
-// used. The reference frame may be of another size than the frame, as
+// reference frame or, with compound prediction, from two, whose
+// predictions it averages or weights by their distances from the frame;
+// skip mode predicts so from the two reference frames that
+// skip_mode_params() chooses. The syntax of the tools that later parts
+// of the decoder add, masked compound prediction, inter-intra
+// prediction, overlapped block motion compensation and warped motion,
+// is read where it is coded, and a block that uses one of them returns
+// an UnsupportedError; the writing direction codes that none is used.
+// A reference frame may be of another size than the frame, as
 // frame_size_with_refs() and superres code it, which the inter
 // prediction scales.
 
@@ -56,10 +59,11 @@ func (t *tileCoder) interFrameModeInfo() {
 		return
 	}
 	t.skipMode(seg)
-	if t.err != nil {
-		return
+	if b.skipMode {
+		b.skip = true
+	} else {
+		t.skipFlag()
 	}
-	t.skipFlag()
 	if !h.Segmentation.SegIDPreSkip {
 		t.interSegmentID(false)
 	}
@@ -179,18 +183,26 @@ func (t *tileCoder) setSegPredContext(predicted bool) {
 }
 
 // skipMode codes read_skip_mode(), Section 5.11.10, for the current
-// block of segment seg. A block that sets skip_mode returns an
-// UnsupportedError; the writing direction sets none.
+// block of segment seg, and sets skip_mode: when writing, to
+// b.skipMode, which must be one that the syntax can code.
 func (t *tileCoder) skipMode(seg int) {
-	h, b := t.f.hdr, &t.b
-	if h.segFeatureActive(seg, segLvlSkip) || h.segFeatureActive(seg, segLvlRefFrame) || h.segFeatureActive(seg, segLvlGlobalMV) ||
-		!h.SkipModePresent || blockWidth(b.miSize) < 8 || blockHeight(b.miSize) < 8 {
-		return
+	f, h, b := t.f, t.f.hdr, &t.b
+	want := b.skipMode
+	b.skipMode = false
+	if !h.segFeatureActive(seg, segLvlSkip) && !h.segFeatureActive(seg, segLvlRefFrame) && !h.segFeatureActive(seg, segLvlGlobalMV) &&
+		h.SkipModePresent && blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 {
+		// The context of Section 8.3.2 for skip_mode.
+		ctx := 0
+		if b.availU && f.refs[t.mi(b.miRow-1, b.miCol)].skipMode {
+			ctx++
+		}
+		if b.availL && f.refs[t.mi(b.miRow, b.miCol-1)].skipMode {
+			ctx++
+		}
+		b.skipMode = t.symbol(t.cdf.skipMode[ctx][:], b2i(want)) == 1
 	}
-	ctx := 0
-	// SkipModes of every block decoded is 0.
-	if t.symbol(t.cdf.skipMode[ctx][:], 0) == 1 {
-		t.err = UnsupportedError("skip mode")
+	if t.enc != nil && b.skipMode != want {
+		panic("av1: encoder chose a skip_mode the syntax cannot code")
 	}
 }
 
@@ -202,6 +214,8 @@ func (t *tileCoder) isInterSyntax() {
 	seg := b.segmentID
 	isInter := b.isInter
 	switch {
+	case b.skipMode:
+		isInter = true
 	case h.segFeatureActive(seg, segLvlRefFrame):
 		isInter = h.Segmentation.FeatureData[seg][segLvlRefFrame] != intraFrame
 	case h.segFeatureActive(seg, segLvlGlobalMV):
@@ -239,16 +253,17 @@ func (t *tileCoder) intraBlockModeInfo() {
 	t.intraModeInfo(t.cdf.yMode[sizeGroup[b.miSize]][:])
 }
 
-// interBlockModeInfo codes inter_block_mode_info(), Section 5.11.23, for
-// a block that predicts from one reference frame: read_ref_frames(), the
-// motion vector prediction of find_mv_stack(), YMode and RefMvIdx,
-// assign_mv(), read_interintra_mode(), read_motion_mode() and the
-// interpolation filters. When writing, RefFrame[ 0 ], YMode, RefMvIdx,
-// the motion vector of NEWMV and the interpolation filters that the
-// syntax codes are those the chooser set; the motion vector of another
-// mode is the one that the prediction gives.
+// interBlockModeInfo codes inter_block_mode_info(), Section 5.11.23:
+// read_ref_frames(), the motion vector prediction of find_mv_stack(),
+// YMode and RefMvIdx, assign_mv(), read_interintra_mode(),
+// read_motion_mode(), read_compound_type() and the interpolation
+// filters. When writing, RefFrame, YMode, RefMvIdx, the motion vectors
+// of the lists that code a difference, compound_idx and the
+// interpolation filters that the syntax codes are those the chooser
+// set; the motion vectors of the other lists are those that the
+// prediction gives.
 func (t *tileCoder) interBlockModeInfo() {
-	h, b := t.f.hdr, &t.b
+	b := &t.b
 	b.paletteSizeY, b.paletteSizeUV = 0, 0
 	b.useFilterIntra = false
 	b.uvMode, b.angleDeltaY, b.angleDeltaUV = dcPred, 0, 0
@@ -256,15 +271,13 @@ func (t *tileCoder) interBlockModeInfo() {
 	if t.err != nil {
 		return
 	}
-	ref := b.refFrame[0]
 	t.findMVStack()
 	t.interMode()
 	t.assignMV()
 	if t.err != nil {
 		return
 	}
-	if b.yMode == globalMV && h.GmType[ref] > Translation && !h.ForceIntegerMV &&
-		blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 && !t.isScaled(ref) {
+	if t.globalWarp() {
 		// The block warp process of Section 7.11.3.5 may predict it; a
 		// reference frame that is_scaled() is predicted from by the
 		// motion vector that global motion gives the block.
@@ -279,43 +292,83 @@ func (t *tileCoder) interBlockModeInfo() {
 	if t.err != nil {
 		return
 	}
+	t.compoundType()
+	if t.err != nil {
+		return
+	}
 	t.interpFilters()
 	if t.uses != nil {
-		t.uses.inter++
-		t.uses.interModes[b.yMode-nearestMV]++
-		t.uses.dualFilter += b2i(b.interpFilter[0] != b.interpFilter[1])
-		t.uses.scaled += b2i(t.isScaled(ref))
-		t.uses.temporal += b2i(t.stack.temporal)
+		u := t.uses
+		u.inter++
+		u.dualFilter += b2i(b.interpFilter[0] != b.interpFilter[1])
+		u.scaled += b2i(t.isScaled(b.refFrame[0]) || t.isCompound() && t.isScaled(b.refFrame[1]))
+		u.temporal += b2i(t.stack.temporal)
+		if t.isCompound() {
+			u.compoundModes[b.yMode-nearestNearestMV]++
+			u.distance += b2i(b.compoundIdx == 0)
+			u.unidirectional += b2i(sameDirection(b.refFrame[0], b.refFrame[1]))
+			u.skipMode += b2i(b.skipMode)
+		} else {
+			u.interModes[b.yMode-nearestMV]++
+		}
 	}
 }
 
-// readRefFrames codes read_ref_frames(), Section 5.11.25, without
-// skip_mode, and sets RefFrame: when writing, RefFrame[ 0 ] is
-// b.refFrame[ 0 ], which must be the one the segment features give, if
-// they give one. A block that codes comp_mode for compound prediction
-// returns an UnsupportedError.
+// globalWarp reports whether the block warp process of Section 7.11.3.5
+// may predict a list of the current block from global motion, which
+// the inter prediction process of Section 7.11.3.1 chooses by the
+// condition of useWarp equal to 2 before it knows whether the warp is
+// valid: a block of GLOBALMV or GLOBAL_GLOBALMV of 8 × 8 samples or
+// more, without force_integer_mv, whose reference frame has global
+// motion other than a translation and is not is_scaled().
+func (t *tileCoder) globalWarp() bool {
+	h, b := t.f.hdr, &t.b
+	if b.yMode != globalMV && b.yMode != globalGlobalMV || h.ForceIntegerMV || blockWidth(b.miSize) < 8 || blockHeight(b.miSize) < 8 {
+		return false
+	}
+	for list := range 1 + b2i(t.isCompound()) {
+		if ref := b.refFrame[list]; h.GmType[ref] > Translation && !t.isScaled(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+// readRefFrames codes read_ref_frames(), Section 5.11.25, and sets
+// RefFrame: when writing, to b.refFrame, a single reference frame whose
+// second list is NONE or INTRA_FRAME, or a pair of reference frames that
+// the syntax can code, which must be the one that skip mode or the
+// segment features give, if they give one.
 func (t *tileCoder) readRefFrames() {
 	h, b := t.f.hdr, &t.b
 	seg := b.segmentID
-	ref := b.refFrame[0]
+	want := b.refFrame
+	if want[1] <= intraFrame {
+		want[1] = noneFrame
+	}
+	refs := [2]int8{want[0], noneFrame}
 	switch {
+	case b.skipMode:
+		refs = [2]int8{int8(h.SkipModeFrame[0]), int8(h.SkipModeFrame[1])}
 	case h.segFeatureActive(seg, segLvlRefFrame):
-		ref = int8(h.Segmentation.FeatureData[seg][segLvlRefFrame])
+		refs[0] = int8(h.Segmentation.FeatureData[seg][segLvlRefFrame])
 	case h.segFeatureActive(seg, segLvlSkip) || h.segFeatureActive(seg, segLvlGlobalMV):
-		ref = lastFrame
+		refs[0] = lastFrame
 	default:
+		compound := false
 		if h.ReferenceSelect && min(numW4[b.miSize], numH4[b.miSize]) >= 2 {
-			if t.symbol(t.cdf.compMode[t.compModeCtx()][:], 0) == 1 {
-				t.err = UnsupportedError("compound prediction")
-				return
-			}
+			compound = t.symbol(t.cdf.compMode[t.compModeCtx()][:], b2i(want[1] > intraFrame)) == 1
 		}
-		ref = t.singleRef(ref)
+		if compound {
+			refs = t.compRefs(want)
+		} else {
+			refs[0] = t.singleRef(want[0])
+		}
 	}
-	if t.enc != nil && ref != b.refFrame[0] {
-		panic("av1: encoder chose a reference frame against the segment features")
+	if t.enc != nil && refs != want {
+		panic("av1: encoder chose reference frames that the syntax cannot code")
 	}
-	b.refFrame = [2]int8{ref, noneFrame}
+	b.refFrame = refs
 }
 
 // singleRef codes single_ref_p1 to single_ref_p6 of read_ref_frames(),
@@ -347,6 +400,98 @@ func (t *tileCoder) singleRef(ref int8) int8 {
 		return last2Frame
 	}
 	return lastFrame
+}
+
+// compRefs codes the reference frames of a compound block in
+// read_ref_frames(), comp_ref_type and then uni_comp_ref to
+// uni_comp_ref_p2 for two from the same group, or comp_ref to
+// comp_ref_p2 and comp_bwdref and comp_bwdref_p1 for one from LAST_FRAME
+// to GOLDEN_FRAME and one from BWDREF_FRAME to ALTREF_FRAME, and returns
+// RefFrame: refs when writing, which must be a pair that they can code.
+func (t *tileCoder) compRefs(refs [2]int8) [2]int8 {
+	c := t.cdf
+	// The contexts of Section 8.3.2: uni_comp_ref is that of
+	// single_ref_p1, uni_comp_ref_p1 compares LAST2_FRAME with
+	// LAST3_FRAME and GOLDEN_FRAME, uni_comp_ref_p2 is that of
+	// comp_ref_p2, and the others compare the frames that each chooses
+	// between.
+	n := t.countRefs
+	if t.symbol(c.compRefType[t.compRefTypeCtx()][:], b2i(!sameDirection(refs[0], refs[1]))) == 0 {
+		if t.symbol(c.uniCompRef[refCountCtx(n(lastFrame)+n(last2Frame)+n(last3Frame)+n(goldenFrame), n(bwdrefFrame)+n(altref2Frame)+n(altrefFrame))][0][:], b2i(refs[0] == bwdrefFrame)) == 1 {
+			return [2]int8{bwdrefFrame, altrefFrame}
+		}
+		if t.symbol(c.uniCompRef[refCountCtx(n(last2Frame), n(last3Frame)+n(goldenFrame))][1][:], b2i(refs[1] > last2Frame)) == 0 {
+			return [2]int8{lastFrame, last2Frame}
+		}
+		if t.symbol(c.uniCompRef[refCountCtx(n(last3Frame), n(goldenFrame))][2][:], b2i(refs[1] == goldenFrame)) == 1 {
+			return [2]int8{lastFrame, goldenFrame}
+		}
+		return [2]int8{lastFrame, last3Frame}
+	}
+	var ref0, ref1 int8
+	if t.symbol(c.compRef[refCountCtx(n(lastFrame)+n(last2Frame), n(last3Frame)+n(goldenFrame))][0][:], b2i(refs[0] >= last3Frame)) == 0 {
+		ref0 = lastFrame + int8(t.symbol(c.compRef[refCountCtx(n(lastFrame), n(last2Frame))][1][:], b2i(refs[0] == last2Frame)))
+	} else {
+		ref0 = last3Frame + int8(t.symbol(c.compRef[refCountCtx(n(last3Frame), n(goldenFrame))][2][:], b2i(refs[0] == goldenFrame)))
+	}
+	if t.symbol(c.compBwdRef[refCountCtx(n(bwdrefFrame)+n(altref2Frame), n(altrefFrame))][0][:], b2i(refs[1] == altrefFrame)) == 0 {
+		ref1 = bwdrefFrame + int8(t.symbol(c.compBwdRef[refCountCtx(n(bwdrefFrame), n(altref2Frame))][1][:], b2i(refs[1] == altref2Frame)))
+	} else {
+		ref1 = altrefFrame
+	}
+	return [2]int8{ref0, ref1}
+}
+
+// sameDirection is is_samedir_ref_pair( ref0, ref1 ) of Section 8.3.2:
+// whether the two reference frames are both from LAST_FRAME to
+// GOLDEN_FRAME, or both from BWDREF_FRAME to ALTREF_FRAME.
+func sameDirection(ref0, ref1 int8) bool { return (ref0 >= bwdrefFrame) == (ref1 >= bwdrefFrame) }
+
+// compRefTypeCtx is the context of Section 8.3.2 for comp_ref_type.
+func (t *tileCoder) compRefTypeCtx() int {
+	b := &t.b
+	above0, above1, left0, left1 := t.aboveRef[0], t.aboveRef[1], t.leftRef[0], t.leftRef[1]
+	aboveIntra, leftIntra := above0 <= intraFrame, left0 <= intraFrame
+	aboveCompInter := b.availU && !aboveIntra && above1 > intraFrame
+	leftCompInter := b.availL && !leftIntra && left1 > intraFrame
+	aboveUniComp := aboveCompInter && sameDirection(above0, above1)
+	leftUniComp := leftCompInter && sameDirection(left0, left1)
+	switch {
+	case b.availU && !aboveIntra && b.availL && !leftIntra:
+		samedir := b2i(sameDirection(above0, left0))
+		switch {
+		case !aboveCompInter && !leftCompInter:
+			return 1 + 2*samedir
+		case !aboveCompInter:
+			if !leftUniComp {
+				return 1
+			}
+			return 3 + samedir
+		case !leftCompInter:
+			if !aboveUniComp {
+				return 1
+			}
+			return 3 + samedir
+		case !aboveUniComp && !leftUniComp:
+			return 0
+		case !aboveUniComp || !leftUniComp:
+			return 2
+		}
+		return 3 + b2i((above0 == bwdrefFrame) == (left0 == bwdrefFrame))
+	case b.availU && b.availL:
+		switch {
+		case aboveCompInter:
+			return 1 + 2*b2i(aboveUniComp)
+		case leftCompInter:
+			return 1 + 2*b2i(leftUniComp)
+		}
+		return 2
+	case aboveCompInter:
+		return 4 * b2i(aboveUniComp)
+	case leftCompInter:
+		return 4 * b2i(leftUniComp)
+	}
+	return 2
 }
 
 // countRefs is count_refs( frameType ) of Section 8.3.2: how many of the
@@ -405,17 +550,24 @@ func (t *tileCoder) compModeCtx() int {
 	return 1
 }
 
-// interMode codes the YMode of inter_block_mode_info(), with new_mv,
-// zero_mv and ref_mv, or GLOBALMV in a segment that skips or uses
-// global motion, and RefMvIdx with drl_mode, against the stack that
-// findMVStack has built. When writing, they are b.yMode and b.refMvIdx,
-// which must be ones that the syntax can code.
+// interMode codes the YMode of inter_block_mode_info(): NEAREST_NEARESTMV
+// for skip mode, GLOBALMV in a segment that skips or uses global
+// motion, compound_mode for a compound block, and new_mv, zero_mv and
+// ref_mv for another; and RefMvIdx with drl_mode, against the stack
+// that findMVStack has built. When writing, they are b.yMode and
+// b.refMvIdx, which must be ones that the syntax can code.
 func (t *tileCoder) interMode() {
 	h, b, s := t.f.hdr, &t.b, &t.stack
 	mode, idx := b.yMode, b.refMvIdx
 	switch {
+	case b.skipMode:
+		mode = nearestNearestMV
 	case h.segFeatureActive(b.segmentID, segLvlSkip) || h.segFeatureActive(b.segmentID, segLvlGlobalMV):
 		mode = globalMV
+	case t.isCompound():
+		// The context of Section 8.3.2 for compound_mode.
+		ctx := compoundModeCtxMap[s.refMVCtx>>1][min(s.newMVCtx, compNewMVCtxs-1)]
+		mode = nearestNearestMV + predMode(t.symbol(t.cdf.compoundMode[ctx][:], int(mode-nearestNearestMV)))
 	case t.symbol(t.cdf.newMV[s.newMVCtx][:], b2i(mode != newMV)) == 0:
 		mode = newMV
 	case t.symbol(t.cdf.zeroMV[s.zeroMVCtx][:], b2i(mode != globalMV)) == 0:
@@ -426,21 +578,25 @@ func (t *tileCoder) interMode() {
 		mode = nearMV
 	}
 	if t.enc != nil && mode != b.yMode {
-		panic("av1: encoder chose an inter mode against the segment features")
+		panic("av1: encoder chose an inter mode that the syntax cannot code")
 	}
 	b.yMode = mode
 	// drl_mode reads which entry of the stack the mode takes, from the
-	// first for NEWMV or the second for NEARMV, while there are more.
+	// first for NEWMV and NEW_NEWMV or the second for a mode that
+	// has_nearmv(), while there are more.
 	refMvIdx := 0
-	switch mode {
-	case newMV:
+	coded := false
+	switch {
+	case mode == newMV || mode == newNewMV:
+		coded = true
 		for i := 0; i < 2 && s.n > i+1; i++ {
 			refMvIdx = i + t.symbol(t.cdf.drlMode[s.drlCtx[i]][:], b2i(idx > i))
 			if refMvIdx == i {
 				break
 			}
 		}
-	case nearMV:
+	case hasNearMV(mode):
+		coded = true
 		refMvIdx = 1
 		for i := 1; i < 3 && s.n > i+1; i++ {
 			refMvIdx = i + t.symbol(t.cdf.drlMode[s.drlCtx[i]][:], b2i(idx > i))
@@ -449,56 +605,90 @@ func (t *tileCoder) interMode() {
 			}
 		}
 	}
-	if t.enc != nil && (mode == newMV || mode == nearMV) && refMvIdx != idx {
+	if t.enc != nil && coded && refMvIdx != idx {
 		panic("av1: encoder chose a RefMvIdx the syntax cannot code")
 	}
 	b.refMvIdx = refMvIdx
 }
 
-// interPredMV is PredMv[ 0 ] as assign_mv( 0 ) sets it for the current
-// block, an inter block whose YMode and RefMvIdx are set, from the stack
-// that findMVStack has built.
-func (t *tileCoder) interPredMV() motionVector {
-	b, s := &t.b, &t.stack
-	if b.yMode == globalMV {
-		return s.globalMV
-	}
-	pos := b.refMvIdx
-	if b.yMode == nearestMV || b.yMode == newMV && s.n <= 1 {
-		pos = 0
-	}
-	return s.mvs[pos]
+// compoundModeCtxMap is Compound_Mode_Ctx_Map of Section 8.3.2.
+var compoundModeCtxMap = [3][compNewMVCtxs]int{
+	{0, 1, 1, 1, 1},
+	{1, 2, 3, 4, 4},
+	{4, 4, 5, 6, 7},
 }
 
-// assignMV codes assign_mv( 0 ), Section 5.11.26, for an inter block,
-// and sets Mv[ 0 ]: PredMv[ 0 ], or with NEWMV PredMv[ 0 ] plus the
-// difference that read_mv() codes, which when writing gives b.mv. A
-// motion vector that is_mv_valid() rejects is a FormatError.
+// hasNearMV is has_nearmv() of Section 5.11.23: whether the inter mode
+// takes a list from an entry of the stack after the first.
+func hasNearMV(mode predMode) bool {
+	return mode == nearMV || mode == nearNearMV || mode == nearNewMV || mode == newNearMV
+}
+
+// listMode is get_mode( refList ) of Section 5.11.26: the mode of a
+// block that predicts from one reference frame that the inter mode
+// mode gives the list refList.
+func listMode(mode predMode, refList int) predMode {
+	if mode < nearestNearestMV {
+		return mode
+	}
+	return compoundListModes[mode-nearestNearestMV][refList]
+}
+
+// compoundListModes holds what get_mode() gives each list of the
+// compound modes, from NEAREST_NEARESTMV.
+var compoundListModes = [compoundModes][2]predMode{
+	{nearestMV, nearestMV}, {nearMV, nearMV}, {nearestMV, newMV}, {newMV, nearestMV},
+	{nearMV, newMV}, {newMV, nearMV}, {globalMV, globalMV}, {newMV, newMV},
+}
+
+// interPredMV is PredMv[ refList ] as assign_mv() sets it for the
+// current block, an inter block whose YMode and RefMvIdx are set, from
+// the stack that findMVStack has built.
+func (t *tileCoder) interPredMV(refList int) motionVector {
+	b, s := &t.b, &t.stack
+	mode := listMode(b.yMode, refList)
+	if mode == globalMV {
+		return s.globalMVs[refList]
+	}
+	pos := b.refMvIdx
+	if mode == nearestMV || mode == newMV && s.n <= 1 {
+		pos = 0
+	}
+	return s.mvs[pos][refList]
+}
+
+// assignMV codes assign_mv( isCompound ), Section 5.11.26, for an inter
+// block, and sets Mv for each list of the block: PredMv, or for a list
+// of NEWMV PredMv plus the difference that read_mv() codes, which when
+// writing gives b.mv. A motion vector that is_mv_valid() rejects is a
+// FormatError.
 func (t *tileCoder) assignMV() {
 	b := &t.b
-	pred := t.interPredMV()
-	if b.yMode == newMV {
-		b.mv = t.readMV(0, pred)
-	} else {
-		b.mv = pred
-	}
-	for _, v := range b.mv {
-		if max(v, -v) >= 1<<14 {
-			if t.enc != nil {
-				panic("av1: encoder chose a motion vector that is_mv_valid() rejects")
+	for list := range 1 + b2i(t.isCompound()) {
+		pred := t.interPredMV(list)
+		if listMode(b.yMode, list) == newMV {
+			b.mv[list] = t.readMV(0, list, pred)
+		} else {
+			b.mv[list] = pred
+		}
+		for _, v := range b.mv[list] {
+			if max(v, -v) >= 1<<14 {
+				if t.enc != nil {
+					panic("av1: encoder chose a motion vector that is_mv_valid() rejects")
+				}
+				t.err = FormatError("motion vector out of range")
+				return
 			}
-			t.err = FormatError("motion vector out of range")
-			return
 		}
 	}
 }
 
-// interIntra codes read_interintra_mode( 0 ), Section 5.11.28, whose
-// interintra returns an UnsupportedError if it is set; the writing
+// interIntra codes read_interintra_mode( isCompound ), Section 5.11.28,
+// whose interintra returns an UnsupportedError if it is set; the writing
 // direction codes it unset.
 func (t *tileCoder) interIntra() {
 	b := &t.b
-	if !t.f.seq.EnableInterintraCompound || b.miSize < block8x8 || b.miSize > block32x32 {
+	if b.skipMode || !t.f.seq.EnableInterintraCompound || t.isCompound() || b.miSize < block8x8 || b.miSize > block32x32 {
 		return
 	}
 	if t.symbol(t.cdf.interIntra[sizeGroup[b.miSize]-1][:], 0) == 1 {
@@ -506,9 +696,10 @@ func (t *tileCoder) interIntra() {
 	}
 }
 
-// motionMode codes read_motion_mode( 0 ), Section 5.11.27, which reads
-// use_obmc or motion_mode where the block may use overlapped block
-// motion compensation or local warped motion. A block that uses either
+// motionMode codes read_motion_mode( isCompound ), Section 5.11.27,
+// which reads use_obmc or motion_mode where the block may use overlapped
+// block motion compensation or local warped motion: not with skip mode
+// or compound prediction. A block that uses either
 // returns an UnsupportedError, and so does one for which the syntax
 // reads motion_mode or use_obmc by the number of warp samples of
 // Section 7.10.4, which is that of warped motion; the writing direction
@@ -516,10 +707,10 @@ func (t *tileCoder) interIntra() {
 func (t *tileCoder) motionMode() {
 	h, b := t.f.hdr, &t.b
 	switch {
-	case !h.IsMotionModeSwitchable,
+	case b.skipMode, !h.IsMotionModeSwitchable,
 		min(blockWidth(b.miSize), blockHeight(b.miSize)) < 8,
-		!h.ForceIntegerMV && b.yMode == globalMV && h.GmType[b.refFrame[0]] > Translation,
-		!t.hasOverlappableCandidates():
+		!h.ForceIntegerMV && (b.yMode == globalMV || b.yMode == globalGlobalMV) && h.GmType[b.refFrame[0]] > Translation,
+		t.isCompound(), !t.hasOverlappableCandidates():
 		return
 	case !h.ForceIntegerMV && h.AllowWarpedMotion && !t.isScaled(b.refFrame[0]):
 		// The syntax reads motion_mode unless NumSamples is 0, and
@@ -533,6 +724,85 @@ func (t *tileCoder) motionMode() {
 	}
 }
 
+// compoundType codes read_compound_type( isCompound ), Section 5.11.29,
+// for a block that uses neither inter-intra prediction nor
+// LOCALWARP, and sets comp_group_idx and compound_idx: 0 and 1 for
+// COMPOUND_AVERAGE, which skip mode uses, or for a compound block 0 and
+// 0 for COMPOUND_DISTANCE. A compound block whose comp_group_idx is 1,
+// whose prediction a mask blends, returns an UnsupportedError; the
+// writing direction codes it 0. When writing, compound_idx is
+// b.compoundIdx, which must be 1 without enable_jnt_comp.
+func (t *tileCoder) compoundType() {
+	seq, b := t.f.seq, &t.b
+	want := b.compoundIdx
+	b.compGroupIdx, b.compoundIdx = 0, 1
+	if !b.skipMode && t.isCompound() {
+		if seq.EnableMaskedCompound && t.symbol(t.cdf.compGroupIdx[t.compGroupIdxCtx()][:], 0) == 1 {
+			b.compGroupIdx = 1
+			t.err = UnsupportedError("masked compound prediction")
+			return
+		}
+		if seq.EnableJntComp {
+			b.compoundIdx = t.symbol(t.cdf.compoundIdx[t.compoundIdxCtx()][:], want)
+		}
+	}
+	if t.enc != nil && t.isCompound() && b.compoundIdx != want {
+		panic("av1: encoder chose a compound_idx the syntax cannot code")
+	}
+}
+
+// compGroupIdxCtx is the context of Section 8.3.2 for comp_group_idx,
+// from the comp_group_idx of the compound blocks above and to the left,
+// and 3 for each that predicts from ALTREF_FRAME alone.
+func (t *tileCoder) compGroupIdxCtx() int {
+	f, b := t.f, &t.b
+	ctx := 0
+	if b.availU {
+		if t.aboveRef[1] > intraFrame {
+			ctx += int(f.refs[t.mi(b.miRow-1, b.miCol)].compGroupIdx)
+		} else if t.aboveRef[0] == altrefFrame {
+			ctx += 3
+		}
+	}
+	if b.availL {
+		if t.leftRef[1] > intraFrame {
+			ctx += int(f.refs[t.mi(b.miRow, b.miCol-1)].compGroupIdx)
+		} else if t.leftRef[0] == altrefFrame {
+			ctx += 3
+		}
+	}
+	return min(5, ctx)
+}
+
+// compoundIdxCtx is the context of Section 8.3.2 for compound_idx: 3
+// if the two reference frames are as far from the frame, plus the
+// compound_idx of the compound blocks above and to the left, and 1 for
+// each that predicts from ALTREF_FRAME alone.
+func (t *tileCoder) compoundIdxCtx() int {
+	f, h, b := t.f, t.f.hdr, &t.b
+	fwd := relativeDist(f.seq, h.OrderHints[b.refFrame[0]], h.OrderHint)
+	bck := relativeDist(f.seq, h.OrderHints[b.refFrame[1]], h.OrderHint)
+	ctx := 0
+	if max(fwd, -fwd) == max(bck, -bck) {
+		ctx = 3
+	}
+	if b.availU {
+		if t.aboveRef[1] > intraFrame {
+			ctx += int(f.refs[t.mi(b.miRow-1, b.miCol)].compoundIdx)
+		} else if t.aboveRef[0] == altrefFrame {
+			ctx++
+		}
+	}
+	if b.availL {
+		if t.leftRef[1] > intraFrame {
+			ctx += int(f.refs[t.mi(b.miRow, b.miCol-1)].compoundIdx)
+		} else if t.leftRef[0] == altrefFrame {
+			ctx++
+		}
+	}
+	return ctx
+}
+
 // interpFilters codes the interp_filter of inter_block_mode_info(),
 // Section 5.11.23, and sets it by dir: to interpolation_filter unless it
 // is SWITCHABLE, and otherwise, when writing, to b.interpFilter where the
@@ -544,9 +814,17 @@ func (t *tileCoder) interpFilters() {
 		b.interpFilter = [2]InterpolationFilter{h.InterpolationFilter, h.InterpolationFilter}
 		return
 	}
-	// needs_interp_filter(), without skip_mode and LOCALWARP.
+	// needs_interp_filter(), without LOCALWARP.
 	large := min(blockWidth(b.miSize), blockHeight(b.miSize)) >= 8
-	needs := !large || b.yMode != globalMV || h.GmType[b.refFrame[0]] == Translation
+	needs := true
+	switch {
+	case b.skipMode:
+		needs = false
+	case large && b.yMode == globalMV:
+		needs = h.GmType[b.refFrame[0]] == Translation
+	case large && b.yMode == globalGlobalMV:
+		needs = h.GmType[b.refFrame[0]] == Translation || h.GmType[b.refFrame[1]] == Translation
+	}
 	dirs := 1
 	if t.f.seq.EnableDualFilter {
 		dirs = 2
@@ -564,11 +842,12 @@ func (t *tileCoder) interpFilters() {
 }
 
 // interpFilterCtx is the context of Section 8.3.2 for interp_filter in
-// direction dir, from the filters of the blocks to the left and above
-// that predict from the same reference frame as the current block.
+// direction dir, by whether the current block is compound, from the
+// filters of the blocks to the left and above that predict from its
+// first reference frame.
 func (t *tileCoder) interpFilterCtx(dir int) int {
 	f, b := t.f, &t.b
-	ctx := (dir & 1) * 2 * 4
+	ctx := ((dir&1)*2 + b2i(t.isCompound())) * 4
 	leftType, aboveType := InterpolationFilter(3), InterpolationFilter(3)
 	if b.availL {
 		if r := &f.refs[t.mi(b.miRow, b.miCol-1)]; r.refFrame[0] == b.refFrame[0] || r.refFrame[1] == b.refFrame[0] {
@@ -595,14 +874,18 @@ func (t *tileCoder) interpFilterCtx(dir int) int {
 
 // setRefs records the mode info units of the current block, rows rows
 // and cols columns from its top left, as decode_block() stores
-// RefFrames, IsInters, Mvs and InterpFilters, for the motion vector
-// prediction and the inter prediction of later blocks.
+// RefFrames, IsInters, SkipModes, CompGroupIdxs, CompoundIdxs, Mvs and
+// InterpFilters, for the motion vector prediction, the inter prediction
+// and the contexts of later blocks.
 func (t *tileCoder) setRefs(rows, cols int) {
 	b := &t.b
-	r := miRef{written: true, isInter: b.isInter, refFrame: b.refFrame}
+	r := miRef{written: true, isInter: b.isInter, skipMode: b.skipMode, refFrame: b.refFrame}
 	if b.isInter {
-		r.mv = [2]int16{int16(b.mv[0]), int16(b.mv[1])}
+		for list := range 1 + b2i(t.isCompound()) {
+			r.mv[list] = [2]int16{int16(b.mv[list][0]), int16(b.mv[list][1])}
+		}
 		r.filter = b.interpFilter
+		r.compGroupIdx, r.compoundIdx = uint8(b.compGroupIdx), uint8(b.compoundIdx)
 	}
 	for y := range rows {
 		i := t.mi(b.miRow+y, b.miCol)
