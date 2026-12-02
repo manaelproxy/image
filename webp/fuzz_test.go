@@ -189,23 +189,131 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 	}
 }
 
+// fuzzMetadata returns an ICC profile, Exif and XMP read from data. Its
+// first byte puts a byte-order mark before the Exif, little-endian when
+// bit 0 is set and big-endian when bit 1 is, so that valid Exif is
+// common; the next three bytes are the lengths of the three, whose bytes
+// follow, each as many as are left. It also returns whether the metadata
+// is valid, as Options documents it.
+func fuzzMetadata(data []byte) (icc, exif, xmp []byte, valid bool) {
+	if len(data) < 4 {
+		return nil, nil, nil, true
+	}
+	mark, lengths, rest := data[0], data[1:4], data[4:]
+	take := func(n uint8) []byte {
+		b := rest[:min(int(n), len(rest))]
+		rest = rest[len(b):]
+		return b
+	}
+	icc, exif, xmp = take(lengths[0]), take(lengths[1]), take(lengths[2])
+	switch {
+	case mark&1 != 0:
+		exif = append([]byte("II*\x00"), exif...)
+	case mark&2 != 0:
+		exif = append([]byte("MM\x00*"), exif...)
+	}
+	valid = len(exif) == 0 || bytes.HasPrefix(exif, []byte("II*\x00")) || bytes.HasPrefix(exif, []byte("MM\x00*"))
+	return icc, exif, xmp, valid
+}
+
+// checkMetadata checks that the file data holds the metadata chunks of
+// icc, exif and xmp, with their bytes, in the order of RFC 9649, Section
+// 2.7, and the 'VP8X' flags of exactly those chunks, and that a file
+// without metadata is in the extended format only when it needs to be,
+// for animation or an 'ALPH' chunk.
+func checkMetadata(t *testing.T, data, icc, exif, xmp []byte) {
+	t.Helper()
+	var want []chunk
+	var flags byte
+	if len(icc) != 0 {
+		want, flags = append(want, chunk{"ICCP", icc}), flags|vp8xICCFlag
+	}
+	if len(exif) != 0 {
+		want, flags = append(want, chunk{"EXIF", exif}), flags|vp8xExifFlag
+	}
+	if len(xmp) != 0 {
+		want, flags = append(want, chunk{"XMP ", xmp}), flags|vp8xXMPFlag
+	}
+	cs := chunksOf(t, data)
+	var got []chunk
+	for i, c := range cs {
+		switch c.id {
+		case "ICCP":
+			// Section 2.7: right after 'VP8X', before 'ANIM' and the
+			// image data.
+			if i != 1 {
+				t.Fatalf("ICCP is chunk %d: %v", i, chunkIDs(t, data))
+			}
+		case "EXIF", "XMP ":
+			// Section 2.7: after the image data, 'EXIF' first.
+			for _, d := range cs[i+1:] {
+				if d.id != "EXIF" && d.id != "XMP " || c.id == "XMP " && d.id == "EXIF" {
+					t.Fatalf("%q is out of order: %v", c.id, chunkIDs(t, data))
+				}
+			}
+		default:
+			continue
+		}
+		got = append(got, c)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("metadata chunks %v, want %d", chunkIDs(t, data), len(want))
+	}
+	for i := range want {
+		if got[i].id != want[i].id || !bytes.Equal(got[i].data, want[i].data) {
+			t.Fatalf("metadata chunk %d is %q of %d bytes, want %q of %d bytes", i, got[i].id, len(got[i].data), want[i].id, len(want[i].data))
+		}
+	}
+	const metadataFlags = vp8xICCFlag | vp8xExifFlag | vp8xXMPFlag
+	switch cs[0].id {
+	case "VP8X":
+		if got := cs[0].data[0] & metadataFlags; got != flags {
+			t.Fatalf("VP8X metadata flags %#02x, want %#02x", got, flags)
+		}
+		if flags == 0 && cs[0].data[0]&vp8xAnimationFlag == 0 && cs[1].id != "ALPH" {
+			t.Fatalf("extended format without metadata, animation or ALPH: %v", chunkIDs(t, data))
+		}
+	default:
+		if flags != 0 {
+			t.Fatalf("metadata in the simple format: %v", chunkIDs(t, data))
+		}
+	}
+}
+
 // FuzzEncode encodes images of each type, content, origin and quality
-// with Encode, in both formats, and checks the properties that Encode
-// documents: it succeeds for every image of a valid size, and Decode
-// returns the image at the origin, exactly when lossless and with alpha
-// exact when lossy.
+// with Encode, in both formats, with metadata that fuzzMetadata reads,
+// and checks the properties that Encode documents: it succeeds for every
+// image of a valid size with valid metadata, returns a FormatError and
+// writes nothing for invalid metadata, writes the metadata chunks as
+// they are given, and Decode returns the image at the origin, exactly
+// when lossless and with alpha exact when lossy.
 func FuzzEncode(f *testing.F) {
-	f.Add(uint8(0), uint8(16), int8(0), int8(0), uint8(75), false, gradient(17, 9, 0x80).Pix)
-	f.Add(uint8(1), uint8(8), int8(-3), int8(5), uint8(100), true, gradient(9, 9, 0x40).Pix)
-	f.Add(uint8(2), uint8(0), int8(1), int8(1), uint8(1), false, []byte{0x00})
-	f.Add(uint8(3), uint8(4), int8(0), int8(-1), uint8(50), true, bytes.Repeat([]byte{0x10, 0x80, 0xf0}, 32))
-	f.Add(uint8(4), uint8(7), int8(2), int8(0), uint8(90), false, bytes.Repeat([]byte{0x03, 0xff, 0x00, 0x7f, 0x80}, 40))
-	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, quality uint8, lossless bool, pix []byte) {
+	f.Add(uint8(0), uint8(16), int8(0), int8(0), uint8(75), false, gradient(17, 9, 0x80).Pix, []byte(nil))
+	f.Add(uint8(1), uint8(8), int8(-3), int8(5), uint8(100), true, gradient(9, 9, 0x40).Pix, []byte{1, 3, 2, 1, 'i', 'c', 'c', 0, 0, 'x'})
+	f.Add(uint8(2), uint8(0), int8(1), int8(1), uint8(1), false, []byte{0x00}, []byte{2, 0, 4, 0, 0, 0, 0, 8})
+	f.Add(uint8(3), uint8(4), int8(0), int8(-1), uint8(50), true, bytes.Repeat([]byte{0x10, 0x80, 0xf0}, 32), []byte{0, 0, 4, 0, 'E', 'x', 'i', 'f'})
+	f.Add(uint8(4), uint8(7), int8(2), int8(0), uint8(90), false, bytes.Repeat([]byte{0x03, 0xff, 0x00, 0x7f, 0x80}, 40), []byte{0, 0, 0, 5, '<', 'x', '/', '>', 0})
+	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, quality uint8, lossless bool, pix, metadata []byte) {
 		src := fuzzImage(kind, int(width)%64+1, int(x0), int(y0), pix)
 		if src == nil {
 			return
 		}
-		got := decodeBoth(t, encode(t, src, &Options{Quality: int(quality), Lossless: lossless}))
+		icc, exif, xmp, valid := fuzzMetadata(metadata)
+		o := &Options{Quality: int(quality), Lossless: lossless, ICCProfile: icc, Exif: exif, XMP: xmp}
+		var buf bytes.Buffer
+		err := Encode(&buf, src, o)
+		if !valid {
+			var fe FormatError
+			if !errors.As(err, &fe) || buf.Len() != 0 {
+				t.Fatalf("Encode with invalid metadata: error %v, %d bytes written", err, buf.Len())
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		checkMetadata(t, buf.Bytes(), icc, exif, xmp)
+		got := decodeBoth(t, buf.Bytes())
 		d, err := imagetest.Compare(got, src, imagetest.CompareOptions{IgnoreHiddenColor: !lossless})
 		if err != nil {
 			t.Fatal(err)
@@ -309,18 +417,22 @@ func fuzzAnimation(cw, ch uint8, loopCount uint16, data []byte) *Animation {
 }
 
 // FuzzEncodeAll encodes animations of frames of each image type, size and
-// offset with EncodeAll, in both formats, and checks the properties that
-// EncodeAll documents: it succeeds exactly when every frame is inside the
-// canvas at even coordinates, and then DecodeAll returns the frames as they
-// were given, exactly when lossless and with alpha exact when lossy.
+// offset with EncodeAll, in both formats, with metadata that fuzzMetadata
+// reads, in the Animation or, when the first byte of metadata has bit 7
+// set, in the Options. It checks the properties that EncodeAll documents:
+// it succeeds exactly when every frame is inside the canvas at even
+// coordinates and the metadata is valid and in the Animation, and then
+// writes the metadata chunks as they are given, and DecodeAll returns the
+// frames as they were given, exactly when lossless and with alpha exact
+// when lossy.
 func FuzzEncodeAll(f *testing.F) {
 	seed := func(kind, w, x, y, bits uint8, m *image.NRGBA) []byte {
 		return append([]byte{kind, w - 1, x, y, bits, uint8(len(m.Pix)/4 - 1)}, m.Pix...)
 	}
-	f.Add(uint8(15), uint8(7), uint16(0), false, uint8(75), append(seed(0, 16, 0, 0, 100, gradient(16, 8, 0xff)), seed(0, 8, 4, 2, 0xc5, gradient(8, 4, 0x80))...))
-	f.Add(uint8(31), uint8(31), uint16(3), true, uint8(50), append(seed(1, 8, 2, 2, 0x40, gradient(8, 8, 0x40)), seed(4, 9, 10, 20, 0x80, gradient(9, 4, 0x80))...))
-	f.Add(uint8(9), uint8(9), uint16(1), false, uint8(90), seed(2, 10, 1, 0, 0, gradient(10, 2, 0xff)))
-	f.Fuzz(func(t *testing.T, cw, ch uint8, loopCount uint16, lossless bool, quality uint8, data []byte) {
+	f.Add(uint8(15), uint8(7), uint16(0), false, uint8(75), append(seed(0, 16, 0, 0, 100, gradient(16, 8, 0xff)), seed(0, 8, 4, 2, 0xc5, gradient(8, 4, 0x80))...), []byte(nil))
+	f.Add(uint8(31), uint8(31), uint16(3), true, uint8(50), append(seed(1, 8, 2, 2, 0x40, gradient(8, 8, 0x40)), seed(4, 9, 10, 20, 0x80, gradient(9, 4, 0x80))...), []byte{2, 3, 2, 1, 'i', 'c', 'c', 0, 0, 'x'})
+	f.Add(uint8(9), uint8(9), uint16(1), false, uint8(90), seed(2, 10, 1, 0, 0, gradient(10, 2, 0xff)), []byte{0x81, 0, 0, 3, '<', '/', '>'})
+	f.Fuzz(func(t *testing.T, cw, ch uint8, loopCount uint16, lossless bool, quality uint8, data, metadata []byte) {
 		a := fuzzAnimation(cw, ch, loopCount, data)
 		valid := len(a.Frames) > 0
 		canvas := image.Rect(0, 0, a.Config.Width, a.Config.Height)
@@ -328,7 +440,15 @@ func FuzzEncodeAll(f *testing.F) {
 			b := f.Image.Bounds()
 			valid = valid && b.In(canvas) && b.Min.X%2 == 0 && b.Min.Y%2 == 0
 		}
+		icc, exif, xmp, metadataValid := fuzzMetadata(metadata)
 		o := &Options{Quality: int(quality), Lossless: lossless}
+		if len(metadata) > 0 && metadata[0]&0x80 != 0 {
+			o.ICCProfile, o.Exif, o.XMP = icc, exif, xmp
+			metadataValid = len(icc) == 0 && len(exif) == 0 && len(xmp) == 0
+		} else {
+			a.ICCProfile, a.Exif, a.XMP = icc, exif, xmp
+		}
+		valid = valid && metadataValid
 		var buf bytes.Buffer
 		err := EncodeAll(&buf, a, o)
 		if !valid {
@@ -341,6 +461,7 @@ func FuzzEncodeAll(f *testing.F) {
 		if err != nil {
 			t.Fatalf("EncodeAll: %v", err)
 		}
+		checkMetadata(t, buf.Bytes(), a.ICCProfile, a.Exif, a.XMP)
 		got, err := DecodeAll(&buf)
 		if err != nil {
 			t.Fatalf("DecodeAll: %v", err)

@@ -23,8 +23,9 @@
 // WebP is specified by RFC 9649. The package covers still images, the
 // lossy (VP8, RFC 6386) and lossless (VP8L) formats, both with alpha, in
 // the simple and extended file formats, and animated images.
-// Metadata ('ICCP', 'EXIF', 'XMP ') is skipped when decoding and never
-// written. Images and canvases are at most 16383x16383 pixels.
+// Metadata ('ICCP', 'EXIF', 'XMP ') is skipped when decoding, and Encode
+// and EncodeAll write the ICC profile, Exif and XMP that they are given,
+// unparsed. Images and canvases are at most 16383x16383 pixels.
 //
 // The API follows image/jpeg and image/png. The decoder and the encoder
 // are written from the specifications, for the container and for the

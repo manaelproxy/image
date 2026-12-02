@@ -39,6 +39,9 @@ var (
 	fourCCALPH = riff.FourCC{'A', 'L', 'P', 'H'}
 	fourCCANIM = riff.FourCC{'A', 'N', 'I', 'M'}
 	fourCCANMF = riff.FourCC{'A', 'N', 'M', 'F'}
+	fourCCICCP = riff.FourCC{'I', 'C', 'C', 'P'}
+	fourCCEXIF = riff.FourCC{'E', 'X', 'I', 'F'}
+	fourCCXMP  = riff.FourCC{'X', 'M', 'P', ' '}
 )
 
 const (
@@ -51,6 +54,11 @@ const (
 	// maxRIFFSize is the largest value of the RIFF header's File Size
 	// field, RFC 9649, Section 2.4.
 	maxRIFFSize = 1<<32 - 10
+
+	// maxMetadataSize is the largest ICC profile, Exif or XMP that the
+	// package writes, 16 MiB, the bound that hdrpng applies to ICC
+	// profiles.
+	maxMetadataSize = 1 << 24
 
 	vp8xPayloadSize = 10 // RFC 9649, Section 2.7, Figure 7.
 
@@ -138,6 +146,16 @@ type Animation struct {
 	LoopCount int
 	// Frames are the frames in display order.
 	Frames []Frame
+
+	// ICCProfile is the ICC profile of the 'ICCP' chunk, RFC 9649,
+	// Section 2.7.1.4, Exif the Exif metadata of the 'EXIF' chunk and XMP
+	// the XMP packet of the 'XMP ' chunk, Section 2.7.1.5, each nil or
+	// empty when the file holds none. They are not parsed or applied, and
+	// EncodeAll writes them as they are given, in the forms that Options
+	// describes. DecodeAll leaves them nil.
+	ICCProfile []byte
+	Exif       []byte
+	XMP        []byte
 }
 
 // Frame is one frame of an Animation.
