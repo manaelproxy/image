@@ -45,6 +45,9 @@ func (r *renderer) blend(img *Image) {
 		for c := range planes {
 			planes[c] = r.plane(c, fx0, fy0, fx1, fy1)
 			r.chans[c].Pix = nil
+			if c < len(r.filtered) {
+				r.filtered[c].Pix = nil
+			}
 		}
 	}
 	out := make([][]float32, n)

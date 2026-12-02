@@ -122,8 +122,6 @@ func TestDecodeUnsupported(t *testing.T) {
 	}{
 		{"YCbCr", func(f *FrameHeader) { f.ColorTransform = ColorTransformYCbCr }, "YCbCr in a Modular frame"},
 		{"upsampling", func(f *FrameHeader) { f.Upsampling = 2 }, "upsampling of the colour channels"},
-		{"Gabor-like transform", func(f *FrameHeader) { f.Filter.Gaborish = true }, "restoration filters"},
-		{"edge-preserving filter", func(f *FrameHeader) { f.Filter.EPFIterations = 1 }, "restoration filters"},
 		{"VarDCT", func(f *FrameHeader) { f.Encoding = VarDCT }, "VarDCT frame"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

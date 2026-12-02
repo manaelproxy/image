@@ -30,30 +30,32 @@ const maxDecodedSamples = math.MaxInt / 8
 
 // Decode decodes the still image of codestream, whose headers h
 // ParseHeaders read for the given level, to its samples (Sneyers et al.
-// 2025, Sections 4.1.4, 7.3 and 9.3; the render pipeline that libjxl's
-// PassesDecoderState::PreparePipeline in lib/jxl/dec_cache.cc builds for
-// a Modular frame). The codestream holds a single frame, besides a
-// preview frame, which is skipped. Its channels are converted to
-// samples, an extra channel coded at a lower resolution is upsampled,
-// and a frame that is cropped or not blended by replacing the canvas is
-// blended onto a canvas of zeros, the reference frame that no earlier
-// frame filled.
+// 2025, Sections 4.1.4, 7.2, 7.3 and 9.3; the render pipeline that
+// libjxl's PassesDecoderState::PreparePipeline in lib/jxl/dec_cache.cc
+// builds for a Modular frame). The codestream holds a single frame,
+// besides a preview frame, which is skipped. Its channels are converted
+// to samples, the colour channels filtered by the restoration filters
+// that the frame header asks for, an extra channel coded at a lower
+// resolution is upsampled, and a frame that is cropped or not blended by
+// replacing the canvas is blended onto a canvas of zeros, the reference
+// frame that no earlier frame filled.
 //
 // The samples are those of libjxl's decoder, in the colour space of the
 // image. Integers of at most 16 bits are the samples of the channel,
 // clamped to the range of the bit depth; where libjxl computes in
-// floating point, to blend or upsample them, they are its result, rounded
-// to the nearest integer as libjxl rounds them into a buffer of 16-bit
-// samples. Other samples are its floating-point samples.
+// floating point, to filter, blend or upsample them, they are its
+// result, within the rounding of float32 for the filters, rounded to the
+// nearest integer as libjxl rounds them into a buffer of 16-bit samples.
+// Other samples are its floating-point samples.
 //
 // It returns a FormatError for a malformed codestream, io.ErrUnexpectedEOF
 // when it ends early, and an UnsupportedError for one that the package
 // cannot decode yet: an image of several frames, such as an animation, or
 // whose frame refers to others, a VarDCT frame, XYB or YCbCr in a Modular
 // frame, a frame that uses an LF frame or has patches, splines or noise,
-// the colour channels upsampled, and the restoration filters. An image or
-// a frame of more samples than an int counts, which only a 32-bit
-// platform reaches within the limits of a level, is unsupported too.
+// and the colour channels upsampled. An image or a frame of more samples
+// than an int counts, which only a 32-bit platform reaches within the
+// limits of a level, is unsupported too.
 func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 	fr, err := stillFrame(codestream, h, level)
 	if err != nil {
