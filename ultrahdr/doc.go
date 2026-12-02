@@ -100,15 +100,16 @@
 // profile, and a caller with a Display P3 or BT.2100 SDR rendition gives
 // the profile of that colour space.
 //
-// EncodeAll also writes the Exif and XMP metadata of the primary image,
-// Image.Exif and Image.XMP, which DecodeAll does not return yet. The Exif
-// is written as it is given, in the APP1 segment that JPEG files hold it
-// in. The primary image of a file with a gain map has one XMP packet, which
-// holds the GContainer directory, so EncodeAll parses Image.XMP as RDF/XML
-// and writes its properties into that packet, not its bytes; without a
-// gain map, the XMP is written as it is given. Neither is applied: the
-// values of their properties are not read, and an orientation in them is
-// not applied to the pixels.
+// DecodeAll returns, and EncodeAll writes, the Exif and XMP metadata of
+// the primary image, Image.Exif and Image.XMP. The Exif is returned and
+// written as it is, in the APP1 segment that JPEG files hold it in. The
+// primary image of a file with a gain map has one XMP packet, which holds
+// the GContainer directory, so EncodeAll parses Image.XMP as RDF/XML and
+// writes its properties into that packet, not its bytes, and DecodeAll
+// returns the properties of that packet other than the container's in a
+// packet serialized again; without a gain map, the XMP is returned and
+// written as it is. Neither is applied: the values of their properties
+// are not read, and an orientation in them is not applied to the pixels.
 //
 // # Registration
 //
@@ -147,11 +148,13 @@
 // primary image with its sides rounded up to whole minimum coded units,
 // MCUs, of up to 32 × 32 pixels, as image/jpeg allocates them. Besides the
 // images, DecodeAll joins the ICC profile, which up to 255 segments hold
-// in parts, into Image.ICCProfile, no larger than the file, and parses
-// each XMP packet, of at most 64 KiB, with up to a few MiB that do not add
-// up, since it parses one packet at a time. A program
-// that decodes Ultra HDR files from untrusted sources therefore bounds the
-// work itself, as the package example shows:
+// in parts, into Image.ICCProfile, no larger than the file, copies the
+// Exif and the XMP of the primary image, of at most 64 KiB each, which
+// one segment holds, into Image.Exif and Image.XMP, and parses each XMP
+// packet, of at most 64 KiB, with up to a few MiB that do not add up,
+// since it parses one packet at a time. A program that decodes Ultra HDR
+// files from untrusted sources therefore bounds the work itself, as the
+// package example shows:
 //
 //   - It limits the bytes it reads, for example with io.LimitReader or
 //     http.MaxBytesReader, since DecodeAll reads its input to the end,

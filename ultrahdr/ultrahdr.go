@@ -139,14 +139,27 @@ type Image struct {
 	// data that starts with its byte-order mark, "II*\x00" or "MM\x00*",
 	// without the "Exif\x00\x00" identifier that its APP1 segment puts
 	// before it, or nil if it has none. The gain map image has none.
-	// DecodeAll leaves it nil.
+	// DecodeAll returns the data of the first such segment as it is,
+	// which EncodeAll rejects if it does not start with a byte-order mark.
 	Exif []byte
 	// XMP is the XMP packet of the primary image, serialized in UTF-8, or
 	// nil if it has none. EncodeAll writes it as it is given in a file
 	// without a gain map, and otherwise writes its properties into the
 	// packet that holds the GContainer directory and hdrgm:Version, so it
 	// then uses none of the hdrgm, Container and Item namespaces, whose
-	// properties EncodeAll writes itself. DecodeAll leaves it nil.
+	// properties EncodeAll writes itself.
+	//
+	// DecodeAll returns the packet as the file holds it when the file
+	// signals no gain map. When it signals one, DecodeAll leaves out the
+	// properties in those namespaces, or that use them, and returns the
+	// others in a packet serialized again, which holds their names, values
+	// and languages but not the bytes of the file. It returns nil instead
+	// when none remains, when the packet is not RDF/XML in the form that
+	// EncodeAll reads, whose properties then cannot be told from the
+	// container's, or when the packet serialized again would be longer
+	// than the 65504 bytes that an APP1 segment holds, which a long
+	// xml:lang written with each property can make it. The XMP of the
+	// gain map image is returned as Metadata only.
 	XMP []byte
 	// GainMap is the gain map image as image/jpeg decodes it, an
 	// *image.Gray for a single-channel gain map or an *image.YCbCr for a

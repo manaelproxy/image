@@ -259,7 +259,9 @@ func jpegXMP(tb testing.TB, file []byte) []byte {
 // byte for byte and the XMP packet that the file holds, as webpmux
 // extracts them from the WebP file that it writes: for a file without a
 // gain map the XMP as given, and for one with a gain map the packet merged
-// with the container's, which holds the caller's values.
+// with the container's, which holds the caller's values. ultrahdr.DecodeAll
+// must return the Exif as given, and the XMP as given or, with a gain
+// map, the caller's values without the container's properties.
 func TestUltraHDREncodeMetadata(t *testing.T) {
 	ultrahdrApp.resolve(t)
 	var c imagetest.Case
@@ -302,6 +304,22 @@ func TestUltraHDREncodeMetadata(t *testing.T) {
 				d, err := ultrahdr.DecodeAll(bytes.NewReader(file))
 				if err != nil {
 					t.Fatal(err)
+				}
+				if !bytes.Equal(d.Exif, mc.exif) {
+					t.Errorf("DecodeAll returned Exif %q, want %q", d.Exif, mc.exif)
+				}
+				switch {
+				case !gainMap && !bytes.Equal(d.XMP, mc.xmp):
+					t.Errorf("DecodeAll returned XMP %q, want it as given", d.XMP)
+				case gainMap && len(mc.xmp) != 0:
+					for _, v := range []string{`="manael.org/x/image"`, ">An Ultra HDR title<"} {
+						if !bytes.Contains(d.XMP, []byte(v)) {
+							t.Errorf("DecodeAll returned XMP without %s:\n%s", v, d.XMP)
+						}
+					}
+					if bytes.Contains(d.XMP, []byte("hdrgm:")) || bytes.Contains(d.XMP, []byte("Container:")) {
+						t.Errorf("DecodeAll returned XMP with the container's properties:\n%s", d.XMP)
+					}
 				}
 				if gainMap {
 					if d.GainMap == nil {

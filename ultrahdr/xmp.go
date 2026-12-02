@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 
@@ -417,7 +418,7 @@ func primaryXMP(gainMapLength int64, extra *rdfPacket) []byte {
 	var attrs, elems []byte
 	if extra != nil {
 		about = extra.about
-		attrs, elems = extra.appendRDF(w, "   ")
+		attrs, elems, _ = extra.appendRDF(w, "   ", math.MaxInt)
 	}
 	return fmt.Appendf(nil, `<x:xmpmeta xmlns:x="%s">
  <rdf:RDF xmlns:rdf="%s">

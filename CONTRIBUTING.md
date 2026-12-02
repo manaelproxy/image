@@ -95,7 +95,9 @@ Ultra HDR decoding is checked on the files that `ultrahdr_app` assembles from a 
 
 Ultra HDR encoding is checked on the files that `ultrahdr.EncodeAll` writes from a gain map that `ultrahdr.GenerateGainMap` makes, single- and multi-channel, for each opaque corpus image and an HDR rendition made from it: `ultrahdr_app` must read each as an Ultra HDR file and report the metadata that `DecodeAll` returns, its libjpeg-turbo decoding of the primary image must match that of `image/jpeg` within a PSNR floor, and for a single-channel gain map its HDR rendition must be what the specification's formula gives for the gain map in the file, as above.
 
-The Exif and XMP that `ultrahdr.EncodeAll` writes are checked on a corpus image with and without a gain map: `ultrahdr_app` must still read a file with a gain map as above, and `cwebp`, which reads the file with libjpeg, must read the Exif byte for byte and the XMP packet that the file holds, as `webpmux` extracts them from the WebP file it writes. That packet is the XMP as given without a gain map, and the one merged with the container's otherwise.
+The Exif and XMP that `ultrahdr.EncodeAll` writes are checked on a corpus image with and without a gain map: `ultrahdr_app` must still read a file with a gain map as above, and `cwebp`, which reads the file with libjpeg, must read the Exif byte for byte and the XMP packet that the file holds, as `webpmux` extracts them from the WebP file it writes. That packet is the XMP as given without a gain map, and the one merged with the container's otherwise. `ultrahdr.DecodeAll` must return the Exif as given and the XMP as given, or with a gain map the caller's properties without the container's.
+
+The Exif that `ultrahdr.DecodeAll` returns is checked on files that `ultrahdr_app` encodes from the SDR and HDR renditions of a corpus image with big- and little-endian Exif given to it: `DecodeAll` must return the Exif byte for byte, and no XMP, since libultrahdr writes none.
 
 ### HDR PNG checks
 

@@ -64,6 +64,9 @@ const (
 type jpegImage struct {
 	// size is the number of bytes from SOI to the end of EOI.
 	size int
+	// exif is the payload of the first APP1 segment with the Exif
+	// identifier, without the identifier, or nil.
+	exif []byte
 	// xmp is the XMP packet of the first APP1 segment with the XMP
 	// namespace, without the namespace, or nil.
 	xmp []byte
@@ -200,11 +203,15 @@ func skipEntropyCoded(b []byte, i int) (int, error) {
 }
 
 // addSegment keeps the payload of an application segment that Ultra HDR
-// uses; pos is the offset of payload[0] in the image.
+// uses, or that holds the Exif of the image; pos is the offset of
+// payload[0] in the image.
 func (img *jpegImage) addSegment(m byte, payload []byte, pos int) {
 	switch m {
 	case markerAPP1:
-		if img.xmp == nil && bytes.HasPrefix(payload, []byte(xmpNamespace)) {
+		switch {
+		case img.exif == nil && bytes.HasPrefix(payload, []byte(exifSignature)):
+			img.exif = payload[len(exifSignature):]
+		case img.xmp == nil && bytes.HasPrefix(payload, []byte(xmpNamespace)):
 			img.xmp = payload[len(xmpNamespace):]
 		}
 	case markerAPP2:
