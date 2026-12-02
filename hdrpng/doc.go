@@ -70,6 +70,9 @@
 // Third Edition, and returns a FormatError before it writes anything for
 // those that the specification does not allow.
 //
+// Encode also writes the Exif and XMP of the Image, as they are given, in
+// eXIf and iTXt chunks after the colour chunks; Decode skips them.
+//
 // # Registration
 //
 // The package registers no format with image.RegisterFormat. A PNG

@@ -937,14 +937,15 @@ func pngChunkData(tb testing.TB, data []byte, typ string) ([]byte, bool) {
 }
 
 // ffmpegICCProfile returns the ICC profile that FFmpeg reads from the
-// APNG file data, as its png encoder writes it in the iCCP chunk of the
+// file data with the demuxer format, apng for an APNG file and image2
+// for a PNG file, as its png encoder writes it in the iCCP chunk of the
 // first frame, or nil when it reads none.
-func ffmpegICCProfile(tb testing.TB, data []byte) []byte {
+func ffmpegICCProfile(tb testing.TB, data []byte, format string) []byte {
 	tb.Helper()
 	dir := tb.TempDir()
 	writeFile(tb, dir, "in.png", data)
 	ffmpeg.run(tb, dir, "-nostdin", "-hide_banner", "-loglevel", "error",
-		"-f", "apng", "-i", "in.png", "-frames:v", "1", "-c:v", "png", "-f", "image2", "-update", "1", "out.png")
+		"-f", format, "-i", "in.png", "-frames:v", "1", "-c:v", "png", "-f", "image2", "-update", "1", "out.png")
 	b, ok := pngChunkData(tb, readFile(tb, filepath.Join(dir, "out.png")), "iCCP")
 	if !ok {
 		return nil
@@ -999,7 +1000,7 @@ func TestAPNGEncodeAllMetadata(t *testing.T) {
 						t.Fatal(err)
 					}
 					data := buf.Bytes()
-					if got := ffmpegICCProfile(t, data); !bytes.Equal(got, mc.icc) {
+					if got := ffmpegICCProfile(t, data, "apng"); !bytes.Equal(got, mc.icc) {
 						t.Errorf("FFmpeg read the ICC profile %q, want %q", got, mc.icc)
 					}
 					dir := t.TempDir()

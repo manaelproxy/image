@@ -24,6 +24,7 @@ package interop
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/draw"
 	"path/filepath"
@@ -154,6 +155,54 @@ func TestHDRPNGEncodeLinear(t *testing.T) {
 					}
 					checkFFmpegReads(t, m)
 				})
+			}
+		}
+	}
+}
+
+// TestHDRPNGEncodeMetadata encodes the corpus images as greyscale and
+// truecolour with alpha, at 8 and 16 bits, without colour chunks and with
+// a PQ cICP chunk, and with each set of metadata of webpMetadataCases,
+// the ICC profile named "ICC profile". FFmpeg must read the ICC profile
+// byte for byte when there is no cICP chunk; with one, it takes the cICP
+// chunk in precedence, as PNG Third Edition, Section 4.3, Table 1, has
+// it, and drops the profile. cwebp, which reads the file with libpng, must
+// read the Exif and XMP, as webpmux extracts them from the WebP file that
+// it writes; libpng checks the header of an ICC profile, which the test
+// profile does not have, so cwebp is not given it. FFmpeg must decode the
+// samples that hdrpng.Decode returns and read back the colour chunks, as
+// checkFFmpegReads checks.
+func TestHDRPNGEncodeMetadata(t *testing.T) {
+	pq := &hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}
+	for _, c := range hdrpngImages(t) {
+		b := c.Image.Bounds()
+		for name, dst := range map[string]draw.Image{
+			"gray": image.NewGray(b), "gray16": image.NewGray16(b),
+			"nrgba": image.NewNRGBA(b), "nrgba64": image.NewNRGBA64(b),
+		} {
+			draw.Draw(dst, b, c.Image, b.Min, draw.Src)
+			for _, cicp := range []*hdrpng.CICP{nil, pq} {
+				for _, mc := range webpMetadataCases {
+					t.Run(fmt.Sprintf("%s/%s/cicp=%v/%s", c.Name, name, cicp != nil, mc.name), func(t *testing.T) {
+						m := &hdrpng.Image{Pixels: dst, Color: hdrpng.Color{CICP: cicp}, Exif: mc.exif, XMP: mc.xmp}
+						if mc.icc != nil {
+							m.Color.ICCProfileName, m.Color.ICCProfile = "ICC profile", mc.icc
+						}
+						var buf bytes.Buffer
+						if err := hdrpng.Encode(&buf, m, nil); err != nil {
+							t.Fatal(err)
+						}
+						data := buf.Bytes()
+						if got := ffmpegICCProfile(t, data, "image2"); cicp == nil && !bytes.Equal(got, mc.icc) {
+							t.Errorf("FFmpeg read the ICC profile %q, want %q", got, mc.icc)
+						}
+						dir := t.TempDir()
+						writeFile(t, dir, "in.png", data)
+						cwebp.run(t, dir, "-quiet", "-lossless", "-metadata", "exif,xmp", "-o", "out.webp", "--", "in.png")
+						checkWebPMuxMetadata(t, readFile(t, filepath.Join(dir, "out.webp")), nil, mc.exif, mc.xmp)
+						checkFFmpegReads(t, m)
+					})
+				}
 			}
 		}
 	}

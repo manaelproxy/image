@@ -79,18 +79,26 @@ var errHeader = errors.New("hdrpng: image/png did not write the PNG signature an
 // requires, in the order cICP, mDCV, cLLI, iCCP, sRGB, gAMA, cHRM, and
 // writes each as it is given: it converts no sample and chooses no colour
 // chunk, so an Image that Decode returns is written again with the colour
-// chunks it was read with, and one without colour chunks is written byte
-// for byte as png.Encode writes its Pixels. The ICC profile is compressed
-// with zlib at o.CompressionLevel; it is not read, so that its colour
-// space is RGB for a colour image and greyscale for a greyscale one, as
-// Section 11.3.2.3 requires, is for the caller to ensure. Decode reads
-// back profiles of up to 16 MiB.
+// chunks it was read with. The ICC profile is compressed with zlib at
+// o.CompressionLevel; it is not read, so that its colour space is RGB for
+// a colour image and greyscale for a greyscale one, as Section 11.3.2.3
+// requires, is for the caller to ensure.
+//
+// After the colour chunks come an eXIf chunk of m.Exif, Section 11.3.4.5,
+// and an iTXt chunk of m.XMP, Section 11.3.3.4, with the keyword
+// XML:com.adobe.xmp, the compression flag 0, and an empty language tag
+// and translated keyword, as Section 11.3.3.1, Table 21, recommends; Table
+// 7 has eXIf before IDAT and leaves iTXt anywhere. Each is written when
+// its field is not empty, so an Image without colour chunks or metadata
+// is written byte for byte as png.Encode writes its Pixels.
 //
 // Encode checks m before it writes anything, and returns a FormatError
 // for a nil m or m.Pixels, an empty image or one more than 2^31-1 pixels
 // in either direction, a paletted image whose palette has no colours or
-// more than 256, or an index beyond them, and for colour chunks that PNG
-// Third Edition does not allow:
+// more than 256, or an index beyond them, for Exif that does not start
+// with a byte-order mark, for XMP that is not UTF-8 or holds a null byte,
+// which the text of an iTXt chunk cannot, Section 11.3.3.4, and for
+// colour chunks that PNG Third Edition does not allow:
 //
 //   - a CICP whose MatrixCoefficients is not 0, Section 11.3.2.6;
 //   - a MasteringDisplay without a CICP, Section 11.3.2.7;
@@ -110,13 +118,16 @@ var errHeader = errors.New("hdrpng: image/png did not write the PNG signature an
 //
 // Gamma 0 stands for no gAMA chunk, and a full-range flag other than 0
 // or 1 cannot be given, so neither is written. Encode returns an
-// UnsupportedError for an image too wide for image/png to count the bits
-// of a row of 64 bits per pixel in an int: more than 2^25-1 pixels where
-// an int is 32 bits. An error from w is returned as is.
+// UnsupportedError for an ICC profile, Exif or XMP of more than 16 MiB,
+// the most that Decode reads back of a profile, and for an image too wide
+// for image/png to count the bits of a row of 64 bits per pixel in an
+// int: more than 2^25-1 pixels where an int is 32 bits. An error from w
+// is returned as is.
 //
 // Like png.Encode, Encode writes to w as it compresses the image, so an
 // error from w can leave a partial datastream, and holds no more of the
-// datastream in memory than png.Encoder does, besides the colour chunks.
+// datastream in memory than png.Encoder does, besides the colour and
+// metadata chunks.
 func Encode(w io.Writer, m *Image, o *Options) error {
 	if m == nil || m.Pixels == nil {
 		return FormatError("nil image")
@@ -128,11 +139,21 @@ func Encode(w io.Writer, m *Image, o *Options) error {
 	if o != nil {
 		level = o.CompressionLevel
 	}
+	// The bounds are checked before the ICC profile is compressed.
+	if err := pngmeta.Check(m.Color.ICCProfile, m.Exif, m.XMP); err != nil {
+		return metaError(err)
+	}
 	chunks, err := m.Color.chunks(level)
 	if err != nil {
 		return err
 	}
-	cw := &colorWriter{w: w, chunks: chunks}
+	if len(m.Exif) != 0 {
+		chunks = appendChunk(chunks, pngmeta.TypeEXIf, m.Exif)
+	}
+	if len(m.XMP) != 0 {
+		chunks = appendChunk(chunks, pngmeta.TypeITXt, pngmeta.XMP(m.XMP))
+	}
+	cw := &chunkWriter{w: w, chunks: chunks}
 	enc := png.Encoder{CompressionLevel: level}
 	if err := enc.Encode(cw, m.Pixels); err != nil {
 		switch e := err.(type) {
@@ -204,10 +225,10 @@ func maxIndex(m image.PalettedImage) int {
 	return int(hi)
 }
 
-// colorWriter passes what png.Encoder writes on to w, and writes the
-// colour chunks after the signature and the IHDR chunk, which png.Encoder
-// writes first, Sections 5.2 and 5.6.
-type colorWriter struct {
+// chunkWriter passes what png.Encoder writes on to w, and writes the
+// colour and metadata chunks after the signature and the IHDR chunk,
+// which png.Encoder writes first, Sections 5.2 and 5.6.
+type chunkWriter struct {
 	w      io.Writer
 	chunks []byte
 	// head is the signature and the IHDR chunk, of which n bytes have
@@ -216,7 +237,7 @@ type colorWriter struct {
 	n    int
 }
 
-func (c *colorWriter) Write(p []byte) (int, error) {
+func (c *chunkWriter) Write(p []byte) (int, error) {
 	if c.n == len(c.head) {
 		return c.w.Write(p)
 	}
