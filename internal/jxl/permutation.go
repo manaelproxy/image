@@ -33,29 +33,51 @@ const permutationContexts = 8
 func permutationContext(v uint64) int { return min(bits.Len64(v), permutationContexts-1) }
 
 // readPermutation reads an entropy-coded permutation of n elements as a
-// Lehmer code (Sneyers et al. 2025, Section 9.1.3; DecodePermutation and
-// ReadPermutation in lib/jxl/coeff_order.cc): the number of its numbers
-// given, the others being 0, each in the context of the one before, and
-// then each number, which must be less than the elements not yet placed.
-// Element i of the result is the position that it comes from. The caller
-// bounds n, from which the code and the permutation are allocated.
+// Lehmer code (Sneyers et al. 2025, Section 9.1.3; DecodePermutation in
+// lib/jxl/coeff_order.cc): an entropy code of its own, the code of
+// readLehmer, and the final ANS state. Element i of the result is the
+// position that it comes from. The caller bounds n, from which the code
+// and the permutation are allocated.
 func readPermutation(r *bitReader, n uint64) []uint32 {
 	code := readEntropyCode(r, permutationContexts, false)
 	if code == nil {
 		return nil
 	}
 	d := newSymbolDecoder(r, code, 0)
-	end := uint64(d.readUint(r, permutationContext(n)))
+	lehmer := readLehmer(r, d, 0, n, true)
+	d.checkFinalState(r)
+	if r.err != nil {
+		return nil
+	}
+	return decodeLehmer(lehmer)
+}
+
+// readLehmer reads the Lehmer code of a permutation of n elements whose
+// first skip elements stay in place, with d (ReadPermutation in
+// lib/jxl/coeff_order.cc): the number of its numbers given after the
+// first skip, the others being 0, in the context of n, and then each
+// number in the context of the one before, which must be less than the
+// elements not yet placed. It returns the code, of n numbers, if keep is
+// set, and otherwise only checks it and allocates nothing. The caller
+// bounds n.
+func readLehmer(r *bitReader, d *symbolDecoder, skip, n uint64, keep bool) []uint32 {
+	// libjxl's decoder adds skip to the number given in 32 bits, where a
+	// number within skip of 2^32 wraps to a short code; it is too many
+	// numbers here.
+	end := uint64(d.readUint(r, permutationContext(n))) + skip
 	if r.err != nil {
 		return nil
 	}
 	if end > n {
-		r.invalid("permutation of %d numbers given for %d elements", end, n)
+		r.invalid("permutation of %d numbers given for %d elements", end-skip, n-skip)
 		return nil
 	}
-	lehmer := make([]uint32, n)
+	var lehmer []uint32
+	if keep {
+		lehmer = make([]uint32, n)
+	}
 	last := uint64(0)
-	for i := range end {
+	for i := skip; i < end; i++ {
 		v := uint64(d.readUint(r, permutationContext(last)))
 		if r.err != nil {
 			return nil
@@ -64,13 +86,12 @@ func readPermutation(r *bitReader, n uint64) []uint32 {
 			r.invalid("Lehmer code number %d for %d elements left", v, n-i)
 			return nil
 		}
-		lehmer[i], last = uint32(v), v
+		if keep {
+			lehmer[i] = uint32(v)
+		}
+		last = v
 	}
-	d.checkFinalState(r)
-	if r.err != nil {
-		return nil
-	}
-	return decodeLehmer(lehmer)
+	return lehmer
 }
 
 // decodeLehmer returns the permutation of a Lehmer code, in which each

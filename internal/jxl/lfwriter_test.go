@@ -17,13 +17,14 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+
 package jxl
 
 import "testing"
 
 // testVarDCT is a VarDCT frame of an XYB image whose LfGlobal and LF
-// group sections encode writes, for DecodeLF; HfGlobal and the groups
-// are empty.
+// group sections encode writes, for DecodeLF, and, if hf is set, its
+// HfGlobal and groups, for DecodeHF; otherwise they are empty.
 type testVarDCT struct {
 	h *Headers
 	f FrameHeader
@@ -36,6 +37,7 @@ type testVarDCT struct {
 	blockCtx func(w *bitWriter)
 	cfl      *colorCorrelation
 	groups   []testLFGroup
+	hf       *testHF
 }
 
 // testLFGroup is what the section of an LF group codes. Each stream has
@@ -106,6 +108,9 @@ func (v *testVarDCT) encode(t testing.TB) ([]byte, *Headers, *Frame) {
 	}
 	if len(sections) != 1+int(d.NumLFGroups()) {
 		t.Fatalf("%d LF groups for a frame of %d", len(v.groups), d.NumLFGroups())
+	}
+	if v.hf != nil {
+		sections = append(sections, v.hf.sections(t, &d, v.f.Passes.NumPasses)...)
 	}
 
 	var out bitWriter
