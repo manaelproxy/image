@@ -404,10 +404,24 @@ func real(name, s string) (float64, error) {
 // as the specification's "Example GContainer XMP" and libultrahdr
 // (generateXmpForPrimaryImage in jpegrutils.cpp) write it. The gain map
 // follows the primary image with no padding.
-func primaryXMP(gainMapLength int) []byte {
-	return fmt.Appendf(nil, `<x:xmpmeta xmlns:x="adobe:ns:meta/">
+//
+// The properties of extra, the caller's XMP, unless it is nil, are
+// written in the same rdf:Description element, after hdrgm:Version and
+// after the directory, as appendRDF writes them, so that the primary
+// image has one XMP packet. The element then describes extra.about, the
+// resource that the properties describe, which is the empty string of the
+// specification's example in most packets.
+func primaryXMP(gainMapLength int64, extra *rdfPacket) []byte {
+	w := newRDFPrefixes(map[string]string{"x": nsX, "rdf": nsRDF, "hdrgm": nsHDRGM, "Container": nsContainer, "Item": nsItem})
+	var about string
+	var attrs, elems []byte
+	if extra != nil {
+		about = extra.about
+		attrs, elems = extra.appendRDF(w, "   ")
+	}
+	return fmt.Appendf(nil, `<x:xmpmeta xmlns:x="%s">
  <rdf:RDF xmlns:rdf="%s">
-  <rdf:Description rdf:about="" xmlns:hdrgm="%s" xmlns:Container="%s" xmlns:Item="%s" hdrgm:Version="1.0">
+  <rdf:Description rdf:about="%s" xmlns:hdrgm="%s" xmlns:Container="%s" xmlns:Item="%s"%s hdrgm:Version="1.0"%s>
    <Container:Directory>
     <rdf:Seq>
      <rdf:li rdf:parseType="Resource">
@@ -418,9 +432,10 @@ func primaryXMP(gainMapLength int) []byte {
      </rdf:li>
     </rdf:Seq>
    </Container:Directory>
-  </rdf:Description>
+%s  </rdf:Description>
  </rdf:RDF>
-</x:xmpmeta>`, nsRDF, nsHDRGM, nsContainer, nsItem, semanticPrimary, mimeJPEG, semanticGainMap, mimeJPEG, gainMapLength)
+</x:xmpmeta>`, nsX, nsRDF, attrEscaper.Replace(about), nsHDRGM, nsContainer, nsItem, w.decls, attrs,
+		semanticPrimary, mimeJPEG, semanticGainMap, mimeJPEG, gainMapLength, elems)
 }
 
 // gainMapXMP returns the XMP packet of the gain map image with the hdrgm

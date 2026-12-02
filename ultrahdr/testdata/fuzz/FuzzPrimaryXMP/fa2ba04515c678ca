@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("\ufeff<?xC\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\" xml:lag=\"n\"\n    xmlns:hdrgm=\")tt/\"\n  xmlns:ns1=\"http:nsamin nglish\">\n   <hdrgm:Flash rdf:parseType=\"Resouce\">\n    <ns1:Fired>True</ns1:Fired>\n    <!00000000>0000</hdrgm:Flash>   <!00000000000000000000000000000\"00000000000000000000000000\"0>   </rdf:Description>  </rdf:RDF></x:xmpmeta> <!000000000000\"0\"0>")

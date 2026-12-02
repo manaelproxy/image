@@ -247,7 +247,7 @@ func checkReencode(t *testing.T, m *Image) {
 func FuzzDecodeAllParts(f *testing.F) {
 	const length = "{length}"
 	primary := strings.Replace(imagetest.PrimaryXMP(1234567), "1234567", length, 1)
-	ours := strings.Replace(string(primaryXMP(1234567)), "1234567", length, 1)
+	ours := strings.Replace(string(primaryXMP(1234567, nil)), "1234567", length, 1)
 	xmp := func(md *gainmap.Metadata) string { return imagetest.GainMapXMP(fixture(md)) }
 	iso := func(md *gainmap.Metadata, useBase bool) []byte { return imagetest.ISO21496(fixture(md), useBase) }
 	p3 := testICC(map[string][]byte{"cicp": cicpTag(12)})
@@ -412,7 +412,7 @@ func FuzzParseMPF(f *testing.F) {
 // gainMapXMP writes as the packet that is read as the same.
 func FuzzParseXMP(f *testing.F) {
 	f.Add([]byte(imagetest.PrimaryXMP(300)), uint32(2000), uint32(2600))
-	f.Add(primaryXMP(300), uint32(2000), uint32(2600))
+	f.Add(primaryXMP(300, nil), uint32(2000), uint32(2600))
 	f.Add([]byte(imagetest.GainMapXMP(fixture(&perChannelMetadata))), uint32(0), uint32(0))
 	f.Add(gainMapXMP(&testMetadata), uint32(0), uint32(0))
 	f.Add([]byte(strings.Replace(imagetest.PrimaryXMP(300), `Item:Mime="image/jpeg"/>`,
@@ -517,11 +517,15 @@ func FuzzParseISO(f *testing.F) {
 // with the images' sizes and the metadata, within the rounding to ISO
 // 21496-1 fractions, that both kinds of metadata in it agree on, and that
 // libultrahdr's and the decoder's way of locating the gain map agree on.
+// The Exif and XMP are arbitrary too: EncodeAll must return a FormatError
+// for what checkMetadata rejects, and write the rest, as
+// checkEncodedMetadata checks.
 func FuzzEncodeAll(f *testing.F) {
-	f.Add(uint8(64), uint8(48), uint8(16), uint8(12), uint8(0), 75, 85, int16(-32), int16(160), int16(128), int16(1), int16(1), int16(0), int16(160), 0.0)
-	f.Add(uint8(9), uint8(7), uint8(3), uint8(3), uint8(0x0f), 0, 101, int16(0), int16(0), int16(64), int16(0), int16(0), int16(0), int16(1), 1.0/3)
-	f.Add(uint8(5), uint8(5), uint8(6), uint8(6), uint8(0x02), 50, 50, int16(10), int16(5), int16(64), int16(1), int16(1), int16(0), int16(64), math.Pi)
-	f.Fuzz(func(t *testing.T, w, h, mw, mh, flags uint8, q, gq int, lo, hi, gamma, osdr, ohdr, cmin, cmax int16, extra float64) {
+	f.Add(uint8(64), uint8(48), uint8(16), uint8(12), uint8(0), 75, 85, int16(-32), int16(160), int16(128), int16(1), int16(1), int16(0), int16(160), 0.0, []byte(nil), []byte(nil))
+	f.Add(uint8(9), uint8(7), uint8(3), uint8(3), uint8(0x0f), 0, 101, int16(0), int16(0), int16(64), int16(0), int16(0), int16(0), int16(1), 1.0/3, testExif, []byte(testXMP))
+	f.Add(uint8(5), uint8(5), uint8(6), uint8(6), uint8(0x02), 50, 50, int16(10), int16(5), int16(64), int16(1), int16(1), int16(0), int16(64), math.Pi, []byte("II*\x00"), []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`))
+	f.Add(uint8(8), uint8(8), uint8(2), uint8(2), uint8(0x80), 50, 50, int16(0), int16(64), int16(64), int16(1), int16(1), int16(0), int16(64), 0.0, testExif, []byte("not XML"))
+	f.Fuzz(func(t *testing.T, w, h, mw, mh, flags uint8, q, gq int, lo, hi, gamma, osdr, ohdr, cmin, cmax int16, extra float64, exif, xmp []byte) {
 		base := testRGBA(image.Rect(0, 0, int(w), int(h)))
 		var gm image.Image
 		if flags&1 != 0 {
@@ -555,6 +559,7 @@ func FuzzEncodeAll(f *testing.F) {
 		if flags&0x80 != 0 {
 			m.GainMap, m.Metadata = nil, nil
 		}
+		m.Exif, m.XMP = exif, xmp
 		var buf bytes.Buffer
 		if err := EncodeAll(&buf, m, &Options{Quality: q, GainMapQuality: gq}); err != nil {
 			var fe FormatError
@@ -575,6 +580,7 @@ func FuzzEncodeAll(f *testing.F) {
 		if d.Base.Bounds().Size() != base.Bounds().Size() || !bytes.Equal(d.ICCProfile, m.ICCProfile) {
 			t.Fatalf("base image %v and ICC profile of %d bytes", d.Base.Bounds(), len(d.ICCProfile))
 		}
+		checkEncodedMetadata(t, file, m)
 		if m.GainMap == nil {
 			if d.GainMap != nil || d.GainMapError != nil {
 				t.Fatalf("gain map %v, %v in a file written without one", d.GainMap, d.GainMapError)
@@ -618,6 +624,74 @@ func FuzzEncodeAll(f *testing.F) {
 			len(spans) != 1 || spans[0] != (span{primary.size, len(file) - primary.size}) {
 			t.Fatalf("MPF lists %v: %v", spans, err)
 		}
+	})
+}
+
+// checkEncodedMetadata checks the Exif and XMP of m in the file that
+// EncodeAll wrote: the Exif in an APP1 segment of the primary image after
+// SOI, of which there is none for no Exif, and the XMP in the first APP1
+// segment of the XMP namespace, as given for an image without a gain map
+// and with the properties of m.XMP otherwise.
+func checkEncodedMetadata(t *testing.T, file []byte, m *Image) {
+	t.Helper()
+	segs := headerSegments(t, file)
+	gotExif := segs[0].marker == markerAPP1 && bytes.HasPrefix(segs[0].payload, []byte(exifSignature))
+	if gotExif != (len(m.Exif) != 0) || gotExif && !bytes.Equal(segs[0].payload[len(exifSignature):], m.Exif) {
+		t.Fatalf("first segment 0x%02x %q, for Exif %q", segs[0].marker, segs[0].payload, m.Exif)
+	}
+	primary, err := scanJPEG(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.GainMap == nil {
+		if !bytes.Equal(primary.xmp, m.XMP) {
+			t.Fatalf("XMP %q, want %q", primary.xmp, m.XMP)
+		}
+		return
+	}
+	if len(m.XMP) == 0 {
+		if !bytes.Equal(primary.xmp, primaryXMP(int64(len(file)-primary.size), nil)) {
+			t.Fatalf("XMP %q without XMP to merge", primary.xmp)
+		}
+		return
+	}
+	p, err := parseRDF(m.XMP)
+	if err != nil {
+		t.Fatalf("EncodeAll wrote XMP that parseRDF rejects: %v", err)
+	}
+	q, err := parseRDF(primary.xmp)
+	if err != nil {
+		t.Fatalf("parseRDF of the merged packet: %v", err)
+	}
+	if got, want := canonicalRDF(q, nsHDRGM, nsContainer), canonicalRDF(p); !slices.Equal(got, want) || q.about != p.about {
+		t.Fatalf("merged XMP about %q holds %q, want about %q %q", q.about, got, p.about, want)
+	}
+}
+
+// FuzzPrimaryXMP checks that parseRDF returns a FormatError for arbitrary
+// bytes, or properties that primaryXMP merges into a packet that is read
+// as the container's and that parseRDF reads the same properties from,
+// unless they use the container's namespaces, which EncodeAll rejects.
+func FuzzPrimaryXMP(f *testing.F) {
+	f.Add([]byte(testXMP))
+	f.Add([]byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`))
+	f.Add([]byte(`<rdf:RDF xmlns:rdf="` + nsRDF + `" xml:lang="de"><rdf:Description rdf:about="u:a" xmlns:a="u:a" a:b="c" rdf:type="u:t"><a:d><a:e a:f="g"/></a:d></rdf:Description></rdf:RDF>`))
+	f.Add([]byte(imagetest.PrimaryXMP(300)))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		p, err := parseRDF(b)
+		if err != nil {
+			var fe FormatError
+			if !errors.As(err, &fe) {
+				t.Fatalf("parseRDF: undocumented error %v (%T)", err, err)
+			}
+			return
+		}
+		for _, ns := range p.namespaces() {
+			if ns == nsHDRGM || ns == nsContainer || ns == nsItem {
+				return
+			}
+		}
+		checkMerged(t, p, 1234)
 	})
 }
 

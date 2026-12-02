@@ -135,6 +135,19 @@ type Image struct {
 	// names none that the package recognises or there is none. HDR then
 	// takes BT709, the primaries of sRGB, as libultrahdr does.
 	Primaries Primaries
+	// Exif is the Exif metadata of the primary image: the TIFF-structured
+	// data that starts with its byte-order mark, "II*\x00" or "MM\x00*",
+	// without the "Exif\x00\x00" identifier that its APP1 segment puts
+	// before it, or nil if it has none. The gain map image has none.
+	// DecodeAll leaves it nil.
+	Exif []byte
+	// XMP is the XMP packet of the primary image, serialized in UTF-8, or
+	// nil if it has none. EncodeAll writes it as it is given in a file
+	// without a gain map, and otherwise writes its properties into the
+	// packet that holds the GContainer directory and hdrgm:Version, so it
+	// then uses none of the hdrgm, Container and Item namespaces, whose
+	// properties EncodeAll writes itself. DecodeAll leaves it nil.
+	XMP []byte
 	// GainMap is the gain map image as image/jpeg decodes it, an
 	// *image.Gray for a single-channel gain map or an *image.YCbCr for a
 	// multi-channel one, with its bounds at the origin. It is nil when
