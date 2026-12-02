@@ -24,10 +24,7 @@ import (
 	"errors"
 	"image"
 	"image/color"
-	"io"
 	"math"
-
-	"manael.org/x/image/internal/jxlcontainer"
 )
 
 // errEmptyImage is returned for an image of no pixels.
@@ -38,58 +35,6 @@ var errEmptyImage = errors.New("jxl: empty image")
 // counted in an int. Only a 32-bit platform reaches it within the limits
 // of level 5.
 const maxImageSamples = math.MaxInt / 4
-
-// EncodeImage writes m to w as a JPEG XL file of a single lossless
-// Modular frame, which EncodeModular encodes with the options opts, which
-// may be nil for the defaults: the bare codestream when it needs no more
-// than level 5, and otherwise the codestream in a container with a 'jxll'
-// box of level 10, as cjxl writes a file of that level (Sneyers et al.
-// 2025, Section 2.4.6). The image is coded in sRGB, the colour space
-// that image/color assumes, with its bounds moved to the origin.
-//
-// m is coded as greyscale when the red, green and blue of every pixel
-// are equal, and in RGB otherwise; with an alpha channel only when a
-// pixel is not opaque; and in 8 bits when every sample, read in 16 bits,
-// is an 8-bit value multiplied by 257, and in 16 bits otherwise, as an
-// *image.YCbCr mostly is, whose colours the standard library converts to
-// 16 bits. The samples are those of m's pixels, so that a decoder returns
-// them as they were:
-//
-//   - An *image.NRGBA, *image.NRGBA64 or *image.NYCbCrA, or an image of a
-//     color.Palette, whose colours are not multiplied by alpha, is coded
-//     with an alpha channel that is not associated with the colour
-//     channels. The colour of each pixel is coded as the image holds it,
-//     that of a fully transparent pixel included; a colour of the palette
-//     that is multiplied by alpha is divided by it as
-//     color.NRGBA64Model divides it.
-//   - Any other image, such as an *image.RGBA or *image.RGBA64, is coded
-//     with the colour multiplied by alpha that the RGBA method of its
-//     colours returns, and an alpha channel that is associated with the
-//     colour channels (Section 4.3.1), so that a fully transparent pixel
-//     has the colour 0.
-//
-// It returns errEmptyImage for an image of no pixels, an UnsupportedError
-// for an image beyond the size that level 5 allows or of more samples
-// than an int counts the bytes of, which only a 32-bit platform reaches
-// within that size, and the errors of EncodeModular and of w.
-func EncodeImage(w io.Writer, m image.Image, opts *ModularOptions) error {
-	if m == nil {
-		return errEmptyImage
-	}
-	h, chans, err := fromImage(m)
-	if err != nil {
-		return err
-	}
-	codestream, level, err := EncodeModular(h, chans, opts)
-	if err != nil {
-		return err
-	}
-	if level == 5 {
-		_, err = w.Write(codestream)
-		return err
-	}
-	return jxlcontainer.Write(w, codestream, &jxlcontainer.WriteOptions{Level: level})
-}
 
 // fromImage returns the headers and the channels of m that
 // EncodeImage encodes.

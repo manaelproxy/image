@@ -244,22 +244,3 @@ func TestEncodeModularGlobalTree(t *testing.T) {
 		})
 	}
 }
-
-// TestEncodeModularOptions checks that EncodeModular writes groups of the
-// size that its options give, and refuses another size.
-func TestEncodeModularOptions(t *testing.T) {
-	rng := rand.New(rand.NewPCG(13, 14))
-	h, chans := imageChannels(rng, 600, 5, graySRGB, 8)
-	out, level, err := EncodeModular(h, chans, &ModularOptions{GroupDim: 512})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fr := encodedFrame(t, out, level); fr.Dimensions.GroupDim != 512 || len(fr.Sections) != 2+1+2 {
-		t.Errorf("groups of %d in %d sections, want 512 in 5", fr.Dimensions.GroupDim, len(fr.Sections))
-	}
-	for _, dim := range []int{-1, 64, 300, 2048} {
-		if _, _, err := EncodeModular(h, chans, &ModularOptions{GroupDim: dim}); err == nil {
-			t.Errorf("groups of %d encoded", dim)
-		}
-	}
-}
