@@ -30,17 +30,6 @@ import (
 // 3.5, signals them, which readPrefixCodes reads, and written as
 // canonical codes, Section 3.2.
 
-// writePrefixStream writes, to a new writer, what follows the context
-// map of a stream coded with prefix codes: the choice of prefix codes,
-// the configuration of each cluster, the code of each cluster, built
-// from hists, its histogram of tokens, and then tokens.
-func writePrefixStream(configs []hybridUint, hists [][]uint32, tokens []streamToken) *bitWriter {
-	w := new(bitWriter)
-	codes := writePrefixCodes(w, configs, hists)
-	writePrefixTokens(w, codes, tokens)
-	return w
-}
-
 // writePrefixCodes writes the choice of prefix codes, the configuration
 // of each cluster and the code of each cluster, built from hists, its
 // histogram of tokens, and returns the codes.
@@ -72,6 +61,18 @@ func writePrefixTokens(w *bitWriter, codes []prefixEncoding, tokens []streamToke
 		}
 		w.u(uint(t.nbits), uint64(t.raw))
 	}
+}
+
+// prefixTokenBits returns the bits that the tokens that hists counts,
+// by cluster, take coded with codes, without their raw bits.
+func prefixTokenBits(codes []prefixEncoding, hists [][]uint32) uint64 {
+	n := uint64(0)
+	for c, h := range hists {
+		for t, l := range codes[c].lengths {
+			n += uint64(h[t]) * uint64(l)
+		}
+	}
+	return n
 }
 
 // prefixEncoding is a prefix code to write symbols with: the length of
@@ -318,7 +319,10 @@ func huffman(hist []uint32, floor uint64, lengths []uint8) int {
 		left, right   int // children, or -1 for a leaf
 		symbol, depth int
 	}
-	var nodes []node
+	// The nodes of an alphabet of up to maxTokens symbols, which every
+	// code of a stream has, are on the stack.
+	var buf [2 * maxTokens]node
+	nodes := buf[:0]
 	for s, n := range hist {
 		if n != 0 {
 			nodes = append(nodes, node{count: max(uint64(n), floor), left: -1, right: -1, symbol: s})

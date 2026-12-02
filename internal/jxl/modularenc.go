@@ -36,8 +36,8 @@ import (
 // sections as modularframeenc.go describes. A stream has the transforms
 // that chooseStream chooses and an MA tree of its own, taken from the
 // trees of fixedTrees, which do not depend on the samples: the encoder
-// writes the stream with each and keeps the smallest. It does not build
-// a tree from the samples, which libjxl's encoder does
+// counts the exact size of the stream with each and writes the smallest.
+// It does not build a tree from the samples, which libjxl's encoder does
 // (lib/jxl/modular/encoding/enc_ma.cc), for the reason PATENTS.md gives.
 
 // maxEncodedBits is the largest bit depth that the encoder writes:
@@ -389,14 +389,20 @@ func encodedBits(m *ImageMetadata) uint32 {
 	return bits
 }
 
-// writeTreeStream writes the tree, as readTree reads it, and the residuals
-// of chans, with the tree as the stream of the given index uses it and
-// the LZ77 distances of rows of the given width.
-func writeTreeStream(w *bitWriter, tree []maNode, chans []Channel, stream int32, rowWidth uint32) {
-	// The contexts are those of the tree and of its leaves, and the
-	// symbols in them: neither write can fail.
-	_ = writeEntropyStream(w, numTreeContexts, maTreeSymbols(tree), entropyOptions{lz77: true})
-	_ = writeEntropyStream(w, treeLeaves(tree), residualSymbols(tree, chans, stream), entropyOptions{lz77: true, distanceMultiplier: rowWidth})
+// planTreeStream returns the plans of the tree, as readTree reads it, and
+// of the residuals of chans, with the tree as the stream of the given
+// index uses it and the LZ77 distances of rows of the given width, and
+// the values of the residuals in the context of each leaf, nil for a
+// leaf that codes none. The contexts are those of the tree and of its
+// leaves, and the symbols are in them.
+func planTreeStream(tree []maNode, chans []Channel, stream int32, rowWidth uint32) (*entropyPlan, *entropyPlan, []*valueBins) {
+	syms := residualSymbols(tree, chans, stream)
+	defer symbolBufs.put(syms)
+	leaves := treeLeaves(tree)
+	bins := make([]*valueBins, leaves)
+	addSymbolBins(bins, syms)
+	return planEntropyStream(numTreeContexts, maTreeSymbols(tree), entropyOptions{lz77: true}),
+		planEntropyStream(leaves, syms, entropyOptions{lz77: true, distanceMultiplier: rowWidth}), bins
 }
 
 // treeLeaves returns the number of leaves of tree, the contexts of the
@@ -413,13 +419,14 @@ func treeLeaves(tree []maNode) int {
 
 // residualSymbols returns the residual of each sample of chans, its
 // value less the prediction of the leaf of tree that it reaches as the
-// stream of the given index codes it, in the context of the leaf.
+// stream of the given index codes it, in the context of the leaf. The
+// caller may put them back in symbolBufs once it is done with them.
 func residualSymbols(tree []maNode, chans []Channel, stream int32) []entropySymbol {
 	total := 0
 	for _, c := range chans {
 		total += len(c.Pix)
 	}
-	syms := make([]entropySymbol, 0, total)
+	syms := symbolBufs.get(total)
 	s := &modularStream{tree: tree, wp: defaultWPHeader, stream: stream}
 	for i := range chans {
 		pix := chans[i].Pix

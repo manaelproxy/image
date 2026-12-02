@@ -72,52 +72,71 @@ func findCopies(syms []entropySymbol, distanceMultiplier uint32) []lz77Item {
 	if n < 2*lz77MinCopy {
 		return nil
 	}
+	// The values alone, which the search compares.
+	vals := uint32Bufs.get(n)
+	for _, s := range syms {
+		vals = append(vals, s.value)
+	}
+	defer uint32Bufs.put(vals)
 	hashBits := min(lz77MaxHashBits, bits.Len(uint(n))+1)
 	hash := func(i int) uint32 {
 		h := uint32(0)
-		for _, s := range syms[i : i+lz77MinCopy] {
-			h = (h ^ s.value) * 0x9e3779b1
+		for _, v := range vals[i : i+lz77MinCopy] {
+			h = (h ^ v) * 0x9e3779b1
 		}
 		return h >> (32 - hashBits)
 	}
-	head := make([]int32, 1<<hashBits)
+	head := int32Bufs.get(1 << hashBits)[:1<<hashBits]
 	for i := range head {
 		head[i] = -1
 	}
-	prev := make([]int32, n)
-	insert := func(i int) {
-		if i+lz77MinCopy <= n {
-			h := hash(i)
-			prev[i] = head[h]
-			head[h] = int32(i)
-		}
+	defer int32Bufs.put(head)
+	prev := int32Bufs.get(n)[:n]
+	defer int32Bufs.put(prev)
+	insert := func(i int, h uint32) {
+		prev[i] = head[h]
+		head[h] = int32(i)
 	}
 
 	special := specialDistanceCodes(distanceMultiplier)
-	items := make([]lz77Item, 0, n)
+	items := itemBufs.get(n)
 	found := false
 	for i := 0; i < n; {
 		best, bestDist := 0, 0
+		h := uint32(0)
 		if i+lz77MinCopy <= n {
+			h = hash(i)
 			limit := min(n-i, lz77MaxCopy)
-			cand := head[hash(i)]
+			cand := head[h]
 			for range lz77MaxChain {
 				if cand < 0 || i-int(cand) > lz77WindowSize {
 					break
 				}
-				l := 0
-				for l < limit && syms[int(cand)+l].value == syms[i+l].value {
-					l++
+				// A candidate that differs from position i at the
+				// length of the longest match so far is no longer,
+				// and would have to be longer to replace it, so the
+				// rest of it is not compared.
+				if c := int(cand); best < limit && vals[c+best] == vals[i+best] {
+					l := 0
+					for l < limit && vals[c+l] == vals[i+l] {
+						l++
+					}
+					if l > best {
+						best, bestDist = l, i-c
+					}
 				}
-				if l > best {
-					best, bestDist = l, i-int(cand)
+				if best == limit {
+					// No candidate can be longer.
+					break
 				}
 				cand = prev[cand]
 			}
 		}
 		if best < lz77MinCopy {
 			items = append(items, lz77Item{ctx: syms[i].ctx, value: syms[i].value})
-			insert(i)
+			if i+lz77MinCopy <= n {
+				insert(i, h)
+			}
 			i++
 			continue
 		}
@@ -125,35 +144,46 @@ func findCopies(syms []entropySymbol, distanceMultiplier uint32) []lz77Item {
 		code := uint32(bestDist - 1)
 		if distanceMultiplier != 0 {
 			code += uint32(len(specialDistances))
-			if c, ok := special[uint32(bestDist)]; ok {
-				code = c
+			if bestDist < len(special) && special[bestDist] != 0 {
+				code = uint32(special[bestDist] - 1)
 			}
 		}
 		items = append(items, lz77Item{ctx: syms[i].ctx, value: code, length: uint32(best)})
-		for k := i; k < i+best; k++ {
-			insert(k)
+		for k := i; k < i+best && k+lz77MinCopy <= n; k++ {
+			insert(k, hash(k))
 		}
 		i += best
 	}
 	if !found {
+		itemBufs.put(items)
 		return nil
 	}
 	return items
 }
 
-// specialDistanceCodes maps each distance that a special distance code
-// stands for with the distance multiplier to the first code that does,
-// or returns nil for a stream without special distances.
-func specialDistanceCodes(multiplier uint32) map[uint32]uint32 {
+// specialDistanceCodes returns, for each distance up to the largest that
+// a special distance code stands for with the distance multiplier, 1
+// more than the first code that does, or 0 if none does, or nil for a
+// stream without special distances. The table is at most about 8 times
+// the multiplier long, and never more than the window of the decoder.
+func specialDistanceCodes(multiplier uint32) []uint8 {
 	if multiplier == 0 {
 		return nil
 	}
-	m := make(map[uint32]uint32, len(specialDistances))
-	for i, o := range specialDistances {
-		d := max(int64(o[0])+int64(multiplier)*int64(o[1]), 1)
-		if _, ok := m[uint32(d)]; !ok && d <= lz77WindowSize {
-			m[uint32(d)] = uint32(i)
+	dist := func(o [2]int8) int64 {
+		return max(int64(o[0])+int64(multiplier)*int64(o[1]), 1)
+	}
+	longest := int64(0)
+	for _, o := range specialDistances {
+		if d := dist(o); d <= lz77WindowSize {
+			longest = max(longest, d)
 		}
 	}
-	return m
+	t := make([]uint8, longest+1)
+	for i, o := range specialDistances {
+		if d := dist(o); d <= lz77WindowSize && t[d] == 0 {
+			t[d] = uint8(i + 1)
+		}
+	}
+	return t
 }

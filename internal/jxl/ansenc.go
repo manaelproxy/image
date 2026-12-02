@@ -24,23 +24,12 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sync"
 )
 
 // ANS distributions and rANS coding of the encoder (Sneyers et al. 2025,
 // Sections 8.1.3 and 8.2.2), which readANSDistribution and
 // symbolDecoder.token read.
-
-// writeANSStream writes, to a new writer, what follows the context map
-// of a stream coded with ANS: the choice of ANS and the size of its
-// alphabets, the configuration of each cluster, the distribution of each
-// cluster, chosen for hists, its histogram of tokens, and the tokens,
-// coded from the last to the first.
-func writeANSStream(configs []hybridUint, hists [][]uint32, tokens []streamToken) *bitWriter {
-	w := new(bitWriter)
-	counts, logAlphaSize := writeANSCodes(w, configs, hists)
-	writeANSTokens(w, counts, logAlphaSize, tokens)
-	return w
-}
 
 // writeANSCodes writes the choice of ANS and the size of its alphabets,
 // the configuration of each cluster and the distribution of each
@@ -72,6 +61,167 @@ func writeANSCodes(w *bitWriter, configs []hybridUint, hists [][]uint32) ([][]in
 	return counts, logAlphaSize
 }
 
+// ansTables are the distributions of the clusters of a stream coded
+// with ANS and, for each cluster that codes a token, the slots of its
+// tokens in its alias table, by which the encoder codes them.
+type ansTables struct {
+	counts [][]int32
+	// tokens[c][t] is the count of token t in cluster c and where its
+	// slots start in slots[c]: slots[c][tokens[c][t].start+o] is the slot
+	// of offset o of the token in the alias table of the cluster, the
+	// inverse of aliasTable.lookup.
+	tokens [][]ansToken
+	slots  [][]uint16
+	// slab holds the slots of every cluster, from uint16Bufs.
+	slab []uint16
+}
+
+// release returns the slots to their pool, once the tables are no longer
+// used.
+func (a *ansTables) release() {
+	uint16Bufs.put(a.slab)
+	a.slab, a.slots = nil, nil
+}
+
+// ansToken is the count of a token in its distribution, where its
+// slots start, and the reciprocal of the count, ⌈2^64 / count⌉, or 0 for
+// a count of 1, by which a state is divided by the count with a
+// multiplication: for a state x below 2^32, the high 64 bits of x times
+// the reciprocal are ⌊x / count⌋, since the reciprocal exceeds
+// 2^64 / count by less than 1, which adds less than 2^-32 to x / count,
+// less than the 1 / count by which its fraction stays below 1.
+type ansToken struct {
+	count, start uint32
+	recip        uint64
+}
+
+// newANSTables returns the tables of the distributions counts, of
+// alphabets of 2^logAlphaSize tokens, for the clusters that used marks.
+func newANSTables(counts [][]int32, logAlphaSize uint32, used []bool) *ansTables {
+	a := &ansTables{counts: counts, tokens: make([][]ansToken, len(counts)), slots: make([][]uint16, len(counts))}
+	n := 0
+	for _, u := range used {
+		if u {
+			n++
+		}
+	}
+	a.slab = uint16Bufs.get(n * ansTabSize)[:n*ansTabSize]
+	slab := a.slab
+	for c, cs := range counts {
+		if !used[c] {
+			continue
+		}
+		table := newAliasTable(cs, logAlphaSize)
+		tokens := make([]ansToken, len(table.counts))
+		start := uint32(0)
+		for t, n := range table.counts {
+			tokens[t] = ansToken{count: uint32(n), start: start}
+			if n > 1 {
+				tokens[t].recip = math.MaxUint64/uint64(n) + 1
+			}
+			start += uint32(n)
+		}
+		// The slots of each bucket, as table.lookup gives them: those
+		// before its cutoff are the bucket's own token's, and the rest
+		// its alias's.
+		s := slab[:ansTabSize:ansTabSize]
+		slab = slab[ansTabSize:]
+		size := uint32(1) << table.logBucketSize
+		for i, b := range table.buckets {
+			x := uint32(i) << table.logBucketSize
+			for pos := range b.cutoff {
+				s[tokens[i].start+pos] = uint16(x + pos)
+			}
+			at := tokens[b.alias].start + b.offset
+			for pos := b.cutoff; pos < size; pos++ {
+				s[at+pos] = uint16(x + pos)
+			}
+		}
+		a.tokens[c], a.slots[c] = tokens, s
+	}
+	return a
+}
+
+// encode codes token of cluster cl from state x, as writeANSTokens
+// describes, and returns the state after it and the number of bits, 0 or
+// 16, taken out of x before, which are the low bits of x. The state
+// stays below 2^32: it is below the count of the token times 2^20 when
+// the token is coded, which leaves it below 2^32 after.
+func (a *ansTables) encode(x uint32, cl uint8, token uint16) (uint32, uint32) {
+	at := a.tokens[cl][token]
+	// 16 if x >> 20, below 2^12, is at least the count, at most 2^12,
+	// from the sign of their difference, without a branch on it.
+	shift := uint32(int32(at.count)-1-int32(x>>20)) >> 31 << 4
+	x >>= shift
+	q := x
+	if at.recip != 0 {
+		hi, _ := bits.Mul64(uint64(x), at.recip)
+		q = uint32(hi)
+	}
+	return q<<ansLogTabSize + uint32(a.slots[cl][at.start+x-q*at.count]), shift
+}
+
+// itemBits returns the bits that the tokens of the items of s take
+// coded with the tables, without their raw bits: the final state and
+// the words taken out of the state. The tokens are those of each item in
+// the cluster contextMap gives its context, of which codes gives the
+// token of each bin, and for a copy those of its length, from minSymbol,
+// in that cluster and then of its distance in the cluster of the last
+// context.
+func (a *ansTables) itemBits(s *streamCounts, contextMap []uint8, codes []*[numValueBins]binCode, minSymbol uint32) uint64 {
+	x, out, shift := uint32(ansFinalState), uint64(32), uint32(0)
+	items, itemBins := s.items, s.itemBins[:len(s.items)]
+	if s.length == nil {
+		for i := len(items) - 1; i >= 0; i-- {
+			cl := contextMap[items[i].ctx]
+			x, shift = a.encode(x, cl, codes[cl][itemBins[i]].token)
+			out += uint64(shift)
+		}
+		return out
+	}
+	dcl := contextMap[len(contextMap)-1]
+	for i := len(items) - 1; i >= 0; i-- {
+		it := &items[i]
+		cl := contextMap[it.ctx]
+		if it.length == 0 {
+			x, shift = a.encode(x, cl, codes[cl][itemBins[i]].token)
+			out += uint64(shift)
+			continue
+		}
+		x, shift = a.encode(x, dcl, codes[dcl][itemBins[i]].token)
+		out += uint64(shift)
+		t, _, _ := s.length.encode(it.length - lz77MinCopy)
+		x, shift = a.encode(x, cl, uint16(minSymbol+t))
+		out += uint64(shift)
+	}
+	return out
+}
+
+// write writes tokens coded with the tables, as writeANSTokens
+// describes.
+func (a *ansTables) write(w *bitWriter, tokens []streamToken) {
+	// The word taken out of the state before each token is coded, or -1.
+	words := make([]int32, len(tokens))
+	x := uint32(ansFinalState)
+	for i := len(tokens) - 1; i >= 0; i-- {
+		t := tokens[i]
+		low := int32(x & 0xffff)
+		var shift uint32
+		x, shift = a.encode(x, t.cluster, t.token)
+		words[i] = -1
+		if shift != 0 {
+			words[i] = low
+		}
+	}
+	w.u(32, uint64(x))
+	for i, t := range tokens {
+		if words[i] >= 0 {
+			w.u(16, uint64(words[i]))
+		}
+		w.u(uint(t.nbits), uint64(t.raw))
+	}
+}
+
 // writeANSTokens writes tokens with the distributions counts of their
 // clusters. rANS decodes in the reverse of the order it codes in, so the
 // tokens are coded from the last, starting from the state that the
@@ -86,49 +236,13 @@ func writeANSCodes(w *bitWriter, configs []hybridUint, hists [][]uint32) ([][]in
 // the count of the token times 2^20, which a single comparison decides;
 // see PATENTS.md.
 func writeANSTokens(w *bitWriter, counts [][]int32, logAlphaSize uint32, tokens []streamToken) {
-	// slots[c][start[c][t]+o] is the slot of offset o of token t in the
-	// alias table of cluster c, the inverse of aliasTable.lookup.
-	slots := make([][]uint16, len(counts))
-	starts := make([][]uint32, len(counts))
 	used := make([]bool, len(counts))
 	for _, t := range tokens {
 		used[t.cluster] = true
 	}
-	for c, cs := range counts {
-		if !used[c] {
-			continue
-		}
-		table := newAliasTable(cs, logAlphaSize)
-		start := make([]uint32, len(table.counts)+1)
-		for t, n := range table.counts {
-			start[t+1] = start[t] + uint32(n)
-		}
-		s := make([]uint16, ansTabSize)
-		for x := range uint32(ansTabSize) {
-			t, o, _ := table.lookup(x)
-			s[start[t]+o] = uint16(x)
-		}
-		slots[c], starts[c] = s, start
-	}
-	x := uint64(ansFinalState)
-	words := make([]int32, len(tokens))
-	for i := len(tokens) - 1; i >= 0; i-- {
-		t := &tokens[i]
-		f := uint64(counts[t.cluster][t.token])
-		words[i] = -1
-		if x >= f<<20 {
-			words[i] = int32(x & 0xffff)
-			x >>= 16
-		}
-		x = (x/f)<<ansLogTabSize + uint64(slots[t.cluster][starts[t.cluster][t.token]+uint32(x%f)])
-	}
-	w.u(32, x)
-	for i, t := range tokens {
-		if words[i] >= 0 {
-			w.u(16, uint64(words[i]))
-		}
-		w.u(uint(t.nbits), uint64(t.raw))
-	}
+	a := newANSTables(counts, logAlphaSize, used)
+	a.write(w, tokens)
+	a.release()
 }
 
 // chooseANSDistribution returns the distribution for hist, a count of at
@@ -156,24 +270,39 @@ func chooseANSDistribution(hist []uint32) ([]int32, *bitWriter) {
 		return counts, w
 	}
 
+	// The candidates in the general form are counted, not written, and
+	// the one chosen is written at the end, at its shift, or bestShift
+	// is -1 for one written already.
 	var best []int32
 	var bestW *bitWriter
+	bestShift := -1
 	bestCost := math.Inf(1)
-	try := func(counts []int32, w *bitWriter) {
-		if w == nil {
-			return
-		}
-		cost := float64(w.n)
+	log2 := log2Counts()
+	cost := func(counts []int32, bits uint64) (float64, bool) {
+		cost := float64(bits)
 		for t, n := range hist[:size] {
 			if n != 0 {
 				if t >= len(counts) || counts[t] <= 0 {
-					return
+					return 0, false
 				}
-				cost += float64(n) * (ansLogTabSize - math.Log2(float64(counts[t])))
+				cost += float64(n) * (ansLogTabSize - log2[counts[t]])
 			}
 		}
-		if cost < bestCost {
-			best, bestW, bestCost = counts, w, cost
+		return cost, true
+	}
+	try := func(counts []int32, w *bitWriter) {
+		if c, ok := cost(counts, w.n); ok && c < bestCost {
+			best, bestW, bestShift, bestCost = counts, w, -1, c
+		}
+	}
+	counter := &bitWriter{countOnly: true}
+	tryGeneral := func(counts []int32, shift int) {
+		counter.n = 0
+		if !generalANS(counter, counts, shift) {
+			return
+		}
+		if c, ok := cost(counts, counter.n); ok && c < bestCost {
+			best, bestW, bestShift, bestCost = counts, nil, shift, c
 		}
 	}
 
@@ -206,14 +335,27 @@ func chooseANSDistribution(hist []uint32) ([]int32, *bitWriter) {
 	w.u8(uint32(size - 1))
 	try(flat, w)
 
+	q := newANSQuantizer(hist[:size])
 	for shift := 0; shift <= ansLogTabSize+1; shift++ {
-		counts := quantizeANS(hist[:size], shift)
-		try(counts, writeGeneralANS(counts, shift))
+		tryGeneral(q.quantize(shift), shift)
 	}
-	exact := exactANSCounts(hist[:size])
-	try(exact, writeGeneralANS(exact, ansLogTabSize+1))
+	tryGeneral(exactANSCounts(hist[:size]), ansLogTabSize+1)
+	if bestShift >= 0 {
+		bestW = new(bitWriter)
+		generalANS(bestW, best, bestShift)
+	}
 	return best, bestW
 }
+
+// log2Counts returns log2 of each count of an ANS distribution, from 1
+// to 2^12, as math.Log2 gives it, for chooseANSDistribution to look up.
+var log2Counts = sync.OnceValue(func() *[ansTabSize + 1]float64 {
+	var t [ansTabSize + 1]float64
+	for c := 1; c <= ansTabSize; c++ {
+		t[c] = math.Log2(float64(c))
+	}
+	return &t
+})
 
 // slicesFirstOr0 returns the first element of s, or 0 if it is empty.
 func slicesFirstOr0(s []int) int {
@@ -240,17 +382,41 @@ func ansPrecision(l, shift int) int {
 // of the largest, which takes what the others leave. Whether the result
 // can be written is for writeGeneralANS to check.
 func quantizeANS(hist []uint32, shift int) []int32 {
+	return newANSQuantizer(hist).quantize(shift)
+}
+
+// ansQuantizer is a histogram as quantizeANS quantizes it at each shift:
+// the share of 2^12 of each token, 0 for a token it does not count, and
+// the logarithm of the share, which do not depend on the shift.
+type ansQuantizer struct {
+	ideal []float64
+	log   []int
+}
+
+// newANSQuantizer returns the quantizer of hist.
+func newANSQuantizer(hist []uint32) *ansQuantizer {
 	total := 0.0
 	for _, n := range hist {
 		total += float64(n)
 	}
-	counts := make([]int32, len(hist))
+	q := &ansQuantizer{ideal: make([]float64, len(hist)), log: make([]int, len(hist))}
 	for t, n := range hist {
-		if n == 0 {
+		if n != 0 {
+			q.ideal[t] = max(float64(n)*ansTabSize/total, 1)
+			q.log[t] = int(math.Floor(math.Log2(q.ideal[t])))
+		}
+	}
+	return q
+}
+
+// quantize returns the counts of quantizeANS at shift.
+func (aq *ansQuantizer) quantize(shift int) []int32 {
+	counts := make([]int32, len(aq.ideal))
+	for t, ideal := range aq.ideal {
+		if ideal == 0 {
 			continue
 		}
-		ideal := max(float64(n)*ansTabSize/total, 1)
-		l := int(math.Floor(math.Log2(ideal)))
+		l := aq.log[t]
 		step := float64(int32(1) << (l - ansPrecision(l, shift)))
 		q := float64(int32(1)<<l) + math.Round((ideal-float64(int32(1)<<l))/step)*step
 		counts[t] = int32(min(q, ansTabSize-1))
@@ -341,27 +507,39 @@ func omittedCount(counts []int32) int {
 // counts equal to the one before, not after the omitted count, as a
 // repetition.
 func writeGeneralANS(counts []int32, shift int) *bitWriter {
+	w := new(bitWriter)
+	if !generalANS(w, counts, shift) {
+		return nil
+	}
+	return w
+}
+
+// generalANS writes counts in the general form at shift to w, as
+// writeGeneralANS does, and returns false, having written nothing, if
+// they cannot be.
+func generalANS(w *bitWriter, counts []int32, shift int) bool {
 	length := max(len(counts), 3)
-	counts = append(slices.Clone(counts), make([]int32, length-len(counts))...)
+	if len(counts) < length {
+		counts = append(slices.Clone(counts), make([]int32, length-len(counts))...)
+	}
 	omit := omittedCount(counts)
 	sum := int32(0)
 	for t, c := range counts {
 		if c < 0 || c >= ansTabSize {
-			return nil
+			return false
 		}
 		sum += c
 		if t != omit && c > 0 {
 			l := bits.Len32(uint32(c)) - 1
 			if c&(1<<(l-ansPrecision(l, shift))-1) != 0 {
-				return nil
+				return false
 			}
 		}
 	}
 	if sum != ansTabSize || counts[omit] <= 0 {
-		return nil
+		return false
 	}
 
-	w := new(bitWriter)
 	w.bool(false)
 	w.bool(false)
 	// shift + 1, from 1 to 14, as the number of its bits after the
@@ -376,7 +554,8 @@ func writeGeneralANS(counts []int32, shift int) *bitWriter {
 	w.u(uint(logBits), uint64(shift+1-1<<logBits))
 	w.u8(uint32(length - 3))
 
-	inRun := make([]bool, length)
+	// The counts are of the tokens of an alphabet of at most 2^8.
+	var inRun [maxTokens]bool
 	for i := 0; i < length; {
 		run := 0
 		if i > 0 && i-1 != omit {
@@ -411,5 +590,5 @@ func writeGeneralANS(counts []int32, shift int) *bitWriter {
 			w.u(uint(n), uint64(c-1<<l)>>(l-n))
 		}
 	}
-	return w
+	return true
 }

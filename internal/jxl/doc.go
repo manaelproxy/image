@@ -183,8 +183,9 @@
 //
 // The encoder writes the streams that the decoder reads, from every
 // symbol of a stream and its context at once, and makes the choices that
-// the format leaves to it, by the exact size of what it writes where it
-// can and otherwise by the entropy of the tokens: LZ77 copies, found by a
+// the format leaves to it, by the exact size of what it would write
+// where it can, counted without writing it, and otherwise by the entropy
+// of the tokens: LZ77 copies, found by a
 // single greedy pass, if they make the stream smaller; the clusters,
 // ranges of the contexts fixed by their indices, as many as make the
 // stream smallest; how the context map is written; a hybrid integer
@@ -719,8 +720,8 @@
 // error of the channel before at the same position. An index channel has
 // a single leaf in each tree, which tests no property, so that the
 // context of an index is never chosen by the indices around it, for the
-// reason PATENTS.md gives. The encoder writes the stream with each tree
-// and keeps the smallest, counted exactly. It builds no tree from the
+// reason PATENTS.md gives. The encoder counts the exact size of the
+// stream with each tree, without writing it, and writes the smallest. It builds no tree from the
 // samples, for the reason PATENTS.md gives, and compresses less than
 // libjxl's encoder, which does.
 //

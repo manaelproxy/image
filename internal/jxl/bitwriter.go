@@ -31,12 +31,19 @@ import "math/bits"
 type bitWriter struct {
 	b []byte
 	n uint64 // bits written
+	// countOnly counts the bits written without keeping them, for a
+	// writer that only measures what it would write.
+	countOnly bool
 }
 
 // u writes v in n bits, n at most 64.
 func (w *bitWriter) u(n uint, v uint64) {
 	if n < 64 && v>>n != 0 {
 		panic("jxl: value too large for its bits")
+	}
+	if w.countOnly {
+		w.n += uint64(n)
+		return
 	}
 	for n > 0 {
 		at := uint(w.n % 8)
@@ -146,6 +153,10 @@ func (w *bitWriter) append(src *bitWriter) { w.appendBits(src.b, src.n) }
 // appendBits writes the first n bits of b, in the order a bitReader reads
 // them.
 func (w *bitWriter) appendBits(b []byte, n uint64) {
+	if w.countOnly {
+		w.n += n
+		return
+	}
 	if w.n%8 == 0 {
 		w.b = append(w.b, b[:(n+7)/8]...)
 		w.n += n

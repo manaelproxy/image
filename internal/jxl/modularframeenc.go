@@ -185,14 +185,21 @@ func (e *groupEncoder) streams(d *FrameDimensions) (*bitWriter, []*bitWriter) {
 		s := &sectionStream{w: w, ts: p.ts}
 		streams[i] = s
 		if r.lo == 0 && slices.Equal(channelRoles(p.chans, p.index), roles) {
+			// The trees are those that chooseStream planned the stream
+			// with, which counted its residuals with each.
 			s.candidate = true
-			for t, tree := range trees {
-				for _, sym := range residualSymbols(tree, p.chans, r.stream) {
-					b := &bins[t][sym.ctx]
+			for t := range trees {
+				for ctx, pb := range p.treeBins[t] {
+					if pb == nil {
+						continue
+					}
+					b := &bins[t][ctx]
 					if *b == nil {
 						*b = new(valueBins)
 					}
-					(*b)[valueBin(sym.value)]++
+					for v, n := range pb {
+						(*b)[v] += n
+					}
 				}
 			}
 		}
@@ -324,6 +331,8 @@ func (p *transformed) writeGlobal(tree []maNode, code *sharedCode) (*bitWriter, 
 	for _, t := range p.ts {
 		w.modularTransform(t)
 	}
-	ok := code.write(w, residualSymbols(tree, p.chans, p.stream))
+	syms := residualSymbols(tree, p.chans, p.stream)
+	ok := code.write(w, syms)
+	symbolBufs.put(syms)
 	return w, ok
 }
