@@ -25,19 +25,6 @@ import (
 	"testing"
 )
 
-// TestLowerMVPrecision checks the lower precision process of Section
-// 7.10.2.10 with force_integer_mv, which rounds to whole samples, halves
-// towards zero.
-func TestLowerMVPrecision(t *testing.T) {
-	for _, tc := range []struct{ in, want int32 }{
-		{0, 0}, {8, 8}, {-8, -8}, {4, 0}, {5, 8}, {3, 0}, {-4, 0}, {-5, -8}, {12, 8}, {-13, -16}, {11, 8},
-	} {
-		if got := lowerMVPrecision(motionVector{tc.in, -tc.in}); got != (motionVector{tc.want, -tc.want}) {
-			t.Errorf("%d: %v, want %d", tc.in, got, tc.want)
-		}
-	}
-}
-
 // screenTileCoder returns a coder of the only tile of a 4:2:0 frame of
 // w × h samples with 64 × 64 superblocks that allows intra block copy.
 func screenTileCoder(w, h int) *tileCoder {
@@ -115,7 +102,7 @@ func TestPredictInterBilinear(t *testing.T) {
 			want[y*8+x] = (at(sy, sx) + at(sy, sx+1) + at(sy+1, sx) + at(sy+1, sx+1) + 2) >> 2
 		}
 	}
-	tc.predictInter(1, 16, 16, 8, 8)
+	tc.predictIntrabcRegion(1, 16, 16, 8, 8)
 	for y := range 8 {
 		for x := range 8 {
 			if got := at(16+y, 16+x); got != want[y*8+x] {

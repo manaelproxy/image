@@ -317,3 +317,38 @@ func TestFilterLevel(t *testing.T) {
 		t.Errorf("without delta_lf_multi: level %d, want %d", got, 20+3+1)
 	}
 }
+
+// TestFilterLevelInter checks the loop filter levels that filterLevel
+// derives for the blocks of an inter frame with loop_filter_delta_enabled
+// against values worked out by hand from Section 7.14.5: the reference
+// delta of the block's reference frame, and the mode delta of modeType 1
+// for an inter mode other than GLOBALMV, 0 for GLOBALMV, both shifted by
+// the level over 32, and for an intra block that of INTRA_FRAME alone.
+func TestFilterLevelInter(t *testing.T) {
+	f := testFrameState(3, func(h *FrameHeader) {
+		h.LoopFilter.Level = [4]uint8{10, 40, 63, 1}
+		h.LoopFilter.RefDeltas[last2Frame], h.LoopFilter.ModeDeltas = -3, [2]int8{4, -6}
+	})
+	f.refs = make([]miRef, len(f.miSizes))
+	f.refs[0].refFrame = [2]int8{last2Frame, noneFrame}
+	f.refs[1].refFrame = [2]int8{last2Frame, noneFrame}
+	f.yModes[0], f.yModes[1] = newMV, globalMV
+	f.refs[2].refFrame, f.yModes[2] = [2]int8{intraFrame, noneFrame}, smoothPred
+	for _, tc := range []struct{ col, pass, want int }{
+		{0, 0, 10 - 3 - 6},
+		{1, 0, 10 - 3 + 4},
+		{2, 0, 10 + 1},
+		// From a level of 40, the deltas are shifted left by 1.
+		{0, 1, 40 - 6 - 12},
+		{1, 1, 40 - 6 + 8},
+		{2, 1, 40 + 2},
+	} {
+		if got := f.filterLevel(0, tc.col, 0, tc.pass); got != tc.want {
+			t.Errorf("col %d pass %d: level %d, want %d", tc.col, tc.pass, got, tc.want)
+		}
+	}
+	// The levels are clipped: 1 - 3 - 6 to 0.
+	if got := f.filterLevel(0, 0, 2, 0); got != 0 {
+		t.Errorf("plane 2: level %d, want 0", got)
+	}
+}

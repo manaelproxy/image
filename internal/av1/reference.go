@@ -157,28 +157,37 @@ func (s *refState) save(seq *SequenceHeader, f *FrameHeader) {
 	}
 }
 
-// refFrame is what streamDecoder keeps of the frame in one slot beyond
-// its header: the samples that the reference frame update process saves
-// and the sequence header they were decoded with.
+// refFrame is what streamDecoder keeps of the frame in one slot: what
+// the reference frame update process saves of its decoding, and the
+// sequence header and the frame header it was decoded with. The slots
+// that one frame refreshes share it, and nothing writes to what it
+// holds once saved.
 type refFrame struct {
 	// seq is the sequence header of the frame, whose colour
 	// configuration the film grain synthesis takes the matrix
 	// coefficients from.
 	seq *SequenceHeader
+	// hdr is the header of the frame, which gives RefMiCols and
+	// RefMiRows.
+	hdr *FrameHeader
 	// planes is FrameStore, RefUpscaledWidth × RefFrameHeight luma
-	// samples. The slots that one frame refreshes share them, and
-	// nothing writes to them once saved.
+	// samples.
 	planes *ycbcr.Planes
+	// cdf holds the CDFs that save_cdfs() saves.
+	cdf *cdfs
+	// segmentIDs is SavedSegmentIds, or nil where it is 0 everywhere.
+	segmentIDs []uint8
 }
 
 // streamDecoder is the decoding process of Section 7 over the temporal
-// units of a coded video sequence, or of several, for the intra frames
-// of the Main profile: key frames and intra-only frames, shown or not,
-// and show_existing_frame. It holds the sequence header in force, the
-// state of the reference frames that the frame headers read, and the
-// frames that the reference frame update process saves and the
-// reference frame loading process reads back. It parses the headers of
-// inter and switch frames, whose tiles return an UnsupportedError.
+// units of a coded video sequence, or of several, for the frames of the
+// Main profile whose blocks are intra or predicted by a translation from
+// one reference frame of the frame's size: key frames and intra-only
+// frames, inter and switch frames, shown or not, and
+// show_existing_frame. It holds the sequence header in force, the state
+// of the reference frames that the frame headers read, and the frames
+// that the reference frame update process saves and the reference frame
+// loading process reads back.
 type streamDecoder struct {
 	seq    *SequenceHeader
 	hdrs   refState
@@ -187,6 +196,9 @@ type streamDecoder struct {
 	// decoder decodes, rather than maxFrameSamples, so that the fuzz
 	// target can bound what a frame allocates more tightly.
 	samples uint64
+	// uses, if not nil, counts what the frames decoded use of the tools
+	// that intraToolUse counts.
+	uses *intraToolUse
 }
 
 // maxSamples returns the most luma samples of a frame that d decodes.
@@ -204,11 +216,11 @@ func (d *streamDecoder) maxSamples() uint64 {
 // parameters apply it. A frame without film grain shares its samples
 // with the reference frames it is saved into, and must not be changed.
 //
-// A frame that uses a feature that the tile syntax does not decode, an
-// inter frame among them, returns an UnsupportedError, and a stream
-// that breaks a requirement of the reference frames, such as showing a
-// slot that holds no valid frame, a FormatError. Either leaves the
-// decoder in an unspecified state.
+// A frame that uses a feature that the tile syntax does not decode
+// returns an UnsupportedError, and a stream that breaks a requirement of
+// the reference frames, such as showing a slot that holds no valid
+// frame, a FormatError. Either leaves the decoder in an unspecified
+// state.
 func (d *streamDecoder) decodeTemporalUnit(data []byte) ([]*ycbcr.Planes, error) {
 	tu, err := parseTemporalUnit(data, d.seq, &d.hdrs)
 	if err != nil {
@@ -254,11 +266,12 @@ func (d *streamDecoder) showExisting(hdr *FrameHeader) *ycbcr.Planes {
 	return out
 }
 
-// decode decodes the frame fr, a key frame or an intra-only frame: it
-// decodes the tiles and applies the decode frame wrapup process of
-// Section 7.4, saves the frame into the slots that refresh_frame_flags
-// selects with the reference frame update process of Section 7.20, and
-// returns the output of Section 7.18 if it is shown, or nil.
+// decode decodes the frame fr: it decodes the tiles, against what
+// inputs gives of the reference frames, and applies the decode frame
+// wrapup process of Section 7.4, saves the frame into the slots that
+// refresh_frame_flags selects with the reference frame update process of
+// Section 7.20, and returns the output of Section 7.18 if it is shown,
+// or nil.
 func (d *streamDecoder) decode(fr *Frame) (*ycbcr.Planes, error) {
 	seq, hdr := d.seq, fr.Header
 	cc := &seq.ColorConfig
@@ -268,11 +281,18 @@ func (d *streamDecoder) decode(fr *Frame) (*ycbcr.Planes, error) {
 	if uint64(hdr.UpscaledWidth)*uint64(hdr.FrameHeight) > d.maxSamples() {
 		return nil, UnsupportedError("frame of more luma samples than the decoder decodes")
 	}
-	f, err := decodeFrame(seq, hdr, fr.Tiles, decodeParams{})
+	in, err := d.inputs(hdr)
 	if err != nil {
 		return nil, err
 	}
-	ref := refFrame{seq: seq, planes: f.planes(hdr.UpscaledWidth, hdr.FrameHeight)}
+	f, err := decodeFrame(seq, hdr, fr.Tiles, decodeParams{in: in, uses: d.uses})
+	if err != nil {
+		return nil, err
+	}
+	ref := refFrame{
+		seq: seq, hdr: hdr, planes: f.planes(hdr.UpscaledWidth, hdr.FrameHeight),
+		cdf: f.frameCDFs(), segmentIDs: f.savedSegmentIDs(),
+	}
 	for i := range d.frames {
 		if hdr.RefreshFrameFlags>>i&1 != 0 {
 			d.frames[i] = ref
@@ -282,4 +302,34 @@ func (d *streamDecoder) decode(fr *Frame) (*ycbcr.Planes, error) {
 		return nil, nil
 	}
 	return f.output(), nil
+}
+
+// inputs returns what the frame hdr reads of the frames that d holds:
+// the CDFs that load_cdfs() loads and the PrevSegmentIds that
+// load_previous_segment_ids() loads from the frame of primary_ref_frame
+// (Section 6.8.2), and the samples of each reference frame of an inter
+// frame. The parser has checked that each slot they come from holds a
+// valid frame of the colour configuration of the frame; one that the
+// decoder has not decoded, after an error, is a FormatError.
+func (d *streamDecoder) inputs(hdr *FrameHeader) (*frameInputs, error) {
+	in := new(frameInputs)
+	if hdr.frameIsIntra() {
+		return in, nil
+	}
+	cc := &d.seq.ColorConfig
+	for i, idx := range hdr.RefFrameIdx {
+		p := d.frames[idx].planes
+		if p == nil || p.BitDepth != cc.BitDepth || p.Monochrome != cc.MonoChrome {
+			return nil, FormatError("reference frame that was not decoded")
+		}
+		in.refPlanes[i] = p
+	}
+	if hdr.PrimaryRefFrame != primaryRefNone {
+		prev := &d.frames[hdr.RefFrameIdx[hdr.PrimaryRefFrame]]
+		in.cdf = loadCDFs(prev.cdf)
+		if hdr.Segmentation.Enabled && prev.hdr.MiCols == hdr.MiCols && prev.hdr.MiRows == hdr.MiRows {
+			in.prevSegmentIDs = prev.segmentIDs
+		}
+	}
+	return in, nil
 }

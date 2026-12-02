@@ -144,7 +144,53 @@ const (
 	mvJoints     = 4  // MV_JOINTS
 	mvClasses    = 11 // MV_CLASSES
 	mvOffsetBits = 10 // MV_OFFSET_BITS
+	class0Size   = 2  // CLASS0_SIZE
+	mvContexts   = 2  // MV_CONTEXTS
+	// mvIntrabcContext is MV_INTRABC_CONTEXT, the MvCtx of a block that
+	// uses intra block copy.
+	mvIntrabcContext = 1
+
+	blockSizeGroups            = 4  // BLOCK_SIZE_GROUPS
+	isInterContexts            = 4  // IS_INTER_CONTEXTS
+	compInterContexts          = 5  // COMP_INTER_CONTEXTS
+	skipModeContexts           = 3  // SKIP_MODE_CONTEXTS
+	refContexts                = 3  // REF_CONTEXTS
+	singleRefs                 = 7  // SINGLE_REFS
+	newMVContexts              = 6  // NEW_MV_CONTEXTS
+	zeroMVContexts             = 2  // ZERO_MV_CONTEXTS
+	refMVContexts              = 6  // REF_MV_CONTEXTS
+	drlModeContexts            = 3  // DRL_MODE_CONTEXTS
+	interpFilterContexts       = 16 // INTERP_FILTER_CONTEXTS
+	interpFilters              = 3  // INTERP_FILTERS
+	segmentIDPredictedContexts = 3  // SEGMENT_ID_PREDICTED_CONTEXTS
 )
+
+// The modes of an inter block that YMode takes, Section 6.10.22, after
+// the intra modes. The compound modes that follow them are those of
+// blocks that the decoder does not decode.
+const (
+	nearestMV predMode = 13 // NEARESTMV
+	nearMV    predMode = 14 // NEARMV
+	globalMV  predMode = 15 // GLOBALMV
+	newMV     predMode = 16 // NEWMV
+)
+
+// mvCDFs holds the CDFs of the motion vector syntax of read_mv() and
+// read_mv_component(), Sections 5.11.31 and 5.11.32, for one MvCtx: those
+// of mv_joint, and by comp those of mv_sign, mv_class, mv_class0_bit,
+// mv_class0_fr by mv_class0_bit, mv_class0_hp, mv_fr, mv_hp and mv_bit
+// by i.
+type mvCDFs struct {
+	joint     [mvJoints + 1]uint16
+	sign      [2][3]uint16
+	class     [2][mvClasses + 1]uint16
+	class0Bit [2][3]uint16
+	class0Fr  [2][class0Size][mvJoints + 1]uint16
+	class0Hp  [2][3]uint16
+	fr        [2][mvJoints + 1]uint16
+	hp        [2][3]uint16
+	bit       [2][mvOffsetBits][3]uint16
+}
 
 // filterIntraMode is filter_intra_mode, Section 6.10.24.
 type filterIntraMode uint8
@@ -195,39 +241,50 @@ type cdfs struct {
 	filterIntraMode     [intraFilterModes + 1]uint16
 	cflSign             [cflJointSigns + 1]uint16
 	cflAlpha            [cflAlphaContexts][cflAlphabetSize + 1]uint16
-	// The CDFs of intra block copy: use_intrabc, those of inter_tx_type
-	// by transform set, and those of the motion vector syntax for
-	// MV_INTRABC_CONTEXT, by comp where it has them. An intra frame sets
-	// force_integer_mv and not allow_high_precision_mv, so that
-	// read_mv_component() reads no fractional bits, whose CDFs are left
-	// out.
+	// The CDFs of use_intrabc and of inter_tx_type by transform set.
 	intrabc         [3]uint16
 	interTxTypeSet1 [2][17]uint16
 	interTxTypeSet2 [13]uint16
 	interTxTypeSet3 [4][3]uint16
-	mvJoint         [mvJoints + 1]uint16
-	mvSign          [2][3]uint16
-	mvClass         [2][mvClasses + 1]uint16
-	mvClass0Bit     [2][3]uint16
-	mvBit           [2][mvOffsetBits][3]uint16
-	paletteYMode    [paletteBlockSizeContexts][paletteYModeContexts][3]uint16
-	paletteUVMode   [paletteUVModeContexts][3]uint16
-	paletteYSize    [paletteBlockSizeContexts][paletteSizes + 1]uint16
-	paletteUVSize   [paletteBlockSizeContexts][paletteSizes + 1]uint16
-	paletteSize2Y   [paletteColorContexts][3]uint16
-	paletteSize3Y   [paletteColorContexts][4]uint16
-	paletteSize4Y   [paletteColorContexts][5]uint16
-	paletteSize5Y   [paletteColorContexts][6]uint16
-	paletteSize6Y   [paletteColorContexts][7]uint16
-	paletteSize7Y   [paletteColorContexts][8]uint16
-	paletteSize8Y   [paletteColorContexts][9]uint16
-	paletteSize2UV  [paletteColorContexts][3]uint16
-	paletteSize3UV  [paletteColorContexts][4]uint16
-	paletteSize4UV  [paletteColorContexts][5]uint16
-	paletteSize5UV  [paletteColorContexts][6]uint16
-	paletteSize6UV  [paletteColorContexts][7]uint16
-	paletteSize7UV  [paletteColorContexts][8]uint16
-	paletteSize8UV  [paletteColorContexts][9]uint16
+	// mv holds the CDFs of the motion vector syntax, by MvCtx: 0 for
+	// an inter block and MV_INTRABC_CONTEXT for intra block copy.
+	mv [mvContexts]mvCDFs
+	// The CDFs of the syntax of the mode info of an inter frame: y_mode
+	// by Size_Group, is_inter, comp_mode, skip_mode, single_ref_p1 to
+	// single_ref_p6 by the context and then the element, new_mv,
+	// zero_mv, ref_mv, drl_mode, interp_filter, use_obmc, interintra
+	// and seg_id_predicted.
+	yMode              [blockSizeGroups][intraModes + 1]uint16
+	isInter            [isInterContexts][3]uint16
+	compMode           [compInterContexts][3]uint16
+	skipMode           [skipModeContexts][3]uint16
+	singleRef          [refContexts][singleRefs - 1][3]uint16
+	newMV              [newMVContexts][3]uint16
+	zeroMV             [zeroMVContexts][3]uint16
+	refMV              [refMVContexts][3]uint16
+	drlMode            [drlModeContexts][3]uint16
+	interpFilter       [interpFilterContexts][interpFilters + 1]uint16
+	useOBMC            [blockSizes][3]uint16
+	interIntra         [blockSizeGroups - 1][3]uint16
+	segmentIDPredicted [segmentIDPredictedContexts][3]uint16
+	paletteYMode       [paletteBlockSizeContexts][paletteYModeContexts][3]uint16
+	paletteUVMode      [paletteUVModeContexts][3]uint16
+	paletteYSize       [paletteBlockSizeContexts][paletteSizes + 1]uint16
+	paletteUVSize      [paletteBlockSizeContexts][paletteSizes + 1]uint16
+	paletteSize2Y      [paletteColorContexts][3]uint16
+	paletteSize3Y      [paletteColorContexts][4]uint16
+	paletteSize4Y      [paletteColorContexts][5]uint16
+	paletteSize5Y      [paletteColorContexts][6]uint16
+	paletteSize6Y      [paletteColorContexts][7]uint16
+	paletteSize7Y      [paletteColorContexts][8]uint16
+	paletteSize8Y      [paletteColorContexts][9]uint16
+	paletteSize2UV     [paletteColorContexts][3]uint16
+	paletteSize3UV     [paletteColorContexts][4]uint16
+	paletteSize4UV     [paletteColorContexts][5]uint16
+	paletteSize5UV     [paletteColorContexts][6]uint16
+	paletteSize6UV     [paletteColorContexts][7]uint16
+	paletteSize7UV     [paletteColorContexts][8]uint16
+	paletteSize8UV     [paletteColorContexts][9]uint16
 	// The CDFs of segment_id, delta_q_abs and delta_lf_abs, without and
 	// with delta_lf_multi.
 	segmentID    [segmentIDContexts][maxSegments + 1]uint16

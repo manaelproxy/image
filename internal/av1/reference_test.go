@@ -202,9 +202,9 @@ func (c *streamCase) data(tb testing.TB) [][]byte {
 }
 
 // streamCases returns streams of key frames and intra-only frames, shown
-// at once or with show_existing_frame, and of frames that break the
-// requirements of Section 6.8.2 on the frames that show_existing_frame
-// shows and on the frame ids.
+// at once or with show_existing_frame, of inter frames, and of frames
+// that break the requirements of Section 6.8.2 on the frames that
+// show_existing_frame shows and on the frame ids.
 func streamCases(tb testing.TB) []streamCase {
 	seq, fr := codedFrames(tb, 3, func(*SequenceHeader) {})
 	idSeq := *seq
@@ -302,12 +302,13 @@ func streamCases(tb testing.TB) []streamCase {
 			b.frame(&hintSeq, frameOpts{typ: intra, show: true, refresh: 0x02, orderHint: 3, refOrderHint: [numRefFrames]uint32{1}}),
 			showExisting(&hintSeq, 0, 0),
 		}, []*ycbcr.Planes{b.want}, FormatError("")},
-		// The headers of inter frames are parsed, but their tiles are
-		// not decoded.
-		{"inter frame", []func(*unitBuilder){
+		interFrames(tb),
+		// The tiles of an intra frame decode to other blocks in an
+		// inter frame, which end before the data.
+		{"intra tiles in an inter frame", []func(*unitBuilder){
 			a.frame(seq, frameOpts{typ: key, show: true}),
 			a.inter(seq, nil, a.header(seq, frameOpts{typ: key, show: true})),
-		}, []*ycbcr.Planes{a.want}, UnsupportedError("")},
+		}, []*ycbcr.Planes{a.want}, FormatError("")},
 		{"inter frame of a slot that holds no frame", []func(*unitBuilder){
 			b.frame(seq, frameOpts{typ: intra, show: true, refresh: 0x01}),
 			b.inter(seq, nil, b.header(seq, frameOpts{typ: intra, show: true, refresh: 0x01})),
@@ -321,6 +322,26 @@ func streamCases(tb testing.TB) []streamCase {
 			showExisting(&grainSeq, 0, 0),
 		}, []*ycbcr.Planes{grained(g2, b.want), grained(g2, b.want), grained(g, a.want)}, nil},
 	}
+}
+
+// interFrames returns a stream case of a key frame and three inter
+// frames, whose tiles interChooser writes, which predict with the
+// frame before them as their primary reference frame.
+func interFrames(tb testing.TB) streamCase {
+	b := newInterStreamBuilder(tb, interSequence(40, 24, 8, false, nil), TileInfo{UniformSpacing: true}, 7)
+	for i := range 3 {
+		h := b.interHeader()
+		h.RefreshFrameFlags = 0x02 << i
+		if i > 0 {
+			h.PrimaryRefFrame = uint8(i)
+		}
+		b.inter(h)
+	}
+	c := streamCase{name: "inter frames", want: b.want}
+	for _, data := range b.units {
+		c.units = append(c.units, func(u *unitBuilder) { u.data = append(u.data, data...) })
+	}
+	return c
 }
 
 // TestStreamDecoder checks streamDecoder on the streams of streamCases
@@ -484,5 +505,126 @@ func TestRefStateSave(t *testing.T) {
 	}
 	if got.GmType[lastFrame] != RotZoom || got.GmParams[lastFrame] != gm {
 		t.Errorf("global motion %d %v, want %v", got.GmType[lastFrame], got.GmParams[lastFrame], gm)
+	}
+}
+
+// TestStreamDecoderInter checks streamDecoder on streams of inter frames
+// whose tiles interChooser writes, each against what the decoder holds
+// of the frames before it, so that every frame must decode to what
+// writing it reconstructed. The frames load the CDFs, the segment ids
+// and the segmentation features of their primary reference frame, and
+// save their own after the frame end update or without it; they code
+// the interpolation filters each way the frame header allows them, with
+// dual filters, motion vectors of each precision, global motion by a
+// translation, the deltas of the loop filter by reference frame and
+// mode, segments that set the reference frame, skip and global motion,
+// lossless segments, segment ids predicted from the previous frame, and
+// several tiles.
+func TestStreamDecoderInter(t *testing.T) {
+	one := int32(1 << warpedModelPrecBits)
+	tiles := TileInfo{UniformSpacing: true, TileColsLog2: 1, TileRowsLog2: 1, ContextUpdateTileID: 2, TileSizeBytes: 4}
+	refFeatures := func(h *FrameHeader) {
+		s := &h.Segmentation
+		*s = SegmentationParams{Enabled: true, UpdateMap: true, UpdateData: true}
+		s.FeatureEnabled[1][segLvlAltQ], s.FeatureData[1][segLvlAltQ] = true, -255
+		s.FeatureEnabled[2][segLvlRefFrame], s.FeatureData[2][segLvlRefFrame] = true, goldenFrame
+		s.FeatureEnabled[3][segLvlSkip] = true
+		s.FeatureEnabled[4][segLvlGlobalMV] = true
+		s.FeatureEnabled[5][segLvlRefFrame], s.FeatureData[5][segLvlRefFrame] = true, intraFrame
+		s.FeatureEnabled[6][segLvlAltLFYV], s.FeatureData[6][segLvlAltLFYV] = true, -9
+	}
+	qFeatures := func(h *FrameHeader) {
+		s := &h.Segmentation
+		*s = SegmentationParams{Enabled: true, UpdateMap: true, UpdateData: true}
+		s.FeatureEnabled[1][segLvlAltQ], s.FeatureData[1][segLvlAltQ] = true, 40
+		s.FeatureEnabled[2][segLvlAltLFYV+1], s.FeatureData[2][segLvlAltLFYV+1] = true, 20
+		s.FeatureEnabled[3][segLvlAltQ], s.FeatureData[3][segLvlAltQ] = true, -255
+	}
+	// Each frame after the first predicts with its primary reference
+	// frame, the frame before it, in slot 1 or 2.
+	predicted := []func(*FrameHeader){
+		func(h *FrameHeader) {
+			h.Segmentation = SegmentationParams{Enabled: true, UpdateMap: true, TemporalUpdate: true}
+		},
+		func(h *FrameHeader) { h.Segmentation = SegmentationParams{Enabled: true} },
+	}
+	chain := func(first func(*FrameHeader), next ...func(*FrameHeader)) []func(*FrameHeader) {
+		frames := []func(*FrameHeader){func(h *FrameHeader) {
+			h.RefreshFrameFlags = 0x02
+			first(h)
+		}}
+		for i, m := range next {
+			frames = append(frames, func(h *FrameHeader) {
+				h.PrimaryRefFrame, h.RefreshFrameFlags = uint8(1+i%2), uint8(0x02<<((i+1)%2))
+				m(h)
+			})
+		}
+		return frames
+	}
+	for _, tc := range []struct {
+		name   string
+		seq    *SequenceHeader
+		tiles  TileInfo
+		frames []func(*FrameHeader)
+	}{
+		{"modes", interSequence(72, 56, 8, false, func(s *SequenceHeader) { s.EnableInterintraCompound = true }), TileInfo{UniformSpacing: true}, chain(
+			func(h *FrameHeader) {
+				h.AllowHighPrecisionMV = true
+				h.LoopFilter.DeltaUpdate = true
+				h.LoopFilter.RefDeltas[lastFrame], h.LoopFilter.RefDeltas[goldenFrame], h.LoopFilter.ModeDeltas = 3, -2, [2]int8{2, -3}
+			},
+			func(h *FrameHeader) {
+				h.InterpolationFilter, h.TxMode = EightTapSharp, TxModeLargest
+				h.GmType[lastFrame], h.GmParams[lastFrame] = Translation, [6]int32{3 << 13, -5 << 13, one, 0, 0, one}
+			},
+			func(h *FrameHeader) {
+				h.InterpolationFilter, h.DisableFrameEndUpdateCDF = Bilinear, true
+				h.AllowScreenContentTools, h.ForceIntegerMV = true, true
+			},
+			func(h *FrameHeader) {
+				h.InterpolationFilter, h.ReferenceSelect, h.IsMotionModeSwitchable = EightTapSmooth, true, true
+				h.GmType[last2Frame], h.GmParams[last2Frame] = RotZoom, [6]int32{3 << 10, -7 << 10, one + 2*20, 2 * 5, -2 * 5, one + 2*20}
+				h.GmType[altrefFrame], h.GmParams[altrefFrame] = Affine, [6]int32{-9 << 10, 4 << 10, one - 2*30, 2 * 7, 2 * 3, one + 2*11}
+			},
+			func(h *FrameHeader) {
+				h.AllowHighPrecisionMV, h.IsMotionModeSwitchable = true, true
+				h.GmType[goldenFrame], h.GmParams[goldenFrame] = RotZoom, [6]int32{-1 << 10, 2 << 10, one + 2*9, -2 * 4, 2 * 4, one + 2*9}
+			},
+		)},
+		{"one filter", interSequence(40, 32, 8, false, func(s *SequenceHeader) { s.EnableDualFilter = false }), TileInfo{UniformSpacing: true}, chain(
+			func(*FrameHeader) {},
+			func(h *FrameHeader) { h.AllowHighPrecisionMV = true },
+		)},
+		{"segments", interSequence(64, 48, 8, false, nil), TileInfo{UniformSpacing: true}, chain(refFeatures, predicted...)},
+		{"segments after skip", interSequence(64, 48, 8, false, nil), TileInfo{UniformSpacing: true}, chain(qFeatures, predicted...)},
+		{"tiles", interSequence(136, 72, 8, false, nil), tiles, chain(
+			func(*FrameHeader) {},
+			func(*FrameHeader) {},
+			func(h *FrameHeader) {
+				h.FrameType, h.ErrorResilientMode, h.PrimaryRefFrame, h.RefreshFrameFlags = SwitchFrame, true, primaryRefNone, 0xff
+			},
+		)},
+		{"10 bits", interSequence(48, 40, 10, false, nil), TileInfo{UniformSpacing: true}, chain(refFeatures, predicted[0])},
+		{"monochrome", interSequence(48, 40, 8, true, nil), TileInfo{UniformSpacing: true}, chain(qFeatures, predicted[0])},
+		{"monochrome 10 bits", interSequence(48, 40, 10, true, nil), TileInfo{UniformSpacing: true}, chain(func(*FrameHeader) {}, func(*FrameHeader) {})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for seed := range uint64(4) {
+				b := newInterStreamBuilder(t, tc.seq, tc.tiles, seed)
+				for _, m := range tc.frames {
+					h := b.interHeader()
+					m(h)
+					b.inter(h)
+				}
+				if len(b.decoded) != len(b.want) {
+					t.Fatalf("seed %d: %d frames output, want %d", seed, len(b.decoded), len(b.want))
+				}
+				for i := range b.want {
+					if diff := diffPlanes(b.decoded[i], b.want[i]); diff != "" {
+						t.Fatalf("seed %d, frame %d: %s", seed, i, diff)
+					}
+				}
+			}
+		})
 	}
 }

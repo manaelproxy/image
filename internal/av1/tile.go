@@ -53,9 +53,9 @@ type frameState struct {
 	uvModes []predMode
 	skips   []bool   // Skips
 	txTypes []txType // TxTypes
-	// refs is what the motion vector prediction reads of RefFrames,
-	// IsInters and Mvs, kept only in a frame that allows intra block
-	// copy.
+	// refs is what the motion vector prediction and the inter
+	// prediction read of RefFrames, IsInters, Mvs and InterpFilters, kept
+	// only in an inter frame or one that allows intra block copy.
 	refs []miRef
 	// segmentIDs is SegmentIds, kept only in a frame with segmentation,
 	// and deltaLFs is DeltaLFs, kept only in a frame with
@@ -79,6 +79,29 @@ type frameState struct {
 	// codes, kept only for a plane whose FrameRestorationType is not
 	// RESTORE_NONE.
 	lr [3]lrPlane
+	// frameInputs holds what an inter frame reads of the frames before
+	// it.
+	frameInputs
+	// savedCDF holds the CDFs that the tile of context_update_tile_id
+	// ended with, which exit_symbol() saves for frame_end_update_cdf()
+	// unless disable_frame_end_update_cdf is set (Section 8.2.4).
+	savedCDF *cdfs
+}
+
+// frameInputs holds what decoding a frame reads of the frames before it,
+// besides its header.
+type frameInputs struct {
+	// cdf holds the CDFs that load_cdfs() loads from the frame of
+	// primary_ref_frame, or nil for a frame that starts with the default
+	// CDFs.
+	cdf *cdfs
+	// refPlanes holds FrameStore of each reference frame of an inter
+	// frame, by RefFrame[ 0 ] - LAST_FRAME: the frame in the slot that
+	// ref_frame_idx names, RefUpscaledWidth × RefFrameHeight samples.
+	refPlanes [refsPerFrame]*ycbcr.Planes
+	// prevSegmentIDs is PrevSegmentIds, which load_previous_segment_ids()
+	// loads, or nil where it is 0 everywhere.
+	prevSegmentIDs []uint8
 }
 
 // newFrameState returns the state of the frame hdr before its first
@@ -114,7 +137,7 @@ func newFrameState(seq *SequenceHeader, hdr *FrameHeader) *frameState {
 	}
 	f.skips = make([]bool, n)
 	f.txTypes = make([]txType, n)
-	if hdr.AllowIntraBC {
+	if hdr.AllowIntraBC || !hdr.frameIsIntra() {
 		f.refs = make([]miRef, n)
 	}
 	if hdr.Segmentation.Enabled {
@@ -159,11 +182,14 @@ type blockChooser interface {
 	partition(t *tileCoder, r, c int, bSize blockSize, hasRows, hasCols bool) (partition, bool)
 	// modes sets the skip flag and the modes of t.b, whose position,
 	// size, availability and transform size are set, to values that
-	// intra_frame_mode_info() can code for it, and in a frame with
-	// segmentation or delta q its segment_id, with setSegment, and its
-	// deltas. In a frame with TX_MODE_SELECT, after the segment, it may
-	// set TxSize to one that tx_depth codes, and for a block that uses
-	// intra block copy and is neither skipped nor lossless, it sets
+	// intra_frame_mode_info() or inter_frame_mode_info() can code for it,
+	// and in a frame with segmentation or delta q its segment_id, with
+	// setSegment, seg_id_predicted where the syntax codes it, and its
+	// deltas. Of an inter block of an inter frame it sets is_inter,
+	// RefFrame[ 0 ], YMode, RefMvIdx, the motion vector of NEWMV and
+	// the interpolation filters. In a frame with TX_MODE_SELECT, after
+	// the segment, it may set TxSize to one that tx_depth codes, and for
+	// an inter block that is neither skipped nor lossless, it sets
 	// InterTxSizes over the block, with setInterTxSizes, to the transform
 	// sizes of a tree that read_var_tx_size() codes. A chooser that
 	// predicts the block here does so only in a frame without them,
@@ -237,10 +263,20 @@ type block struct {
 	// filter_intra_mode.
 	useFilterIntra  bool
 	filterIntraMode filterIntraMode
-	// useIntrabc is use_intrabc, which in an intra frame is is_inter, and
-	// mv is Mv[ 0 ], the motion vector of a block that uses it.
+	// useIntrabc is use_intrabc, and isInter is is_inter, which in an
+	// intra frame is use_intrabc. refFrame is RefFrame, INTRA_FRAME and
+	// NONE but for an inter block of an inter frame, and mv is Mv[ 0 ],
+	// the motion vector of an inter block.
 	useIntrabc bool
+	isInter    bool
+	refFrame   [2]int8
 	mv         motionVector
+	// refMvIdx is RefMvIdx, interpFilter is interp_filter by dir, and
+	// segIDPredicted is seg_id_predicted, which the writing direction
+	// codes where the syntax codes it.
+	refMvIdx       int
+	interpFilter   [2]InterpolationFilter
+	segIDPredicted bool
 	// paletteSizeY and paletteSizeUV are PaletteSizeY and PaletteSizeUV,
 	// and paletteColors holds palette_colors_y, palette_colors_u and
 	// palette_colors_v. paletteDeltaV asks the writing direction to code
@@ -330,10 +366,19 @@ type tileCoder struct {
 	// allows the screen content tools.
 	abovePalette, leftPalette [2][]paletteContext
 	// interBuf holds the intermediate array of the block inter
-	// prediction process of intra block copy, for a block of up to
-	// 128 × 128 samples; it is allocated only in a frame that allows
-	// intra block copy.
+	// prediction process, for a block of up to 128 × 128 samples; it is
+	// allocated only in an inter frame or one that allows intra block
+	// copy.
 	interBuf []int32
+	// stack is the state of the find MV stack process for the current
+	// block.
+	stack refStack
+	// aboveRef and leftRef are AboveRefFrame and LeftRefFrame, and
+	// aboveSegPred and leftSegPred AboveSegPredContext and
+	// LeftSegPredContext, which only an inter frame reads, with room for
+	// the blocks that extend past the frame.
+	aboveRef, leftRef         [2]int8
+	aboveSegPred, leftSegPred []uint8
 
 	// aboveLevel, aboveDc, leftLevel and leftDc are AboveLevelContext,
 	// AboveDcContext, LeftLevelContext and LeftDcContext, by plane, in
@@ -404,6 +449,7 @@ func newTileCoderCDFs(f *frameState, tileRow, tileCol int, cdf *cdfs) *tileCoder
 func (t *tileCoder) init(f *frameState, tileRow, tileCol int, cdf *cdfs) {
 	aboveLevel, aboveDc, leftLevel, leftDc := t.aboveLevel, t.aboveDc, t.leftLevel, t.leftDc
 	abovePalette, leftPalette, interBuf := t.abovePalette, t.leftPalette, t.interBuf
+	aboveSegPred, leftSegPred := t.aboveSegPred, t.leftSegPred
 	ti := &f.hdr.TileInfo
 	// tile_group_obu() sets CurrentQIndex to base_q_idx before each
 	// tile, and decode_tile() clears DeltaLF.
@@ -425,13 +471,17 @@ func (t *tileCoder) init(f *frameState, tileRow, tileCol int, cdf *cdfs) {
 		t.leftLevel[p] = zeroed(leftLevel[p], f.miRows+pad)
 		t.leftDc[p] = zeroed(leftDc[p], f.miRows+pad)
 	}
-	if f.hdr.AllowIntraBC {
+	if f.refs != nil {
 		// The block inter prediction process writes the part of it that
 		// it reads, so that it needs no clearing.
 		t.interBuf = interBuf
 		if len(t.interBuf) != (128+7)*128 {
 			t.interBuf = make([]int32, (128+7)*128)
 		}
+	}
+	if !f.hdr.frameIsIntra() {
+		t.aboveSegPred = zeroed(aboveSegPred, f.miCols+pad)
+		t.leftSegPred = zeroed(leftSegPred, f.miRows+pad)
 	}
 	if f.hdr.AllowScreenContentTools {
 		for p := range t.abovePalette {
@@ -508,10 +558,8 @@ func (t *tileCoder) isInside(r, c int) bool {
 func (t *tileCoder) mi(r, c int) int { return r*t.f.miCols + c }
 
 // tile codes decode_tile(), Section 5.11.2, whose DeltaLF, RefSgrXqd
-// and RefLrWiener the coder starts with set. Of the contexts that
-// clear_above_context() and clear_left_context() reset, the segment
-// prediction contexts, which only an inter frame reads, are those of
-// syntax this package does not code yet.
+// and RefLrWiener the coder starts with set, and the contexts that
+// clear_above_context() clears.
 func (t *tileCoder) tile() {
 	sb4 := t.f.sbSize4
 	for r := t.miRowStart; r < t.miRowEnd; r += sb4 {
@@ -532,6 +580,7 @@ func (t *tileCoder) clearLeftContext() {
 		clear(t.leftLevel[p])
 		clear(t.leftDc[p])
 	}
+	clear(t.leftSegPred)
 }
 
 // superblock codes the superblock at r, c, as decode_tile() codes each.
@@ -702,7 +751,7 @@ func b2i(b bool) int {
 	return 0
 }
 
-// block codes decode_block(), Section 5.11.5, for an intra frame.
+// block codes decode_block(), Section 5.11.5.
 func (t *tileCoder) block(r, c int, subSize blockSize) {
 	if t.err != nil {
 		return
@@ -731,7 +780,11 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 	// without segmentation or TX_MODE_SELECT with the transform blocks
 	// the block is coded with.
 	t.setSegment(0)
-	t.intraFrameModeInfo()
+	if f.hdr.frameIsIntra() {
+		t.intraFrameModeInfo()
+	} else {
+		t.interFrameModeInfo()
+	}
 	if t.err != nil {
 		return
 	}
@@ -752,18 +805,27 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 			f.yModes[t.mi(r+y, c+x)] = b.yMode
 		}
 	}
-	if b.hasChroma && f.uvModes != nil {
+	if b.hasChroma && f.uvModes != nil && b.refFrame[0] == intraFrame {
 		for y := range rows {
 			for x := range cols {
 				f.uvModes[t.mi(r+y, c+x)] = b.uvMode
 			}
 		}
 	}
-	// compute_prediction() predicts a block that uses intra block copy
-	// whole before its residual; an intra block is predicted by its
-	// transform blocks.
-	if b.useIntrabc && !t.reconstructed && !b.reconstructed {
-		t.predictIntrabc()
+	// decode_block() stores RefFrames and Mvs before
+	// compute_prediction(), which reads them for the chroma of a block
+	// narrower or shorter than 8 luma samples.
+	if f.refs != nil {
+		t.setRefs(rows, cols)
+	}
+	// compute_prediction() predicts an inter block whole before its
+	// residual; an intra block is predicted by its transform blocks.
+	if b.isInter && !t.reconstructed && !b.reconstructed {
+		if b.useIntrabc {
+			t.predictIntrabc()
+		} else {
+			t.predictInterBlock()
+		}
 	}
 	t.residual(0, 1+2*b2i(b.hasChroma))
 	if t.err != nil {
@@ -781,9 +843,6 @@ func (t *tileCoder) block(r, c int, subSize blockSize) {
 				f.deltaLFs[i] = t.deltaLFs
 			}
 		}
-	}
-	if f.refs != nil {
-		t.setRefs(rows, cols)
 	}
 	if t.abovePalette[0] != nil {
 		t.setPaletteContext(rows, cols)
@@ -827,11 +886,23 @@ func (t *tileCoder) intraFrameModeInfo() {
 	} else if b.useIntrabc {
 		panic("av1: encoder chose intra block copy in a frame that does not allow it")
 	}
+	b.isInter, b.refFrame = b.useIntrabc, [2]int8{intraFrame, noneFrame}
 	if b.useIntrabc {
 		t.intrabcModeInfo()
 		return
 	}
-	b.yMode = predMode(t.symbol(t.yModeCDF(), int(b.yMode)))
+	t.intraModeInfo(t.yModeCDF())
+}
+
+// intraModeInfo codes the modes of an intra block, as
+// intra_frame_mode_info() and intra_block_mode_info() code them
+// (Sections 5.11.7 and 5.11.22): YMode with yCDF, the CDF of
+// intra_frame_y_mode or y_mode, its angle delta, UVMode with its angle
+// delta and the alphas of chroma from luma, the palettes and filter
+// intra.
+func (t *tileCoder) intraModeInfo(yCDF []uint16) {
+	b := &t.b
+	b.yMode = predMode(t.symbol(yCDF, int(b.yMode)))
 	b.angleDeltaY = t.angleInfo(b.yMode, b.angleDeltaY)
 	if b.hasChroma {
 		b.uvMode = predMode(t.symbol(t.uvModeCDF(), int(b.uvMode)))
@@ -911,7 +982,9 @@ func (t *tileCoder) filterIntraModeInfo() {
 
 // filterType is the intra filter type process of Section 7.11.2.8 for
 // plane of the current block: 1 if the block above or to the left uses
-// a smooth mode, and 0 otherwise.
+// a smooth mode, and 0 otherwise. Of an inter block, YModes holds an
+// inter mode, which is not smooth, and is_smooth() takes it as not
+// smooth for chroma either, whatever UVModes holds.
 func (t *tileCoder) filterType(plane int) int {
 	f, b := t.f, &t.b
 	modes := f.yModes
@@ -921,7 +994,11 @@ func (t *tileCoder) filterType(plane int) int {
 		availU, availL = b.availUChroma, b.availLChroma
 	}
 	isSmooth := func(r, c int) bool {
-		m := modes[t.mi(r, c)]
+		i := t.mi(r, c)
+		if plane > 0 && f.refs != nil && f.refs[i].refFrame[0] > intraFrame {
+			return false
+		}
+		m := modes[i]
 		return m == smoothPred || m == smoothVPred || m == smoothHPred
 	}
 	if availU {
@@ -1025,9 +1102,9 @@ func (t *tileCoder) angleInfo(m predMode, delta int) int {
 }
 
 // residual codes residual(), Section 5.11.34, for the planes from
-// first to before end, for an intra block. A skipped block's transform
-// blocks are only predicted, which is how the encoder predicts the
-// candidates of its modes.
+// first to before end. A skipped intra block's transform blocks are only
+// predicted, which is how the encoder predicts the candidates of its
+// modes.
 func (t *tileCoder) residual(first, end int) {
 	f, b := t.f, &t.b
 	widthChunks := max(1, blockWidth(b.miSize)>>6)
@@ -1047,7 +1124,7 @@ func (t *tileCoder) residual(first, end int) {
 				subX, subY := f.planeSubsampling(p)
 				planeSz := subsampledSize[miSizeChunk][subX][subY]
 				num4x4W, num4x4H := int(numW4[planeSz]), int(numH4[planeSz])
-				if b.useIntrabc && !b.lossless && p == 0 {
+				if b.isInter && !b.lossless && p == 0 {
 					t.transformTree((b.miCol+chunkX<<4)*4, (b.miRow+chunkY<<4)*4, num4x4W*4, num4x4H*4)
 					continue
 				}
@@ -1082,11 +1159,11 @@ func (t *tileCoder) txSize(plane int) txSize {
 	return uvTx
 }
 
-// transformBlock codes transform_block(), Section 5.11.35, for a block
-// of an intra frame: it predicts the transform block of an intra block,
-// with its palette or by intra prediction, and, unless the block is
-// skipped, codes its coefficients and reconstructs it. A block that
-// uses intra block copy is predicted whole, before its transform blocks.
+// transformBlock codes transform_block(), Section 5.11.35: it predicts
+// the transform block of an intra block, with its palette or by intra
+// prediction, and, unless the block is skipped, codes its coefficients
+// and reconstructs it. An inter block is predicted whole, before its
+// transform blocks.
 func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 	f, b := t.f, &t.b
 	startX, startY := baseX+4*x, baseY+4*y
@@ -1101,7 +1178,7 @@ func (t *tileCoder) transformBlock(p, baseX, baseY int, txSz txSize, x, y int) {
 	}
 	bd := &t.blockDecoded[p]
 	reconstructed := t.reconstructed || b.reconstructed
-	if !b.useIntrabc {
+	if !b.isInter {
 		t.predictTransformBlock(p, startX, startY, x, y, txSz, reconstructed)
 		if p == 0 {
 			t.maxLumaW, t.maxLumaH = startX+stepX*4, startY+stepY*4
@@ -1244,6 +1321,14 @@ type intraToolUse struct {
 	// RESTORE_WIENER and RESTORE_SGRPROJ.
 	cdef            int
 	wiener, sgrproj int
+	// inter counts the inter blocks of an inter frame, interModes them
+	// by YMode from NEARESTMV to NEWMV, and dualFilter those whose two
+	// interpolation filters differ; segPredicted counts the blocks whose
+	// seg_id_predicted is set.
+	inter        int
+	interModes   [4]int
+	dualFilter   int
+	segPredicted int
 }
 
 // add adds the counts of o to u.
@@ -1262,6 +1347,12 @@ func (u *intraToolUse) add(o *intraToolUse) {
 	u.cdef += o.cdef
 	u.wiener += o.wiener
 	u.sgrproj += o.sgrproj
+	u.inter += o.inter
+	for i := range u.interModes {
+		u.interModes[i] += o.interModes[i]
+	}
+	u.dualFilter += o.dualFilter
+	u.segPredicted += o.segPredicted
 }
 
 // decodeParams are the parameters of decodeTilesWith that the tests
@@ -1278,6 +1369,9 @@ type decodeParams struct {
 	// uses, if not nil, counts what the tiles use of the intra
 	// prediction tools.
 	uses *intraToolUse
+	// in, if not nil, holds what the frame reads of the frames before
+	// it; an inter frame needs it.
+	in *frameInputs
 }
 
 // decodeTilesWith is decodeTiles with the parameters p.
@@ -1297,8 +1391,19 @@ type decodeParams struct {
 // number of goroutines, and so is the error: that of the first tile, in
 // the order of the stream, that is malformed.
 func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, p decodeParams) (*frameState, error) {
+	var in frameInputs
+	if p.in != nil {
+		in = *p.in
+	}
 	if !hdr.frameIsIntra() {
-		return nil, UnsupportedError("inter prediction")
+		if hdr.UseRefFrameMVs {
+			return nil, UnsupportedError("temporal motion vectors")
+		}
+		for _, r := range in.refPlanes {
+			if r == nil {
+				return nil, FormatError("reference frame that was not decoded")
+			}
+		}
 	}
 	ti := &hdr.TileInfo
 	if len(tiles) != ti.NumTiles() {
@@ -1312,6 +1417,7 @@ func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, p deco
 		}
 	}
 	f := newFrameState(seq, hdr)
+	f.frameInputs = in
 	workers := p.workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
@@ -1385,9 +1491,16 @@ type tileDecoder struct {
 	uses intraToolUse
 }
 
-// decode decodes tile into the frame f, with the parameters p.
+// decode decodes tile into the frame f, with the parameters p, starting
+// with the CDFs of the frame, and saves the CDFs it ends with in f if it
+// is the tile of context_update_tile_id and the frame does not disable
+// the frame end update.
 func (d *tileDecoder) decode(f *frameState, tile Tile, p decodeParams) error {
-	d.cdf.reset(f.hdr.Quantization.BaseQIdx)
+	if f.cdf != nil {
+		d.cdf = *f.cdf
+	} else {
+		d.cdf.reset(f.hdr.Quantization.BaseQIdx)
+	}
 	t := &d.t
 	t.init(f, tile.Row, tile.Col, &d.cdf)
 	t.dec, t.trace, t.levels = &d.dec, p.trace, p.levels
@@ -1399,7 +1512,43 @@ func (d *tileDecoder) decode(f *frameState, tile Tile, p decodeParams) error {
 	if t.err != nil {
 		return t.err
 	}
-	return d.dec.exit()
+	if err := d.dec.exit(); err != nil {
+		return err
+	}
+	ti := &f.hdr.TileInfo
+	if !f.hdr.DisableFrameEndUpdateCDF && tile.Row*ti.TileCols+tile.Col == ti.ContextUpdateTileID {
+		saved := new(cdfs)
+		*saved = d.cdf
+		f.savedCDF = saved
+	}
+	return nil
+}
+
+// savedSegmentIDs returns SegmentIds of the frame f once it is decoded,
+// as the reference frame update process of Section 7.20 saves them, or
+// nil where they are 0 everywhere: those of its blocks, or with
+// segmentation_enabled but not segmentation_update_map, PrevSegmentIds,
+// which the decode frame wrapup process of Section 7.4 sets them to.
+func (f *frameState) savedSegmentIDs() []uint8 {
+	if s := &f.hdr.Segmentation; s.Enabled && !s.UpdateMap {
+		return f.prevSegmentIDs
+	}
+	return f.segmentIDs
+}
+
+// frameCDFs returns the CDFs of the frame f once its tiles are decoded,
+// which the reference frame update process of Section 7.20 saves with
+// it: those that the tile of context_update_tile_id ended with, as
+// frame_end_update_cdf() sets them, or with
+// disable_frame_end_update_cdf those it started with.
+func (f *frameState) frameCDFs() *cdfs {
+	switch {
+	case !f.hdr.DisableFrameEndUpdateCDF:
+		return f.savedCDF
+	case f.cdf != nil:
+		return f.cdf
+	}
+	return newDefaultCDFs(f.hdr.Quantization.BaseQIdx)
 }
 
 // decodeFrame decodes the frame hdr: it decodes its tiles with

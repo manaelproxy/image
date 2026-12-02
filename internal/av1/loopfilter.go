@@ -97,12 +97,9 @@ func (f *frameState) loopFilter() {
 // edge of plane in direction pass, 0 for vertical and 1 for horizontal,
 // at mode info position row, col, with the filter size process of
 // Section 7.14.3 and the adaptive filter strength process of Section
-// 7.14.4.
-//
-// Every block of an intra frame is intra, RefFrames[ row ][ col ][ 0 ]
-// being INTRA_FRAME even for one that uses intra block copy, so that
-// applyFilter is isTxEdge: isBlockEdge and Skips decide only for an
-// inter block.
+// 7.14.4. It filters the edges of transform blocks, but inside a skipped
+// inter block, whose RefFrames[ row ][ col ][ 0 ] is not INTRA_FRAME,
+// only those that are edges of the block's prediction too.
 func (f *frameState) filterEdge(plane, pass, row, col int) {
 	h := f.hdr
 	subX, subY := f.planeSubsampling(plane)
@@ -118,14 +115,23 @@ func (f *frameState) filterEdge(plane, pass, row, col int) {
 	stride := f.cur[plane].stride >> 2
 	txSz := sizes[(row>>subY)*stride+col>>subX]
 	prevTxSz := sizes[(prevRow>>subY)*stride+prevCol>>subX]
+	mi := row*f.miCols + col
+	planeSize := subsampledSize[f.miSizes[mi]][subX][subY]
+	isIntra := f.refs == nil || f.refs[mi].refFrame[0] <= intraFrame
 	var baseSize int
 	if pass == 0 {
 		if xP%int(txWidth[txSz]) != 0 {
 			return // isTxEdge is 0.
 		}
+		if f.skips[mi] && !isIntra && xP%blockWidth(planeSize) != 0 {
+			return // isBlockEdge is 0.
+		}
 		baseSize = int(min(txWidth[prevTxSz], txWidth[txSz]))
 	} else {
 		if yP%int(txHeight[txSz]) != 0 {
+			return
+		}
+		if f.skips[mi] && !isIntra && yP%blockHeight(planeSize) != 0 {
 			return
 		}
 		baseSize = int(min(txHeight[prevTxSz], txHeight[txSz]))

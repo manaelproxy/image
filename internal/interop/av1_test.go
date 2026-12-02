@@ -509,9 +509,8 @@ func (u *interHeaderUse) String() string {
 // parseAV1Stream parses the frame headers of the temporal units of a
 // stream with av1.HeaderParser, which reads those of inter and switch
 // frames, and counts them in u. It also decodes the units with
-// av1.Decoder up to the first inter frame, whose tiles must be what
-// stops it: an UnsupportedError for inter prediction, and no other
-// error.
+// av1.Decoder up to the first that uses one of the tools of
+// argonUnsupported, if any, and fails at any other error.
 func parseAV1Stream(t *testing.T, units [][]byte, u *interHeaderUse) {
 	t.Helper()
 	var p av1.HeaderParser
@@ -528,7 +527,8 @@ func parseAV1Stream(t *testing.T, units [][]byte, u *interHeaderUse) {
 		if !decoding {
 			continue
 		}
-		if _, err := d.Decode(unit); errors.Is(err, av1.UnsupportedError("inter prediction")) {
+		var ue av1.UnsupportedError
+		if _, err := d.Decode(unit); errors.As(err, &ue) && argonUnsupported[ue] != "" {
 			decoding = false
 		} else if err != nil {
 			t.Fatalf("av1.Decoder, temporal unit %d of %d: %v", n, len(units), err)
@@ -577,10 +577,10 @@ func panFrames(m image.Image, n, dx, dy int) []image.Image {
 // TestAV1InterHeadersAvifenc parses with av1.HeaderParser every frame
 // header of the image sequences that avifenc (libaom) writes with each
 // of av1SequenceCases, of eight frames panned across a photograph of
-// the corpus, and decodes them with av1.Decoder up to the first inter
-// frame, as parseAV1Stream does. The headers must reach each part of
-// the syntax of inter frames that libaom writes, as interHeaderUse
-// counts them.
+// the corpus, and decodes them with av1.Decoder up to the first frame
+// that uses a tool it does not decode, as parseAV1Stream does. The
+// headers must reach each part of the syntax of inter frames that
+// libaom writes, as interHeaderUse counts them.
 func TestAV1InterHeadersAvifenc(t *testing.T) {
 	var src image.Image
 	for _, c := range imagetest.Corpus() {

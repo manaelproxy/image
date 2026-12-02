@@ -263,19 +263,63 @@ var defaultCDFs = cdfs{
 	interTxTypeSet2: [13]uint16{770, 2421, 5225, 12907, 15819, 18927, 21561, 24089, 26595, 28526, 30529, 32768, 0},
 	// Default_Inter_Tx_Type_Set3_Cdf
 	interTxTypeSet3: [4][3]uint16{{16384, 32768, 0}, {4167, 32768, 0}, {1998, 32768, 0}, {748, 32768, 0}},
-	// Default_Mv_Joint_Cdf
-	mvJoint: [mvJoints + 1]uint16{4096, 11264, 19328, 32768, 0},
-	// Default_Mv_Sign_Cdf, for each comp
-	mvSign: [2][3]uint16{{128 * 128, 32768, 0}, {128 * 128, 32768, 0}},
-	// Default_Mv_Class_Cdf
-	mvClass: [2][mvClasses + 1]uint16{
-		{28672, 30976, 31858, 32320, 32551, 32656, 32740, 32757, 32762, 32767, 32768, 0},
-		{28672, 30976, 31858, 32320, 32551, 32656, 32740, 32757, 32762, 32767, 32768, 0},
+	// The defaults of the CDFs of the motion vector syntax, the same for
+	// each MvCtx.
+	mv: [mvContexts]mvCDFs{defaultMvCDFs, defaultMvCDFs},
+	// Default_Y_Mode_Cdf
+	yMode: [blockSizeGroups][intraModes + 1]uint16{
+		{22801, 23489, 24293, 24756, 25601, 26123, 26606, 27418, 27945, 29228, 29685, 30349, 32768, 0},
+		{18673, 19845, 22631, 23318, 23950, 24649, 25527, 27364, 28152, 29701, 29984, 30852, 32768, 0},
+		{19770, 20979, 23396, 23939, 24241, 24654, 25136, 27073, 27830, 29360, 29730, 30659, 32768, 0},
+		{20155, 21301, 22838, 23178, 23261, 23533, 23703, 24804, 25352, 26575, 27016, 28049, 32768, 0},
 	},
-	// Default_Mv_Class0_Bit_Cdf, for each comp
-	mvClass0Bit: [2][3]uint16{{216 * 128, 32768, 0}, {216 * 128, 32768, 0}},
-	// Default_Mv_Bit_Cdf, for each comp
-	mvBit: [2][mvOffsetBits][3]uint16{defaultMvBitCDF, defaultMvBitCDF},
+	// Default_Is_Inter_Cdf
+	isInter: [isInterContexts][3]uint16{{806, 32768, 0}, {16662, 32768, 0}, {20186, 32768, 0}, {26538, 32768, 0}},
+	// Default_Comp_Mode_Cdf
+	compMode: [compInterContexts][3]uint16{
+		{26828, 32768, 0}, {24035, 32768, 0}, {12031, 32768, 0}, {10640, 32768, 0}, {2901, 32768, 0},
+	},
+	// Default_Skip_Mode_Cdf
+	skipMode: [skipModeContexts][3]uint16{{32621, 32768, 0}, {20708, 32768, 0}, {8127, 32768, 0}},
+	// Default_Single_Ref_Cdf
+	singleRef: [refContexts][singleRefs - 1][3]uint16{
+		{{4897, 32768, 0}, {1555, 32768, 0}, {4236, 32768, 0}, {8650, 32768, 0}, {904, 32768, 0}, {1444, 32768, 0}},
+		{{16973, 32768, 0}, {16751, 32768, 0}, {19647, 32768, 0}, {24773, 32768, 0}, {11014, 32768, 0}, {15087, 32768, 0}},
+		{{29744, 32768, 0}, {30279, 32768, 0}, {31194, 32768, 0}, {31895, 32768, 0}, {26875, 32768, 0}, {30304, 32768, 0}},
+	},
+	// Default_New_Mv_Cdf
+	newMV: [newMVContexts][3]uint16{
+		{24035, 32768, 0}, {16630, 32768, 0}, {15339, 32768, 0}, {8386, 32768, 0}, {12222, 32768, 0}, {4676, 32768, 0},
+	},
+	// Default_Zero_Mv_Cdf
+	zeroMV: [zeroMVContexts][3]uint16{{2175, 32768, 0}, {1054, 32768, 0}},
+	// Default_Ref_Mv_Cdf
+	refMV: [refMVContexts][3]uint16{
+		{23974, 32768, 0}, {24188, 32768, 0}, {17848, 32768, 0}, {28622, 32768, 0}, {24312, 32768, 0}, {19923, 32768, 0},
+	},
+	// Default_Drl_Mode_Cdf
+	drlMode: [drlModeContexts][3]uint16{{13104, 32768, 0}, {24560, 32768, 0}, {18945, 32768, 0}},
+	// Default_Interp_Filter_Cdf
+	interpFilter: [interpFilterContexts][interpFilters + 1]uint16{
+		{31935, 32720, 32768, 0}, {5568, 32719, 32768, 0}, {422, 2938, 32768, 0}, {28244, 32608, 32768, 0},
+		{31206, 31953, 32768, 0}, {4862, 32121, 32768, 0}, {770, 1152, 32768, 0}, {20889, 25637, 32768, 0},
+		{31910, 32724, 32768, 0}, {4120, 32712, 32768, 0}, {305, 2247, 32768, 0}, {27403, 32636, 32768, 0},
+		{31022, 32009, 32768, 0}, {2963, 32093, 32768, 0}, {601, 943, 32768, 0}, {14969, 21398, 32768, 0},
+	},
+	// Default_Use_Obmc_Cdf
+	useOBMC: [blockSizes][3]uint16{
+		{16384, 32768, 0}, {16384, 32768, 0}, {16384, 32768, 0}, {10437, 32768, 0}, {9371, 32768, 0},
+		{9301, 32768, 0}, {17432, 32768, 0}, {14423, 32768, 0}, {15142, 32768, 0}, {25817, 32768, 0},
+		{22823, 32768, 0}, {22083, 32768, 0}, {30128, 32768, 0}, {31014, 32768, 0}, {31560, 32768, 0},
+		{32638, 32768, 0}, {16384, 32768, 0}, {16384, 32768, 0}, {23664, 32768, 0}, {20901, 32768, 0},
+		{24008, 32768, 0}, {26879, 32768, 0},
+	},
+	// Default_Inter_Intra_Cdf
+	interIntra: [blockSizeGroups - 1][3]uint16{{26887, 32768, 0}, {27597, 32768, 0}, {30237, 32768, 0}},
+	// Default_Segment_Id_Predicted_Cdf
+	segmentIDPredicted: [segmentIDPredictedContexts][3]uint16{
+		{128 * 128, 32768, 0}, {128 * 128, 32768, 0}, {128 * 128, 32768, 0},
+	},
 	// Default_Palette_Y_Mode_Cdf
 	paletteYMode: [paletteBlockSizeContexts][paletteYModeContexts][3]uint16{
 		{{31676, 32768, 0}, {3419, 32768, 0}, {1261, 32768, 0}},
@@ -461,6 +505,38 @@ var defaultCDFs = cdfs{
 	useSgrproj: [3]uint16{16855, 32768, 0},
 	// Default_Restoration_Type_Cdf
 	restorationType: [RestoreSwitchable + 1]uint16{9413, 22581, 32768, 0},
+}
+
+// defaultMvCDFs holds the default CDFs of the motion vector syntax of
+// one MvCtx, as init_non_coeff_cdfs() sets them (Section 6.8.2): those
+// that Default_Mv_Class_Cdf, Default_Mv_Class0_Fr_Cdf and
+// Default_Mv_Fr_Cdf give for each comp, and for the others the same
+// default for each.
+var defaultMvCDFs = mvCDFs{
+	// Default_Mv_Joint_Cdf
+	joint: [mvJoints + 1]uint16{4096, 11264, 19328, 32768, 0},
+	// Default_Mv_Sign_Cdf
+	sign: [2][3]uint16{{128 * 128, 32768, 0}, {128 * 128, 32768, 0}},
+	// Default_Mv_Class_Cdf
+	class: [2][mvClasses + 1]uint16{
+		{28672, 30976, 31858, 32320, 32551, 32656, 32740, 32757, 32762, 32767, 32768, 0},
+		{28672, 30976, 31858, 32320, 32551, 32656, 32740, 32757, 32762, 32767, 32768, 0},
+	},
+	// Default_Mv_Class0_Bit_Cdf
+	class0Bit: [2][3]uint16{{216 * 128, 32768, 0}, {216 * 128, 32768, 0}},
+	// Default_Mv_Class0_Fr_Cdf
+	class0Fr: [2][class0Size][mvJoints + 1]uint16{
+		{{16384, 24576, 26624, 32768, 0}, {12288, 21248, 24128, 32768, 0}},
+		{{16384, 24576, 26624, 32768, 0}, {12288, 21248, 24128, 32768, 0}},
+	},
+	// Default_Mv_Class0_Hp_Cdf
+	class0Hp: [2][3]uint16{{160 * 128, 32768, 0}, {160 * 128, 32768, 0}},
+	// Default_Mv_Fr_Cdf
+	fr: [2][mvJoints + 1]uint16{{8192, 17408, 21248, 32768, 0}, {8192, 17408, 21248, 32768, 0}},
+	// Default_Mv_Hp_Cdf
+	hp: [2][3]uint16{{128 * 128, 32768, 0}, {128 * 128, 32768, 0}},
+	// Default_Mv_Bit_Cdf
+	bit: [2][mvOffsetBits][3]uint16{defaultMvBitCDF, defaultMvBitCDF},
 }
 
 // defaultMvBitCDF is Default_Mv_Bit_Cdf.

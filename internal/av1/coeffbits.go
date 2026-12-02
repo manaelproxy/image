@@ -38,7 +38,7 @@ type coeffCosts struct {
 	intraTxTypeSet1 [2][intraModes][7]uint32
 	intraTxTypeSet2 [3][intraModes][5]uint32
 	// interTxTypeSet1 to interTxTypeSet3 are by the value of
-	// inter_tx_type, for a block that uses intra block copy.
+	// inter_tx_type, for an inter block.
 	interTxTypeSet1 [2][16]uint32
 	interTxTypeSet2 [12]uint32
 	interTxTypeSet3 [4][2]uint32
@@ -173,10 +173,10 @@ func (k *coeffCosts) coeffBits(t *tileCoder, ctxLevels *[(32 + ctxPad) * ctxStri
 				v++
 			}
 			sqr := txSizeSqr[txSz]
-			switch set := getTxSet(txSz, t.f.hdr.ReducedTxSet, t.b.useIntrabc); {
-			case !t.b.useIntrabc && set == txSetIntra1:
+			switch set := getTxSet(txSz, t.f.hdr.ReducedTxSet, t.b.isInter); {
+			case !t.b.isInter && set == txSetIntra1:
 				bits += uint64(k.intraTxTypeSet1[sqr][t.b.intraDir()][v])
-			case !t.b.useIntrabc:
+			case !t.b.isInter:
 				bits += uint64(k.intraTxTypeSet2[sqr][t.b.intraDir()][v])
 			case set == txSetInter1:
 				bits += uint64(k.interTxTypeSet1[sqr][v])
