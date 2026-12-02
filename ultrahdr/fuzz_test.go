@@ -66,6 +66,11 @@ func FuzzDecodeAll(f *testing.F) {
 	both.ICC = testICC(colorantTags(iccColorants[1].m, 0))
 	f.Add(small(both))
 	f.Add(testBase(f, 9, 7))
+	exif := appendSegment(nil, markerAPP1, exifSignature, testExif)
+	user := xmpFile(f, &testMetadata, true)
+	user.PrimaryXMP = userXMP
+	f.Add(withPrimarySegments(small(user), exif))
+	f.Add(withPrimarySegments(testBase(f, 9, 7), append(exif, appendSegment(nil, markerAPP1, xmpNamespace, []byte(testXMP))...)))
 	files, _ := filepath.Glob(filepath.Join("testdata", "*.jpg"))
 	for _, name := range files {
 		b, err := os.ReadFile(name)
@@ -127,6 +132,7 @@ func checkDecodeAll(t *testing.T, data []byte) {
 	if m.Primaries != iccPrimaries(m.ICCProfile) {
 		t.Fatalf("Primaries %v from an ICC profile of %d bytes", m.Primaries, len(m.ICCProfile))
 	}
+	checkExifXMP(t, data, m)
 	checkReencode(t, m)
 	if m.GainMap == nil {
 		if m.Metadata != nil {
@@ -172,6 +178,48 @@ func checkDecodeAll(t *testing.T, data []byte) {
 	}
 }
 
+// checkExifXMP checks the Exif and XMP that DecodeAll returned in m for
+// the file data: the Exif of the primary image's first Exif segment, or
+// nil for an empty one, and its XMP packet as the file holds it when the
+// file signals no gain map, and otherwise nil or a packet that fits a
+// segment, which parseRDF reads, of properties in none of the hdrgm,
+// Container and Item namespaces.
+func checkExifXMP(t *testing.T, data []byte, m *Image) {
+	t.Helper()
+	primary, err := scanJPEG(data)
+	if err != nil {
+		t.Fatalf("DecodeAll read a file that scanJPEG rejects: %v", err)
+	}
+	if !bytes.Equal(m.Exif, primary.exif) || (m.Exif == nil) != (len(primary.exif) == 0) {
+		t.Fatalf("Exif %q, from the segment %q", m.Exif, primary.exif)
+	}
+	_, ok, err := signalled(primary)
+	if !ok && err == nil {
+		if !bytes.Equal(m.XMP, primary.xmp) || (m.XMP == nil) != (len(primary.xmp) == 0) {
+			t.Fatalf("XMP %q of a file without a gain map, from the segment %q", m.XMP, primary.xmp)
+		}
+		return
+	}
+	if m.XMP == nil {
+		return
+	}
+	if len(m.XMP) > maxXMP {
+		t.Fatalf("XMP of %d bytes, more than a segment holds", len(m.XMP))
+	}
+	p, err := parseRDF(m.XMP)
+	if err != nil {
+		t.Fatalf("XMP %q that parseRDF rejects: %v", m.XMP, err)
+	}
+	if len(p.props) == 0 {
+		t.Fatalf("XMP %q without properties", m.XMP)
+	}
+	for _, ns := range p.namespaces() {
+		if ns == nsHDRGM || ns == nsContainer || ns == nsItem {
+			t.Fatalf("XMP %q in the namespace %s", m.XMP, ns)
+		}
+	}
+}
+
 // fuzzReencodePixels bounds the base images that checkReencode writes
 // again, which takes longer than decoding them.
 const fuzzReencodePixels = 1 << 12
@@ -183,11 +231,40 @@ const fuzzReencodePixels = 1 << 12
 // that the format cannot hold and DecodeAll may return: an empty base
 // image, which image/jpeg decodes from a frame header of no lines, and
 // metadata that those fractions cannot hold, or that their rounding makes
-// invalid, since XMP metadata holds any float64.
+// invalid, since XMP metadata holds any float64. It does so too for Exif
+// that does not start with a byte-order mark, which DecodeAll returns as
+// the file holds it, and for XMP of a file with a gain map whose packet
+// merged with the container's is longer than a segment holds; the image
+// is then written again without it.
 func checkReencode(t *testing.T, m *Image) {
 	bb := m.Base.Bounds()
 	if bb.Dx()*bb.Dy() > fuzzReencodePixels {
 		return
+	}
+	if !bb.Empty() {
+		exifOK := len(m.Exif) == 0 || bytes.HasPrefix(m.Exif, exifLittleEndian) || bytes.HasPrefix(m.Exif, exifBigEndian)
+		xmpOK := true
+		if m.GainMap != nil && len(m.XMP) != 0 {
+			p, err := parseRDF(m.XMP)
+			if err != nil {
+				t.Fatalf("DecodeAll returned XMP %q that EncodeAll cannot merge: %v", m.XMP, err)
+			}
+			xmpOK = len(primaryXMP(math.MaxUint32, p)) <= maxXMP
+		}
+		if !exifOK || !xmpOK {
+			var fe FormatError
+			if err := EncodeAll(io.Discard, m, nil); !errors.As(err, &fe) {
+				t.Fatalf("EncodeAll of Exif %q and XMP of %d bytes: %v, want a FormatError", m.Exif, len(m.XMP), err)
+			}
+			c := *m
+			if !exifOK {
+				c.Exif = nil
+			}
+			if !xmpOK {
+				c.XMP = nil
+			}
+			m = &c
+		}
 	}
 	var want gainmap.Metadata
 	fits := !bb.Empty()
@@ -220,6 +297,7 @@ func checkReencode(t *testing.T, m *Image) {
 		t.Fatalf("written again as a %v base image with %v primaries and an ICC profile of %d bytes, from %v, %v and %d bytes",
 			d.Base.Bounds(), d.Primaries, len(d.ICCProfile), bb, m.Primaries, len(m.ICCProfile))
 	}
+	checkDecodedMetadata(t, d, m)
 	if m.GainMap == nil {
 		if d.GainMap != nil || d.GainMapError != nil {
 			t.Fatalf("gain map %v, %v in a file written without one", d.GainMap, d.GainMapError)
@@ -258,6 +336,8 @@ func FuzzDecodeAllParts(f *testing.F) {
 	f.Add(uint8(1|2<<1|1<<3|1<<4), primary, xmp(&perChannelMetadata), []byte(nil), []byte(nil), p3)
 	f.Add(uint8(3<<1), primary, xmp(&testMetadata), version, []byte{0, 1, 0, 0}, []byte(nil))
 	f.Add(uint8(1), "", strings.Replace(xmp(&testMetadata), `"False"`, `"True"`, 1), version, []byte(nil), []byte(nil))
+	f.Add(uint8(1), strings.Replace(userXMP(1234567), "1234567", length, 1), xmp(&testMetadata), []byte(nil), []byte(nil), []byte(nil))
+	f.Add(uint8(1), testXMP, "", version, iso(&testMetadata, true), []byte(nil))
 
 	bases := [2][]byte{testBase(f, 16, 12), encodeJPEG(f, testGray(16, 12))}
 	gainMaps := [4][]byte{

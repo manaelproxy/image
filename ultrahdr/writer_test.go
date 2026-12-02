@@ -476,7 +476,8 @@ var testExif = []byte("MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00")
 // Exif and XMP of an image with and without a gain map: Exif in the first
 // segment after SOI, XMP after it, and the ISO 21496-1 version, the ICC
 // profile and MPF after that; the XMP as given without a gain map, and
-// merged with the container's otherwise, which DecodeAll reads.
+// merged with the container's otherwise; and that DecodeAll reads the
+// file and returns the Exif and XMP, as checkDecodedMetadata describes.
 func TestEncodeAllMetadata(t *testing.T) {
 	icc := testICC(map[string][]byte{"cicp": cicpTag(1)})
 	xmps := []string{
@@ -504,6 +505,7 @@ func TestEncodeAllMetadata(t *testing.T) {
 					if (d.GainMap != nil) != gainMap || d.GainMapError != nil || !bytes.Equal(d.ICCProfile, icc) {
 						t.Fatalf("DecodeAll: gain map %v, %v, ICC profile of %d bytes", d.GainMap, d.GainMapError, len(d.ICCProfile))
 					}
+					checkDecodedMetadata(t, d, m)
 					segs := headerSegments(t, file)
 					var app []segment
 					for _, s := range segs {
@@ -573,6 +575,40 @@ func TestEncodeAllMetadata(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// checkDecodedMetadata checks that DecodeAll returned in d the Exif and
+// XMP of m, which EncodeAll wrote: the Exif as given, and the XMP as given
+// without a gain map, and with one the properties of the XMP, or nil when
+// it has none.
+func checkDecodedMetadata(t *testing.T, d, m *Image) {
+	t.Helper()
+	if !bytes.Equal(d.Exif, m.Exif) || (d.Exif == nil) != (len(m.Exif) == 0) {
+		t.Errorf("DecodeAll returned Exif %q, want %q", d.Exif, m.Exif)
+	}
+	if m.GainMap == nil || len(m.XMP) == 0 {
+		if !bytes.Equal(d.XMP, m.XMP) || (d.XMP == nil) != (len(m.XMP) == 0) {
+			t.Errorf("DecodeAll returned XMP %q, want %q", d.XMP, m.XMP)
+		}
+		return
+	}
+	p, err := parseRDF(m.XMP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.props) == 0 {
+		if d.XMP != nil {
+			t.Errorf("DecodeAll returned XMP %q for XMP without properties", d.XMP)
+		}
+		return
+	}
+	q, err := parseRDF(d.XMP)
+	if err != nil {
+		t.Fatalf("DecodeAll returned XMP %q that parseRDF rejects: %v", d.XMP, err)
+	}
+	if got, want := canonicalRDF(q), canonicalRDF(p); !slices.Equal(got, want) || q.about != p.about {
+		t.Errorf("DecodeAll returned XMP about %q holding %q, want about %q %q", q.about, got, p.about, want)
 	}
 }
 

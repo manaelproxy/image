@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -661,6 +662,9 @@ func slicesEqual(a, b []float32) bool {
 // filling its APP1 segment with elements nested as deep as they go, the
 // most that encoding/xml allocates for one; an MPF segment listing as many
 // images as it holds, each of which DecodeAll scans for gain map metadata;
+// an XMP packet signalling a gain map whose properties share a long
+// xml:lang, which DecodeAll would write with each of them for Image.XMP,
+// and one whose property element names a namespace with a long prefix;
 // and a gain map whose frame header declares 65535 × 65535 pixels, which
 // DecodeAll rejects before decoding it. Each takes at most the ICC profile
 // and the few MiB that the package documentation gives. decode is called
@@ -689,6 +693,34 @@ func TestDecodeAllMetadataMemory(t *testing.T) {
 			xmp := open + strings.Repeat("<a>", n) + strings.Repeat("</a>", n) + end
 			return withSegments(appendSegment(nil, markerAPP1, xmpNamespace, []byte(xmp)))
 		}, false},
+		{"XMP packet of properties in a long xml:lang", func() []byte {
+			// DecodeAll writes the properties again for Image.XMP, each
+			// with the xml:lang in its scope, and stops once the packet
+			// is longer than a segment holds.
+			open := `<rdf:RDF xmlns:rdf="` + nsRDF + `"><rdf:Description xmlns:a="u:a" xmlns:hdrgm="` + nsHDRGM + `" hdrgm:Version="1.0" xml:lang="`
+			const end = `/></rdf:RDF>`
+			lang := strings.Repeat("a", 30000)
+			xmp := open + lang + `"`
+			for k := 0; ; k++ {
+				attr := fmt.Sprintf(` a:p%d=""`, k)
+				if len(xmpNamespace)+len(xmp)+len(attr)+len(end) > maxSegment {
+					break
+				}
+				xmp += attr
+			}
+			return withSegments(appendSegment(nil, markerAPP1, xmpNamespace, []byte(xmp+end)))
+		}, true},
+		{"XMP property element of a long prefix", func() []byte {
+			// The packet first binds a long prefix to the namespace, which
+			// DecodeAll keeps, and then a short one, which the elements of
+			// the property use.
+			long := strings.Repeat("a", 30000)
+			open := `<rdf:RDF xmlns:rdf="` + nsRDF + `" xmlns:` + long + `="u:a"><rdf:Description xmlns:a="u:a" xmlns:hdrgm="` + nsHDRGM + `" hdrgm:Version="1.0"><a:p>`
+			const end = `</a:p></rdf:Description></rdf:RDF>`
+			n := (maxSegment - len(xmpNamespace) - len(open) - len(end)) / len("<a:x/>")
+			xmp := open + strings.Repeat("<a:x/>", n) + end
+			return withSegments(appendSegment(nil, markerAPP1, xmpNamespace, []byte(xmp)))
+		}, true},
 		{"MPF segment of most images", func() []byte {
 			// The smallest image that scanJPEG reads: SOI, a scan
 			// header without components, and EOI.
@@ -744,6 +776,205 @@ func TestDecodeAllMetadataMemory(t *testing.T) {
 			t.Logf("%d-byte file, %d-byte ICC profile, %d bytes allocated", len(data), len(m.ICCProfile), n)
 			if limit := uint64(len(m.ICCProfile) + slack); n > limit {
 				t.Errorf("decode allocated %d bytes, more than the %d of the ICC profile and %d", n, limit, slack)
+			}
+		})
+	}
+}
+
+// withPrimarySegments returns file with the segments b after the SOI of
+// its primary image. The gain map image stays where the GContainer
+// directory and the MPF segment locate it, after the primary image and at
+// the same offset from the MPF segment.
+func withPrimarySegments(file, b []byte) []byte {
+	return append(append(bytes.Clone(file[:2]), b...), file[2:]...)
+}
+
+// userXMP is an XMP packet as photo tools write it into the primary image
+// of an Ultra HDR file: the GContainer directory and hdrgm:Version, as
+// imagetest.PrimaryXMP has them, and the properties of the image beside
+// them, in attributes and elements of two rdf:Description elements.
+func userXMP(gainMapLength int) string {
+	return strings.Replace(strings.Replace(imagetest.PrimaryXMP(gainMapLength),
+		`hdrgm:Version="1.0">`,
+		`hdrgm:Version="1.0" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="tool &amp; 1">`, 1),
+		"  </rdf:Description>\n",
+		"  </rdf:Description>\n"+
+			`  <rdf:Description xml:lang="en" xmlns:dc="http://purl.org/dc/elements/1.1/" dc:format="image/jpeg">`+
+			`<dc:title><rdf:Alt><rdf:li xml:lang="x-default">A title</rdf:li></rdf:Alt></dc:title></rdf:Description>`+"\n", 1)
+}
+
+// TestDecodeAllExifXMP checks the Exif and XMP that DecodeAll returns:
+// the Exif of the first Exif segment of the primary image; the XMP packet
+// as the file holds it when the file signals no gain map; and, when it
+// signals one, the properties of the packet but the container's, in a
+// packet of their own, or nil.
+func TestDecodeAllExifXMP(t *testing.T) {
+	exif := func(data string) []byte { return appendSegment(nil, markerAPP1, exifSignature, []byte(data)) }
+	xmp := func(packet string) []byte { return appendSegment(nil, markerAPP1, xmpNamespace, []byte(packet)) }
+	assemble := func(u *imagetest.UltraHDR, primaryXMP func(int) string) []byte {
+		u.PrimaryXMP = primaryXMP
+		return u.Assemble()
+	}
+	fixed := func(s string) func(int) string { return func(int) string { return s } }
+	// The properties that DecodeAll returns from a packet of a file with a
+	// gain map, in canonical form.
+	userProps := func(packet string) []string {
+		p, err := parseRDF([]byte(packet))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return canonicalRDF(p, nsHDRGM, nsContainer, nsItem)
+	}
+	langs := strings.Repeat("a", 30000)
+	var manyProps strings.Builder
+	for k := range 3000 {
+		fmt.Fprintf(&manyProps, ` a:p%d=""`, k)
+	}
+	for _, tc := range []struct {
+		name string
+		file []byte
+		// exif is the Exif that DecodeAll returns.
+		exif string
+		// xmp is the packet that DecodeAll returns as it is, if asIs, and
+		// otherwise the properties it holds, or nil for no packet.
+		xmp          []string
+		asIs         string
+		gainMap      bool
+		gainMapError bool
+	}{
+		{
+			name: "plain",
+			file: withPrimarySegments(testBase(t, 16, 12), slices.Concat(exif(string(testExif)), xmp(testXMP))),
+			exif: string(testExif), asIs: testXMP,
+		},
+		{
+			name: "plain/first-exif",
+			file: withPrimarySegments(testBase(t, 16, 12), slices.Concat(exif("II*\x00first"), exif(string(testExif)))),
+			exif: "II*\x00first",
+		},
+		{
+			name: "plain/empty-exif",
+			file: withPrimarySegments(testBase(t, 16, 12), slices.Concat(exif(""), exif(string(testExif)))),
+		},
+		{
+			name: "plain/exif-without-byte-order-mark",
+			file: withPrimarySegments(testBase(t, 16, 12), exif("not TIFF")),
+			exif: "not TIFF",
+		},
+		{
+			// The hdrgm namespace without hdrgm:Version signals nothing.
+			name: "plain/hdrgm-namespace",
+			file: withPrimarySegments(testBase(t, 16, 12), xmp(`<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:hdrgm="`+nsHDRGM+`"/>`)),
+			asIs: `<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:hdrgm="` + nsHDRGM + `"/>`,
+		},
+		{
+			name:    "gain-map/user-properties",
+			file:    withPrimarySegments(assemble(xmpFile(t, &testMetadata, true), userXMP), exif(string(testExif))),
+			exif:    string(testExif),
+			xmp:     userProps(userXMP(0)),
+			gainMap: true,
+		},
+		{
+			name: "gain-map/merged-by-encode-all",
+			file: assemble(xmpFile(t, &testMetadata, false), func(n int) string {
+				p, err := parseRDF([]byte(testXMP))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(primaryXMP(int64(n), p))
+			}),
+			xmp:     userProps(testXMP),
+			gainMap: true,
+		},
+		{
+			name:    "gain-map/container-only",
+			file:    assemble(xmpFile(t, &testMetadata, false), imagetest.PrimaryXMP),
+			gainMap: true,
+		},
+		{
+			// A file signalled by its ISO 21496-1 segment has its packet
+			// serialized again, though it holds none of the container's
+			// properties.
+			name:    "gain-map/iso",
+			file:    assemble(isoFile(t, &testMetadata), fixed(testXMP)),
+			xmp:     userProps(testXMP),
+			gainMap: true,
+		},
+		{
+			name: "gain-map/property-using-hdrgm",
+			file: assemble(isoFile(t, &testMetadata), fixed(`<rdf:RDF xmlns:rdf="`+nsRDF+`"><rdf:Description xmlns:a="u:a" xmlns:hdrgm="`+nsHDRGM+`" a:b="c">`+
+				`<a:d><hdrgm:e/></a:d><a:f a:g="h"/></rdf:Description></rdf:RDF>`)),
+			xmp:     userProps(`<rdf:RDF xmlns:rdf="` + nsRDF + `"><rdf:Description xmlns:a="u:a" a:b="c"><a:f a:g="h"/></rdf:Description></rdf:RDF>`),
+			gainMap: true,
+		},
+		{
+			name: "gain-map/not-rdf-xml",
+			file: assemble(xmpFile(t, &testMetadata, true), func(n int) string {
+				return strings.Replace(userXMP(n), `<rdf:Description xml:lang="en"`, `<rdf:Description rdf:about="u:other" xml:lang="en"`, 1)
+			}),
+			gainMap: true,
+		},
+		{
+			// Each of the properties is written with the xml:lang in its
+			// scope, which would make the packet some 90 MB long.
+			name: "gain-map/long-xml-lang",
+			file: assemble(isoFile(t, &testMetadata), fixed(`<rdf:RDF xmlns:rdf="`+nsRDF+`"><rdf:Description xml:lang="`+langs+`" xmlns:a="u:a"`+
+				manyProps.String()+`/></rdf:RDF>`)),
+			gainMap: true,
+		},
+		{
+			name: "gain-map-error/user-properties",
+			file: func() []byte {
+				u := xmpFile(t, &testMetadata, false)
+				u.GainMapXMP = ""
+				return assemble(u, userXMP)
+			}(),
+			xmp:          userProps(userXMP(0)),
+			gainMapError: true,
+		},
+		{
+			name:         "gain-map-error/malformed",
+			file:         assemble(xmpFile(t, &testMetadata, false), fixed(`<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:hdrgm="`+nsHDRGM+`">`)),
+			gainMapError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := DecodeAll(bytes.NewReader(tc.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (m.GainMap != nil) != tc.gainMap || (m.GainMapError != nil) != tc.gainMapError {
+				t.Fatalf("gain map %v, GainMapError %v", m.GainMap != nil, m.GainMapError)
+			}
+			if tc.exif == "" && m.Exif != nil || string(m.Exif) != tc.exif {
+				t.Errorf("Exif %q, want %q", m.Exif, tc.exif)
+			}
+			if tc.asIs != "" {
+				if string(m.XMP) != tc.asIs {
+					t.Errorf("XMP %q, want it as the file holds it", m.XMP)
+				}
+				return
+			}
+			if tc.xmp == nil {
+				if m.XMP != nil {
+					t.Errorf("XMP %q, want nil", m.XMP)
+				}
+				return
+			}
+			if len(m.XMP) > maxXMP {
+				t.Errorf("XMP of %d bytes, more than an APP1 segment holds", len(m.XMP))
+			}
+			p, err := parseRDF(m.XMP)
+			if err != nil {
+				t.Fatalf("parseRDF of XMP %q: %v", m.XMP, err)
+			}
+			if got := canonicalRDF(p); !slices.Equal(got, tc.xmp) {
+				t.Errorf("XMP holds %q, want %q", got, tc.xmp)
+			}
+			for _, ns := range p.namespaces() {
+				if ns == nsHDRGM || ns == nsContainer || ns == nsItem {
+					t.Errorf("XMP uses the namespace %s:\n%s", ns, m.XMP)
+				}
 			}
 		})
 	}

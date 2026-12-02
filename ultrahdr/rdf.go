@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -427,9 +428,20 @@ var (
 // Section 7.2.25, makes it equal to, with the xml:lang. An rdf:type
 // attribute stays one, since its value is an IRI, not a literal that a
 // language applies to (Section 7.2.11).
-func (p *rdfPacket) appendRDF(w *rdfPrefixes, indent string) (attrs, elems []byte) {
+//
+// Since every property in the scope of an xml:lang is written with it,
+// and every name with the prefix that its namespace is given, which may be
+// a long one that the packet declares once, a packet can be written much
+// longer than it is. appendRDF therefore stops, and reports false, once
+// attrs and elems hold more than limit bytes, checking it after each name
+// or value that it writes, so that it writes at most limit bytes and one
+// name or value more.
+func (p *rdfPacket) appendRDF(w *rdfPrefixes, indent string, limit int) (attrs, elems []byte, ok bool) {
 	w.assign(p.namespaces(), p.prefixes)
 	for _, pr := range p.props {
+		if len(attrs)+len(elems) > limit {
+			return nil, nil, false
+		}
 		switch {
 		case pr.tokens == nil && (pr.lang == "" || pr.name == rdfType):
 			attrs = fmt.Appendf(attrs, ` %s="%s"`, w.qname(pr.name), attrEscaper.Replace(pr.value))
@@ -439,25 +451,56 @@ func (p *rdfPacket) appendRDF(w *rdfPrefixes, indent string) (attrs, elems []byt
 				indent, q, attrEscaper.Replace(pr.lang), textEscaper.Replace(pr.value), q)
 		default:
 			elems = append(elems, indent...)
-			elems = w.appendTokens(elems, pr.tokens, pr.lang)
+			if elems, ok = w.appendTokens(elems, pr.tokens, pr.lang, limit-len(attrs)); !ok {
+				return nil, nil, false
+			}
 			elems = append(elems, '\n')
 		}
 	}
-	return attrs, elems
+	if len(attrs)+len(elems) > limit {
+		return nil, nil, false
+	}
+	return attrs, elems, true
+}
+
+// packet returns the properties of p as an XMP packet of their own, in
+// one rdf:Description element of p.about, as primaryXMP lays out the
+// packet of the primary image, or false when it would be longer than
+// limit bytes.
+func (p *rdfPacket) packet(limit int) ([]byte, bool) {
+	w := newRDFPrefixes(map[string]string{"x": nsX, "rdf": nsRDF})
+	attrs, elems, ok := p.appendRDF(w, "   ", limit)
+	if !ok {
+		return nil, false
+	}
+	b := fmt.Appendf(nil, `<x:xmpmeta xmlns:x="%s">
+ <rdf:RDF xmlns:rdf="%s">
+  <rdf:Description rdf:about="%s"%s%s>
+%s  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>`, nsX, nsRDF, attrEscaper.Replace(p.about), w.decls, attrs, elems)
+	return b, len(b) <= limit
 }
 
 // appendTokens writes the tokens of a property element, adding lang as
 // the xml:lang of the element when it is not empty and the element has
 // none of its own. An element without content is written as an empty
-// element tag.
-func (w *rdfPrefixes) appendTokens(b []byte, tokens []xml.Token, lang string) []byte {
+// element tag. It stops, and reports false, once b holds more than limit
+// bytes.
+func (w *rdfPrefixes) appendTokens(b []byte, tokens []xml.Token, lang string, limit int) ([]byte, bool) {
 	for i := 0; i < len(tokens); i++ {
+		if len(b) > limit {
+			return b, false
+		}
 		switch t := tokens[i].(type) {
 		case xml.StartElement:
 			b = append(b, '<')
 			b = append(b, w.qname(t.Name)...)
 			hasLang := false
 			for _, a := range t.Attr {
+				if len(b) > limit {
+					return b, false
+				}
 				hasLang = hasLang || a.Name == xmlLang
 				b = fmt.Appendf(b, ` %s="%s"`, w.qname(a.Name), attrEscaper.Replace(a.Value))
 			}
@@ -478,7 +521,7 @@ func (w *rdfPrefixes) appendTokens(b []byte, tokens []xml.Token, lang string) []
 			b = append(b, textEscaper.Replace(string(t))...)
 		}
 	}
-	return b
+	return b, len(b) <= limit
 }
 
 // namespaces returns the namespaces of the names of the properties of p,
@@ -487,24 +530,37 @@ func (w *rdfPrefixes) appendTokens(b []byte, tokens []xml.Token, lang string) []
 func (p *rdfPacket) namespaces() []string {
 	var uris []string
 	seen := map[string]bool{}
-	use := func(n xml.Name) {
-		if !seen[n.Space] {
-			seen[n.Space] = true
-			uris = append(uris, n.Space)
-		}
-	}
 	for _, pr := range p.props {
-		use(pr.name)
-		for _, tok := range pr.tokens {
-			if s, ok := tok.(xml.StartElement); ok {
-				use(s.Name)
-				for _, a := range s.Attr {
-					use(a.Name)
-				}
+		pr.eachNamespace(func(uri string) {
+			if !seen[uri] {
+				seen[uri] = true
+				uris = append(uris, uri)
+			}
+		})
+	}
+	return uris
+}
+
+// uses reports whether the name of pr, or of an element or attribute of a
+// property element, is in one of the namespaces uris.
+func (pr *rdfProperty) uses(uris ...string) bool {
+	found := false
+	pr.eachNamespace(func(uri string) { found = found || slices.Contains(uris, uri) })
+	return found
+}
+
+// eachNamespace calls f with the namespace of the name of pr and, for a
+// property element, with that of each of its elements and attributes.
+func (pr *rdfProperty) eachNamespace(f func(string)) {
+	f(pr.name.Space)
+	for _, tok := range pr.tokens {
+		if s, ok := tok.(xml.StartElement); ok {
+			f(s.Name.Space)
+			for _, a := range s.Attr {
+				f(a.Name.Space)
 			}
 		}
 	}
-	return uris
 }
 
 // isNCName reports whether s is an NCName, Namespaces in XML 1.0, Section

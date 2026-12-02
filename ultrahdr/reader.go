@@ -28,6 +28,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"slices"
 
 	"manael.org/x/image/internal/gainmap"
 )
@@ -46,6 +47,12 @@ import (
 // primary image's XMP packet when there is one, and otherwise by the
 // images that its MPF segment lists, taking the first whose own metadata
 // describes a gain map.
+//
+// The Exif and XMP of the primary image are returned in Image.Exif and
+// Image.XMP, as their documentation describes, and the Exif and XMP of
+// the gain map image are not: its XMP packet holds the gain map metadata.
+// Extended XMP, which continues a packet in further segments, is not
+// read.
 //
 // The metadata comes from the gain map image. Its ISO 21496-1 metadata is
 // preferred when both are present, as "ISO 21496-1 Compatibility" says,
@@ -69,9 +76,10 @@ import (
 // needs to decode the two images, and the gain map, whose size it checks
 // before decoding it, is no larger than the base image, so that its memory
 // use is at most 30 bytes per pixel of the primary image, besides a copy
-// of the ICC profile, no larger than the file, and a few MiB to parse the
-// metadata; see the package documentation for what a caller decoding
-// untrusted input checks first.
+// of the ICC profile, no larger than the file, copies of the Exif and XMP,
+// of at most 64 KiB each, and a few MiB to parse the metadata; see the
+// package documentation for what a caller decoding untrusted input checks
+// first.
 func DecodeAll(r io.Reader) (*Image, error) {
 	b, err := io.ReadAll(r)
 	if err != nil {
@@ -97,13 +105,60 @@ func decode(b []byte) (*Image, error) {
 		m.ICCProfile = icc
 		m.Primaries = iccPrimaries(icc)
 	}
-	gm, md, err := readGainMap(b, primary, m)
+	if len(primary.exif) != 0 {
+		m.Exif = bytes.Clone(primary.exif)
+	}
+	px, ok, err := signalled(primary)
+	// A packet that names the hdrgm namespace but cannot be read signals
+	// a gain map too, which GainMapError then explains.
+	m.XMP = decodedXMP(primary.xmp, ok || err != nil)
 	if err != nil {
 		m.GainMapError = err
-	} else if gm != nil {
-		m.GainMap, m.Metadata = gm, publicMetadata(md)
+	} else if ok {
+		gm, md, err := readGainMap(b, primary, px, m)
+		if err != nil {
+			m.GainMapError = err
+		} else {
+			m.GainMap, m.Metadata = gm, publicMetadata(md)
+		}
 	}
 	return m, nil
+}
+
+// decodedXMP returns the XMP packet b of the primary image as Image.XMP
+// holds it, or nil for an empty one. The packet of a file that signals no
+// gain map is returned as it is. That of a file that signals one also
+// holds hdrgm:Version, Ultra HDR v1.1, "Signal of the format", and the
+// GContainer directory, "Container element" and "Item element", which
+// describe the file rather than the image, so its properties are read
+// with parseRDF and those in the hdrgm, Container and Item namespaces, or
+// that use them, are left out. The rest are written as a packet of their
+// own, the form that EncodeAll merges into the packet it writes, or nil
+// is returned when none remains, when parseRDF rejects the packet, whose
+// properties then cannot be told from the container's, or when the
+// packet written would be longer than an APP1 segment holds.
+func decodedXMP(b []byte, gainMap bool) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	if !gainMap {
+		return bytes.Clone(b)
+	}
+	p, err := parseRDF(b)
+	if err != nil {
+		return nil
+	}
+	p.props = slices.DeleteFunc(p.props, func(pr rdfProperty) bool {
+		return pr.uses(nsHDRGM, nsContainer, nsItem)
+	})
+	if len(p.props) == 0 {
+		return nil
+	}
+	out, ok := p.packet(maxXMP)
+	if !ok {
+		return nil
+	}
+	return out
 }
 
 // jpegError returns an error of image/jpeg as one of the package.
@@ -143,14 +198,11 @@ func signalled(primary *jpegImage) (*xmpPacket, bool, error) {
 	return p, ok, nil
 }
 
-// readGainMap returns the gain map image of the file b and its metadata,
-// or nil without an error for a file that signals none. m holds the base
-// image already decoded.
-func readGainMap(b []byte, primary *jpegImage, m *Image) (image.Image, *gainmap.Metadata, error) {
-	px, ok, err := signalled(primary)
-	if err != nil || !ok {
-		return nil, nil, err
-	}
+// readGainMap returns the gain map image of the file b, whose primary
+// image signals one, and its metadata. px is the XMP packet that signalled
+// returned for the primary image, and m holds the base image already
+// decoded.
+func readGainMap(b []byte, primary *jpegImage, px *xmpPacket, m *Image) (image.Image, *gainmap.Metadata, error) {
 	// Locate the gain map image: Ultra HDR v1.1, "Locate the gain map
 	// image".
 	var spans []span

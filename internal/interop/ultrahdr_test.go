@@ -30,6 +30,7 @@ import (
 	"image/draw"
 	"image/jpeg"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -276,5 +277,63 @@ func TestUltraHDRXMPUltrahdrApp(t *testing.T) {
 				checkMetadata(t, m.Metadata, &probed, probeTol)
 			})
 		}
+	}
+}
+
+// TestUltraHDRDecodeExif checks that ultrahdr.DecodeAll returns, byte for
+// byte, the Exif that ultrahdr_app writes into the primary image of the
+// file it encodes from an SDR and an HDR rendition, which it takes with
+// the "Exif\0\0" identifier and writes as it is given into an APP1
+// segment. It writes the Exif only when it encodes the primary image
+// itself, not when it assembles the file from JPEGs. libultrahdr writes
+// no XMP packet, so DecodeAll returns none.
+func TestUltraHDRDecodeExif(t *testing.T) {
+	ultrahdrApp.resolve(t)
+	var c imagetest.Case
+	for _, cs := range imagetest.Corpus() {
+		b := cs.Image.Bounds()
+		if imagetest.Opaque(cs.Image) && b.Dx() >= 8 && b.Dy() >= 8 && b.Dx()*b.Dy() <= 256*192 {
+			c = cs
+			break
+		}
+	}
+	b := c.Image.Bounds()
+	w, h := b.Dx(), b.Dy()
+	opaque := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(opaque, opaque.Rect, c.Image, b.Min, draw.Src)
+	sdrRaw, _, hdrRaw, _ := generatePair(opaque, false)
+	for _, ec := range []struct {
+		name string
+		exif []byte
+	}{
+		{"big-endian", webpTestExif},
+		// A little-endian TIFF header and an IFD with an Orientation
+		// entry of 6, rotated 90° clockwise.
+		{"little-endian", []byte("II*\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00")},
+	} {
+		t.Run(c.Name+"/"+ec.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, dir, "sdr.raw", sdrRaw)
+			writeFile(t, dir, "hdr.raw", hdrRaw)
+			writeFile(t, dir, "exif.bin", append([]byte("Exif\x00\x00"), ec.exif...))
+			ultrahdrApp.run(t, dir, "-m", "0", "-y", "sdr.raw", "-b", "3", "-c", "0",
+				"-p", "hdr.raw", "-a", "4", "-t", "0", "-C", "0",
+				"-w", strconv.Itoa(w), "-h", strconv.Itoa(h), "-x", "exif.bin", "-z", "uhdr.jpg")
+			file := readFile(t, filepath.Join(dir, "uhdr.jpg"))
+
+			m, err := ultrahdr.DecodeAll(bytes.NewReader(file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.GainMap == nil {
+				t.Fatalf("no gain map: %v", m.GainMapError)
+			}
+			if !bytes.Equal(m.Exif, ec.exif) {
+				t.Errorf("Exif %q, want the %q given to ultrahdr_app", m.Exif, ec.exif)
+			}
+			if m.XMP != nil {
+				t.Errorf("XMP %q from a file without an XMP packet", m.XMP)
+			}
+		})
 	}
 }
