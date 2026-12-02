@@ -30,7 +30,8 @@
 // with the entropy encoder that the image encoders will share. It decodes
 // the channels of a Modular frame, from all of its sections, and undoes
 // its transforms, and decodes a still image of a single Modular frame to
-// its samples. It encodes the channels of an image of any size that
+// its samples. It decodes the LF image and the metadata of the blocks of
+// a VarDCT frame. It encodes the channels of an image of any size that
 // level 5 allows as a lossless Modular frame, in groups, with the RCT and
 // palettes that make each smallest, and writes an image.Image as such a
 // frame in a file.
@@ -252,8 +253,8 @@
 // the frame; once every section is decoded, the transforms of LfGlobal
 // are undone.
 //
-// The package returns an UnsupportedError for a VarDCT frame and one with
-// patches, splines or noise. The decoder takes untrusted input, and
+// DecodeModular returns an UnsupportedError for a VarDCT frame and one
+// with patches, splines or noise. The decoder takes untrusted input, and
 // returns a FormatError for a malformed stream:
 //
 //   - An MA tree with a property above 255, a predictor above 13, a
@@ -292,6 +293,66 @@
 //     where libjxl's decoder has no bound; the default steps of Squeeze
 //     leave at most 57 for each. A residual, a multiplier and an offset
 //     can make a sample overflow 32 bits, which then wraps, as in libjxl.
+//
+// # VarDCT
+//
+// A VarDCT frame codes its colour channels as the coefficients of
+// transforms of variable size (Sneyers et al. 2025, Section 6), and its
+// extra channels as Modular channels, in the sections that a Modular
+// frame codes them in. DecodeLF decodes what LfGlobal and the LF groups
+// code of it. LfGlobal codes, after the LF dequantisation factors, the
+// quantiser: a global scale, in units of 2^-16, and the quantisation of
+// the LF image; the block context map, which maps the channel, the
+// coefficient order, the range of the quantisation and those of the
+// quantised LF samples of a block to a context of its HF coefficients
+// (Section 6.2); and the colour correlation of the LF image, the ratios
+// by which X and B are predicted from Y (Section 6.3); and then the
+// global tree and the global Modular stream, which codes the extra
+// channels alone (ProcessDCGlobal and DecodeGlobalDCInfo in libjxl's
+// lib/jxl/dec_frame.cc).
+//
+// Each LF group codes its region of up to 256 × 256 blocks of 8 × 8
+// pixels in three parts (ModularFrameDecoder::DecodeVarDCTDC and
+// DecodeAcMetadata in lib/jxl/dec_modular.cc). The LF image comes first:
+// one sample of each of X, Y and B for each block, at their chroma
+// subsampling, as a Modular stream that codes Y first, each quantised
+// with a step that the LF dequantisation factor of the channel, the
+// global scale, the quantisation of the LF image and up to 3 bits of
+// extra precision give, to which X and B add Y times their ratio when no
+// channel is subsampled (DequantDC in lib/jxl/compressed_dc.cc). The
+// Modular channels of the frame that the LF group codes follow, and
+// then the metadata of its blocks: the number of varblocks, and a
+// Modular stream of the factors of the colour correlation of X and of B
+// for each tile of 8 × 8 blocks, the transform type and quantisation of
+// each varblock, and the sharpness of the edge-preserving filter for
+// each block. A varblock starts at the first block, in raster order,
+// that no varblock before it covers. Each stream may use the global tree,
+// and has an index of its own, which property 1 tests.
+//
+// DecodeLF returns an UnsupportedError for a frame with patches, splines
+// or noise, as DecodeModular does, and for one whose LF image an LF
+// frame codes. It takes untrusted input, and returns a FormatError for a
+// malformed frame:
+//
+//   - A block context map with more than 64 combinations of the ranges
+//     of the quantisation and of the LF samples, or that maps them to
+//     more than 16 contexts, and a colour correlation with a base ratio
+//     greater than 4 in magnitude, are malformed, as libjxl's decoder
+//     rejects them.
+//   - A transform type outside the 27 defined, a varblock of several
+//     blocks in a frame that subsamples chroma, one that extends past its
+//     LF group or a group of 256 × 256 pixels, or onto a block that
+//     another covers, more varblocks than the number coded, and a
+//     sharpness outside 0 to 7 are malformed. The factors of the colour
+//     correlation are clamped to −128 to 127 and the quantisation of a
+//     varblock to 1 to 256, as libjxl clamps them.
+//
+// What DecodeLF allocates is bounded by the number of blocks of the
+// frame, which the level bounds, and nothing is allocated for an LF group
+// before its section is decoded: the samples of its streams, 4 bytes
+// each, while they are decoded, and then its LF image, the metadata of
+// its blocks and its varblocks, at most 43 bytes for each block of 64
+// pixels.
 //
 // # Pixels
 //

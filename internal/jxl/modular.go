@@ -85,6 +85,12 @@ func readGroupHeader(r *bitReader) groupHeader {
 // frame code (Sneyers et al. 2025, Section 9.1.1); a stream of a group
 // is given a groupDim of ungrouped, and codes every channel.
 func decodeModular(r *bitReader, m *modularImage, stream int32, groupDim int, globalTree []maNode, globalCode *entropyCode) groupHeader {
+	// A stream of no channels, such as the global stream of a VarDCT
+	// frame without extra channels, codes nothing, not even its group
+	// header (ModularDecode in lib/jxl/modular/encoding/encoding.cc).
+	if len(m.chans) == 0 {
+		return groupHeader{}
+	}
 	h := readGroupHeader(r)
 	if r.err != nil {
 		return h
