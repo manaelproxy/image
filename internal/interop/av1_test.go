@@ -33,6 +33,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -302,6 +303,8 @@ func checkInterHeaderUse(t *testing.T, u *interHeaderUse, all bool) {
 		{"references signalled in short", u.short, true},
 		{"segmentation features kept", u.segmentationKept, true},
 		{"film grain parameters loaded", u.grainLoaded, true},
+		{"use_ref_frame_mvs", u.refFrameMVs, false},
+		{"use_ref_frame_mvs and a reference frame after the frame", u.refFrameMVsLater, true},
 	}
 	for _, c := range counts {
 		if c.n == 0 && (all || !c.all) {
@@ -448,6 +451,11 @@ type interHeaderUse struct {
 	frameIDs, primaryRef, segmentationKept, skipMode       int
 	globalMotion                                           [4]int
 	grainLoaded                                            int
+	// refFrameMVs counts the frames with use_ref_frame_mvs, and
+	// refFrameMVsLater those of them with a reference frame from
+	// BWDREF_FRAME to ALTREF_FRAME that comes after the frame, whose
+	// motion vectors the motion field estimation process projects.
+	refFrameMVs, refFrameMVsLater int
 }
 
 // add counts the header h of a frame of the sequence seq.
@@ -474,6 +482,10 @@ func (u *interHeaderUse) add(seq *av1.SequenceHeader, h *av1.FrameHeader) {
 		u.globalMotion[typ]++
 	}
 	u.grainLoaded += b2i(h.FilmGrain.ApplyGrain && !h.FilmGrain.UpdateGrain)
+	if h.UseRefFrameMVs {
+		u.refFrameMVs++
+		u.refFrameMVsLater += b2i(slices.Contains(h.RefFrameSignBias[5:], true))
+	}
 }
 
 // addAll adds the counts of o to u.
@@ -494,6 +506,8 @@ func (u *interHeaderUse) addAll(o *interHeaderUse) {
 		u.globalMotion[i] += o.globalMotion[i]
 	}
 	u.grainLoaded += o.grainLoaded
+	u.refFrameMVs += o.refFrameMVs
+	u.refFrameMVsLater += o.refFrameMVsLater
 }
 
 // String lists the counts of u.
@@ -501,9 +515,11 @@ func (u *interHeaderUse) String() string {
 	return fmt.Sprintf("%d inter frames, %d switch frames, %d with show_existing_frame; "+
 		"%d with the references signalled in short, %d with frame_size_with_refs(), %d smaller than the sequence's maximum, %d with superres, "+
 		"%d with ref_order_hint, %d with frame ids, %d with a primary reference frame, %d keeping the segmentation features, "+
-		"%d with skip mode, global motion of each type %v, %d loading film grain parameters",
+		"%d with skip mode, global motion of each type %v, %d loading film grain parameters, "+
+		"%d with use_ref_frame_mvs, %d of them with a reference frame after them from BWDREF_FRAME to ALTREF_FRAME",
 		u.inter, u.switchFrames, u.showExisting, u.short, u.sizeWithRefs, u.otherSize, u.superres,
-		u.refOrderHint, u.frameIDs, u.primaryRef, u.segmentationKept, u.skipMode, u.globalMotion, u.grainLoaded)
+		u.refOrderHint, u.frameIDs, u.primaryRef, u.segmentationKept, u.skipMode, u.globalMotion, u.grainLoaded,
+		u.refFrameMVs, u.refFrameMVsLater)
 }
 
 // parseAV1Stream parses the frame headers of the temporal units of a

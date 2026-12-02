@@ -102,6 +102,10 @@ type frameInputs struct {
 	// prevSegmentIDs is PrevSegmentIds, which load_previous_segment_ids()
 	// loads, or nil where it is 0 everywhere.
 	prevSegmentIDs []uint8
+	// motionField is MotionFieldMvs, which the motion field estimation
+	// process of Section 7.9 estimates for a frame with
+	// use_ref_frame_mvs, and nil for any other frame.
+	motionField *motionField
 }
 
 // newFrameState returns the state of the frame hdr before its first
@@ -1325,12 +1329,15 @@ type intraToolUse struct {
 	// by YMode from NEARESTMV to NEWMV, and dualFilter those whose two
 	// interpolation filters differ; segPredicted counts the blocks whose
 	// seg_id_predicted is set. scaled counts the inter blocks that
-	// predict from a reference frame that is_scaled().
+	// predict from a reference frame that is_scaled(), and temporal
+	// those whose motion vector prediction finds a motion vector in
+	// MotionFieldMvs.
 	inter        int
 	interModes   [4]int
 	dualFilter   int
 	segPredicted int
 	scaled       int
+	temporal     int
 }
 
 // add adds the counts of o to u.
@@ -1356,6 +1363,7 @@ func (u *intraToolUse) add(o *intraToolUse) {
 	u.dualFilter += o.dualFilter
 	u.segPredicted += o.segPredicted
 	u.scaled += o.scaled
+	u.temporal += o.temporal
 }
 
 // decodeParams are the parameters of decodeTilesWith that the tests
@@ -1399,13 +1407,13 @@ func decodeTilesWith(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile, p deco
 		in = *p.in
 	}
 	if !hdr.frameIsIntra() {
-		if hdr.UseRefFrameMVs {
-			return nil, UnsupportedError("temporal motion vectors")
-		}
 		for _, r := range in.refPlanes {
 			if r == nil {
 				return nil, FormatError("reference frame that was not decoded")
 			}
+		}
+		if hdr.UseRefFrameMVs && in.motionField == nil {
+			return nil, FormatError("reference frame that was not decoded")
 		}
 	}
 	ti := &hdr.TileInfo

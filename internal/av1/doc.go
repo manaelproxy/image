@@ -243,9 +243,15 @@
 // refState, and keeps besides what the reference frame update process
 // of Section 7.20 saves of the decoding of each of the eight reference
 // frames: the samples, with the colour configuration they were decoded
-// with, the CDFs that save_cdfs() saves, and SavedSegmentIds. The
-// motion vectors that the process also saves are left to the decoder of
-// temporal motion vectors.
+// with, the CDFs that save_cdfs() saves, SavedSegmentIds,
+// SavedOrderHints, and SavedRefFrames and SavedMvs, which the motion
+// field motion vector storage process of Section 7.19 prepares, kept only
+// at the odd rows and columns of mode info units that the projection
+// process of Section 7.9.2 reads. OrderHints carries over from frame to
+// frame as the specification's variable does: uncompressed_header() sets
+// it for an inter frame and resets it for a shown key frame, the
+// reference frame loading process loads it, and an intra-only frame, or
+// a key frame that is not shown, saves that of the frame before it.
 //
 // A frame without a primary reference frame starts with the default
 // CDFs, and one with it with those that load_cdfs() loads from it, with
@@ -313,14 +319,26 @@
 // predicts from a reference frame that it finds scaled reads use_obmc
 // rather than motion_mode and is not predicted by global warped motion.
 //
+// A frame with use_ref_frame_mvs takes candidates for its motion
+// vectors from those of its reference frames too. Before its tiles, the
+// motion field estimation process of Section 7.9 projects the motion
+// vectors saved with LAST_FRAME, with BWDREF_FRAME, ALTREF2_FRAME and
+// ALTREF_FRAME where they come after the frame, and with LAST2_FRAME,
+// onto its 8 × 8 grid, and the temporal scan of Section 7.10.2.5 adds
+// the projections at and around each block to its motion vector stack
+// and sets ZeroMvContext. Each projection writes MotionFieldMvs for
+// every reference frame from one saved motion vector and the number of
+// frames it covers, so the decoder keeps that motion vector and number
+// at each position, and scales it to the reference frame of the block
+// when the temporal sample process of Section 7.10.2.6 reads it.
+//
 // The tools that the decoder does not decode yet return an
 // UnsupportedError that names each where the syntax reads it: a block
 // that codes compound prediction, skip mode, inter-intra prediction or
-// overlapped block motion compensation, one that would be predicted by
-// warped motion, local or global, or whose syntax depends on the warp
-// samples of Section 7.10.4, and a frame with use_ref_frame_mvs. The
-// writing direction codes inter frames too, which only the tests write:
-// it codes none of these tools.
+// overlapped block motion compensation, and one that would be predicted
+// by warped motion, local or global, or whose syntax depends on the warp
+// samples of Section 7.10.4. The writing direction codes inter frames
+// too, which only the tests write: it codes none of these tools.
 //
 // # Encoding
 //
