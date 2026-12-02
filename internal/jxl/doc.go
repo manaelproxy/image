@@ -37,7 +37,9 @@
 // colour of an XYB image converted to its colour encoding. It encodes
 // the channels of an image of any size that level 5 allows as a lossless
 // Modular frame, in groups, with the RCT and palettes that make each
-// smallest, and writes an image.Image as such a frame in a file.
+// smallest, and writes an image.Image as such a frame in a file. It
+// encodes the LF image and the metadata of the blocks of a lossy XYB
+// VarDCT frame, the first stage of a VarDCT encoder.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -741,6 +743,29 @@
 // palette of at most 4,096 colours, and a palette of the values of each
 // channel, and in a frame of several groups the residuals of each fixed
 // tree, and of the global tree once more, for each group.
+//
+// # VarDCT encoding
+//
+// The VarDCT encoder writes XYB VarDCT frames with a deliberately
+// restricted set of coding tools, for the reasons PATENTS.md gives:
+// every varblock is a DCT8 with the one quantisation of the frame, the
+// quantisation tables, coefficient orders and colour correlation are the
+// defaults, and the frame header turns off the Gabor-like transform and
+// the edge-preserving filter, leaving the adaptive smoothing of the LF
+// image on.
+//
+// linearToXYB converts linear RGB to XYB as the inverse of xybToLinear
+// with the default inverse XYB transform (Sneyers et al. 2025, Section
+// 4.2.1). encodeLF writes LfGlobal, with the default LF dequantisation
+// factors, block context map and colour correlation and the quantiser it
+// is given, and the section of each LF group: the mean of each 8 × 8
+// block of X, Y and B, quantised to the nearest step, B less the
+// dequantised Y that the default colour correlation adds back, as a
+// Modular stream of Y, X and B with the fixed tree that makes it
+// smallest and no transforms, and the HF metadata, the same for every
+// block. It allocates the LF image twice, as means and quantised, 16
+// bytes for each block, and the streams of one LF group at a time with
+// each fixed tree.
 //
 // # Image encoding
 //
