@@ -53,6 +53,19 @@ type Image struct {
 	Pixels image.Image
 	// Color holds the colour chunks of the datastream.
 	Color Color
+
+	// Exif is the Exif profile of the eXIf chunk, PNG Third Edition,
+	// Section 11.3.4.5, and XMP the XMP packet of the iTXt chunk with the
+	// keyword XML:com.adobe.xmp, Section 11.3.3.1, Table 21, each nil or
+	// empty for none. They are not parsed or applied, and Encode writes
+	// them as they are given: Exif is the TIFF-structured Exif data
+	// starting with its byte-order mark, "II*\x00" or "MM\x00*", without
+	// the "Exif\x00\x00" identifier that JPEG puts before it, and XMP is
+	// the serialized XMP packet in UTF-8. No Exif or XMP orientation is
+	// applied to the pixels, so a caller that rotates them passes Exif and
+	// XMP whose orientation it has reset, or none. Decode leaves them nil.
+	Exif []byte
+	XMP  []byte
 }
 
 // Config is the configuration of a PNG datastream as DecodeConfig reads

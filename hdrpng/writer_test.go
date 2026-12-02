@@ -60,12 +60,27 @@ func chunkTypes(b []byte) []string {
 	return ts
 }
 
-// withoutColor returns the datastream b without its colour chunks.
-func withoutColor(b []byte) []byte {
+// chunkData returns the data of the chunks of type typ of the datastream
+// b, in order.
+func chunkData(b []byte, typ string) [][]byte {
+	var ds [][]byte
+	for b = b[len(signature):]; len(b) >= 12; {
+		n := binary.BigEndian.Uint32(b)
+		if string(b[4:8]) == typ {
+			ds = append(ds, b[8:8+n])
+		}
+		b = b[12+n:]
+	}
+	return ds
+}
+
+// withoutAdded returns the datastream b without the chunks that Encode
+// adds to what png.Encoder writes: the colour chunks, eXIf and iTXt.
+func withoutAdded(b []byte) []byte {
 	out := []byte(signature)
 	for b = b[len(signature):]; len(b) >= 12; {
 		n := binary.BigEndian.Uint32(b)
-		if !slices.Contains(colorChunks[:], chunkType(b[4:8])) {
+		if t := chunkType(b[4:8]); !slices.Contains(colorChunks[:], t) && string(t[:]) != "eXIf" && string(t[:]) != "iTXt" {
 			out = append(out, b[:12+n]...)
 		}
 		b = b[12+n:]
@@ -75,9 +90,9 @@ func withoutColor(b []byte) []byte {
 
 // checkRoundTrip checks that Encode writes m, with o, as the datastream
 // that png.Encoder writes of m.Pixels at the same compression level with
-// the colour chunks of m.Color after IHDR, in the order of Encode, and
-// that Decode reads it back as png.Decode reads that datastream, with
-// the same colour chunks.
+// the colour chunks of m.Color after IHDR, in the order of Encode, then
+// the eXIf and iTXt chunks of m.Exif and m.XMP, and that Decode reads it
+// back as png.Decode reads that datastream, with the same colour chunks.
 func checkRoundTrip(t *testing.T, m *Image, o *Options) []byte {
 	t.Helper()
 	b := encode(t, m, o)
@@ -90,18 +105,36 @@ func checkRoundTrip(t *testing.T, m *Image, o *Options) []byte {
 	if err := enc.Encode(&want, m.Pixels); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(withoutColor(b), want.Bytes()) {
-		t.Fatal("Encode wrote other chunks than png.Encoder and the colour chunks")
+	if !bytes.Equal(withoutAdded(b), want.Bytes()) {
+		t.Fatal("Encode wrote other chunks than png.Encoder, the colour chunks and the metadata chunks")
 	}
 	ts := chunkTypes(b)
-	var colorTypes []string
+	var added []string
 	for _, ct := range colorChunks {
 		if slices.Contains(ts, ct.String()) {
-			colorTypes = append(colorTypes, ct.String())
+			added = append(added, ct.String())
 		}
 	}
-	if got := ts[1 : 1+len(colorTypes)]; ts[0] != "IHDR" || !slices.Equal(got, colorTypes) {
-		t.Errorf("chunks %v, want IHDR then %v", ts, colorTypes)
+	// Section 11.3.4.5 and Section 11.3.3.1, Table 21: the Exif as it is
+	// given, and the XMP after the keyword, the compression flag and
+	// method, and an empty language tag and translated keyword.
+	var wantExif, wantXMP [][]byte
+	if len(m.Exif) != 0 {
+		added = append(added, "eXIf")
+		wantExif = [][]byte{m.Exif}
+	}
+	if len(m.XMP) != 0 {
+		added = append(added, "iTXt")
+		wantXMP = [][]byte{append([]byte("XML:com.adobe.xmp\x00\x00\x00\x00\x00"), m.XMP...)}
+	}
+	if len(ts) < 1+len(added) || ts[0] != "IHDR" || !slices.Equal(ts[1:1+len(added)], added) {
+		t.Errorf("chunks %v, want IHDR then %v", ts, added)
+	}
+	if got := chunkData(b, "eXIf"); !reflect.DeepEqual(got, wantExif) {
+		t.Errorf("eXIf chunks %q, want %q", got, wantExif)
+	}
+	if got := chunkData(b, "iTXt"); !reflect.DeepEqual(got, wantXMP) {
+		t.Errorf("iTXt chunks %q, want %q", got, wantXMP)
 	}
 	got := decode(t, b)
 	checkLikePNG(t, b, got)
@@ -190,6 +223,96 @@ func TestEncodeICCProfile(t *testing.T) {
 	if i := bytes.Index(small, []byte("iCCPCaf\xe9 ~\xff\x00\x00")); i < 0 {
 		t.Error("the profile name is not written in Latin-1")
 	}
+}
+
+// Metadata that the metadata tests write: big-endian Exif of a TIFF
+// header and an empty IFD, and an XMP packet with a character outside
+// ASCII.
+var (
+	testExif = []byte("MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00")
+	testXMP  = []byte(`<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"/><?xpacket end="w"?>`)
+)
+
+// TestEncodeMetadata encodes images of every colour type and bit depth,
+// without colour chunks, with PQ and with an ICC profile, with the Exif
+// and XMP each alone and together, and checks the chunks as
+// checkRoundTrip does. Empty fields write the datastream without metadata
+// byte for byte.
+func TestEncodeMetadata(t *testing.T) {
+	colors := map[string][]chunk{
+		"none": nil,
+		"PQ":   {pqChunk, mdcvChunk, clliChunk},
+		"iCCP": {iccpChunk("ICC profile", testICC)},
+	}
+	cases := []struct {
+		name      string
+		exif, xmp []byte
+	}{
+		{"exif", testExif, nil},
+		{"xmp", nil, testXMP},
+		{"all", testExif, testXMP},
+	}
+	for _, c := range apngtest.FormatCases() {
+		for cname, cs := range colors {
+			b, _ := testFile(c.Format, c.TRNS, cs...)
+			m := decode(t, b)
+			plain := encode(t, m, nil)
+			t.Run(c.String()+"/"+cname+"/empty", func(t *testing.T) {
+				m := *m
+				m.Exif, m.XMP = []byte{}, []byte{}
+				if got := encode(t, &m, nil); !bytes.Equal(got, plain) {
+					t.Error("empty metadata changed the datastream")
+				}
+			})
+			for _, mc := range cases {
+				t.Run(c.String()+"/"+cname+"/"+mc.name, func(t *testing.T) {
+					m := *m
+					m.Exif, m.XMP = mc.exif, mc.xmp
+					checkRoundTrip(t, &m, nil)
+				})
+			}
+		}
+	}
+}
+
+// TestEncodeMetadataErrors checks that metadata that Encode cannot write
+// returns a FormatError, and metadata of more than 16 MiB an
+// UnsupportedError, before anything is written, and that 16 MiB is
+// written.
+func TestEncodeMetadataErrors(t *testing.T) {
+	const maxSize = 1 << 24
+	exif := func(n int) []byte { return append([]byte("II*\x00"), make([]byte, n-4)...) }
+	xmp := func(n int) []byte { return bytes.Repeat([]byte{'x'}, n) }
+	tests := []struct {
+		name   string
+		modify func(m *Image)
+		err    error
+	}{
+		{"Exif of JPEG's APP1 segment", func(m *Image) { m.Exif = append([]byte("Exif\x00\x00"), testExif...) }, FormatError("")},
+		{"Exif without a byte-order mark", func(m *Image) { m.Exif = []byte("II\x00*\x00\x00\x00\x08") }, FormatError("")},
+		{"Exif shorter than a byte-order mark", func(m *Image) { m.Exif = []byte("MM\x00") }, FormatError("")},
+		{"XMP not UTF-8", func(m *Image) { m.XMP = []byte("<x:xmpmeta>\xff</x:xmpmeta>") }, FormatError("")},
+		{"XMP with a null byte", func(m *Image) { m.XMP = []byte("<x:xmpmeta>\x00</x:xmpmeta>") }, FormatError("")},
+		{"ICC profile beyond 16 MiB", func(m *Image) { m.Color.ICCProfileName, m.Color.ICCProfile = "a", make([]byte, maxSize+1) }, UnsupportedError("")},
+		{"Exif beyond 16 MiB", func(m *Image) { m.Exif = exif(maxSize + 1) }, UnsupportedError("")},
+		{"XMP beyond 16 MiB", func(m *Image) { m.XMP = xmp(maxSize + 1) }, UnsupportedError("")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &Image{Pixels: apngtest.Gradient(2, 2)}
+			tt.modify(m)
+			var buf bytes.Buffer
+			err := Encode(&buf, m, nil)
+			checkErr(t, "Encode", err, tt.err)
+			if buf.Len() != 0 {
+				t.Errorf("Encode wrote %d bytes before it returned %v", buf.Len(), err)
+			}
+		})
+	}
+	t.Run("16 MiB", func(t *testing.T) {
+		m := &Image{Pixels: apngtest.Gradient(2, 2), Color: Color{ICCProfileName: "a", ICCProfile: make([]byte, maxSize)}, Exif: exif(maxSize), XMP: xmp(maxSize)}
+		checkRoundTrip(t, m, &Options{CompressionLevel: png.BestSpeed})
+	})
 }
 
 func TestEncodeErrors(t *testing.T) {

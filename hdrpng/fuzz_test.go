@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"unicode/utf8"
 
 	"manael.org/x/image/internal/apngtest"
 )
@@ -127,22 +128,25 @@ func checkDecode(t *testing.T, data []byte) {
 // FuzzEncode checks that Encode either returns a documented error before
 // writing anything, or writes a datastream that Decode reads back with
 // the same colour chunks and the samples that png.Decode returns for what
-// png.Encode writes. The image is the one that data decodes to, with its
-// colour chunks, or a gradient with colour chunks made from the other
-// arguments: flags says which chunks it has, and whether they replace
-// those of the decoded image.
+// png.Encode writes, with the Exif and XMP in eXIf and iTXt chunks. The
+// image is the one that data decodes to, with its colour chunks, or a
+// gradient with colour chunks made from the other arguments: flags says
+// which chunks it has, and whether they replace those of the decoded
+// image. Exif and XMP are given as exif and xmp, which Encode rejects
+// unless the Exif starts with a byte-order mark and the XMP is UTF-8
+// without a null byte.
 func FuzzEncode(f *testing.F) {
 	b, _ := testFile(rgb16, false, hlgChunk, mdcvChunk, clliChunk, iccpChunk("a b", testICC), gamaChunk, chrmChunk)
-	f.Add(b, uint16(0), uint32(0), "", []byte(nil), uint32(0), uint32(0), uint8(0))
+	f.Add(b, uint16(0), uint32(0), "", []byte(nil), uint32(0), uint32(0), uint8(0), []byte(nil), []byte(nil))
 	b, _ = testFile(apngtest.Format{ColorType: 3, Depth: 4}, true, srgbChunk, gamaChunk, chrmChunk)
-	f.Add(b, uint16(0), uint32(0), "", []byte(nil), uint32(0), uint32(0), uint8(0))
-	f.Add([]byte(nil), uint16(0xff), uint32(0x09100001), "Café", testICC, uint32(45455), uint32(10000000), uint8(1))
-	f.Add([]byte(nil), uint16(0x1ef), uint32(0x0c0d0001), "a", testICC, uint32(45455), uint32(10000000), uint8(0))
-	f.Add([]byte(nil), uint16(0x1e1), uint32(0), "", []byte(nil), uint32(45455), uint32(0), uint8(3))
+	f.Add(b, uint16(0), uint32(0), "", []byte(nil), uint32(0), uint32(0), uint8(0), testExif, testXMP)
+	f.Add([]byte(nil), uint16(0xff), uint32(0x09100001), "Café", testICC, uint32(45455), uint32(10000000), uint8(1), testExif, []byte(nil))
+	f.Add([]byte(nil), uint16(0x1ef), uint32(0x0c0d0001), "a", testICC, uint32(45455), uint32(10000000), uint8(0), []byte(nil), testXMP)
+	f.Add([]byte(nil), uint16(0x1e1), uint32(0), "", []byte(nil), uint32(45455), uint32(0), uint8(3), []byte("Exif\x00\x00MM\x00*"), []byte("\xff"))
 	f.Fuzz(checkEncode)
 }
 
-func checkEncode(t *testing.T, data []byte, flags uint16, cicp uint32, name string, profile []byte, gamma, lum uint32, ri uint8) {
+func checkEncode(t *testing.T, data []byte, flags uint16, cicp uint32, name string, profile []byte, gamma, lum uint32, ri uint8, exif, xmp []byte) {
 	m := &Image{Pixels: apngtest.Gradient(5, 3)}
 	decoded := false
 	if wc, err := png.DecodeConfig(bytes.NewReader(data)); err == nil && wc.Width*wc.Height <= fuzzMaxPixels {
@@ -154,12 +158,20 @@ func checkEncode(t *testing.T, data []byte, flags uint16, cicp uint32, name stri
 		decoded = false
 		m.Color = fuzzColor(flags, cicp, name, profile, gamma, lum, ri)
 	}
+	m.Exif, m.XMP = exif, xmp
+	// Section 11.3.4.5.2: Exif starts with a byte-order mark; Section
+	// 11.3.3.4: the text of an iTXt chunk is UTF-8 without a null byte.
+	badMeta := len(exif) != 0 && !bytes.HasPrefix(exif, []byte("II*\x00")) && !bytes.HasPrefix(exif, []byte("MM\x00*")) ||
+		!utf8.Valid(xmp) || bytes.IndexByte(xmp, 0) >= 0
 	var buf bytes.Buffer
 	err := Encode(&buf, m, nil)
 	if err != nil {
 		checkError(t, "Encode", err)
 		if buf.Len() != 0 {
 			t.Fatalf("Encode wrote %d bytes before it returned %v", buf.Len(), err)
+		}
+		if badMeta {
+			return
 		}
 		// Decode reads what Encode rejects only for the rules that PNG
 		// Third Edition sets for encoders: no iCCP with sRGB, and only
@@ -172,6 +184,9 @@ func checkEncode(t *testing.T, data []byte, flags uint16, cicp uint32, name stri
 		}
 		return
 	}
+	if badMeta {
+		t.Fatalf("Encode accepted Exif %q and XMP %q", exif, xmp)
+	}
 	got, err := Decode(bytes.NewReader(buf.Bytes()))
 	if err != nil {
 		t.Fatalf("Decode of what Encode wrote: %v", err)
@@ -183,8 +198,21 @@ func checkEncode(t *testing.T, data []byte, flags uint16, cicp uint32, name stri
 	if err := png.Encode(&want, m.Pixels); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(withoutColor(buf.Bytes()), want.Bytes()) {
-		t.Fatal("Encode wrote other chunks than png.Encode and the colour chunks")
+	if !bytes.Equal(withoutAdded(buf.Bytes()), want.Bytes()) {
+		t.Fatal("Encode wrote other chunks than png.Encode, the colour chunks and the metadata chunks")
+	}
+	var wantExif, wantXMP [][]byte
+	if len(exif) != 0 {
+		wantExif = [][]byte{exif}
+	}
+	if len(xmp) != 0 {
+		wantXMP = [][]byte{append([]byte("XML:com.adobe.xmp\x00\x00\x00\x00\x00"), xmp...)}
+	}
+	if got := chunkData(buf.Bytes(), "eXIf"); !reflect.DeepEqual(got, wantExif) {
+		t.Fatalf("eXIf chunks %q, want %q", got, wantExif)
+	}
+	if got := chunkData(buf.Bytes(), "iTXt"); !reflect.DeepEqual(got, wantXMP) {
+		t.Fatalf("iTXt chunks %q, want %q", got, wantXMP)
 	}
 }
 
