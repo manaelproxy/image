@@ -23,7 +23,15 @@
 package interop
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	"manael.org/x/image/internal/av1"
@@ -154,4 +162,205 @@ func checkAV1Item(t *testing.T, what string, img *heif.Image, tu *av1.TemporalUn
 			t.Errorf("%s: OBU type %d written again differs from libaom's", what, o.Header.Type)
 		}
 	}
+}
+
+// argonVersion is the pinned version of the Argon conformance suite,
+// which scripts/install-argon-streams.sh installs.
+const argonVersion = "2.1.1"
+
+// argonManifest is the list of the files of the suite that the script
+// installs, relative to this package: on each line, a file's SHA-256,
+// where it is in the archive, and its path.
+const argonManifest = "../../scripts/argon-streams.txt"
+
+// argonDir returns the directory of the Argon conformance suite: ARGON,
+// or share/argon next to the bin directory that avifdec is in, where
+// scripts/install-reference-codecs.sh installs both. Unless
+// INTEROP_UNPINNED=1 is set, it must be the pinned version.
+func argonDir(tb testing.TB) string {
+	tb.Helper()
+	dir := os.Getenv("ARGON")
+	if dir == "" {
+		dir = filepath.Join(filepath.Dir(filepath.Dir(avifdec.resolve(tb))), "share", "argon")
+	}
+	version, err := os.ReadFile(filepath.Join(dir, "VERSION"))
+	if err != nil {
+		tb.Fatalf("the Argon conformance suite: %v; run scripts/install-reference-codecs.sh, or set ARGON", err)
+	}
+	if got := strings.TrimSpace(string(version)); got != argonVersion && os.Getenv("INTEROP_UNPINNED") != "1" {
+		tb.Fatalf("the Argon conformance suite in %s is version %s, want the pinned %s (set INTEROP_UNPINNED=1 to allow it)", dir, got, argonVersion)
+	}
+	return dir
+}
+
+// argonStreams returns the paths of the streams that argonManifest
+// lists, relative to the suite's directory, each with the md5_ref file
+// that holds its reference MD5.
+func argonStreams(tb testing.TB) (streams, md5s []string) {
+	tb.Helper()
+	data, err := os.ReadFile(argonManifest)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) != 4 {
+			tb.Fatalf("%s: %q is not a SHA-256, an offset, a length and a path", argonManifest, sc.Text())
+		}
+		name := fields[3]
+		if path.Base(path.Dir(name)) == "streams" {
+			streams = append(streams, name)
+			md5s = append(md5s, path.Join(path.Dir(path.Dir(name)), "md5_ref", strings.TrimSuffix(path.Base(name), ".obu")+".md5"))
+		}
+	}
+	if len(streams) == 0 {
+		tb.Fatalf("%s lists no streams", argonManifest)
+	}
+	return streams, md5s
+}
+
+// argonAnnexB reports whether a stream of the suite, by its path, is in
+// the length delimited format of Annex B rather than the low overhead
+// format of Section 5: the sets whose names say not_annexb are not, and
+// the others are (Argon Streams AV1 user manual, Section 6.2).
+func argonAnnexB(name string) bool {
+	return !strings.Contains(strings.SplitN(name, "/", 2)[0], "not_annexb")
+}
+
+// argonMD5 matches a reference MD5 file of the suite: md5sum's output
+// for the decoded YUV file.
+var argonMD5 = regexp.MustCompile(`^[0-9a-f]{32}  \S+\n?$`)
+
+// TestAV1HeadersArgon reads every stream of the Argon conformance suite
+// that scripts/install-argon-streams.sh installs, the AV1 Main profile streams, and checks
+// that it splits into OBUs, in the format of Annex B or of Section 5 as
+// its set says, that ParseSequenceHeader reads each of its sequence
+// headers as seq_profile 0, and that its reference MD5 is there. It
+// checks that the suite is installed in full, for the tests that decode
+// the streams.
+func TestAV1HeadersArgon(t *testing.T) {
+	dir := argonDir(t)
+	streams, md5s := argonStreams(t)
+	for i, name := range streams {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			md5, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(md5s[i])))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !argonMD5.Match(md5) {
+				t.Errorf("%s: %q is not an MD5 as md5sum prints it", md5s[i], md5)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var obus []av1.OBU
+			if argonAnnexB(name) {
+				obus, err = splitAnnexB(data)
+			} else {
+				obus, err = splitOBUs(data)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(obus) == 0 || obus[0].Header.Type != av1.OBUTemporalDelimiter {
+				t.Fatal("the stream does not start with a temporal delimiter")
+			}
+			seqs := 0
+			for _, o := range obus {
+				if o.Header.Type != av1.OBUSequenceHeader {
+					continue
+				}
+				seqs++
+				seq, err := av1.ParseSequenceHeader(o.Payload)
+				if err != nil {
+					t.Fatalf("sequence header %d: %v", seqs, err)
+				}
+				if seq.Profile != 0 {
+					t.Fatalf("sequence header %d: seq_profile %d, want 0", seqs, seq.Profile)
+				}
+			}
+			if seqs == 0 {
+				t.Error("no sequence header")
+			}
+		})
+	}
+}
+
+// splitOBUs reads data as OBUs in the low overhead bitstream format of
+// Section 5.2, each with obu_size.
+func splitOBUs(data []byte) ([]av1.OBU, error) {
+	var obus []av1.OBU
+	for off := 0; off < len(data); {
+		if data[off]&0x02 == 0 {
+			return nil, fmt.Errorf("OBU at %d: no obu_size, which Section 5.2 requires", off)
+		}
+		o, n, err := av1.ReadOBU(data[off:])
+		if err != nil {
+			return nil, fmt.Errorf("OBU at %d: %w", off, err)
+		}
+		obus = append(obus, o)
+		off += n
+	}
+	return obus, nil
+}
+
+// splitAnnexB reads data as the length delimited bitstream format of
+// Annex B: temporal units, each of frame units, each of OBUs, each with
+// its size before it as leb128() (Section B.2). An OBU with obu_size
+// must fill its obu_length.
+func splitAnnexB(data []byte) ([]av1.OBU, error) {
+	var obus []av1.OBU
+	for off := 0; off < len(data); {
+		tu, n, err := annexBUnit(data[off:])
+		if err != nil {
+			return nil, fmt.Errorf("temporal unit at %d: %w", off, err)
+		}
+		off += n
+		for len(tu) > 0 {
+			fu, n, err := annexBUnit(tu)
+			if err != nil {
+				return nil, fmt.Errorf("frame unit in the temporal unit before %d: %w", off, err)
+			}
+			tu = tu[n:]
+			for len(fu) > 0 {
+				obu, n, err := annexBUnit(fu)
+				if err != nil {
+					return nil, fmt.Errorf("OBU in the temporal unit before %d: %w", off, err)
+				}
+				fu = fu[n:]
+				o, m, err := av1.ReadOBU(obu)
+				if err == nil && m != len(obu) {
+					err = fmt.Errorf("obu_size of %d bytes in an obu_length of %d", m, len(obu))
+				}
+				if err != nil {
+					return nil, fmt.Errorf("OBU in the temporal unit before %d: %w", off, err)
+				}
+				obus = append(obus, o)
+			}
+		}
+	}
+	return obus, nil
+}
+
+// annexBUnit reads a size as leb128() (Section 4.10.5) and returns the
+// unit of that many bytes after it, and the number of bytes the size and
+// the unit take.
+func annexBUnit(data []byte) ([]byte, int, error) {
+	var size uint64
+	for i := 0; i < 8; i++ {
+		if i == len(data) {
+			return nil, 0, errors.New("truncated leb128")
+		}
+		size |= uint64(data[i]&0x7f) << (7 * i)
+		if data[i]&0x80 == 0 {
+			if size > uint64(len(data)-i-1) {
+				return nil, 0, fmt.Errorf("a size of %d bytes with %d left", size, len(data)-i-1)
+			}
+			return data[i+1 : i+1+int(size)], i + 1 + int(size), nil
+		}
+	}
+	return nil, 0, errors.New("leb128 longer than 8 bytes")
 }
