@@ -203,10 +203,10 @@ func (c *streamCase) data(tb testing.TB) [][]byte {
 }
 
 // streamCases returns streams of key frames and intra-only frames, shown
-// at once or with show_existing_frame, of inter frames, compound
-// prediction among them, and of frames that break the requirements of
-// Section 6.8.2 on the frames that show_existing_frame shows and on the
-// frame ids.
+// at once or with show_existing_frame, of inter frames, compound and
+// inter-intra prediction among them, and of frames that break the
+// requirements of Section 6.8.2 on the frames that show_existing_frame
+// shows and on the frame ids.
 func streamCases(tb testing.TB) []streamCase {
 	seq, fr := codedFrames(tb, 3, func(*SequenceHeader) {})
 	idSeq := *seq
@@ -354,11 +354,13 @@ func interFrames(tb testing.TB) streamCase {
 // and skip mode: a frame of order hint 1, a frame of order hint 6 that
 // is not shown, and a frame of order hint 3 that predicts from both, so
 // that its compound blocks predict from reference frames on both sides
-// of it, weighted by their distances among them, and skip mode from the
-// nearest of each.
+// of it, weighted by their distances or blended by a mask among them,
+// and skip mode from the nearest of each, with blocks of inter-intra
+// prediction.
 func compoundInterFrames(tb testing.TB) streamCase {
 	seq := interSequence(48, 32, 8, false, func(s *SequenceHeader) {
 		s.EnableJntComp, s.EnableMaskedCompound, s.EnableRefFrameMVs = true, true, true
+		s.EnableInterintraCompound = true
 	})
 	b := newInterStreamBuilder(tb, seq, TileInfo{UniformSpacing: true}, 13)
 	h := b.interHeader()
@@ -677,9 +679,10 @@ func TestRefStateSave(t *testing.T) {
 // lossless segments, segment ids predicted from the previous frame,
 // several tiles, motion vector candidates projected from the motion
 // vectors of the reference frames with use_ref_frame_mvs, at each
-// precision, and compound blocks and skip mode, from reference frames
-// before the frame and from one after it, which a frame not shown
-// holds.
+// precision, compound blocks of each compound_type and skip mode, from
+// reference frames before the frame and from one after it, which a frame
+// not shown holds, and blocks with inter-intra prediction of each
+// interintra_mode, with a wedge and without.
 func TestStreamDecoderInter(t *testing.T) {
 	one := int32(1 << warpedModelPrecBits)
 	tiles := TileInfo{UniformSpacing: true, TileColsLog2: 1, TileRowsLog2: 1, ContextUpdateTileID: 2, TileSizeBytes: 4}
@@ -727,6 +730,7 @@ func TestStreamDecoderInter(t *testing.T) {
 	// and the last with the frame of order hint 6 as BWDREF_FRAME.
 	compound := func(s *SequenceHeader) {
 		s.EnableJntComp, s.EnableMaskedCompound, s.EnableRefFrameMVs = true, true, true
+		s.EnableInterintraCompound = true
 	}
 	compoundFrames := []func(*FrameHeader){
 		func(h *FrameHeader) { h.RefreshFrameFlags, h.ReferenceSelect = 0x02, true },
@@ -753,6 +757,9 @@ func TestStreamDecoderInter(t *testing.T) {
 			h.GmType[bwdrefFrame], h.GmParams[bwdrefFrame] = Translation, [6]int32{2 << 13, 3 << 13, one, 0, 0, one}
 		},
 	}
+	// interIntra sums what the streams use, for the blocks with
+	// inter-intra prediction.
+	var interIntra intraToolUse
 	for _, tc := range []struct {
 		name   string
 		seq    *SequenceHeader
@@ -830,17 +837,29 @@ func TestStreamDecoderInter(t *testing.T) {
 				}
 			}
 			if strings.HasPrefix(tc.name, "compound") {
-				t.Logf("compound blocks by mode %v, %d with distance weights, %d unidirectional, %d with skip mode",
-					u.compoundModes, u.distance, u.unidirectional, u.skipMode)
+				t.Logf("compound blocks by mode %v, %d with distance weights, %d with a wedge, %d by difference, %d unidirectional, %d with skip mode",
+					u.compoundModes, u.distance, u.wedge, u.diffWtd, u.unidirectional, u.skipMode)
 				for i, n := range u.compoundModes {
 					if n == 0 {
 						t.Errorf("no compound block of YMode %d", nearestNearestMV+predMode(i))
 					}
 				}
-				if u.distance == 0 || u.unidirectional == 0 || u.skipMode == 0 {
-					t.Error("no compound block with distance weights, unidirectional or with skip mode")
+				if u.distance == 0 || u.wedge == 0 || u.diffWtd == 0 || u.unidirectional == 0 || u.skipMode == 0 {
+					t.Error("no compound block with distance weights, a wedge, weights by difference, unidirectional or with skip mode")
 				}
 			}
+			if tc.seq.EnableInterintraCompound {
+				t.Logf("inter-intra blocks by interintra_mode %v, %d with a wedge", u.interIntraModes, u.wedgeInterIntra)
+			}
+			interIntra.add(&u)
 		})
+	}
+	for i, n := range interIntra.interIntraModes {
+		if n == 0 {
+			t.Errorf("no inter-intra block of interintra_mode %d", i)
+		}
+	}
+	if interIntra.wedgeInterIntra == 0 {
+		t.Error("no inter-intra block with a wedge")
 	}
 }

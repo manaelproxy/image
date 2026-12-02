@@ -146,8 +146,11 @@ func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV
 // by YMode from NEAREST_NEARESTMV to NEW_NEWMV, of which Distance
 // counts those that predict with COMPOUND_DISTANCE, Unidirectional
 // those whose two reference frames are both from LAST_FRAME to
-// GOLDEN_FRAME or both from BWDREF_FRAME to ALTREF_FRAME, and SkipMode
-// those that use skip mode. It counts a block that uses intra block
+// GOLDEN_FRAME or both from BWDREF_FRAME to ALTREF_FRAME, SkipMode
+// those that use skip mode, and Wedge and DiffWtd those that predict
+// with COMPOUND_WEDGE and COMPOUND_DIFFWTD; InterIntraModes counts the
+// blocks with inter-intra prediction by interintra_mode, and
+// WedgeInterIntra those of them that blend with a wedge. It counts a block that uses intra block
 // copy or a transform size tree of an inter frame under IntraBC and
 // TxfmSplit.
 type IntraToolUse struct {
@@ -163,6 +166,9 @@ type IntraToolUse struct {
 	Scaled, Temporal                               int
 	CompoundModes                                  [8]int
 	Distance, Unidirectional, SkipMode             int
+	Wedge, DiffWtd                                 int
+	InterIntraModes                                [4]int
+	WedgeInterIntra                                int
 }
 
 // exported returns the counts of u as IntraToolUse.
@@ -174,7 +180,8 @@ func (u *intraToolUse) exported() IntraToolUse {
 		Wiener: u.wiener, SelfGuided: u.sgrproj,
 		Inter: u.inter, InterModes: u.interModes, DualFilter: u.dualFilter, SegPredicted: u.segPredicted, Scaled: u.scaled,
 		Temporal: u.temporal, CompoundModes: u.compoundModes, Distance: u.distance, Unidirectional: u.unidirectional,
-		SkipMode: u.skipMode,
+		SkipMode: u.skipMode, Wedge: u.wedge, DiffWtd: u.diffWtd, InterIntraModes: u.interIntraModes,
+		WedgeInterIntra: u.wedgeInterIntra,
 	}
 }
 
@@ -823,10 +830,12 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 // compound prediction, two in three of them with skip mode where
 // skip_mode_params() allows it: a compound block takes a random pair of
 // reference frames that the syntax can code, mode, entry of the stack
-// and motion vectors, and averages its two predictions or weights them
-// by their distances, and a block of skip mode those of skip mode. The
-// sequence enables masked compound prediction, which no block uses, so
-// that comp_group_idx is coded. The frames are split
+// and motion vectors, and averages its two predictions, weights them by
+// their distances, or blends them with a random wedge or by their
+// difference, and a block of skip mode those of skip mode. One block in
+// three from 8 × 8 to 32 × 32 samples that predicts from one reference
+// frame blends its prediction with an intra prediction of a random
+// interintra_mode, by a random wedge or by the mode. The frames are split
 // into 2 × 2 tiles where they have the superblocks for them. It returns
 // the sequence header, the temporal units, and what the frames decode
 // to, the reconstruction that writing them leaves. It is built only with
@@ -1252,6 +1261,7 @@ func (c *variedInterChooser) modes(t *tileCoder) {
 	if b.yMode == newMV {
 		b.mv[0] = c.mvDiff(t, b.mv[0])
 	}
+	variedInterIntra(r, t)
 	for dir := range b.interpFilter {
 		b.interpFilter[dir] = InterpolationFilter(r.IntN(interpFilters))
 	}
@@ -1333,7 +1343,7 @@ func variedSkipMode(t *tileCoder) bool {
 	}
 	b.refFrame = [2]int8{int8(h.SkipModeFrame[0]), int8(h.SkipModeFrame[1])}
 	t.findMVStack()
-	b.yMode, b.refMvIdx, b.compoundIdx = nearestNearestMV, 0, 1
+	b.yMode, b.refMvIdx, b.compoundType = nearestNearestMV, 0, compoundAverage
 	b.mv = [2]motionVector{t.interPredMV(0), t.interPredMV(1)}
 	return true
 }
@@ -1341,10 +1351,9 @@ func variedSkipMode(t *tileCoder) bool {
 // compound gives the current block, an inter block, compound prediction
 // if the frame and its segment allow it, and reports whether it did: a
 // random pair of reference frames, mode, entry of the motion vector
-// stack and differences for the lists of NEWMV, and COMPOUND_DISTANCE or
-// COMPOUND_AVERAGE at random where enable_jnt_comp allows the first. A
-// block of GLOBAL_GLOBALMV that the block warp process would predict
-// takes NEAREST_NEARESTMV.
+// stack and differences for the lists of NEWMV, and a compound_type of
+// variedCompoundType. A block of GLOBAL_GLOBALMV that the block warp
+// process would predict takes NEAREST_NEARESTMV.
 func (c *variedInterChooser) compound(t *tileCoder) bool {
 	h, b, r := t.f.hdr, &t.b, c.r
 	seg := b.segmentID
@@ -1372,11 +1381,44 @@ func (c *variedInterChooser) compound(t *tileCoder) bool {
 			b.mv[list] = c.mvDiff(t, b.mv[list])
 		}
 	}
-	b.compoundIdx = 1
-	if t.f.seq.EnableJntComp {
-		b.compoundIdx = r.IntN(2)
-	}
+	variedCompoundType(r, t)
 	return true
+}
+
+// variedCompoundType gives the current block, a compound block, a
+// random compound_type among those that the sequence enables:
+// COMPOUND_AVERAGE, COMPOUND_DISTANCE with enable_jnt_comp, and with
+// enable_masked_compound COMPOUND_DIFFWTD with a random mask_type and,
+// for a size that Wedge_Bits gives wedges, COMPOUND_WEDGE with a random
+// wedge_index and wedge_sign.
+func variedCompoundType(r *rand.Rand, t *tileCoder) {
+	seq, b := t.f.seq, &t.b
+	types := []compoundType{compoundAverage}
+	if seq.EnableJntComp {
+		types = append(types, compoundDistance)
+	}
+	if seq.EnableMaskedCompound {
+		types = append(types, compoundDiffWtd)
+		if wedgeBits[b.miSize] > 0 {
+			types = append(types, compoundWedge)
+		}
+	}
+	b.compoundType = types[r.IntN(len(types))]
+	b.wedgeIndex, b.wedgeSign, b.maskType = r.IntN(wedgeTypes), r.IntN(2), r.IntN(2)
+}
+
+// variedInterIntra gives the current block, an inter block that
+// predicts from one reference frame without skip mode, inter-intra
+// prediction one time in three where the sequence enables it and the
+// block is from 8 × 8 to 32 × 32 samples, with a random interintra_mode,
+// and a random wedge_index for wedge_interintra one time in two.
+func variedInterIntra(r *rand.Rand, t *tileCoder) {
+	b := &t.b
+	if !t.f.seq.EnableInterintraCompound || b.miSize < block8x8 || b.miSize > block32x32 || r.IntN(3) > 0 {
+		return
+	}
+	b.interintra, b.interintraMode = true, interIntraMode(r.IntN(interIntraModes))
+	b.wedgeInterintra, b.wedgeIndex = r.IntN(2) == 0, r.IntN(wedgeTypes)
 }
 
 // interTxSize gives the current block, an inter block, the transform

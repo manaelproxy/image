@@ -15,23 +15,11 @@ func TestInterUnsupported(t *testing.T) {
 	one := int32(1 << warpedModelPrecBits)
 	for _, tc := range []struct {
 		// name is that of the case if want does not name it alone.
-		name string
-		want UnsupportedError
-		seq  func(*SequenceHeader)
-		// prior, if set, writes an inter frame of order hint 1 into slot
-		// 1 before the frame.
-		prior bool
+		name  string
+		want  UnsupportedError
+		seq   func(*SequenceHeader)
 		frame func(*FrameHeader)
 	}{
-		{
-			want: "masked compound prediction", prior: true,
-			seq: func(s *SequenceHeader) { s.EnableMaskedCompound = true },
-			frame: func(h *FrameHeader) {
-				h.ReferenceSelect, h.SkipModePresent = true, true
-				h.RefFrameIdx[1] = 1
-			},
-		},
-		{want: "inter-intra prediction", seq: func(s *SequenceHeader) { s.EnableInterintraCompound = true }},
 		{want: "overlapped block motion compensation", frame: func(h *FrameHeader) { h.IsMotionModeSwitchable = true }},
 		{name: "local warped motion", want: "warped motion", seq: func(s *SequenceHeader) { s.EnableWarpedMotion = true }, frame: func(h *FrameHeader) {
 			h.IsMotionModeSwitchable, h.AllowWarpedMotion = true, true
@@ -64,11 +52,6 @@ func TestInterUnsupported(t *testing.T) {
 			found := false
 			for seed := uint64(0); seed < 64 && !found; seed++ {
 				b := newInterStreamBuilder(t, seq, TileInfo{UniformSpacing: true}, seed)
-				if tc.prior {
-					h := b.interHeader()
-					h.RefreshFrameFlags = 0x02
-					b.inter(h)
-				}
 				h := b.interHeader()
 				if tc.frame != nil {
 					tc.frame(h)

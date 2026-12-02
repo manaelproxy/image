@@ -278,9 +278,22 @@ type block struct {
 	mv         [2]motionVector
 	// skipMode is skip_mode, and compGroupIdx and compoundIdx are
 	// comp_group_idx and compound_idx: of a compound block, 0 and 1 for
-	// COMPOUND_AVERAGE, and 0 and 0 for COMPOUND_DISTANCE.
+	// COMPOUND_AVERAGE, 0 and 0 for COMPOUND_DISTANCE, and 1 and 1 for
+	// a mask.
 	skipMode                  bool
 	compGroupIdx, compoundIdx int
+	// interintra, interintraMode and wedgeInterintra are interintra,
+	// interintra_mode and wedge_interintra, of a block with inter-intra
+	// prediction, whose RefFrame[ 1 ] is INTRA_FRAME.
+	interintra      bool
+	interintraMode  interIntraMode
+	wedgeInterintra bool
+	// compoundType is compound_type, of an inter block, and wedgeIndex,
+	// wedgeSign and maskType are wedge_index, wedge_sign and mask_type,
+	// for COMPOUND_WEDGE and COMPOUND_DIFFWTD. When writing, the
+	// compound_type of a compound block is the one the chooser set.
+	compoundType                    compoundType
+	wedgeIndex, wedgeSign, maskType int
 	// refMvIdx is RefMvIdx, interpFilter is interp_filter by dir, and
 	// segIDPredicted is seg_id_predicted, which the writing direction
 	// codes where the syntax codes it.
@@ -384,6 +397,13 @@ type tileCoder struct {
 	// block, by list, allocated for the largest block at its first
 	// compound block.
 	predBuf [2][]int32
+	// mask is Mask of the inter prediction process, in rows of
+	// maskStride: a wedge of wedgeMaskTable, or maskBuf, which holds the
+	// mask of COMPOUND_DIFFWTD or COMPOUND_INTRA, allocated for the
+	// largest block at the first block that needs it.
+	mask       []uint8
+	maskStride int
+	maskBuf    []uint8
 	// stack is the state of the find MV stack process for the current
 	// block.
 	stack refStack
@@ -1353,11 +1373,18 @@ type intraToolUse struct {
 	// NEAREST_NEARESTMV to NEW_NEWMV, distance those of them that
 	// predict with COMPOUND_DISTANCE, unidirectional those whose two
 	// reference frames are on the same side of the frame by
-	// comp_ref_type, and skipMode those that use skip mode.
-	compoundModes  [compoundModes]int
-	distance       int
-	unidirectional int
-	skipMode       int
+	// comp_ref_type, and skipMode those that use skip mode. wedge and
+	// diffWtd count the compound blocks that predict with
+	// COMPOUND_WEDGE and COMPOUND_DIFFWTD, interIntraModes the blocks
+	// with inter-intra prediction by interintra_mode, and
+	// wedgeInterIntra those of them with wedge_interintra.
+	compoundModes   [compoundModes]int
+	distance        int
+	unidirectional  int
+	skipMode        int
+	wedge, diffWtd  int
+	interIntraModes [interIntraModes]int
+	wedgeInterIntra int
 }
 
 // add adds the counts of o to u.
@@ -1390,6 +1417,12 @@ func (u *intraToolUse) add(o *intraToolUse) {
 	u.distance += o.distance
 	u.unidirectional += o.unidirectional
 	u.skipMode += o.skipMode
+	u.wedge += o.wedge
+	u.diffWtd += o.diffWtd
+	for i := range u.interIntraModes {
+		u.interIntraModes[i] += o.interIntraModes[i]
+	}
+	u.wedgeInterIntra += o.wedgeInterIntra
 }
 
 // decodeParams are the parameters of decodeTilesWith that the tests

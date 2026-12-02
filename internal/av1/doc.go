@@ -287,8 +287,8 @@
 //
 // The tile syntax decodes the blocks of an inter frame that are intra,
 // as in an intra frame but for the CDF of y_mode, or predicted by a
-// translation from one reference frame or, with compound prediction,
-// from two: it reads
+// translation from one reference frame, perhaps blended with an intra
+// prediction, or, with compound prediction, from two: it reads
 // inter_frame_mode_info() and the syntax below it (Sections 5.11.18 to
 // 5.11.32), with the segment ids that inter_segment_id() predicts from
 // the previous frame, the segmentation features that set the reference
@@ -321,6 +321,24 @@
 // distance weights process of Section 7.11.3.15 gives from the order
 // hints of the reference frames.
 //
+// A compound block with comp_group_idx blends its two predictions by a
+// mask instead, which read_compound_type() (Section 5.11.29) selects:
+// COMPOUND_WEDGE, a wedge of the wedge mask process of Section
+// 7.11.3.11, whose table of masks for every block size that Wedge_Bits
+// gives wedges, sign and wedge_index is built the first time a block
+// needs it, or COMPOUND_DIFFWTD, the weights that the difference weight
+// mask process of Section 7.11.3.12 derives from how far the two
+// predictions differ at each sample. A block that predicts from one
+// reference frame may instead blend its prediction with an intra
+// prediction of the block, read_interintra_mode() (Section 5.11.28):
+// compute_prediction() predicts the block whole with the intra mode of
+// interintra_mode first, and the inter prediction blends with it by a
+// wedge, or by the weights of the intra mode variant mask process of
+// Section 7.11.3.13, which fall away from the edges that the mode
+// predicts from. Each blends by the mask blend process of Section
+// 7.11.3.14, the chroma of a wedge or a difference weight mask by the
+// mask of the luma, subsampled.
+//
 // A reference frame may be of another size than the frame, as
 // frame_size_with_refs() and superres let a stream code it (Section
 // 5.9.7): the reference frames are saved at UpscaledWidth, and a frame
@@ -349,11 +367,10 @@
 //
 // The tools that the decoder does not decode yet return an
 // UnsupportedError that names each where the syntax reads it: a block
-// that codes masked compound prediction, with comp_group_idx, inter-intra
-// prediction or overlapped block motion compensation, and one that
-// would be predicted by warped motion, local or global, or whose syntax
-// depends on the warp samples of Section 7.10.4. The writing direction
-// codes inter frames too, which only the tests write: it codes none of
+// that codes overlapped block motion compensation, and one that would be
+// predicted by warped motion, local or global, or whose syntax depends
+// on the warp samples of Section 7.10.4. The writing direction codes
+// inter frames too, which only the tests write: it codes neither of
 // these tools.
 //
 // # Encoding

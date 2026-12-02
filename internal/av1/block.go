@@ -273,8 +273,9 @@ type cdfs struct {
 	// uni_comp_ref to uni_comp_ref_p2, comp_ref to comp_ref_p2 and
 	// comp_bwdref and comp_bwdref_p1, each by the context and then the
 	// element, compound_mode, comp_group_idx, compound_idx, new_mv,
-	// zero_mv, ref_mv, drl_mode, interp_filter, use_obmc, interintra
-	// and seg_id_predicted.
+	// compound_type, wedge_index, zero_mv, ref_mv, drl_mode,
+	// interp_filter, use_obmc, interintra, interintra_mode,
+	// wedge_interintra and seg_id_predicted.
 	yMode              [blockSizeGroups][intraModes + 1]uint16
 	isInter            [isInterContexts][3]uint16
 	compMode           [compInterContexts][3]uint16
@@ -287,6 +288,8 @@ type cdfs struct {
 	compoundMode       [compoundModeContexts][compoundModes + 1]uint16
 	compGroupIdx       [compGroupIdxContexts][3]uint16
 	compoundIdx        [compoundIdxContexts][3]uint16
+	compoundType       [blockSizes][compoundTypes + 1]uint16
+	wedgeIndex         [blockSizes][wedgeTypes + 1]uint16
 	newMV              [newMVContexts][3]uint16
 	zeroMV             [zeroMVContexts][3]uint16
 	refMV              [refMVContexts][3]uint16
@@ -294,6 +297,8 @@ type cdfs struct {
 	interpFilter       [interpFilterContexts][interpFilters + 1]uint16
 	useOBMC            [blockSizes][3]uint16
 	interIntra         [blockSizeGroups - 1][3]uint16
+	interIntraMode     [blockSizeGroups - 1][interIntraModes + 1]uint16
+	wedgeInterIntra    [blockSizes][3]uint16
 	segmentIDPredicted [segmentIDPredictedContexts][3]uint16
 	paletteYMode       [paletteBlockSizeContexts][paletteYModeContexts][3]uint16
 	paletteUVMode      [paletteUVModeContexts][3]uint16

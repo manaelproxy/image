@@ -11,9 +11,15 @@ import (
 // randomPlanes returns 4:2:0 planes of w × h luma samples of random
 // values at bitDepth.
 func randomPlanes(r *rand.Rand, w, h, bitDepth int) *ycbcr.Planes {
-	cw, ch := (w+1)>>1, (h+1)>>1
+	return randomPlanesSubsampled(r, w, h, bitDepth, 1, 1)
+}
+
+// randomPlanesSubsampled is randomPlanes with the chroma subsampled by
+// subX and subY.
+func randomPlanesSubsampled(r *rand.Rand, w, h, bitDepth, subX, subY int) *ycbcr.Planes {
+	cw, ch := (w+subX)>>subX, (h+subY)>>subY
 	p := &ycbcr.Planes{
-		Width: w, Height: h, BitDepth: bitDepth, SubsamplingX: true, SubsamplingY: true,
+		Width: w, Height: h, BitDepth: bitDepth, SubsamplingX: subX == 1, SubsamplingY: subY == 1,
 		Y: make([]uint16, w*h), YStride: w, Cb: make([]uint16, cw*ch), Cr: make([]uint16, cw*ch), CStride: cw,
 	}
 	for _, s := range [][]uint16{p.Y, p.Cb, p.Cr} {
@@ -162,7 +168,10 @@ func TestPredictInterCompound(t *testing.T) {
 		w, h := sizes[r.IntN(len(sizes))], sizes[r.IntN(len(sizes))]
 		x, y := r.IntN(64), r.IntN(64)
 		tc := &tileCoder{f: f}
-		tc.b.compoundIdx = int(cand.compoundIdx)
+		tc.b.compoundType = compoundAverage
+		if distance {
+			tc.b.compoundType = compoundDistance
+		}
 		tc.predictInter(pl, x, y, w, h, 0, 0)
 		want := refPredictCompound(seq, refs, hints, orderHint, frameW, frameH, pl, x, y, w, h, mvs, cand.filter, bitDepth, distance)
 		for row := range h {
@@ -181,6 +190,157 @@ func TestPredictInterCompound(t *testing.T) {
 	// Each entry of Quant_Dist_Lookup, in either order.
 	if len(weights) != 8 {
 		t.Errorf("FwdWeight took the values %v, want each of the 8 of Quant_Dist_Lookup", weights)
+	}
+}
+
+// TestPredictInterMasked compares the inter prediction of the three
+// planes of a block blended by a mask, in 4:2:0, 4:2:2 and 4:4:4, by predictInter for the luma
+// and then each chroma plane as compute_prediction() predicts them, with
+// refBlockInterPrediction, refMask and refMaskBlend, literal
+// transcriptions of Sections 7.11.3.1 to 7.11.3.4 and 7.11.3.11 to
+// 7.11.3.14: compound blocks of COMPOUND_WEDGE and COMPOUND_DIFFWTD of
+// each mask_type, and blocks with inter-intra prediction of each
+// interintra_mode, with a wedge or the intra mode variant mask, which
+// blend with the intra prediction that CurrFrame holds, at 8, 10 and 12
+// bits, from references of the frame's size and of other sizes.
+func TestPredictInterMasked(t *testing.T) {
+	r := rand.New(rand.NewPCG(7, 8))
+	seq := &SequenceHeader{EnableOrderHint: true, OrderHintBits: 7}
+	var wedgeSizes, interIntraSizes, allSizes []blockSize
+	for bSize := block8x8; bSize < blockSizes; bSize++ {
+		if blockWidth(bSize) < 8 || blockHeight(bSize) < 8 {
+			continue
+		}
+		allSizes = append(allSizes, bSize)
+		if wedgeBits[bSize] > 0 {
+			wedgeSizes = append(wedgeSizes, bSize)
+		}
+		if bSize <= block32x32 {
+			interIntraSizes = append(interIntraSizes, bSize)
+		}
+	}
+	type kind struct {
+		typ        compoundType
+		interintra bool
+	}
+	counts := map[kind]int{}
+	var modes [interIntraModes]int
+	for i := range 1200 {
+		bitDepth := []int{8, 10, 12}[i%3]
+		var b block
+		switch i % 4 {
+		case 0:
+			b.miSize, b.compoundType = wedgeSizes[r.IntN(len(wedgeSizes))], compoundWedge
+		case 1:
+			b.miSize, b.compoundType = allSizes[r.IntN(len(allSizes))], compoundDiffWtd
+		case 2:
+			b.miSize, b.compoundType, b.interintra = interIntraSizes[r.IntN(len(interIntraSizes))], compoundIntra, true
+		default:
+			b.miSize, b.compoundType, b.interintra, b.wedgeInterintra = wedgeSizes[r.IntN(len(wedgeSizes))], compoundWedge, true, true
+		}
+		b.wedgeIndex, b.wedgeSign, b.maskType = r.IntN(wedgeTypes), r.IntN(2), r.IntN(2)
+		b.interintraMode = interIntraMode(r.IntN(interIntraModes))
+		if b.interintra {
+			b.wedgeSign = 0
+			modes[b.interintraMode]++
+		}
+		counts[kind{b.compoundType, b.interintra}]++
+		frameW, frameH := 24+r.IntN(80), 24+r.IntN(80)
+		orderHint := uint32(r.IntN(128))
+		// 4:2:0 two times in four, 4:2:2 and 4:4:4.
+		sub := [4][2]int{{1, 1}, {1, 1}, {1, 0}, {0, 0}}[i/4%4]
+		f := &frameState{
+			seq: seq, hdr: &FrameHeader{FrameWidth: frameW, FrameHeight: frameH, OrderHint: orderHint}, bitDepth: bitDepth,
+			subX: sub[0], subY: sub[1], numPlanes: 3, miCols: 1, miRows: 1,
+		}
+		cand := miRef{written: true, isInter: true, refFrame: compoundPairs[r.IntN(len(compoundPairs))]}
+		if b.interintra {
+			cand.refFrame = [2]int8{int8(lastFrame + r.IntN(refsPerFrame)), intraFrame}
+		}
+		cand.filter = [2]InterpolationFilter{InterpolationFilter(r.IntN(4)), InterpolationFilter(r.IntN(4))}
+		lists := 2 - b2i(b.interintra)
+		var refs [2]*ycbcr.Planes
+		var mvs [2]motionVector
+		for list := range lists {
+			ref := cand.refFrame[list]
+			refW, refH := frameW, frameH
+			if r.IntN(4) == 0 {
+				refW = min(max(frameW/2+r.IntN(frameW*3/2), (frameW+15)/16), 2*frameW)
+				refH = min(max(frameH/2+r.IntN(frameH*3/2), (frameH+15)/16), 2*frameH)
+			}
+			refs[list] = randomPlanesSubsampled(r, refW, refH, bitDepth, f.subX, f.subY)
+			f.refPlanes[ref-lastFrame] = refs[list]
+			f.hdr.OrderHints[ref] = uint32(r.IntN(128))
+			mvs[list] = motionVector{int32(r.IntN(1024) - 512), int32(r.IntN(1024) - 512)}
+			cand.mv[list] = [2]int16{int16(mvs[list][0]), int16(mvs[list][1])}
+		}
+		f.refs = []miRef{cand}
+		// CurrFrame holds random samples, which a block with inter-intra
+		// prediction takes for its intra prediction.
+		var before [3][]uint16
+		for p := range f.cur {
+			f.cur[p] = plane{pix: make([]uint16, 192*192), stride: 192}
+			for k := range f.cur[p].pix {
+				f.cur[p].pix[k] = uint16(r.IntN(1 << bitDepth))
+			}
+			before[p] = append([]uint16(nil), f.cur[p].pix...)
+		}
+		tc := &tileCoder{f: f, b: b}
+		w, h := blockWidth(b.miSize), blockHeight(b.miSize)
+		x, y := 2*r.IntN(32), 2*r.IntN(32)
+		// Section 7.11.3.2.
+		interRound0, interRound1 := 3, 7
+		if b.interintra {
+			interRound1 = 11
+		}
+		if bitDepth == 12 {
+			interRound0 += 2
+			if b.interintra {
+				interRound1 -= 2
+			}
+		}
+		interPostRound := 2*7 - (interRound0 + interRound1)
+		var lumaMask [][]int
+		for p := range 3 {
+			subX, subY := f.planeSubsampling(p)
+			px, py, pw, ph := x>>subX, y>>subY, w>>subX, h>>subY
+			tc.predictInter(p, px, py, pw, ph, 0, 0)
+			var preds [2][]int32
+			for list := range lists {
+				preds[list] = refBlockInterPrediction(refs[list], frameW, frameH, p, px, py, pw, ph, mvs[list], cand.filter, interRound0, interRound1)
+			}
+			mask := lumaMask
+			switch {
+			case b.compoundType == compoundIntra:
+				mask = refMask(compoundIntra, b.miSize, 0, 0, 0, b.interintraMode, preds, pw, ph, bitDepth, interPostRound)
+			case p == 0:
+				mask = refMask(b.compoundType, b.miSize, b.wedgeSign, b.wedgeIndex, b.maskType, 0, preds, pw, ph, bitDepth, interPostRound)
+				lumaMask = mask
+			}
+			cur := make([]uint16, pw*ph)
+			for row := range ph {
+				copy(cur[row*pw:][:pw], before[p][(py+row)*192+px:])
+			}
+			want := refMaskBlend(mask, preds, cur, subX, subY, pw, ph, b.interintra, b.wedgeInterintra, bitDepth, interPostRound)
+			for row := range ph {
+				for col := range pw {
+					if got := f.cur[p].pix[(py+row)*192+px+col]; got != want[row*pw+col] {
+						t.Fatalf("case %d, plane %d subsampled by %d, %d, block size %d at %d, %d, compound_type %d, interintra %v mode %d, wedge %d sign %d, mask_type %d, %d bits: sample %d, %d is %d, want %d",
+							i, p, subX, subY, b.miSize, px, py, b.compoundType, b.interintra, b.interintraMode, b.wedgeIndex, b.wedgeSign, b.maskType, bitDepth, col, row, got, want[row*pw+col])
+					}
+				}
+			}
+		}
+	}
+	for _, k := range []kind{{compoundWedge, false}, {compoundDiffWtd, false}, {compoundIntra, true}, {compoundWedge, true}} {
+		if counts[k] == 0 {
+			t.Errorf("no block of compound_type %d with interintra %v", k.typ, k.interintra)
+		}
+	}
+	for m, n := range modes {
+		if n == 0 {
+			t.Errorf("no block of interintra_mode %d", m)
+		}
 	}
 }
 

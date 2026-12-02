@@ -145,6 +145,12 @@ func (c *cdfs) each(fn func([]uint16)) {
 	for i := range c.compoundIdx {
 		fn(c.compoundIdx[i][:])
 	}
+	for i := range c.compoundType {
+		fn(c.compoundType[i][:])
+	}
+	for i := range c.wedgeIndex {
+		fn(c.wedgeIndex[i][:])
+	}
 	for i := range c.newMV {
 		fn(c.newMV[i][:])
 	}
@@ -165,6 +171,12 @@ func (c *cdfs) each(fn func([]uint16)) {
 	}
 	for i := range c.interIntra {
 		fn(c.interIntra[i][:])
+	}
+	for i := range c.interIntraMode {
+		fn(c.interIntraMode[i][:])
+	}
+	for i := range c.wedgeInterIntra {
+		fn(c.wedgeInterIntra[i][:])
 	}
 	for i := range c.segmentIDPredicted {
 		fn(c.segmentIDPredicted[i][:])

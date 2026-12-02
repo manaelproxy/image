@@ -24,13 +24,14 @@ package av1
 // reference frames: compute_prediction() of Section 5.11.33 and the
 // inter prediction process of Section 7.11.3 for a block that predicts
 // by a translation from one reference frame, or from two whose
-// predictions it averages or weights by the distances of the reference
-// frames from the frame, without a mask or OBMC, from reference frames
-// of the frame's size or of another, which the motion vector scaling
-// process scales. The block inter prediction process reads only the
-// reference frames, which nothing writes once they are saved, so that
-// the tiles of a frame, decoded at the same time, read the same
-// samples.
+// predictions it averages, weights by the distances of the reference
+// frames from the frame or blends with a wedge or by their difference,
+// and for a block that blends its prediction from one reference frame
+// with an intra prediction, without OBMC, from reference frames of the
+// frame's size or of another, which the motion vector scaling process
+// scales. The block inter prediction process reads only the reference
+// frames, which nothing writes once they are saved, so that the tiles
+// of a frame, decoded at the same time, read the same samples.
 
 // predictInterBlock is the inter prediction of compute_prediction(),
 // Section 5.11.33, for the current block, an inter block of an inter
@@ -39,7 +40,9 @@ package av1
 // luma samples, which covers the luma of the blocks before it too, is
 // predicted in parts, each with the motion vector, the reference frame
 // and the filters of the block whose luma it covers, unless one of
-// those blocks is intra.
+// those blocks is intra. A block with inter-intra prediction, of 8 × 8
+// luma samples or more, is predicted whole by the intra prediction
+// process first, which the inter prediction blends with.
 func (t *tileCoder) predictInterBlock() {
 	f, b := t.f, &t.b
 	for p := range 1 + 2*b2i(b.hasChroma) {
@@ -48,6 +51,9 @@ func (t *tileCoder) predictInterBlock() {
 		num4x4W, num4x4H := int(numW4[planeSz]), int(numH4[planeSz])
 		baseX, baseY := b.miCol>>subX*4, b.miRow>>subY*4
 		candRow, candCol := b.miRow>>subY<<subY, b.miCol>>subX<<subX
+		if b.interintra {
+			t.predictInterIntra(p, planeSz, baseX, baseY)
+		}
 		predW, predH := blockWidth(b.miSize)>>subX, blockHeight(b.miSize)>>subY
 		someUseIntra := false
 		for r := range num4x4H << subY {
@@ -72,17 +78,54 @@ func (t *tileCoder) predictInterBlock() {
 	}
 }
 
+// predictInterIntra is the intra prediction of compute_prediction(),
+// Section 5.11.33, for plane p of the current block, a block with
+// inter-intra prediction whose part of the plane, of size planeSz, is
+// at x, y of CurrFrame: the intra prediction process of Section 7.11.2
+// over the whole of it, with the intra mode that interintra_mode gives
+// and no angle delta. The modes are DC_PRED, V_PRED, H_PRED and
+// SMOOTH_PRED, of which neither directional one filters or upsamples
+// its edges, so the intra filter type process is not needed.
+func (t *tileCoder) predictInterIntra(p int, planeSz blockSize, x, y int) {
+	f, b := t.f, &t.b
+	subX, subY := f.planeSubsampling(p)
+	sbMask := f.sbSize4 - 1
+	sbRow, sbCol := (b.miRow&sbMask)>>subY, (b.miCol&sbMask)>>subX
+	num4x4W, num4x4H := int(numW4[planeSz]), int(numH4[planeSz])
+	bd := &t.blockDecoded[p]
+	q := intraParams{
+		x: x, y: y,
+		haveLeft:       p == 0 && b.availL || p > 0 && b.availLChroma,
+		haveAbove:      p == 0 && b.availU || p > 0 && b.availUChroma,
+		haveAboveRight: bd[sbRow][sbCol+num4x4W+1],
+		haveBelowLeft:  bd[sbRow+num4x4H+1][sbCol],
+		mode:           interIntraIntraModes[b.interintraMode],
+		log2W:          2 + int(miWidthLog2[planeSz]), log2H: 2 + int(miHeightLog2[planeSz]),
+		maxX: f.miCols*4>>subX - 1, maxY: f.miRows*4>>subY - 1, bitDepth: f.bitDepth,
+		edgeFilter: f.seq.EnableIntraEdgeFilter,
+	}
+	predictIntra(&f.cur[p], &q)
+}
+
 // predictInter is the inter prediction process of Section 7.11.3.1 for
 // the region of plane of w × h samples at x, y of CurrFrame, with the
 // motion vector information at mode info position candRow, candCol, of
 // a block that predicts without warp from one reference frame, or from
-// two whose predictions the current block blends with compound_type
-// COMPOUND_AVERAGE or COMPOUND_DISTANCE: the rounding variables
-// derivation process of Section 7.11.3.2, the motion vector scaling
-// process of Section 7.11.3.3 and the block inter prediction process of
-// Section 7.11.3.4 for each reference frame, and the distance weights
-// process of Section 7.11.3.15. The prediction is clipped into
-// CurrFrame.
+// two whose predictions the current block blends by its compound_type:
+// the rounding variables derivation process of Section 7.11.3.2, the
+// motion vector scaling process of Section 7.11.3.3 and the block inter
+// prediction process of Section 7.11.3.4 for each reference frame, the
+// distance weights process of Section 7.11.3.15 for COMPOUND_DISTANCE,
+// and for the others but COMPOUND_AVERAGE the mask of Sections
+// 7.11.3.11 to 7.11.3.13 and the mask blend process of Section
+// 7.11.3.14. A block with inter-intra prediction blends its prediction
+// from one reference frame with the intra prediction that CurrFrame
+// holds. The prediction is clipped into CurrFrame.
+//
+// The masks of COMPOUND_WEDGE and COMPOUND_DIFFWTD are those of the
+// luma, which the luma, predicted first and whole, sets in t.mask, and
+// the chroma reads subsampled; that of COMPOUND_INTRA is set for each
+// plane.
 func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 	f, b := t.f, &t.b
 	cand := &f.refs[t.mi(candRow, candCol)]
@@ -101,20 +144,22 @@ func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 	postRound := 2*filterBits - (round0 + round1)
 	cur := &f.cur[plane]
 	maxV := int32(1)<<f.bitDepth - 1
-	if !isCompound {
+	if !isCompound && !b.interintra {
 		// InterPostRound is 0.
 		t.blockInterPrediction(plane, x, y, w, h, cand, 0, round0, round1, nil)
 		return
 	}
-	for list := range t.predBuf {
+	for list := range 1 + b2i(isCompound) {
 		if len(t.predBuf[list]) < w*h {
 			t.predBuf[list] = make([]int32, maxBlockSamples)
 		}
 		t.blockInterPrediction(plane, x, y, w, h, cand, list, round0, round1, t.predBuf[list][:w*h])
 	}
-	p0, p1 := t.predBuf[0][:w*h], t.predBuf[1][:w*h]
-	if b.compoundIdx == 1 {
-		// COMPOUND_AVERAGE.
+	p0, p1 := t.predBuf[0][:w*h], t.predBuf[1]
+	typ := b.compoundType
+	switch typ {
+	case compoundAverage:
+		p1 = p1[:w*h]
 		for r := range h {
 			dst := cur.pix[(y+r)*cur.stride+x:][:w]
 			for c := range dst {
@@ -123,15 +168,56 @@ func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 			}
 		}
 		return
+	case compoundDistance:
+		fwd, bck := t.distanceWeights(cand)
+		p1 = p1[:w*h]
+		for r := range h {
+			dst := cur.pix[(y+r)*cur.stride+x:][:w]
+			for c := range dst {
+				i := r*w + c
+				dst[c] = uint16(min(max(round2(fwd*p0[i]+bck*p1[i], 4+postRound), 0), maxV))
+			}
+		}
+		return
 	}
-	// COMPOUND_DISTANCE, with the weights of the distance weights
-	// process of Section 7.11.3.15.
-	fwd, bck := t.distanceWeights(cand)
+	if t.maskBuf == nil {
+		t.maskBuf = make([]uint8, maxBlockSamples)
+	}
+	switch {
+	case typ == compoundWedge && plane == 0:
+		t.mask, t.maskStride = wedgeMask(b.miSize, b.wedgeSign, b.wedgeIndex), w
+	case typ == compoundIntra:
+		t.mask, t.maskStride = t.maskBuf[:w*h], w
+		intraVariantMask(t.mask, b.interintraMode, w, h)
+	case typ == compoundDiffWtd && plane == 0:
+		t.mask, t.maskStride = t.maskBuf[:w*h], w
+		diffWtdMask(t.mask, [2][]int32{p0, p1[:w*h]}, w, h, f.bitDepth, postRound, b.maskType)
+	}
+	// The mask blend process of Section 7.11.3.14, with the mask of the
+	// plane for COMPOUND_INTRA and that of the luma for the others.
+	subX, subY := f.planeSubsampling(plane)
+	if typ == compoundIntra {
+		subX, subY = 0, 0
+	}
+	if b.interintra {
+		for r := range h {
+			dst := cur.pix[(y+r)*cur.stride+x:][:w]
+			for c := range dst {
+				m := maskWeight(t.mask, t.maskStride, c, r, subX, subY)
+				// InterPostRound is 0 without compound prediction.
+				pred0 := min(max(p0[r*w+c], 0), maxV)
+				dst[c] = uint16(round2(m*int32(dst[c])+(64-m)*pred0, 6))
+			}
+		}
+		return
+	}
+	p1 = p1[:w*h]
 	for r := range h {
 		dst := cur.pix[(y+r)*cur.stride+x:][:w]
 		for c := range dst {
+			m := maskWeight(t.mask, t.maskStride, c, r, subX, subY)
 			i := r*w + c
-			dst[c] = uint16(min(max(round2(fwd*p0[i]+bck*p1[i], 4+postRound), 0), maxV))
+			dst[c] = uint16(min(max(round2(m*p0[i]+(64-m)*p1[i], 6+postRound), 0), maxV))
 		}
 	}
 }
