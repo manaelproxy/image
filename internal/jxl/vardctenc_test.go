@@ -42,7 +42,7 @@ func encodeVarDCTFrame(t testing.TB, xyb *[3]Plane, q quantizer, quant int32) ([
 		t.Fatal(err)
 	}
 	var w bitWriter
-	if err := writeVarDCTFrame(&w, &h.Metadata, h.Size, xyb, q, quant); err != nil {
+	if err := writeVarDCTFrame(&w, &h.Metadata, h.Size, xyb, nil, q, quant); err != nil {
 		return nil, nil, nil, err
 	}
 	cs = append(cs, w.b...)

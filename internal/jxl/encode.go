@@ -114,8 +114,80 @@ func EncodeImage(w io.Writer, m image.Image, opts *ModularOptions) error {
 	if err != nil {
 		return err
 	}
+	return writeFile(w, codestream, level)
+}
+
+// DefaultQuality is the quality of EncodeLossyImage with nil options.
+const DefaultQuality = 75
+
+// LossyOptions are the options of EncodeLossyImage.
+type LossyOptions struct {
+	// Quality ranges from 1 to 100, higher is better, as in jpeg.Options;
+	// a value outside the range is clamped to it.
+	Quality int
+}
+
+// EncodeLossyImage writes m to w as a JPEG XL file of a single lossy
+// VarDCT frame in XYB (Sneyers et al. 2025, Section 6), at the quality
+// that opts gives, DefaultQuality if opts is nil, which
+// qualityQuantizer maps to the quantisation of the frame. It writes the
+// bare codestream when it needs no more than level 5, and otherwise the
+// codestream in a container with a 'jxll' box of level 10, as
+// EncodeImage does. The frame is coded with the restricted set of coding
+// tools that vardctenc.go describes.
+//
+// The image is read as EncodeImage reads it, with its bounds moved to
+// the origin: it is coded as greyscale when the red, green and blue of
+// every pixel are equal, and as RGB otherwise, in the colour encoding of
+// sRGB, with the bit depth, 8 or 16, that EncodeImage would code its
+// samples in, which a decoder takes as that of its output. The colour is
+// converted to linear RGB by linearRGB and coded lossily, that of fully
+// transparent pixels included. An image with a pixel that is not opaque
+// has an alpha channel, coded losslessly with the Modular encoder,
+// associated with the colour or not as EncodeImage documents, so that
+// the alpha decodes exactly; the colour multiplied by an associated
+// alpha is what is coded lossily.
+//
+// It returns the errors that EncodeImage returns for an image of no
+// pixels and for one beyond the size that level 5 allows or of more
+// samples than an int counts the bytes of, and those of w.
+func EncodeLossyImage(w io.Writer, m image.Image, opts *LossyOptions) error {
+	if m == nil {
+		return errEmptyImage
+	}
+	quality := DefaultQuality
+	if opts != nil {
+		quality = min(max(opts.Quality, 1), 100)
+	}
+	h, chans, err := fromImage(m)
+	if err != nil {
+		return err
+	}
+	md := &h.Metadata
+	numColor := numColorChannels(md)
+	rgb := linearRGB(md, chans[:numColor])
+	md.XYBEncoded = true
+	// The LF image is coded in Modular buffers of 16 bits, and the extra
+	// channels need them for 12 bits or fewer, as EncodeModular sets them.
+	md.Modular16BitBuffers = true
+	for _, e := range md.ExtraChannels {
+		md.Modular16BitBuffers = md.Modular16BitBuffers && e.BitDepth.BitsPerSample <= max16BitBufferBits
+	}
+	q, quant := qualityQuantizer(quality)
+	codestream, err := encodeXYBImage(h, &rgb, chans[numColor:], q, quant)
+	if err != nil {
+		return err
+	}
+	return writeFile(w, codestream, encodedLevel(h))
+}
+
+// writeFile writes to w the codestream of the given level: the bare
+// codestream for level 5, and otherwise the codestream in a container
+// with a 'jxll' box of the level, as cjxl writes a file of level 10
+// (Sneyers et al. 2025, Section 2.4.6).
+func writeFile(w io.Writer, codestream []byte, level int) error {
 	if level == 5 {
-		_, err = w.Write(codestream)
+		_, err := w.Write(codestream)
 		return err
 	}
 	return jxlcontainer.Write(w, codestream, &jxlcontainer.WriteOptions{Level: level})

@@ -221,3 +221,34 @@ func straightRGBA(c color.Color) (r, g, b, a uint32) {
 	n := color.NRGBA64Model.Convert(c).(color.NRGBA64)
 	return uint32(n.R), uint32(n.G), uint32(n.B), uint32(n.A)
 }
+
+// linearRGB returns the linear R, G and B of the colour channels chans of
+// an image of metadata m, those that fromImage returns, one channel of
+// grey or three of R, G and B, of m's bit depth: each sample, divided by
+// 2^bits − 1, through the inverse of the transfer function of sRGB (CSS
+// Color 4, Section 19, lin_sRGB; IEC 61966-2-1), the colour encoding that
+// image/color assumes, with the grey in each of R, G and B. A sample of 8
+// bits, v, is divided by 255, as v · 257 of 16 bits is by 65535, so that
+// both give the same light.
+func linearRGB(m *ImageMetadata, chans []Channel) [3]Plane {
+	top := 1<<m.BitDepth.BitsPerSample - 1
+	lut := make([]float32, top+1)
+	for v := range lut {
+		s := float64(v) / float64(top)
+		if s <= 0.04045 {
+			lut[v] = float32(s / 12.92)
+		} else {
+			lut[v] = float32(math.Pow((s+0.055)/1.055, 2.4))
+		}
+	}
+	var out [3]Plane
+	for c := range out {
+		src := &chans[min(c, len(chans)-1)]
+		p := Plane{Width: src.Width, Height: src.Height, Pix: make([]float32, len(src.Pix))}
+		for i, v := range src.Pix {
+			p.Pix[i] = lut[v]
+		}
+		out[c] = p
+	}
+	return out
+}

@@ -71,22 +71,33 @@ func wantImage(m image.Image, straight bool) [4][]uint16 {
 	return s
 }
 
-// encodedImage is what a file that EncodeImage wrote holds.
+// encodedImage is what a file that EncodeImage or EncodeLossyImage wrote
+// holds: its level, its headers and the image that Decode decodes from
+// it, and its size in bytes.
 type encodedImage struct {
 	level   int
 	headers *Headers
 	img     *Image
+	size    int
 }
 
 // encodeImage encodes m with EncodeImage and the options opts, and decodes
-// the file it writes with jxlcontainer.Reader and Decode.
+// the file it writes with decodeFile.
 func encodeImage(t testing.TB, m image.Image, opts *ModularOptions) *encodedImage {
 	t.Helper()
 	var buf bytes.Buffer
 	if err := EncodeImage(&buf, m, opts); err != nil {
 		t.Fatalf("EncodeImage: %v", err)
 	}
-	p, err := parseFile(buf.Bytes())
+	return decodeFile(t, buf.Bytes())
+}
+
+// decodeFile decodes a file that an encoder of the package wrote, of a
+// single frame, with jxlcontainer.Reader and Decode, and checks that it
+// is a bare codestream at level 5 and in a container otherwise.
+func decodeFile(t testing.TB, data []byte) *encodedImage {
+	t.Helper()
+	p, err := parseFile(data)
 	if err != nil {
 		t.Fatalf("parseFile: %v", err)
 	}
@@ -101,13 +112,34 @@ func encodeImage(t testing.TB, m image.Image, opts *ModularOptions) *encodedImag
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	return &encodedImage{level: level, headers: p.headers, img: img}
+	return &encodedImage{level: level, headers: p.headers, img: img, size: len(data)}
 }
 
 // check checks that e holds the samples want of an image of the given
 // size, in a greyscale or RGB colour space with or without alpha, of the
 // given bits, the alpha associated or not, as the file needs level.
 func (e *encodedImage) check(t *testing.T, want [4][]uint16, width, height int, gray, alpha, associated bool, bits uint32, level int) {
+	t.Helper()
+	chans := e.checkHeaders(t, want, width, height, gray, alpha, associated, bits, level)
+	scale := uint16(1)
+	if bits == 8 {
+		scale = 257
+	}
+	for i, w := range chans {
+		got := e.img.Channels[i].Int
+		for j, v := range w {
+			if got[j]*scale != v {
+				t.Fatalf("channel %d: sample %d at (%d, %d), want %d", i, got[j], j%width, j/width, v/scale)
+			}
+		}
+	}
+}
+
+// checkHeaders checks the headers and the level of e as check does, and
+// that e holds a channel of the size of the image for each channel that
+// the samples want code, which it returns: one of grey or three of
+// colour, and then the alpha.
+func (e *encodedImage) checkHeaders(t *testing.T, want [4][]uint16, width, height int, gray, alpha, associated bool, bits uint32, level int) [][]uint16 {
 	t.Helper()
 	m := &e.headers.Metadata
 	if e.level != level {
@@ -143,21 +175,12 @@ func (e *encodedImage) check(t *testing.T, want [4][]uint16, width, height int, 
 	if len(e.img.Channels) != len(chans) {
 		t.Fatalf("%d channels, want %d", len(e.img.Channels), len(chans))
 	}
-	scale := uint16(1)
-	if bits == 8 {
-		scale = 257
-	}
 	for i, w := range chans {
-		got := e.img.Channels[i].Int
-		if len(got) != len(w) {
+		if got := e.img.Channels[i].Int; len(got) != len(w) {
 			t.Fatalf("channel %d of %d samples, want %d", i, len(got), len(w))
 		}
-		for j, v := range w {
-			if got[j]*scale != v {
-				t.Fatalf("channel %d: sample %d at (%d, %d), want %d", i, got[j], j%width, j/width, v/scale)
-			}
-		}
 	}
+	return chans
 }
 
 // opaqueGray is an opaque image whose colour model is not one of the
@@ -290,4 +313,30 @@ func u16Bytes(s []uint16) []byte {
 		b = append(b, byte(v>>8), byte(v))
 	}
 	return b
+}
+
+// TestLinearRGB checks that linearRGB gives the same light for a sample
+// of 8 bits and for that sample multiplied by 257 in 16 bits, the grey
+// of a greyscale image in each of R, G and B, and the ends and the
+// linear segment of the transfer function of sRGB.
+func TestLinearRGB(t *testing.T) {
+	m8 := &ImageMetadata{BitDepth: BitDepth{BitsPerSample: 8}}
+	m16 := &ImageMetadata{BitDepth: BitDepth{BitsPerSample: 16}}
+	var g8, g16 Channel
+	for v := range 256 {
+		g8.Pix = append(g8.Pix, int32(v))
+		g16.Pix = append(g16.Pix, int32(v)*257)
+	}
+	g8.Width, g8.Height, g16.Width, g16.Height = 256, 1, 256, 1
+	a, b := linearRGB(m8, []Channel{g8}), linearRGB(m16, []Channel{g16})
+	for c := range a {
+		for i := range a[c].Pix {
+			if a[c].Pix[i] != b[c].Pix[i] || a[c].Pix[i] != a[0].Pix[i] {
+				t.Fatalf("channel %d: %g for %d of 8 bits, %g of 16, %g in channel 0", c, a[c].Pix[i], i, b[c].Pix[i], a[0].Pix[i])
+			}
+		}
+	}
+	if p := a[0].Pix; p[0] != 0 || p[255] != 1 || p[10] != float32(10.0/255/12.92) {
+		t.Errorf("linear %g, %g and %g for 0, 255 and 10", p[0], p[255], p[10])
+	}
 }

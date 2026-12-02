@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -340,6 +341,314 @@ func TestEncodeImageErrors(t *testing.T) {
 	for _, m := range []image.Image{px, image.NewNRGBA64(px.Rect)} {
 		m.(interface{ Set(int, int, color.Color) }).Set(1, 1, color.NRGBA64{1, 2, 3, 4})
 		if err := EncodeImage(failingWriter{}, m, nil); !errors.Is(err, errWrite) {
+			t.Errorf("%T: error %v, want that of the writer", m, err)
+		}
+	}
+}
+
+// lossyPSNR gives, for each quality at which the tests encode images with
+// EncodeLossyImage, the least PSNR of the colour channels that each image
+// of the corpus decodes to. Each is 1 to 2 dB below the least that the
+// encoder reaches on the corpus, which the illustrations and the binary
+// alpha mask set: every varblock is a DCT8 of the same quantisation, with
+// no filter, so that sharp edges ring. alpha-transparent, whose colour,
+// under alpha 0 everywhere, is noise, is not held to them.
+var lossyPSNR = []struct {
+	quality int
+	psnr    float64
+}{
+	{1, 16},
+	{10, 19},
+	{50, 24},
+	{75, 26},
+	{90, 30},
+	{100, 41},
+}
+
+// encodeLossy encodes m with EncodeLossyImage and the options opts, and
+// decodes the file it writes with decodeFile.
+func encodeLossy(t testing.TB, m image.Image, opts *LossyOptions) *encodedImage {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := EncodeLossyImage(&buf, m, opts); err != nil {
+		t.Fatalf("EncodeLossyImage: %v", err)
+	}
+	return decodeFile(t, buf.Bytes())
+}
+
+// checkLossy checks that e is an XYB image of the samples want, read as
+// EncodeLossyImage reads them, with the headers that check checks, whose
+// alpha decodes exactly, and returns the PSNR of its colour channels
+// against the colour of want, in decibels, the peak that of 16 bits.
+func (e *encodedImage) checkLossy(t *testing.T, want [4][]uint16, width, height int, gray, alpha, associated bool, bits uint32, level int) float64 {
+	t.Helper()
+	if !e.headers.Metadata.XYBEncoded {
+		t.Error("not XYB encoded")
+	}
+	chans := e.checkHeaders(t, want, width, height, gray, alpha, associated, bits, level)
+	scale := uint16(1)
+	if bits == 8 {
+		scale = 257
+	}
+	numColor := len(chans)
+	if alpha {
+		numColor--
+		got := e.img.Channels[numColor].Int
+		for j, v := range chans[numColor] {
+			if got[j]*scale != v {
+				t.Fatalf("alpha %d at (%d, %d), want %d", got[j], j%width, j/width, v/scale)
+			}
+		}
+	}
+	var sum float64
+	for i, w := range chans[:numColor] {
+		got := e.img.Channels[i].Int
+		for j, v := range w {
+			d := float64(got[j]*scale) - float64(v)
+			sum += d * d
+		}
+	}
+	mse := sum / float64(numColor*width*height)
+	if mse == 0 {
+		return math.Inf(1)
+	}
+	return 10 * math.Log10(0xffff*0xffff/mse)
+}
+
+// TestEncodeLossyImageCorpus encodes the images of encoderCorpus with
+// EncodeLossyImage at each quality of lossyPSNR and checks that Decode
+// returns an image whose alpha is that of the image and whose colour is
+// within the PSNR given for the quality.
+func TestEncodeLossyImageCorpus(t *testing.T) {
+	for _, c := range encoderCorpus() {
+		for _, q := range lossyPSNR {
+			t.Run(fmt.Sprintf("%s/%d", c.Name, q.quality), func(t *testing.T) {
+				t.Parallel()
+				b := c.Image.Bounds()
+				straight := straightAlpha(c.Image.ColorModel())
+				want := wantImage(c.Image, straight)
+				e := encodeLossy(t, c.Image, &LossyOptions{Quality: q.quality})
+				m := &e.headers.Metadata
+				alpha := len(m.ExtraChannels) == 1
+				if alpha == imagetest.Opaque(c.Image) {
+					t.Errorf("alpha %v for an image opaque %v", alpha, !alpha)
+				}
+				level := 5
+				if m.BitDepth.BitsPerSample == 16 && alpha {
+					level = 10
+				}
+				psnr := e.checkLossy(t, want, b.Dx(), b.Dy(), m.Color.ColorSpace == Gray, alpha, alpha && !straight, m.BitDepth.BitsPerSample, level)
+				if psnr < q.psnr && c.Name != "alpha-transparent" {
+					t.Errorf("PSNR %.2f dB, want at least %g", psnr, q.psnr)
+				}
+			})
+		}
+	}
+}
+
+// TestEncodeLossyImage encodes images of each type that EncodeLossyImage
+// reads, of odd bounds that do not start at the origin, in one group and
+// in several, and checks the headers and the alpha that Decode returns,
+// and that the colour is within a PSNR of 30 dB at quality 90. An image
+// is greyscale and has alpha as its samples say.
+func TestEncodeLossyImage(t *testing.T) {
+	r := image.Rect(-3, 2, 14, 11)
+	big := image.Rect(5, -7, 5+301, -7+263)
+	smooth := func(x, y, c int) uint16 {
+		return uint16(0x8000 + 0x6000*math.Sin(float64(x*(3+c)+y*(5-c))/40))
+	}
+	gray := image.NewGray(r)
+	deepGray := image.NewGray16(r)
+	nrgba := image.NewNRGBA(big)
+	rgba := image.NewRGBA(r)
+	deepNRGBA := image.NewNRGBA64(big)
+	rgba64 := image.NewRGBA64(r)
+	opaque := image.NewRGBA(big)
+	tall := image.NewRGBA(image.Rect(0, 0, 3, 2049))
+	for y := range 2049 {
+		for x := range 3 {
+			tall.SetRGBA(x, y, color.RGBA{uint8(smooth(x, y, 0) >> 8), uint8(smooth(x, y, 1) >> 8), uint8(smooth(x, y, 2) >> 8), 255})
+		}
+	}
+	for y := big.Min.Y; y < big.Max.Y; y++ {
+		for x := big.Min.X; x < big.Max.X; x++ {
+			v := [3]uint16{smooth(x, y, 0), smooth(x, y, 1), smooth(x, y, 2)}
+			a := uint16((x*7 + y*3) % 256 * 257)
+			if (x+y)%5 == 0 {
+				a = 0
+			}
+			gray.SetGray(x, y, color.Gray{uint8(v[0] >> 8)})
+			deepGray.SetGray16(x, y, color.Gray16{v[0] | 1})
+			// The colour of every pixel, those of alpha 0 included.
+			nrgba.SetNRGBA(x, y, color.NRGBA{uint8(v[0] >> 8), uint8(v[1] >> 8), uint8(v[2] >> 8), uint8(a >> 8)})
+			deepNRGBA.SetNRGBA64(x, y, color.NRGBA64{v[0], v[1], v[2], a | 1})
+			p := uint32(a >> 8)
+			rgba.SetRGBA(x, y, color.RGBA{uint8(uint32(v[0]>>8) * p / 255), uint8(uint32(v[1]>>8) * p / 255), uint8(uint32(v[2]>>8) * p / 255), uint8(p)})
+			rgba64.SetRGBA64(x, y, color.RGBA64{uint16(uint32(v[0]) * uint32(a) / 0xffff), uint16(uint32(v[1]) * uint32(a) / 0xffff), v[2] / 0x100 * uint16(a>>8) / 0x100, a})
+			opaque.SetRGBA(x, y, color.RGBA{uint8(v[0] >> 8), uint8(v[1] >> 8), uint8(v[2] >> 8), 255})
+		}
+	}
+	cases := []struct {
+		name     string
+		m        image.Image
+		straight bool
+		bits     uint32
+		level    int
+	}{
+		{"gray", gray, false, 8, 5},
+		{"gray16", deepGray, false, 16, 5},
+		{"nrgba-groups", nrgba, true, 8, 5},
+		{"rgba", rgba, false, 8, 5},
+		{"nrgba64-groups", deepNRGBA, true, 16, 10},
+		{"rgba64", rgba64, false, 16, 10},
+		{"opaque-groups", opaque, false, 8, 5},
+		{"subimage", nrgba.SubImage(image.Rect(7, 3, 14, 4)), true, 8, 5},
+		{"pixel", rgba.SubImage(image.Rect(5, 6, 6, 7)), false, 8, 5},
+		// A frame two LF groups high.
+		{"opaque-lf-groups", tall, false, 8, 5},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			b := c.m.Bounds()
+			want := wantImage(c.m, c.straight)
+			gray, alpha := true, false
+			for i := range want[0] {
+				gray = gray && want[0][i] == want[1][i] && want[1][i] == want[2][i]
+				alpha = alpha || want[3][i] != 0xffff
+			}
+			e := encodeLossy(t, c.m, &LossyOptions{Quality: 90})
+			if psnr := e.checkLossy(t, want, b.Dx(), b.Dy(), gray, alpha, alpha && !c.straight, c.bits, c.level); psnr < 30 {
+				t.Errorf("PSNR %.2f dB, want at least 30", psnr)
+			}
+		})
+	}
+}
+
+// TestEncodeLossyImageTransparent checks that EncodeLossyImage codes the
+// colour of fully transparent pixels of an image whose colour is not
+// multiplied by alpha as it codes that of the others.
+func TestEncodeLossyImageTransparent(t *testing.T) {
+	n := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	for i := 0; i < len(n.Pix); i += 4 {
+		copy(n.Pix[i:], []uint8{200, 40, 90, 0})
+	}
+	n.Pix[3] = 255
+	e := encodeLossy(t, n, &LossyOptions{Quality: 100})
+	for i, want := range []uint16{200, 40, 90} {
+		for j, v := range e.img.Channels[i].Int {
+			if d := int(v) - int(want); d < -2 || d > 2 {
+				t.Fatalf("channel %d: sample %d at %d, want %d", i, v, j, want)
+			}
+		}
+	}
+}
+
+// TestQualityQuantizer checks that the quantiser of every quality can be
+// coded, and that its steps of the HF coefficients and of the LF image
+// grow, or stay, as the quality falls, within 3% of those that
+// qualityQuantizer documents.
+func TestQualityQuantizer(t *testing.T) {
+	var lastHF, lastLF float64
+	for quality := 100; quality >= 1; quality-- {
+		q, quant := qualityQuantizer(quality)
+		if err := checkQuantization(q, quant); err != nil {
+			t.Fatalf("quality %d: %+v, %d: %v", quality, q, quant, err)
+		}
+		hf := globalScaleDenominator / float64(q.globalScale) / float64(quant)
+		lf := globalScaleDenominator / float64(q.globalScale) / float64(q.quantLF)
+		if hf < lastHF || lf < lastLF {
+			t.Errorf("quality %d: steps of %g and %g, finer than %g and %g at quality %d", quality, hf, lf, lastHF, lastLF, quality+1)
+		}
+		lastHF, lastLF = hf, lf
+		d := qualityDistance(quality)
+		wantHF := hfStepPerDistance * d
+		wantLF := lfStepPerDistance * math.Pow(d, lfStepExponent)
+		if math.Abs(hf/wantHF-1) > 0.03 || math.Abs(lf/wantLF-1) > 0.03 {
+			t.Errorf("quality %d: steps of %g and %g, want %g and %g", quality, hf, lf, wantHF, wantLF)
+		}
+	}
+	if d := qualityDistance(100); math.Abs(d-0.1) > 1e-12 {
+		t.Errorf("distance %g at quality 100", d)
+	}
+	if d := qualityDistance(1); math.Abs(d-38.9) > 0.1 {
+		t.Errorf("distance %g at quality 1", d)
+	}
+}
+
+// TestEncodeLossyImageQuality checks that the file that EncodeLossyImage
+// writes from a photograph does not grow, and its error does not fall,
+// as the quality falls from 100 to 1, every 3, and that the options are
+// clamped: nil gives DefaultQuality, and a quality out of range the
+// nearest in it.
+func TestEncodeLossyImageQuality(t *testing.T) {
+	m := imagetest.Corpus()[1].Image
+	if raceEnabled {
+		m = m.(*image.RGBA).SubImage(image.Rect(0, 0, 64, 64))
+	}
+	b := m.Bounds()
+	want := wantImage(m, false)
+	encode := func(opts *LossyOptions) []byte {
+		var buf bytes.Buffer
+		if err := EncodeLossyImage(&buf, m, opts); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	lastSize, lastPSNR := 0, math.Inf(1)
+	for quality := 100; quality >= 1; quality -= 3 {
+		data := encode(&LossyOptions{Quality: quality})
+		e := decodeFile(t, data)
+		psnr := e.checkLossy(t, want, b.Dx(), b.Dy(), false, false, false, 8, 5)
+		if lastSize != 0 && (len(data) > lastSize || psnr > lastPSNR) {
+			t.Errorf("quality %d: %d bytes at %.2f dB, after %d at %.2f", quality, len(data), psnr, lastSize, lastPSNR)
+		}
+		lastSize, lastPSNR = len(data), psnr
+	}
+	for _, c := range []struct {
+		opts *LossyOptions
+		same int
+	}{
+		{nil, DefaultQuality},
+		{&LossyOptions{Quality: 0}, 1},
+		{&LossyOptions{Quality: -20}, 1},
+		{&LossyOptions{Quality: 101}, 100},
+	} {
+		if !bytes.Equal(encode(c.opts), encode(&LossyOptions{Quality: c.same})) {
+			t.Errorf("options %+v: not the file of quality %d", c.opts, c.same)
+		}
+	}
+}
+
+func TestEncodeLossyImageErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		m    image.Image
+		want error
+	}{
+		{name: "nil", m: nil, want: errEmptyImage},
+		{name: "empty", m: image.NewNRGBA(image.Rect(4, 4, 4, 9)), want: errEmptyImage},
+		{name: "inverted", m: bigImage{image.Rectangle{image.Pt(5, 5), image.Pt(1, 9)}}, want: errEmptyImage},
+		{name: "too-wide", m: bigImage{image.Rect(0, 0, 1<<18+1, 1)}, want: errBeyondLevel5},
+		{name: "too-high", m: bigImage{image.Rect(-1, -1, 0, 1<<18)}, want: errBeyondLevel5},
+		{name: "too-many-pixels", m: bigImage{image.Rect(0, 0, 1<<14+1, 1<<14)}, want: errBeyondLevel5},
+		{name: "uniform", m: image.NewUniform(color.White), want: errBeyondLevel5},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := EncodeLossyImage(&buf, c.m, nil); !errors.Is(err, c.want) {
+				t.Fatalf("error %v, want %v", err, c.want)
+			}
+			if buf.Len() != 0 {
+				t.Errorf("%d bytes written with an error", buf.Len())
+			}
+		})
+	}
+	px := image.NewNRGBA(image.Rect(0, 0, 3, 2))
+	for _, m := range []image.Image{px, image.NewNRGBA64(px.Rect)} {
+		m.(interface{ Set(int, int, color.Color) }).Set(1, 1, color.NRGBA64{1, 2, 3, 4})
+		if err := EncodeLossyImage(failingWriter{}, m, nil); !errors.Is(err, errWrite) {
 			t.Errorf("%T: error %v, want that of the writer", m, err)
 		}
 	}

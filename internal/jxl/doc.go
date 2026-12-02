@@ -38,8 +38,8 @@
 // the channels of an image of any size that level 5 allows as a lossless
 // Modular frame, in groups, with the RCT and palettes that make each
 // smallest, and writes an image.Image as such a frame in a file. It
-// encodes the LF image and the metadata of the blocks of a lossy XYB
-// VarDCT frame, the first stage of a VarDCT encoder.
+// encodes an image.Image lossily as an XYB VarDCT frame, at a quality from
+// 1 to 100, with its alpha coded losslessly in Modular.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -752,7 +752,14 @@
 // quantisation tables, coefficient orders and colour correlation are the
 // defaults, and the frame header turns off the Gabor-like transform and
 // the edge-preserving filter, leaving the adaptive smoothing of the LF
-// image on.
+// image on. It leaves out the other transforms, AFV and those larger than
+// 8 × 8, an adaptive quantisation field, quantisation tables, orders and
+// a colour correlation estimated from the image, both filters, and
+// patches, splines, noise, LF frames and progressive passes: any of them
+// is added only after the claims that PATENTS.md lists for it are read
+// again. Without them its files are larger than those of cjxl at the same
+// SSIM, most of all for smooth gradients, which larger transforms code in
+// fewer coefficients.
 //
 // linearToXYB converts linear RGB to XYB as the inverse of xybToLinear
 // with the default inverse XYB transform (Sneyers et al. 2025, Section
@@ -786,7 +793,13 @@
 // at a time.
 //
 // writeVarDCTFrame writes the frame header, the table of contents and
-// the sections of encodeLF and encodeHF, a complete XYB VarDCT frame.
+// the sections of encodeLF and encodeHF, a complete XYB VarDCT frame,
+// with its extra channels, each of the size of the frame, coded
+// losslessly by the Modular encoder, as it codes them in a Modular frame
+// of the same groups, of 256 × 256: in the global stream at the end of
+// LfGlobal for a frame of one group, and otherwise in a stream of each
+// group after its HF coefficients, with or without the global tree of the
+// frame, which LfGlobal codes (Sneyers et al. 2025, Section 9.1.1).
 //
 // # Image encoding
 //
@@ -809,4 +822,36 @@
 // EncodeModular is given, and returns an UnsupportedError for an image
 // beyond the size that level 5 allows or of more bytes than an int
 // counts.
+//
+// # Lossy image encoding
+//
+// EncodeLossyImage reads an image.Image as EncodeImage reads it, and
+// codes its colour lossily as an XYB VarDCT frame, at a quality from 1 to
+// 100, 75 by default, clamped as image/jpeg clamps it. The headers
+// describe sRGB, or greyscale sRGB, with the bit depth, 8 or 16, that
+// EncodeImage would choose, which a decoder takes for its output, the
+// default intensity target and inverse XYB transform, and the image as
+// XYB encoded. The colour of each pixel, read in 16 bits, is converted to
+// linear RGB through the inverse of the transfer function of sRGB, and
+// then to XYB; the colour of a fully transparent pixel is coded as the
+// image holds it, and colour multiplied by an associated alpha as it is.
+// An alpha channel, when a pixel is not opaque, is coded losslessly as
+// writeVarDCTFrame codes extra channels, so that it decodes exactly. The
+// file is bare at level 5, and in a container at level 10 only for a
+// 16-bit alpha channel, whose Modular buffers do not fit 16 bits; the LF
+// image fits them at every quality.
+//
+// qualityQuantizer maps the quality to a distance as libjxl maps that of
+// cjxl -q, and the distance to the global scale, the LF quantisation and
+// the one quantisation of the varblocks: the steps of the HF
+// coefficients scale with the distance, and those of the LF image with
+// a power of it below 1, since an error of the LF image spreads over a
+// whole block. As the quality falls, no step falls, so that the file
+// does not grow; its error grows too, but for the rounding of a
+// coefficient that a coarser step may bring nearer by chance.
+//
+// The encoder allocates 16 bytes for each pixel for the channels that
+// EncodeImage converts, 12 for the linear RGB, which it converts to XYB
+// in place, and 12 for the quantised HF coefficients, besides what the
+// sections written take.
 package jxl

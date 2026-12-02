@@ -23,6 +23,7 @@ package jxl
 import (
 	"errors"
 	"fmt"
+	"math"
 )
 
 // The VarDCT encoder writes XYB VarDCT frames as DecodeLF, DecodeHF and
@@ -32,20 +33,24 @@ import (
 // quantisation tables, coefficient orders and colour correlation are
 // the defaults, none estimated from the image, and the frame has neither
 // the Gabor-like transform nor the edge-preserving filter. This file
-// writes the frame header, its table of contents and LfGlobal,
-// lfgroupenc.go the LF groups, hfglobalenc.go HfGlobal and hfgroupenc.go
-// the HF coefficients of the groups.
+// writes the headers of an XYB image, the frame header, its table of
+// contents and LfGlobal, and maps a quality to the quantiser;
+// lfgroupenc.go writes the LF groups, hfglobalenc.go HfGlobal and
+// hfgroupenc.go the HF coefficients of the groups, and the Modular
+// encoder the extra channels.
 
 // writeVarDCTFrame writes the only frame of an XYB image of metadata m and
 // the given size, whose X, Y and B are xyb, of size.Width × size.Height
-// samples each: the header of vardctFrameHeader, its table of contents
-// and the sections of encodeLF and encodeHF, quantised with q and with
-// quantisation quant for every varblock. A frame of one section holds
-// them one after another, and each section of a frame of several is
-// padded to a byte boundary. It returns the errors of encodeLF and
-// encodeHF, and an error for a section too large for the table of
-// contents, having written nothing.
-func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]Plane, q quantizer, quant int32) error {
+// samples each, and whose extra channels, of the size of the image, are
+// extra: the header of vardctFrameHeader, its table of contents and the
+// sections of encodeLF and encodeHF, quantised with q and with
+// quantisation quant for every varblock, with the Modular streams of
+// encodeExtraChannels written where each section codes them. A frame of
+// one section holds them one after another, and each section of a frame
+// of several is padded to a byte boundary. It returns the errors of
+// encodeLF and encodeHF, and an error for a section too large for the
+// table of contents, having written nothing.
+func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]Plane, extra []Channel, q quantizer, quant int32) error {
 	f := vardctFrameHeader(m, size)
 	d := f.dimensions()
 	lf, err := encodeLF(xyb, &d, q, quant)
@@ -57,6 +62,17 @@ func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]P
 		return err
 	}
 	sections := append(lf, hf...)
+	// LfGlobal ends with the global tree and stream, and each group with
+	// its stream after the final state of ANS (Sneyers et al. 2025,
+	// Section 9.1.1); the LF groups code none of the channels of the
+	// size of the frame.
+	global, streams := encodeExtraChannels(extra, &d, encodedBits(m))
+	sections[0].append(global)
+	for i, s := range streams {
+		if s != nil {
+			sections[i].append(s)
+		}
+	}
 	var body bitWriter
 	var sizes []uint32
 	if tocEntries(&d, 1) == 1 {
@@ -83,6 +99,32 @@ func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]P
 	return nil
 }
 
+// encodeExtraChannels returns what the Modular streams of an XYB VarDCT
+// frame of layout d code of its extra channels extra, each of the size
+// of the frame and of at most bits bits, losslessly, as the Modular
+// encoder codes them in a frame of the same groups (ModularFrameDecoder
+// in libjxl's lib/jxl/dec_modular.cc reads them): what LfGlobal codes
+// after the colour correlation, the global tree of the frame, if it has
+// one, and the global stream, and the stream of each other section, by
+// its index in Frame.Sections, or nil for a section that codes none.
+// Nothing is padded. The global stream of a frame without extra channels
+// codes nothing, not even its group header, and that of a frame of one
+// group codes every channel; a frame of several groups codes each
+// channel in the groups, which groupEncoder writes.
+func encodeExtraChannels(extra []Channel, d *FrameDimensions, bits uint32) (*bitWriter, []*bitWriter) {
+	if len(extra) != 0 && d.NumGroups() != 1 {
+		e := &groupEncoder{chans: extra, bits: bits}
+		return e.streams(d)
+	}
+	global := new(bitWriter)
+	global.bool(false) // no global tree
+	if len(extra) != 0 {
+		stream, _ := chooseStream(extra, 0, 0, bits)
+		global.append(stream)
+	}
+	return global, nil
+}
+
 // vardctFrameHeader returns the header of the only frame of an XYB image
 // of metadata m and the given size: a VarDCT frame of one pass, groups of
 // 256 and the default X and B quantisation scales, 3 and 2, that
@@ -95,6 +137,33 @@ func vardctFrameHeader(m *ImageMetadata, size Dimensions) FrameHeader {
 	f.ColorTransform = ColorTransformXYB
 	f.XQMScale, f.BQMScale = 3, 2
 	return f
+}
+
+// maxGlobalScale is the largest global scale that LfGlobal codes.
+const maxGlobalScale = 8193 + 1<<16 - 1
+
+// encodeXYBImage returns a bare codestream of the headers h of an XYB
+// image and its only frame, which writeVarDCTFrame writes from the linear
+// R, G and B rgb, of the size of the image each and with 1 the white of
+// its intensity target, converted to XYB in place, and from its extra
+// channels extra, with the quantiser q and quantisation quant: the
+// signature, the size, the metadata and the default inverse XYB
+// transform, as ParseHeaders reads them (Sneyers et al. 2025, Section
+// 3.1). It returns the errors of writeVarDCTFrame.
+func encodeXYBImage(h *Headers, rgb *[3]Plane, extra []Channel, q quantizer, quant int32) ([]byte, error) {
+	m := &h.Metadata
+	linearToXYB(rgb, m.ToneMapping.IntensityTarget)
+	var w bitWriter
+	w.u(8, uint64(signature[0]))
+	w.u(8, uint64(signature[1]))
+	w.size(h.Size)
+	w.metadata(*m)
+	w.transform(CustomTransformData{}, true)
+	w.pad()
+	if err := writeVarDCTFrame(&w, m, h.Size, rgb, extra, q, quant); err != nil {
+		return nil, err
+	}
+	return w.b, nil
 }
 
 // errQuantizer is returned for a quantiser that the encoder cannot write.
@@ -114,27 +183,25 @@ func checkQuantization(q quantizer, quant int32) error {
 	return nil
 }
 
-// writeVarDCTLFGlobal writes LfGlobal of an XYB VarDCT frame of an image
-// without extra channels, as readLFGlobal and readVarDCT read it: the
-// default LF dequantisation factors, the quantiser q, the default block
-// context map and the default colour correlation, and no global tree.
-// The global Modular stream of a frame without extra channels codes
-// nothing, not even its group header.
+// writeVarDCTLFGlobal writes LfGlobal of an XYB VarDCT frame up to its
+// Modular streams, as readLFGlobal and readVarDCT read it: the default
+// LF dequantisation factors, the quantiser q, the default block context
+// map and the default colour correlation. encodeExtraChannels gives the
+// rest.
 func writeVarDCTLFGlobal(w *bitWriter, q quantizer) {
 	w.bool(true) // the default LF dequantisation factors
 	w.u32(globalScaleDist, q.globalScale)
 	w.u32(quantLFDist, q.quantLF)
-	w.bool(true)  // the default block context map
-	w.bool(true)  // the default colour correlation
-	w.bool(false) // no global tree
+	w.bool(true) // the default block context map
+	w.bool(true) // the default colour correlation
 }
 
-// encodeLF returns the LfGlobal section and the section of each LF group,
-// in that order, of an XYB VarDCT frame of layout d, whose X, Y and B are
-// xyb, of d.Width × d.Height samples each, quantised with q, and whose
-// varblocks are each a DCT8 of quantisation quant: what DecodeLF reads.
-// The sections are not padded, so that a frame of one section can code
-// them one after another. It returns an error for a quantisation that
+// encodeLF returns the LfGlobal section, up to its Modular streams, and
+// the section of each LF group, in that order, of an XYB VarDCT frame of
+// layout d, whose X, Y and B are xyb, of d.Width × d.Height samples
+// each, quantised with q, and whose varblocks are each a DCT8 of
+// quantisation quant: what DecodeLF reads. The sections are not padded,
+// so that a frame of one section can code them one after another. It returns an error for a quantisation that
 // checkQuantization rejects, and errLFRange for an LF sample that it
 // quantises beyond maxLFSample or that is not finite.
 func encodeLF(xyb *[3]Plane, d *FrameDimensions, q quantizer, quant int32) ([]*bitWriter, error) {
@@ -158,4 +225,60 @@ func encodeLF(xyb *[3]Plane, d *FrameDimensions, q quantizer, quant int32) ([]*b
 		sections = append(sections, w)
 	}
 	return sections, nil
+}
+
+// Constants of qualityQuantizer.
+const (
+	// lfQuantization is the LF quantisation of every frame, which the
+	// global scale divides, so that the steps of the LF image scale with
+	// it alone.
+	lfQuantization = 128
+	// hfStepPerDistance is the ratio of the scale of the steps of the HF
+	// coefficients to the distance, and lfStepPerDistance and
+	// lfStepExponent give that of the LF image.
+	hfStepPerDistance = 1.0
+	lfStepPerDistance = 0.75
+	lfStepExponent    = 0.85
+)
+
+// qualityDistance returns the distance of a quality from 1 to 100, the
+// error that the encoder aims at, in multiples of a just noticeable
+// difference, as libjxl maps the quality of cjxl -q to it
+// (JxlEncoderDistanceFromQuality in lib/jxl/encode.cc), so that a quality
+// means about what it means to cjxl: 0.1 at 100, growing by 0.09 for each
+// step below it down to 30, where it is 6.4, and 6.4 + 2.5^((30 −
+// quality) / 5) / 6.25 below 30, 38.9 at 1.
+func qualityDistance(quality int) float64 {
+	if quality >= 30 {
+		return 0.1 + float64(100-quality)*0.09
+	}
+	return 6.4 + math.Pow(2.5, float64(30-quality)/5)/6.25
+}
+
+// qualityQuantizer returns the quantiser of the frame and the quantisation
+// of every varblock for a quality from 1 to 100, which qualityDistance
+// maps to a distance d. The steps of the HF coefficients are the weights
+// of the default quantisation tables scaled by s_HF = hfStepPerDistance ·
+// d, and those of the LF image the default LF dequantisation factors
+// scaled by s_LF = lfStepPerDistance · d^lfStepExponent, which grows more
+// slowly, since an error of the LF image spreads over a whole block. The
+// decoder scales them by 2^16 / (G · Q) and 2^16 / (G · L), for the
+// global scale G, the quantisation Q of the varblocks and the LF
+// quantisation L (Sneyers et al. 2025, Section 6.3). L is
+// lfQuantization, G is 2^16 / (L · s_LF) and Q is L · s_LF / s_HF, each
+// rounded to the nearest integer: as the quality falls, G does not rise
+// and Q does not rise, so that no step falls. The output then shrinks and
+// its error grows as the quality falls, but for the rounding of a
+// coefficient that a coarser step may bring nearer by chance.
+func qualityQuantizer(quality int) (quantizer, int32) {
+	d := qualityDistance(quality)
+	hf := hfStepPerDistance * d
+	lf := lfStepPerDistance * math.Pow(d, lfStepExponent)
+	g := math.Round(globalScaleDenominator / (lfQuantization * lf))
+	quant := math.Round(lfQuantization * lf / hf)
+	q := quantizer{
+		globalScale: uint32(min(max(g, 1), maxGlobalScale)),
+		quantLF:     lfQuantization,
+	}
+	return q, int32(min(max(quant, 1), maxQuant))
 }
