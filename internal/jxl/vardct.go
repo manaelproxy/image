@@ -164,6 +164,13 @@ var defaultBlockContextMap = [3 * numOrders]uint8{
 	7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
 }
 
+// defaultBlockContexts returns the block context map that a frame has
+// unless it codes another: defaultBlockContextMap, of 15 contexts, with
+// neither thresholds of the LF samples nor of the quantisation.
+func defaultBlockContexts() blockContextMap {
+	return blockContextMap{contextMap: defaultBlockContextMap[:], numContexts: 15, numLFContexts: 1}
+}
+
 // Distributions of the fields of LfGlobal of a VarDCT frame, from
 // QuantizerParams::VisitFields in libjxl's lib/jxl/quantizer.cc, from
 // lib/jxl/entropy_coder.h and from lib/jxl/chroma_from_luma.h.
@@ -230,8 +237,7 @@ func (g *lfGlobal) readVarDCT(r *bitReader, xyb bool) {
 	bc := &g.blockCtx
 	bc.numLFContexts = 1
 	if r.bool() {
-		bc.contextMap = defaultBlockContextMap[:]
-		bc.numContexts = 15
+		*bc = defaultBlockContexts()
 	} else {
 		for c := range bc.lfThresholds {
 			n := r.u(4)

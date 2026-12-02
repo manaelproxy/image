@@ -765,12 +765,14 @@ func FuzzEncodeImage(f *testing.F) {
 	})
 }
 
-// FuzzEncodeLF checks that encodeLF encodes the LF image and the HF
-// metadata of any XYB frame of linear RGB samples, with any quantiser
-// whose fields can be coded, as DecodeLF decodes them back, or returns
-// errLFRange for a quantiser too fine for the samples. A frame spans two
+// FuzzEncodeVarDCT checks that writeVarDCTFrame encodes any XYB frame of
+// linear RGB samples, with any quantiser whose fields can be coded, as
+// DecodeLF and DecodeHF decode it back: the LF image as checkEncodedLF
+// checks it, and the quantised HF coefficients exactly, which
+// ReconstructColor then reconstructs. It may return errLFRange or
+// errHFRange for a quantiser too fine for the samples. A frame spans two
 // LF groups across or down when layout asks for it.
-func FuzzEncodeLF(f *testing.F) {
+func FuzzEncodeVarDCT(f *testing.F) {
 	f.Add([]byte{}, uint8(0), uint8(0), uint16(0), uint8(0), uint8(0), uint8(0))
 	f.Add([]byte{0, 255, 3, 7, 128, 64}, uint8(16), uint8(12), uint16(5000), uint8(20), uint8(6), uint8(0))
 	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9}, uint8(39), uint8(2), uint16(65535), uint8(255), uint8(255), uint8(1))
@@ -794,14 +796,15 @@ func FuzzEncodeLF(f *testing.F) {
 		}
 		linearToXYB(&p, 255)
 		q := quantizer{globalScale: uint32(globalScale) + 1, quantLF: uint32(quantLF) + 1}
-		cs, hd, fr, err := encodeLFFrame(t, &p, q, int32(quant)+1)
-		if errors.Is(err, errLFRange) {
+		cs, hd, fr, err := encodeVarDCTFrame(t, &p, q, int32(quant)+1)
+		if errors.Is(err, errLFRange) || errors.Is(err, errHFRange) {
 			return
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkEncodedLF(t, cs, hd, fr, &p, q, int32(quant)+1)
+		checkEncodedHF(t, cs, hd, fr, &p, q, int32(quant)+1)
 	})
 }
 

@@ -27,53 +27,25 @@ import (
 	"testing"
 )
 
-// encodeLFFrame returns a codestream of an 8-bit XYB image of the size of
-// xyb, whose only frame has the header of vardctFrameHeader and the
-// sections of encodeLF of xyb, q and quant, with empty HfGlobal and group
-// sections, and what ParseHeaders and ParseFrame read of it. It returns
-// the error of encodeLF.
-func encodeLFFrame(t testing.TB, xyb *[3]Plane, q quantizer, quant int32) ([]byte, *Headers, *Frame, error) {
+// encodeVarDCTFrame returns a codestream of an 8-bit XYB image of the
+// size of xyb, with the default inverse XYB transform and quant biases,
+// whose only frame writeVarDCTFrame writes from xyb, q and quant, and
+// what ParseHeaders and ParseFrame read of it. It returns the error of
+// writeVarDCTFrame.
+func encodeVarDCTFrame(t testing.TB, xyb *[3]Plane, q quantizer, quant int32) ([]byte, *Headers, *Frame, error) {
 	t.Helper()
 	h, _ := varDCTHeaders(uint32(xyb[0].Width), uint32(xyb[0].Height))
+	h.Transform = CustomTransformData{}
 	cs := encodeHeaders(h)
 	h, err := ParseHeaders(cs, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := vardctFrameHeader(&h.Metadata, h.Size)
-	d := f.dimensions()
-	sections, err := encodeLF(xyb, &d, q, quant)
-	if err != nil {
+	var w bitWriter
+	if err := writeVarDCTFrame(&w, &h.Metadata, h.Size, xyb, q, quant); err != nil {
 		return nil, nil, nil, err
 	}
-	if len(sections) != 1+int(d.NumLFGroups()) {
-		t.Fatalf("%d sections for %d LF groups", len(sections), d.NumLFGroups())
-	}
-	var out bitWriter
-	out.frameHeader(&f, &h.Metadata, h.Size)
-	var sizes []uint32
-	var body bitWriter
-	if tocEntries(&d, 1) == 1 {
-		for _, s := range sections {
-			body.append(s)
-		}
-		body.pad()
-		sizes = []uint32{uint32(len(body.b))}
-	} else {
-		for _, s := range sections {
-			s.pad()
-			sizes = append(sizes, uint32(len(s.b)))
-			body.append(s)
-		}
-		for range tocEntries(&d, 1) - uint64(len(sections)) {
-			sizes = append(sizes, 0)
-		}
-	}
-	if err := writeTOC(&out, sizes, nil); err != nil {
-		t.Fatal(err)
-	}
-	out.append(&body)
-	cs = append(cs, out.b...)
+	cs = append(cs, w.b...)
 	fr, err := ParseFrame(cs, h.Len, h, 5)
 	if err != nil {
 		t.Fatal(err)
@@ -81,9 +53,9 @@ func encodeLFFrame(t testing.TB, xyb *[3]Plane, q quantizer, quant int32) ([]byt
 	return cs, h, fr, nil
 }
 
-// randomXYB returns the XYB of an image of width × height pixels of
-// linear RGB that varies smoothly, with noise, from the seed.
-func randomXYB(width, height int, seed uint64) [3]Plane {
+// randomLinear returns an image of width × height pixels of linear RGB
+// that varies smoothly, with noise, from the seed.
+func randomLinear(width, height int, seed uint64) [3]Plane {
 	rng := rand.New(rand.NewPCG(seed, 1))
 	var p [3]Plane
 	for c := range p {
@@ -96,6 +68,12 @@ func randomXYB(width, height int, seed uint64) [3]Plane {
 			}
 		}
 	}
+	return p
+}
+
+// randomXYB returns the XYB of randomLinear of width, height and seed.
+func randomXYB(width, height int, seed uint64) [3]Plane {
+	p := randomLinear(width, height, seed)
 	linearToXYB(&p, 255)
 	return p
 }
@@ -177,7 +155,7 @@ func TestEncodeLF(t *testing.T) {
 	for _, size := range sizes {
 		for k, qc := range quants {
 			xyb := randomXYB(size[0], size[1], uint64(size[0]*size[1]+k))
-			cs, h, fr, err := encodeLFFrame(t, &xyb, qc.q, qc.quant)
+			cs, h, fr, err := encodeVarDCTFrame(t, &xyb, qc.q, qc.quant)
 			if err != nil {
 				t.Fatalf("%d×%d, quantiser %+v: %v", size[0], size[1], qc.q, err)
 			}
@@ -203,20 +181,20 @@ func TestEncodeLFErrors(t *testing.T) {
 		{"fine LF quantisation", quantizer{globalScale: 1 << 16, quantLF: 1 << 16}, 1, errLFRange},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if _, _, _, err := encodeLFFrame(t, &xyb, c.q, c.quant); !errors.Is(err, c.want) {
+			if _, _, _, err := encodeVarDCTFrame(t, &xyb, c.q, c.quant); !errors.Is(err, c.want) {
 				t.Errorf("error %v, want %v", err, c.want)
 			}
 		})
 	}
 	for _, quant := range []int32{0, -1, maxQuant + 1} {
-		if _, _, _, err := encodeLFFrame(t, &xyb, quantizer{globalScale: 1, quantLF: 1}, quant); err == nil {
+		if _, _, _, err := encodeVarDCTFrame(t, &xyb, quantizer{globalScale: 1, quantLF: 1}, quant); err == nil {
 			t.Errorf("quantisation %d: no error", quant)
 		}
 	}
 	for _, v := range []float32{float32(math.NaN()), float32(math.Inf(1)), 1e30} {
 		bad := randomXYB(16, 8, 1)
 		bad[1].Pix[5] = v
-		if _, _, _, err := encodeLFFrame(t, &bad, quantizer{globalScale: 5000, quantLF: 20}, 1); !errors.Is(err, errLFRange) {
+		if _, _, _, err := encodeVarDCTFrame(t, &bad, quantizer{globalScale: 5000, quantLF: 20}, 1); !errors.Is(err, errLFRange) {
 			t.Errorf("Y sample %g: error %v, want %v", v, err, errLFRange)
 		}
 	}
