@@ -28,9 +28,12 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"math"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -52,6 +55,8 @@ var jxlVarDCTCases = []struct {
 	{"e3", []string{"-d", "1", "-e", "3"}},
 	{"e9", []string{"-d", "1", "-e", "9"}},
 	{"progressive-ac", []string{"-d", "1", "--progressive_ac"}},
+	{"qprogressive-ac", []string{"-d", "1", "--qprogressive_ac"}},
+	{"progressive-ac-d3-e9", []string{"-d", "3", "-e", "9", "--progressive_ac"}},
 }
 
 // jxlVarDCTImages returns the corpus images and a photograph of 2,400 ×
@@ -326,4 +331,460 @@ func TestJXLVarDCTLFMalformed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestJXLVarDCTHFCjxl decodes the HF coefficients of the lossy VarDCT
+// frames that cjxl writes from the corpus images with jxl.DecodeHF, in
+// one pass and in several, which checks the final ANS state of each
+// group in each pass, and checks that every section of the frame from
+// HfGlobal on is read to its end: the same frame with any of these
+// sections one byte shorter must end early.
+func TestJXLVarDCTHFCjxl(t *testing.T) {
+	for _, c := range jxlVarDCTImages() {
+		t.Run(c.Name, func(t *testing.T) {
+			in := jxlModularInput(t, c.Image, false)
+			for _, vc := range jxlVarDCTCases {
+				t.Run(vc.name, func(t *testing.T) {
+					data := cjxlEncode(t, t.TempDir(), in, append([]string{"--patches=0"}, vc.opts...)...)
+					p, err := parseJXL(data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					fr := p.frames[len(p.frames)-1]
+					hf, err := decodeHF(p, fr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := checkHF(hf, fr, len(p.headers.Metadata.ExtraChannels)); err != nil {
+						t.Error(err)
+					}
+					t.Logf("%d passes, %d sections", fr.Header.Passes.NumPasses, len(fr.Sections))
+					checkHFSectionEnds(t, p, fr)
+				})
+			}
+		})
+	}
+}
+
+// decodeHF decodes the LF and then the HF of frame fr of p.
+func decodeHF(p *parsedJXL, fr *jxl.Frame) (*jxl.HF, error) {
+	lf, err := jxl.DecodeLF(p.codestream, p.headers, fr)
+	if err != nil {
+		return nil, err
+	}
+	return jxl.DecodeHF(p.codestream, p.headers, fr, lf)
+}
+
+// checkHFSectionEnds checks that DecodeHF reads HfGlobal and each group
+// of each pass of frame fr to the last byte of its section: with the
+// section one byte shorter, the frame must end early. A frame of one
+// section is cut at the end of the section.
+func checkHFSectionEnds(t *testing.T, p *parsedJXL, fr *jxl.Frame) {
+	t.Helper()
+	first := 1 + int(fr.Dimensions.NumLFGroups())
+	if len(fr.Sections) == 1 {
+		first = 0
+	}
+	for i := first; i < len(fr.Sections); i++ {
+		if fr.Sections[i].End == fr.Sections[i].Start {
+			continue
+		}
+		cut := *fr
+		cut.Sections = append([]jxl.Section(nil), fr.Sections...)
+		cut.Sections[i].End--
+		if _, err := decodeHF(p, &cut); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("section %d of %d bytes one byte shorter: returned %v", i, fr.Sections[i].End-fr.Sections[i].Start, err)
+		}
+	}
+}
+
+// checkHF checks that the groups of hf tile frame fr, that each holds
+// room for the coefficients of the varblocks that each channel codes,
+// of which the lowest frequencies are 0, and that hf has the extra
+// channels of the image.
+func checkHF(hf *jxl.HF, fr *jxl.Frame, extra int) error {
+	d := &fr.Dimensions
+	if uint64(len(hf.Groups)) != d.NumGroups() {
+		return fmt.Errorf("%d groups, want %d", len(hf.Groups), d.NumGroups())
+	}
+	if len(hf.Channels) != extra {
+		return fmt.Errorf("%d Modular channels, want %d", len(hf.Channels), extra)
+	}
+	cs := fr.Header.ChromaSubsampling
+	blocks := 0
+	for i := range hf.Groups {
+		g := &hf.Groups[i]
+		covered := 0
+		var n [3]int
+		for _, v := range g.Varblocks {
+			bw, bh := v.Type.Blocks()
+			covered += bw * bh
+			if v.X < g.X0 || v.Y < g.Y0 || v.X+bw > g.X0+g.Width || v.Y+bh > g.Y0+g.Height {
+				return fmt.Errorf("group %d: varblock %+v outside it", i, v)
+			}
+			cx, cy := max(bw, bh), min(bw, bh)
+			for c := range 3 {
+				if v.X%(1<<cs.HShift(c)) != 0 || v.Y%(1<<cs.VShift(c)) != 0 {
+					continue
+				}
+				if n[c]+64*bw*bh > len(g.Coeffs[c]) {
+					return fmt.Errorf("group %d: %d coefficients of channel %d", i, len(g.Coeffs[c]), c)
+				}
+				for y := range cy {
+					for x := range cx {
+						if k := g.Coeffs[c][n[c]+y*8*cx+x]; k != 0 {
+							return fmt.Errorf("group %d: lowest frequency %d, %d of varblock %+v of channel %d is %d", i, x, y, v, c, k)
+						}
+					}
+				}
+				n[c] += 64 * bw * bh
+			}
+		}
+		for c := range 3 {
+			if n[c] != len(g.Coeffs[c]) {
+				return fmt.Errorf("group %d: %d coefficients of channel %d, want %d", i, len(g.Coeffs[c]), c, n[c])
+			}
+		}
+		if covered != g.Width*g.Height {
+			return fmt.Errorf("group %d: varblocks of %d blocks, want %d", i, covered, g.Width*g.Height)
+		}
+		blocks += covered
+	}
+	if blocks != int(d.BlocksX)*int(d.BlocksY) {
+		return fmt.Errorf("groups of %d blocks, want %d", blocks, d.BlocksX*d.BlocksY)
+	}
+	return nil
+}
+
+// TestJXLVarDCTHFMalformed decodes the HF of truncated and corrupted
+// copies of lossy files that cjxl writes, in one pass and in several,
+// which must return a documented error, or decode to coefficients that
+// checkHF accepts, and not panic; a truncated copy must return
+// io.ErrUnexpectedEOF.
+func TestJXLVarDCTHFMalformed(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		if b := c.Image.Bounds(); b.Dx()*b.Dy() > 64*64 {
+			continue
+		}
+		for _, opts := range [][]string{{"-d", "1"}, {"-d", "1", "--progressive_ac"}} {
+			t.Run(c.Name+"/"+strings.Join(opts, ""), func(t *testing.T) {
+				data := cjxlEncode(t, t.TempDir(), inputPNG(t, c.Image), append(opts, "--patches=0")...)
+				p, err := parseJXL(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				check := func(cs []byte, truncated bool) {
+					h, err := jxl.ParseHeaders(cs, p.level)
+					var fr *jxl.Frame
+					if err == nil {
+						fr, err = jxl.ParseFrame(cs, h.Len, h, p.level)
+					}
+					var hf *jxl.HF
+					if err == nil && fr.Header.Encoding == jxl.VarDCT {
+						hf, err = decodeHF(&parsedJXL{codestream: cs, headers: h}, fr)
+					}
+					var fe jxl.FormatError
+					var ue jxl.UnsupportedError
+					switch {
+					case errors.Is(err, io.ErrUnexpectedEOF):
+					case truncated:
+						t.Errorf("%d bytes: returned %v", len(cs), err)
+					case err == nil:
+						if hf != nil {
+							if err := checkHF(hf, fr, len(h.Metadata.ExtraChannels)); err != nil {
+								t.Error(err)
+							}
+						}
+					case errors.As(err, &fe), errors.As(err, &ue):
+					default:
+						t.Errorf("returned %v", err)
+					}
+				}
+				for _, cs := range imagetest.Truncations(p.codestream) {
+					check(cs, true)
+				}
+				for _, cs := range imagetest.Mutations(p.codestream, 1, 300) {
+					check(cs, false)
+				}
+			})
+		}
+	}
+}
+
+// TestJXLVarDCTHFJPEG decodes the HF coefficients of the VarDCT frames
+// that cjxl writes when it recompresses the JPEG files that image/jpeg
+// writes from the corpus images, losslessly: 4:2:0 YCbCr for a colour
+// image and greyscale for a grey one, with the quantisation tables of
+// the JPEG file coded as RAW quantisation tables. Each coefficient but
+// the lowest of each block must be the quantised coefficient of the
+// JPEG file, which jpegCoefficients reads, transposed, as libjxl's
+// decoder reconstructs the JPEG file (DecodeGroupImpl in
+// lib/jxl/dec_group.cc). Y, Cb and Cr are channels 1, 0 and 2.
+func TestJXLVarDCTHFJPEG(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		t.Run(c.Name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := jpeg.Encode(&buf, c.Image, &jpeg.Options{Quality: 90}); err != nil {
+				t.Fatal(err)
+			}
+			want, err := jpegCoefficients(buf.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			writeFile(t, dir, "in.jpg", buf.Bytes())
+			cjxl.run(t, dir, "--quiet", "--lossless_jpeg=1", "--allow_jpeg_reconstruction=0", "in.jpg", "out.jxl")
+			p, err := parseJXL(readFile(t, filepath.Join(dir, "out.jxl")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fr := p.frames[len(p.frames)-1]
+			if fr.Header.ColorTransform != jxl.ColorTransformYCbCr {
+				t.Fatalf("cjxl wrote a frame of colour transform %d", fr.Header.ColorTransform)
+			}
+			hf, err := decodeHF(p, fr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := checkHF(hf, fr, 0); err != nil {
+				t.Error(err)
+			}
+			cs := fr.Header.ChromaSubsampling
+			components := [3]int{1, 0, 2}
+			checked := 0
+			for gi := range hf.Groups {
+				g := &hf.Groups[gi]
+				var n [3]int
+				for _, v := range g.Varblocks {
+					if v.Type != jxl.DCT8 {
+						t.Fatalf("varblock %+v of a recompressed JPEG file", v)
+					}
+					for ch := range 3 {
+						hs, vs := cs.HShift(ch), cs.VShift(ch)
+						if v.X%(1<<hs) != 0 || v.Y%(1<<vs) != 0 {
+							continue
+						}
+						got := g.Coeffs[ch][n[ch] : n[ch]+64]
+						n[ch] += 64
+						comp := components[ch]
+						if len(want) == 1 {
+							comp = 0
+							if ch != 1 {
+								continue
+							}
+						}
+						wc := &want[comp]
+						bx, by := v.X>>hs, v.Y>>vs
+						if bx >= wc.blocksX || by >= wc.blocksY {
+							t.Fatalf("block %d, %d of channel %d outside the JPEG component of %d × %d blocks", bx, by, ch, wc.blocksX, wc.blocksY)
+						}
+						block := wc.coeffs[(by*wc.blocksX+bx)*64:][:64]
+						for k := 1; k < 64; k++ {
+							u, w := k%8, k/8
+							if got[u*8+w] != int32(block[k]) {
+								t.Fatalf("channel %d, block %d, %d: coefficient %d, %d is %d, want %d", ch, bx, by, u, w, got[u*8+w], block[k])
+							}
+						}
+						checked++
+					}
+				}
+			}
+			t.Logf("%d blocks, %d components, chroma subsampling %v", checked, len(want), cs)
+		})
+	}
+}
+
+// A jpegComponent holds the quantised DCT coefficients of a component of
+// a JPEG file, 64 for each block in natural order, row by row, of
+// blocksX × blocksY blocks.
+type jpegComponent struct {
+	blocksX, blocksY int
+	coeffs           []int16
+}
+
+// jpegZigzag is the position in natural order of each coefficient in
+// zig-zag order (ITU-T T.81, Figure A.6).
+var jpegZigzag = [64]int{
+	0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+	12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+	35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+	58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+}
+
+// jpegHuffman is a Huffman table of a JPEG file, as its code lengths and
+// values give it (ITU-T T.81, Annex C): the value of each code of each
+// length.
+type jpegHuffman map[[2]int]uint8
+
+// jpegCoefficients reads the quantised DCT coefficients of each
+// component of a baseline JPEG file with one scan of every component
+// and no restart intervals, as image/jpeg writes it (ITU-T T.81, Annex B
+// for the syntax and Section F.2.2 for the decoding of the coefficients).
+func jpegCoefficients(data []byte) ([]jpegComponent, error) {
+	type frameComponent struct{ id, h, v, tq int }
+	var comps []frameComponent
+	var width, height int
+	tables := map[int]jpegHuffman{}
+	pos := 2
+	for pos+4 <= len(data) {
+		if data[pos] != 0xff {
+			return nil, fmt.Errorf("no marker at %d", pos)
+		}
+		marker := data[pos+1]
+		length := int(data[pos+2])<<8 | int(data[pos+3])
+		seg := data[pos+4 : pos+2+length]
+		pos += 2 + length
+		switch marker {
+		case 0xc0: // SOF0
+			height, width = int(seg[1])<<8|int(seg[2]), int(seg[3])<<8|int(seg[4])
+			for i := range int(seg[5]) {
+				b := seg[6+3*i:]
+				comps = append(comps, frameComponent{int(b[0]), int(b[1] >> 4), int(b[1] & 15), int(b[2])})
+			}
+		case 0xc4: // DHT
+			for len(seg) > 0 {
+				class, id := int(seg[0]>>4), int(seg[0]&15)
+				counts := seg[1:17]
+				values := seg[17:]
+				t := jpegHuffman{}
+				code, n := 0, 0
+				for l := 1; l <= 16; l++ {
+					for range counts[l-1] {
+						t[[2]int{l, code}] = values[n]
+						code++
+						n++
+					}
+					code <<= 1
+				}
+				tables[class<<4|id] = t
+				seg = values[n:]
+			}
+		case 0xda: // SOS
+			if int(seg[0]) != len(comps) {
+				return nil, fmt.Errorf("scan of %d of %d components", seg[0], len(comps))
+			}
+			var dc, ac [4]jpegHuffman
+			for i := range comps {
+				dc[i], ac[i] = tables[int(seg[2+2*i]>>4)], tables[1<<4|int(seg[2+2*i]&15)]
+			}
+			return decodeJPEGScan(data[pos:], width, height, func(i int) (int, int) { return comps[i].h, comps[i].v }, len(comps), dc, ac)
+		}
+	}
+	return nil, errors.New("no scan")
+}
+
+// decodeJPEGScan decodes the entropy-coded data of a scan of n
+// components of an image of width × height pixels, whose sampling
+// factors are those of sampling, with the DC and AC Huffman tables of
+// each component.
+func decodeJPEGScan(data []byte, width, height int, sampling func(int) (int, int), n int, dc, ac [4]jpegHuffman) ([]jpegComponent, error) {
+	hmax, vmax := 1, 1
+	for i := range n {
+		h, v := sampling(i)
+		hmax, vmax = max(hmax, h), max(vmax, v)
+	}
+	mcusX, mcusY := (width+8*hmax-1)/(8*hmax), (height+8*vmax-1)/(8*vmax)
+	if n == 1 {
+		// A scan of one component codes its blocks one by one.
+		hmax, vmax = 1, 1
+		mcusX, mcusY = (width+7)/8, (height+7)/8
+	}
+	out := make([]jpegComponent, n)
+	for i := range out {
+		h, v := sampling(i)
+		if n == 1 {
+			h, v = 1, 1
+		}
+		out[i].blocksX, out[i].blocksY = mcusX*h, mcusY*v
+		out[i].coeffs = make([]int16, out[i].blocksX*out[i].blocksY*64)
+	}
+
+	// The bits of the data, without the zero byte stuffed after each
+	// 0xff (Section F.1.2.3).
+	var bitPos int
+	var bitsData []byte
+	for i := 0; i < len(data); i++ {
+		if data[i] == 0xff {
+			if i+1 < len(data) && data[i+1] == 0 {
+				bitsData = append(bitsData, 0xff)
+				i++
+				continue
+			}
+			break
+		}
+		bitsData = append(bitsData, data[i])
+	}
+	bit := func() int {
+		if bitPos >= 8*len(bitsData) {
+			return 1
+		}
+		b := int(bitsData[bitPos/8]>>(7-bitPos%8)) & 1
+		bitPos++
+		return b
+	}
+	receive := func(s int) int {
+		v := 0
+		for range s {
+			v = v<<1 | bit()
+		}
+		// EXTEND (Figure F.12).
+		if s > 0 && v < 1<<(s-1) {
+			v += -1<<s + 1
+		}
+		return v
+	}
+	decode := func(t jpegHuffman) (int, error) {
+		code := 0
+		for l := 1; l <= 16; l++ {
+			code = code<<1 | bit()
+			if v, ok := t[[2]int{l, code}]; ok {
+				return int(v), nil
+			}
+		}
+		return 0, errors.New("invalid Huffman code")
+	}
+	var pred [4]int
+	for my := range mcusY {
+		for mx := range mcusX {
+			for i := range n {
+				h, v := sampling(i)
+				if n == 1 {
+					h, v = 1, 1
+				}
+				for by := range v {
+					for bx := range h {
+						c := &out[i]
+						block := c.coeffs[((my*v+by)*c.blocksX+mx*h+bx)*64:][:64]
+						s, err := decode(dc[i])
+						if err != nil {
+							return nil, err
+						}
+						pred[i] += receive(s)
+						block[0] = int16(pred[i])
+						for k := 1; k < 64; {
+							rs, err := decode(ac[i])
+							if err != nil {
+								return nil, err
+							}
+							r, s := rs>>4, rs&15
+							if s == 0 {
+								if r != 15 {
+									break
+								}
+								k += 16
+								continue
+							}
+							k += r
+							if k > 63 {
+								return nil, errors.New("AC coefficient past the block")
+							}
+							block[jpegZigzag[k]] = int16(receive(s))
+							k++
+						}
+					}
+				}
+			}
+		}
+	}
+	return out, nil
 }

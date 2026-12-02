@@ -402,11 +402,13 @@ func FuzzDecodeModular(f *testing.F) {
 	})
 }
 
-// FuzzDecodeLF decodes the LF of each VarDCT frame of a codestream, of
-// up to 4 frames, whose LF groups must tile the frame and whose
-// varblocks must cover each block once. It skips frames of more than
+// FuzzDecodeVarDCT decodes the LF and then the HF of each VarDCT frame
+// of a codestream, of up to 4 frames. The LF groups must tile the frame
+// and their varblocks cover each block once, and the groups must hold
+// the coefficients of these varblocks, with the lowest frequencies 0,
+// and the extra channels of the image. It skips frames of more than
 // maxFuzzSamples samples, as FuzzDecodeModular does.
-func FuzzDecodeLF(f *testing.F) {
+func FuzzDecodeVarDCT(f *testing.F) {
 	codestreams, _ := fixtureCodestreams(f)
 	for _, cs := range codestreams {
 		f.Add(cs)
@@ -415,6 +417,16 @@ func FuzzDecodeLF(f *testing.F) {
 	v := &testVarDCT{h: h, f: fh, quant: quantizer{globalScale: 1000, quantLF: 16}, groups: []testLFGroup{dct8Group(8, 8)}}
 	cs, _, _ := v.encode(f)
 	f.Add(cs)
+	for _, v := range []*testVarDCT{
+		histogramFrame(nil, nil),
+		hfTestFrame(Passes{NumPasses: 2, Shift: []uint32{1, 0}}, &testHF{numHistograms: 1, passes: []testHFPass{
+			{groups: []testHFGroup{{values: []uint32{2, p(5), 0, p(-2), 0, 1, p(1), 1, p(-3), 0, 0, 0, 1, 0, p(4), 0}}}},
+			{orders: lehmerOrders(1, []uint32{0}, []uint32{2, 1, 0}, []uint32{0}), groups: []testHFGroup{{values: make([]uint32, 9)}}},
+		}}),
+	} {
+		cs, _, _ := v.encode(f)
+		f.Add(cs)
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		h, err := ParseHeaders(data, 5)
 		if err != nil {
@@ -436,6 +448,16 @@ func FuzzDecodeLF(f *testing.F) {
 				case "nil":
 					if err := checkLF(lf, fr); err != nil {
 						t.Fatal(err)
+					}
+					hf, err := DecodeHF(data, h, fr, lf)
+					switch k := errorKind(err); k {
+					case "nil":
+						if err := checkHF(hf, h, fr); err != nil {
+							t.Fatal(err)
+						}
+					case "format", "eof":
+					default:
+						t.Fatalf("DecodeHF returned %v", err)
 					}
 				case "format", "unsupported", "eof":
 				default:

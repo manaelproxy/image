@@ -30,8 +30,8 @@
 // with the entropy encoder that the image encoders will share. It decodes
 // the channels of a Modular frame, from all of its sections, and undoes
 // its transforms, and decodes a still image of a single Modular frame to
-// its samples. It decodes the LF image and the metadata of the blocks of
-// a VarDCT frame. It encodes the channels of an image of any size that
+// its samples. It decodes the LF image, the metadata of the blocks and
+// the quantised HF coefficients of a VarDCT frame. It encodes the channels of an image of any size that
 // level 5 allows as a lossless Modular frame, in groups, with the RCT and
 // palettes that make each smallest, and writes an image.Image as such a
 // frame in a file.
@@ -353,6 +353,89 @@
 // each, while they are decoded, and then its LF image, the metadata of
 // its blocks and its varblocks, at most 43 bytes for each block of 64
 // pixels.
+//
+// DecodeHF decodes what HfGlobal and the groups of each pass code of the
+// frame (ProcessACGlobal and ProcessACGroup in lib/jxl/dec_frame.cc).
+// HfGlobal codes, first, the quantisation tables, which give a weight to
+// each coefficient of each of X, Y and B for each of 17 kinds of
+// transform (Sneyers et al. 2025, Section 6.4.1;
+// DequantMatrices::Decode in lib/jxl/quant_weights.cc): an all_default
+// bit, or for each table the library's, parameters from which the
+// weights are computed, or the weights themselves, a denominator and a
+// Modular stream of integers that divide it, with an index of its own
+// after those of the LF groups. The parameters are distance bands, the
+// weights at equal steps of the distance of a coefficient from the
+// lowest frequency, between which the weights are interpolated
+// geometrically, and, for the tables of 8 × 8 transforms other than the
+// DCT, the weights or multipliers of their lowest frequencies. HfGlobal
+// then codes the number of sets of histograms, of which each group
+// selects one, and, for each pass, the coefficient orders and the entropy
+// code of the coefficients, of the contexts of every set.
+//
+// A coefficient order lists the positions of the coefficients of a
+// varblock in the order in which they are coded (Section 6.4.2;
+// DecodeCoeffOrders in lib/jxl/coeff_order.cc). The 27 transform types
+// share 13 orders, one for each size of varblock, whose coefficients lie
+// in a matrix as wide as the wider side of the varblock, in which a
+// varblock taller than wide is transposed. The natural order lists the
+// lowest frequencies first, one for each block, which the LF image
+// gives, and then follows the zig-zag of a square of the wider side,
+// keeping its rows at the ratio of the sides. A pass may permute the
+// natural order of each channel of any of the 13, as a Lehmer code that
+// leaves the lowest frequencies in place, in one stream for the pass.
+//
+// Each group codes, in each pass, a set of histograms, and then each
+// varblock whose first block it holds, in raster order of that block,
+// in each channel that codes it, Y, then X, then B (DecodeGroup and
+// DecodeACVarBlock in lib/jxl/dec_group.cc). A channel that is
+// subsampled codes the varblocks of the blocks at multiples of its
+// subsampling. A varblock codes the number of its non-zero coefficients
+// and then its coefficients in its coefficient order, from the first
+// after the lowest frequencies to the last that is not 0 (Sections 6.4.3
+// and 6.4.4). The number is coded in a context of the block context of
+// the varblock and of its prediction, the mean of the numbers of the
+// blocks to the left and above, each block of a varblock taking its
+// share of the number rounded up; each coefficient in a context of the
+// block context, of its position and of the non-zero coefficients left,
+// each per block, and of whether the coefficient before was 0. The
+// coefficients of each pass are shifted left by the shift of the pass
+// and added to those of the passes before (Section 9.2.1). The symbols
+// of the group end with the final ANS state, and the Modular channels
+// of the frame that the group codes in the pass follow them. Once every
+// group is decoded, the Modular channels of the frame are complete.
+//
+// DecodeHF takes untrusted input, and returns a FormatError for a
+// malformed frame:
+//
+//   - A quantisation table of a mode that its kind of transform does not
+//     allow, a weight or multiplier of the lowest frequencies smaller
+//     than 10^-8 in magnitude, a first distance band or a RAW
+//     denominator less than 10^-8, and a RAW weight that is not positive
+//     are malformed, as libjxl's decoder rejects them. So is a distance band that falls
+//     below 10^-8, and a weight that a table of a transform type of the
+//     frame gives that is not between 10^-8 and 10^8, where libjxl's
+//     decoder takes a weight that is not a number, which bands that
+//     overflow a float32 give.
+//   - A Lehmer code of more numbers than the order has after its lowest
+//     frequencies, and a number of it not less than the elements left,
+//     are malformed. libjxl's decoder adds the lowest frequencies to the
+//     count of the numbers in 32 bits, so that a count that comes within
+//     them of 2^32 wraps to a short code.
+//   - A set of histograms beyond those coded, a number of non-zero
+//     coefficients greater than the coefficients of the varblock after
+//     the lowest frequencies, or than the coefficients left as they are
+//     decoded, and a final ANS state other than the initial one are
+//     malformed. So is a coefficient whose sum over the passes does not
+//     fit in 32 bits, which libjxl's decoder wraps.
+//
+// What DecodeHF allocates is bounded by the blocks and the groups of the
+// frame, which the level bounds: the coefficient orders of the transform
+// types of the frame, and a context map of up to 7,920 bytes for each set
+// of histograms, of which there are at most twice the groups, for each
+// pass; and the coefficients of a group, 768 bytes for each block of 64
+// pixels in a frame that does not subsample chroma, as its section of
+// the first pass is decoded. The weights of a RAW quantisation table,
+// at most 196,608 of them, are allocated as its stream is decoded.
 //
 // # Pixels
 //
