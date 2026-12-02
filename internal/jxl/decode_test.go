@@ -74,8 +74,13 @@ func TestDecodeFixturesUnsupported(t *testing.T) {
 
 // TestDecodeFixturesMalformed decodes truncated and corrupted copies of
 // the lossless fixtures, which must return a documented error, or decode
-// to an image of the size of their headers, and not panic.
+// to an image of the size of their headers, and not panic. Under the
+// race detector, each fixture is corrupted in 30 ways rather than 300.
 func TestDecodeFixturesMalformed(t *testing.T) {
+	mutations := 300
+	if raceEnabled {
+		mutations = 30
+	}
 	for _, fx := range modularFixtures {
 		t.Run(fx.name, func(t *testing.T) {
 			p, err := parseFile(readFixture(t, fx.name))
@@ -100,7 +105,7 @@ func TestDecodeFixturesMalformed(t *testing.T) {
 			for _, cs := range imagetest.Truncations(p.codestream) {
 				check(t, cs, true)
 			}
-			for _, cs := range imagetest.Mutations(p.codestream, 1, 300) {
+			for _, cs := range imagetest.Mutations(p.codestream, 1, mutations) {
 				check(t, cs, false)
 			}
 		})

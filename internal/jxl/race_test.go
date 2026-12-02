@@ -23,6 +23,9 @@
 package jxl
 
 // raceEnabled is set when the tests run under the race detector, which
-// makes the encoder about ten times as slow, so that the encoder's tests
-// leave out the large images, whose encoding no other test needs.
+// makes the encoder about ten times as slow. The code of the package
+// starts no goroutines, so the race detector can find only data shared
+// between tests running in parallel, which a few small cases reach as
+// well as all of them, and the slow tests run only those under it; the
+// tests without the race detector run every case.
 const raceEnabled = true

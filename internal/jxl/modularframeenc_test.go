@@ -65,7 +65,9 @@ func encodedFrame(t *testing.T, codestream []byte, level int) *Frame {
 // TestEncodeModularGroups encodes images of odd dimensions that span
 // several groups, in groups of each size, and several LF groups in the
 // smallest, with extra channels subsampled so that the LF groups code
-// one, and decodes them back.
+// one, and decodes them back. Under the race detector, only the images
+// of fewer than 10000 pixels are encoded, which still span several
+// groups and code subsampled extra channels.
 func TestEncodeModularGroups(t *testing.T) {
 	alpha := defaultExtraChannelInfo
 	depth := ExtraChannelInfo{Type: Depth, BitDepth: BitDepth{BitsPerSample: 8}, DimShift: 1, CFAChannel: 1}
@@ -89,7 +91,7 @@ func TestEncodeModularGroups(t *testing.T) {
 	for _, c := range cases {
 		t.Run(fmt.Sprintf("%d/%d×%d", c.shift, c.width, c.height), func(t *testing.T) {
 			t.Parallel()
-			if raceEnabled && c.width*c.height > 60000 {
+			if raceEnabled && c.width*c.height >= 10000 {
 				t.Skip("too slow under the race detector")
 			}
 			rng := rand.New(rand.NewPCG(uint64(c.width), uint64(c.height)))

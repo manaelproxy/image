@@ -518,6 +518,13 @@ func FuzzEncodeModular(f *testing.F) {
 		width, height := uint32(w)%40+1, uint32(h)%40+1
 		opts := encodeOptions{groupShift: -1}
 		if groups&3 != 0 {
+			if raceEnabled && groups&3 == 3 {
+				// Under the race detector, an image of several groups
+				// across and down, which takes several times as long
+				// as one of several groups either way, spans them only
+				// across.
+				groups &^= 2
+			}
 			width += 128 * uint32(groups&1)
 			height += 128 * uint32(groups>>1&1)
 			opts = encodeOptions{groupShift: 0, preferGlobal: groups&4 != 0}
