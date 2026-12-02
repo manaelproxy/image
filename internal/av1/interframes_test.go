@@ -12,8 +12,9 @@ import (
 // predicting from a random reference frame, or a random pair of them
 // where the frame allows compound prediction, with a random mode, entry
 // of the motion vector stack, motion vector differences, interpolation
-// filters and compound_idx, or with skip mode where the frame allows
-// it, with the segment, the transform sizes and the levels chosen at
+// filters and compound_type, or with skip mode where the frame allows
+// it, a block that predicts from one perhaps with inter-intra
+// prediction, with the segment, the transform sizes and the levels chosen at
 // random among those the syntax can code.
 type interChooser struct{ randomChooser }
 
@@ -85,6 +86,7 @@ func (c *interChooser) modes(t *tileCoder) {
 	if b.yMode == newMV {
 		b.mv[0] = randomMVDiff(r, t, b.mv[0], 64)
 	}
+	chooseInterIntra(r, t)
 	for dir := range b.interpFilter {
 		b.interpFilter[dir] = InterpolationFilter(r.IntN(interpFilters))
 	}
@@ -159,7 +161,7 @@ func chooseSkipMode(t *tileCoder) bool {
 	}
 	b.refFrame = [2]int8{int8(h.SkipModeFrame[0]), int8(h.SkipModeFrame[1])}
 	t.findMVStack()
-	b.yMode, b.refMvIdx, b.compoundIdx = nearestNearestMV, 0, 1
+	b.yMode, b.refMvIdx, b.compoundType = nearestNearestMV, 0, compoundAverage
 	b.mv = [2]motionVector{t.interPredMV(0), t.interPredMV(1)}
 	return true
 }
@@ -168,8 +170,7 @@ func chooseSkipMode(t *tileCoder) bool {
 // prediction if the frame and its segment allow it, and reports whether
 // it did: a random pair of reference frames, mode, entry of the motion
 // vector stack and differences of up to span units for the lists of
-// NEWMV, and COMPOUND_DISTANCE or COMPOUND_AVERAGE at random where
-// enable_jnt_comp allows the first. A block of GLOBAL_GLOBALMV that the
+// NEWMV, and a compound_type of chooseCompoundType. A block of GLOBAL_GLOBALMV that the
 // block warp process would predict takes NEAREST_NEARESTMV.
 func chooseCompound(r *rand.Rand, t *tileCoder, span int32) bool {
 	h, b := t.f.hdr, &t.b
@@ -198,11 +199,44 @@ func chooseCompound(r *rand.Rand, t *tileCoder, span int32) bool {
 			b.mv[list] = randomMVDiff(r, t, b.mv[list], span)
 		}
 	}
-	b.compoundIdx = 1
-	if t.f.seq.EnableJntComp {
-		b.compoundIdx = r.IntN(2)
-	}
+	chooseCompoundType(r, t)
 	return true
+}
+
+// chooseCompoundType gives the current block, a compound block, a
+// random compound_type among those that the sequence enables:
+// COMPOUND_AVERAGE, COMPOUND_DISTANCE with enable_jnt_comp, and with
+// enable_masked_compound COMPOUND_DIFFWTD with a random mask_type and,
+// for a size that Wedge_Bits gives wedges, COMPOUND_WEDGE with a random
+// wedge_index and wedge_sign.
+func chooseCompoundType(r *rand.Rand, t *tileCoder) {
+	seq, b := t.f.seq, &t.b
+	types := []compoundType{compoundAverage}
+	if seq.EnableJntComp {
+		types = append(types, compoundDistance)
+	}
+	if seq.EnableMaskedCompound {
+		types = append(types, compoundDiffWtd)
+		if wedgeBits[b.miSize] > 0 {
+			types = append(types, compoundWedge)
+		}
+	}
+	b.compoundType = types[r.IntN(len(types))]
+	b.wedgeIndex, b.wedgeSign, b.maskType = r.IntN(wedgeTypes), r.IntN(2), r.IntN(2)
+}
+
+// chooseInterIntra gives the current block, an inter block that
+// predicts from one reference frame without skip mode, inter-intra
+// prediction one time in three where the sequence enables it and the
+// block is from 8 × 8 to 32 × 32 samples, with a random interintra_mode,
+// and a random wedge_index for wedge_interintra one time in two.
+func chooseInterIntra(r *rand.Rand, t *tileCoder) {
+	b := &t.b
+	if !t.f.seq.EnableInterintraCompound || b.miSize < block8x8 || b.miSize > block32x32 || r.IntN(3) > 0 {
+		return
+	}
+	b.interintra, b.interintraMode = true, interIntraMode(r.IntN(interIntraModes))
+	b.wedgeInterintra, b.wedgeIndex = r.IntN(2) == 0, r.IntN(wedgeTypes)
 }
 
 // interSegment gives the current block of an inter frame, whose skip

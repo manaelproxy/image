@@ -24,13 +24,14 @@ package av1
 // of Section 5.11.18 and the syntax below it, with the contexts of
 // Section 8.3.2. A block is intra, or predicted by a translation from one
 // reference frame or, with compound prediction, from two, whose
-// predictions it averages or weights by their distances from the frame;
-// skip mode predicts so from the two reference frames that
-// skip_mode_params() chooses. The syntax of the tools that later parts
-// of the decoder add, masked compound prediction, inter-intra
-// prediction, overlapped block motion compensation and warped motion,
+// predictions it averages, weights by their distances from the frame or
+// blends with a wedge or by their difference; skip mode predicts so from
+// the two reference frames that skip_mode_params() chooses. A block that
+// predicts from one reference frame may blend its prediction with an
+// intra prediction. The syntax of the tools that later parts of the
+// decoder add, overlapped block motion compensation and warped motion,
 // is read where it is coded, and a block that uses one of them returns
-// an UnsupportedError; the writing direction codes that none is used.
+// an UnsupportedError; the writing direction codes that neither is used.
 // A reference frame may be of another size than the frame, as
 // frame_size_with_refs() and superres code it, which the inter
 // prediction scales.
@@ -305,11 +306,17 @@ func (t *tileCoder) interBlockModeInfo() {
 		u.temporal += b2i(t.stack.temporal)
 		if t.isCompound() {
 			u.compoundModes[b.yMode-nearestNearestMV]++
-			u.distance += b2i(b.compoundIdx == 0)
+			u.distance += b2i(b.compoundType == compoundDistance)
+			u.wedge += b2i(b.compoundType == compoundWedge)
+			u.diffWtd += b2i(b.compoundType == compoundDiffWtd)
 			u.unidirectional += b2i(sameDirection(b.refFrame[0], b.refFrame[1]))
 			u.skipMode += b2i(b.skipMode)
 		} else {
 			u.interModes[b.yMode-nearestMV]++
+		}
+		if b.interintra {
+			u.interIntraModes[b.interintraMode]++
+			u.wedgeInterIntra += b2i(b.wedgeInterintra)
 		}
 	}
 }
@@ -684,24 +691,44 @@ func (t *tileCoder) assignMV() {
 }
 
 // interIntra codes read_interintra_mode( isCompound ), Section 5.11.28,
-// whose interintra returns an UnsupportedError if it is set; the writing
-// direction codes it unset.
+// and sets interintra, and for a block with inter-intra prediction
+// interintra_mode, wedge_interintra and, for a wedge, wedge_index, with
+// RefFrame[ 1 ] INTRA_FRAME: when writing, to those of the block, which
+// must be set only where the syntax codes interintra. AngleDeltaY,
+// AngleDeltaUV and use_filter_intra, which the syntax sets to 0, are 0
+// for every inter block.
 func (t *tileCoder) interIntra() {
 	b := &t.b
-	if b.skipMode || !t.f.seq.EnableInterintraCompound || t.isCompound() || b.miSize < block8x8 || b.miSize > block32x32 {
+	want := b.interintra
+	b.interintra = false
+	if !b.skipMode && t.f.seq.EnableInterintraCompound && !t.isCompound() && b.miSize >= block8x8 && b.miSize <= block32x32 {
+		// The contexts of Section 8.3.2: Size_Group[ MiSize ] - 1 for
+		// interintra and interintra_mode, MiSize for the others.
+		ctx := sizeGroup[b.miSize] - 1
+		b.interintra = t.symbol(t.cdf.interIntra[ctx][:], b2i(want)) == 1
+	}
+	if t.enc != nil && b.interintra != want {
+		panic("av1: encoder chose interintra where the syntax does not code it")
+	}
+	if !b.interintra {
 		return
 	}
-	if t.symbol(t.cdf.interIntra[sizeGroup[b.miSize]-1][:], 0) == 1 {
-		t.err = UnsupportedError("inter-intra prediction")
+	ctx := sizeGroup[b.miSize] - 1
+	b.interintraMode = interIntraMode(t.symbol(t.cdf.interIntraMode[ctx][:], int(b.interintraMode)))
+	b.refFrame[1] = intraFrame
+	b.wedgeInterintra = t.symbol(t.cdf.wedgeInterIntra[b.miSize][:], b2i(b.wedgeInterintra)) == 1
+	if b.wedgeInterintra {
+		b.wedgeIndex = t.symbol(t.cdf.wedgeIndex[b.miSize][:], b.wedgeIndex)
+		b.wedgeSign = 0
 	}
 }
 
 // motionMode codes read_motion_mode( isCompound ), Section 5.11.27,
 // which reads use_obmc or motion_mode where the block may use overlapped
-// block motion compensation or local warped motion: not with skip mode
-// or compound prediction. A block that uses either
-// returns an UnsupportedError, and so does one for which the syntax
-// reads motion_mode or use_obmc by the number of warp samples of
+// block motion compensation or local warped motion: not with skip mode,
+// compound prediction or inter-intra prediction. A block that uses
+// either returns an UnsupportedError, and so does one for which the
+// syntax reads motion_mode or use_obmc by the number of warp samples of
 // Section 7.10.4, which is that of warped motion; the writing direction
 // codes SIMPLE.
 func (t *tileCoder) motionMode() {
@@ -710,7 +737,7 @@ func (t *tileCoder) motionMode() {
 	case b.skipMode, !h.IsMotionModeSwitchable,
 		min(blockWidth(b.miSize), blockHeight(b.miSize)) < 8,
 		!h.ForceIntegerMV && (b.yMode == globalMV || b.yMode == globalGlobalMV) && h.GmType[b.refFrame[0]] > Translation,
-		t.isCompound(), !t.hasOverlappableCandidates():
+		t.isCompound(), b.refFrame[1] == intraFrame, !t.hasOverlappableCandidates():
 		return
 	case !h.ForceIntegerMV && h.AllowWarpedMotion && !t.isScaled(b.refFrame[0]):
 		// The syntax reads motion_mode unless NumSamples is 0, and
@@ -725,29 +752,58 @@ func (t *tileCoder) motionMode() {
 }
 
 // compoundType codes read_compound_type( isCompound ), Section 5.11.29,
-// for a block that uses neither inter-intra prediction nor
-// LOCALWARP, and sets comp_group_idx and compound_idx: 0 and 1 for
-// COMPOUND_AVERAGE, which skip mode uses, or for a compound block 0 and
-// 0 for COMPOUND_DISTANCE. A compound block whose comp_group_idx is 1,
-// whose prediction a mask blends, returns an UnsupportedError; the
-// writing direction codes it 0. When writing, compound_idx is
-// b.compoundIdx, which must be 1 without enable_jnt_comp.
+// for a block that does not use LOCALWARP, and sets comp_group_idx,
+// compound_idx and compound_type: COMPOUND_AVERAGE for skip mode; for a
+// compound block, with comp_group_idx 0, COMPOUND_AVERAGE or
+// COMPOUND_DISTANCE by compound_idx, and with comp_group_idx 1
+// COMPOUND_WEDGE, with wedge_index and wedge_sign, or COMPOUND_DIFFWTD,
+// with mask_type; and for another, COMPOUND_WEDGE or COMPOUND_INTRA by
+// wedge_interintra for a block with inter-intra prediction, and
+// COMPOUND_AVERAGE otherwise. When writing, the compound_type of a
+// compound block and the syntax elements of its mask are those of the
+// block, which must be ones the syntax can code.
 func (t *tileCoder) compoundType() {
 	seq, b := t.f.seq, &t.b
-	want := b.compoundIdx
+	want := b.compoundType
 	b.compGroupIdx, b.compoundIdx = 0, 1
-	if !b.skipMode && t.isCompound() {
-		if seq.EnableMaskedCompound && t.symbol(t.cdf.compGroupIdx[t.compGroupIdxCtx()][:], 0) == 1 {
-			b.compGroupIdx = 1
-			t.err = UnsupportedError("masked compound prediction")
-			return
+	switch {
+	case b.skipMode:
+		b.compoundType = compoundAverage
+	case t.isCompound():
+		masked := want == compoundWedge || want == compoundDiffWtd
+		if seq.EnableMaskedCompound {
+			b.compGroupIdx = t.symbol(t.cdf.compGroupIdx[t.compGroupIdxCtx()][:], b2i(masked))
 		}
-		if seq.EnableJntComp {
-			b.compoundIdx = t.symbol(t.cdf.compoundIdx[t.compoundIdxCtx()][:], want)
+		switch {
+		case b.compGroupIdx == 0:
+			b.compoundType = compoundAverage
+			if seq.EnableJntComp {
+				b.compoundIdx = t.symbol(t.cdf.compoundIdx[t.compoundIdxCtx()][:], b2i(want == compoundAverage))
+				if b.compoundIdx == 0 {
+					b.compoundType = compoundDistance
+				}
+			}
+		case wedgeBits[b.miSize] == 0:
+			b.compoundType = compoundDiffWtd
+		default:
+			b.compoundType = compoundType(t.symbol(t.cdf.compoundType[b.miSize][:], int(want)))
 		}
-	}
-	if t.enc != nil && t.isCompound() && b.compoundIdx != want {
-		panic("av1: encoder chose a compound_idx the syntax cannot code")
+		switch b.compoundType {
+		case compoundWedge:
+			b.wedgeIndex = t.symbol(t.cdf.wedgeIndex[b.miSize][:], b.wedgeIndex)
+			b.wedgeSign = t.literal(1, b.wedgeSign)
+		case compoundDiffWtd:
+			b.maskType = t.literal(1, b.maskType)
+		}
+		if t.enc != nil && b.compoundType != want {
+			panic("av1: encoder chose a compound_type the syntax cannot code")
+		}
+	case b.interintra && b.wedgeInterintra:
+		b.compoundType = compoundWedge
+	case b.interintra:
+		b.compoundType = compoundIntra
+	default:
+		b.compoundType = compoundAverage
 	}
 }
 

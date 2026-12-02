@@ -94,12 +94,13 @@ func refPredictCompound(seq *SequenceHeader, refs [2]*ycbcr.Planes, hints [2]uin
 // refBlockInterPrediction is the motion vector scaling process of
 // Section 7.11.3.3 and the block inter prediction process of Section
 // 7.11.3.4, as refPredictInter describes them, with the rounding
-// variables interRound0 and interRound1. It returns pred, in rows of w.
+// variables interRound0 and interRound1, for the subsampling of ref. It
+// returns pred, in rows of w.
 func refBlockInterPrediction(ref *ycbcr.Planes, frameW, frameH, plane, x, y, w, h int, mv motionVector, typ [2]InterpolationFilter, interRound0, interRound1 int) []int32 {
 	subX, subY := 0, 0
 	pix, stride := ref.Y, ref.YStride
 	if plane > 0 {
-		subX, subY = 1, 1
+		subX, subY = b2i(ref.SubsamplingX), b2i(ref.SubsamplingY)
 		pix, stride = ref.Cb, ref.CStride
 		if plane == 2 {
 			pix = ref.Cr
