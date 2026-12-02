@@ -25,17 +25,6 @@ import (
 	"io"
 )
 
-// FormatError reports that the input is not a valid JPEG XL codestream.
-type FormatError string
-
-func (e FormatError) Error() string { return "jxl: invalid format: " + string(e) }
-
-// UnsupportedError reports that the input is a valid codestream that this
-// package cannot handle yet.
-type UnsupportedError string
-
-func (e UnsupportedError) Error() string { return "jxl: unsupported feature: " + string(e) }
-
 // signature is the codestream signature 0xff 0x0a (Sneyers et al. 2025,
 // Section 3.1; kCodestreamMarker in libjxl's lib/jxl/headers.h).
 var signature = [2]byte{0xff, 0x0a}

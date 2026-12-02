@@ -24,7 +24,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"math/bits"
 	"reflect"
 	"slices"
 )
@@ -56,46 +55,6 @@ const max16BitBufferBits = 12
 // errBeyondLevel5 is returned for an image beyond the limits of size of
 // level 5.
 var errBeyondLevel5 = UnsupportedError("encoding an image beyond the size that level 5 allows")
-
-// ModularOptions are the options of EncodeModular.
-type ModularOptions struct {
-	// GroupDim is the size of the groups of the frame, 128, 256, 512 or
-	// 1024, or 0 for the size that the encoder chooses: a single group of
-	// 128 for an image that it holds, and groups of 256 otherwise.
-	GroupDim int
-}
-
-// EncodeModular returns a codestream of the headers h and a single
-// lossless Modular frame of the samples chans, with the options opts,
-// which may be nil for the defaults, and the level, 5 or 10, that the
-// codestream needs. The channels are those that DecodeModular
-// returns for the frame: the colour channels, one for a greyscale image
-// and three otherwise, and then each extra channel, of the size of the
-// image divided by 2^DimShift, rounded up. Their shifts are ignored.
-//
-// The headers are written as h gives them, except Modular16BitBuffers,
-// which the encoder sets: to true when every channel has 12 bits or
-// fewer, which level 5 needs, and to false otherwise. It returns an
-// UnsupportedError for headers that it does not write, XYB, floating-point
-// samples or more than 16 bits, a preview, an animation or extensions,
-// and for an image beyond the size that level 5 allows, and another
-// error for headers that do not survive coding, as a field that is out
-// of the range of its coding or not the default that a field which is
-// not coded takes, and for channels that do not match the headers or
-// samples outside the range of the bit depth or options that it does not
-// take.
-func EncodeModular(h *Headers, chans []Channel, opts *ModularOptions) ([]byte, int, error) {
-	o := encodeOptions{groupShift: -1}
-	if opts != nil && opts.GroupDim != 0 {
-		switch opts.GroupDim {
-		case 128, 256, 512, 1024:
-			o.groupShift = bits.Len(uint(opts.GroupDim)) - 8
-		default:
-			return nil, 0, fmt.Errorf("jxl: groups of %d", opts.GroupDim)
-		}
-	}
-	return encodeModular(h, chans, o)
-}
 
 // encodeOptions are the choices of the encoder that tests make in its
 // place.
