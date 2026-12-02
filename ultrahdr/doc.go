@@ -98,7 +98,17 @@
 // an Image without a profile is written without one, which a decoder takes
 // as sRGB, so EncodeAll rejects primaries other than BT709 without a
 // profile, and a caller with a Display P3 or BT.2100 SDR rendition gives
-// the profile of that colour space. EXIF metadata is not written.
+// the profile of that colour space.
+//
+// EncodeAll also writes the Exif and XMP metadata of the primary image,
+// Image.Exif and Image.XMP, which DecodeAll does not return yet. The Exif
+// is written as it is given, in the APP1 segment that JPEG files hold it
+// in. The primary image of a file with a gain map has one XMP packet, which
+// holds the GContainer directory, so EncodeAll parses Image.XMP as RDF/XML
+// and writes its properties into that packet, not its bytes; without a
+// gain map, the XMP is written as it is given. Neither is applied: the
+// values of their properties are not read, and an orientation in them is
+// not applied to the pixels.
 //
 // # Registration
 //

@@ -213,6 +213,130 @@ func TestUltraHDREncodeUltrahdrApp(t *testing.T) {
 	}
 }
 
+// ultrahdrTestXMP is an XMP packet with properties of several kinds, in
+// an xpacket wrapper, which EncodeAll merges into the packet of the
+// primary image of a file with a gain map.
+const ultrahdrTestXMP = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"
+    xmp:CreatorTool="manael.org/x/image">
+   <dc:title>
+    <rdf:Alt>
+     <rdf:li xml:lang="x-default">An Ultra HDR title</rdf:li>
+    </rdf:Alt>
+   </dc:title>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>`
+
+// jpegXMP returns the payload of the first APP1 segment of the XMP
+// namespace in the JPEG image of file, after the namespace, or nil. It
+// reads the marker segments before the first scan, as EncodeAll writes
+// them, without fill bytes.
+func jpegXMP(tb testing.TB, file []byte) []byte {
+	tb.Helper()
+	const ns = "http://ns.adobe.com/xap/1.0/\x00"
+	for i := 2; i+4 <= len(file) && file[i] == 0xff && file[i+1] != 0xda; {
+		n := int(file[i+2])<<8 | int(file[i+3])
+		payload := file[i+4 : i+2+n]
+		if file[i+1] == 0xe1 && bytes.HasPrefix(payload, []byte(ns)) {
+			return payload[len(ns):]
+		}
+		i += 2 + n
+	}
+	return nil
+}
+
+// TestUltraHDREncodeMetadata encodes an opaque corpus image with
+// ultrahdr.EncodeAll, with a gain map that ultrahdr.GenerateGainMap makes
+// and without one, and with Exif, XMP and both. ultrahdr_app must still
+// read a file with a gain map as an Ultra HDR file, reporting the metadata
+// that ultrahdr.DecodeAll returns, and decode its primary image; it reads
+// no file without a gain map. cwebp, which reads every file with libjpeg,
+// as an ordinary JPEG file, must read the Exif
+// byte for byte and the XMP packet that the file holds, as webpmux
+// extracts them from the WebP file that it writes: for a file without a
+// gain map the XMP as given, and for one with a gain map the packet merged
+// with the container's, which holds the caller's values.
+func TestUltraHDREncodeMetadata(t *testing.T) {
+	ultrahdrApp.resolve(t)
+	var c imagetest.Case
+	for _, cs := range imagetest.Corpus() {
+		b := cs.Image.Bounds()
+		if imagetest.Opaque(cs.Image) && b.Dx() >= 8 && b.Dy() >= 8 && b.Dx()*b.Dy() <= 256*192 {
+			c = cs
+			break
+		}
+	}
+	b := c.Image.Bounds()
+	w, h := b.Dx(), b.Dy()
+	opaque := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(opaque, opaque.Rect, c.Image, b.Min, draw.Src)
+	_, _, _, target := generatePair(opaque, false)
+	hdr := &ultrahdr.LinearImage{Pix: target.Pix, Stride: target.Stride, Rect: target.Rect, Primaries: ultrahdr.BT709}
+	for _, gainMap := range []bool{false, true} {
+		for _, mc := range []struct {
+			name      string
+			exif, xmp []byte
+		}{
+			{"exif", webpTestExif, nil},
+			{"xmp", nil, []byte(ultrahdrTestXMP)},
+			{"all", webpTestExif, []byte(ultrahdrTestXMP)},
+		} {
+			t.Run(fmt.Sprintf("%s/gain-map=%t/%s", c.Name, gainMap, mc.name), func(t *testing.T) {
+				m := &ultrahdr.Image{Base: opaque}
+				if gainMap {
+					var err error
+					if m, err = ultrahdr.GenerateGainMap(opaque, hdr, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				m.Exif, m.XMP = mc.exif, mc.xmp
+				var buf bytes.Buffer
+				if err := ultrahdr.EncodeAll(&buf, m, &ultrahdr.Options{Quality: 95, GainMapQuality: 95}); err != nil {
+					t.Fatal(err)
+				}
+				file := buf.Bytes()
+				d, err := ultrahdr.DecodeAll(bytes.NewReader(file))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if gainMap {
+					if d.GainMap == nil {
+						t.Fatalf("no gain map: %v", d.GainMapError)
+					}
+					probed := ultrahdrProbe(t, file)
+					checkMetadata(t, d.Metadata, &probed, probeTol)
+					sdr := ultrahdrDecodeSDR(t, file, w, h)
+					if psnr, err := imagetest.PSNR(d.Base, sdr); err != nil || psnr < sdrPSNRFloor {
+						t.Errorf("libjpeg-turbo's primary image is at %.1f dB from image/jpeg's (%v)", psnr, err)
+					}
+				}
+
+				xmp := jpegXMP(t, file)
+				switch {
+				case len(mc.xmp) == 0 && !gainMap:
+					xmp = nil
+				case !gainMap && !bytes.Equal(xmp, mc.xmp):
+					t.Errorf("XMP %q, want it as given", xmp)
+				case gainMap && len(mc.xmp) != 0:
+					for _, v := range []string{`hdrgm:Version="1.0"`, "Container:Directory", `="manael.org/x/image"`, ">An Ultra HDR title<"} {
+						if !bytes.Contains(xmp, []byte(v)) {
+							t.Errorf("merged XMP has no %s:\n%s", v, xmp)
+						}
+					}
+				}
+				dir := t.TempDir()
+				writeFile(t, dir, "in.jpg", file)
+				cwebp.run(t, dir, "-quiet", "-metadata", "exif,xmp", "-o", "out.webp", "--", "in.jpg")
+				checkWebPMuxMetadata(t, readFile(t, filepath.Join(dir, "out.webp")), nil, mc.exif, xmp)
+			})
+		}
+	}
+}
+
 // BenchmarkUltraHDREncode measures ultrahdr.GenerateGainMap followed by
 // ultrahdr.EncodeAll, and ultrahdr_app encoding the same SDR and HDR
 // renditions, on the opaque images of the benchmark corpus, with an HDR

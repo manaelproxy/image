@@ -56,6 +56,24 @@ type Options struct {
 // field counts itself, ITU-T T.81, B.1.1.4.
 const maxSegment = 0xffff - 2
 
+// maxMetadata is the largest ICC profile, Exif or XMP that EncodeAll
+// writes, the bound of every codec of the module.
+const maxMetadata = 16 << 20
+
+// maxExif is the most Exif that its APP1 segment holds after the Exif
+// identifier, and maxXMP the largest XMP packet that its APP1 segment
+// holds after the XMP namespace.
+const (
+	maxExif = maxSegment - len(exifSignature)
+	maxXMP  = maxSegment - len(xmpNamespace)
+)
+
+// The byte-order marks that start TIFF-structured Exif data.
+var (
+	exifLittleEndian = []byte("II*\x00")
+	exifBigEndian    = []byte("MM\x00*")
+)
+
 // maxJPEGSide is the widest and tallest image that a JPEG frame header
 // holds, ITU-T T.81, B.2.2, and image/jpeg encodes.
 const maxJPEGSide = 0xffff
@@ -76,9 +94,11 @@ const maxJPEGSide = 0xffff
 // alone would write it. EncodeAll then writes the marker segments of
 // Ultra HDR around the coded data that image/jpeg writes:
 //
-//   - In the primary image, after SOI: an APP1 segment with the XMP
-//     packet, which holds hdrgm:Version and the GContainer directory that
-//     locates the gain map image ("Container element"); an APP2 segment
+//   - In the primary image, after SOI: an APP1 segment with m.Exif after
+//     the identifier "Exif\x00\x00", unless it is empty; an APP1 segment
+//     with the XMP packet, which holds hdrgm:Version and the GContainer
+//     directory that locates the gain map image ("Container element"),
+//     and the properties of m.XMP, as below; an APP2 segment
 //     with the ISO 21496-1 version, which the primary image carries for
 //     "ISO 21496-1 Compatibility"; the APP2 segments of m.ICCProfile; and
 //     an APP2 MPF segment that lists both images ("MPF storage of the gain
@@ -95,9 +115,20 @@ const maxJPEGSide = 0xffff
 // whichever it reads. That is within 2^-33 of a value of m.Metadata of
 // magnitude at most 1, and within 2^-31 of a larger one, relatively.
 //
-// An Image whose GainMap is nil is written as a JPEG file with its ICC
-// profile and no gain map, which DecodeAll reads as such; its Metadata must
-// be nil too. GainMapError is ignored.
+// The primary image of a file with a gain map has one XMP packet, in one
+// APP1 segment, so the properties of m.XMP are written into the packet
+// that holds the directory: EncodeAll parses m.XMP as RDF/XML with encoding/xml and
+// writes its properties in the packet's rdf:Description element, after
+// hdrgm:Version and the directory, with the same names, values and
+// languages, but not its bytes: the prefixes of its namespaces, its white
+// space between properties, its comments and its xpacket wrapper are not
+// kept. Extended XMP, which would continue a packet in further segments,
+// is not written.
+//
+// An Image whose GainMap is nil is written as a JPEG file with its Exif,
+// its XMP as it is given, in an APP1 segment of its own, and its ICC
+// profile, and no gain map, which DecodeAll reads as such; its Metadata
+// must be nil too. GainMapError is ignored.
 //
 // EncodeAll checks m before writing anything, and returns a FormatError
 // for what the format cannot hold: no base image, an empty one or one
@@ -105,14 +136,26 @@ const maxJPEGSide = 0xffff
 // ratio than the base image, metadata that breaks the constraints of "HDR
 // Gain map metadata" or that ISO 21496-1 fractions cannot hold, a gain map
 // without metadata or metadata without one, an ICC profile too large for
-// 255 segments or that names other primaries than m.Primaries, and a file
-// of 4 GiB or more, which MPF cannot locate. It returns an
-// UnsupportedError for what DecodeAll would not read back, a gain map
-// larger than the base image, for Primaries other than BT709 without an
-// ICC profile, since the package generates none and a JPEG file without
-// one is read as sRGB, and, where an int is 32 bits, for a file of 2 GiB
-// or more, which a byte slice cannot hold for it to keep in memory.
-// Errors from image/jpeg and from w are returned as they are.
+// 255 segments or that names other primaries than m.Primaries, Exif that
+// does not start with a byte-order mark, "II*\x00" or "MM\x00*", or that
+// is larger than the 65527 bytes that its segment holds after the
+// identifier, XMP that its segment does not hold, and a file of 4 GiB or
+// more, which MPF cannot locate. XMP without a gain map fits its segment
+// when it is at most 65504 bytes long. For an image with a gain map, the
+// XMP must also be RDF/XML of the form that XMP uses, and use neither the
+// hdrgm namespace nor the Container and Item ones, whose properties
+// EncodeAll writes itself, and the merged packet must fit, counting ten
+// digits for the length of the gain map image, so that whether it fits
+// does not depend on how image/jpeg compresses that image.
+//
+// EncodeAll returns an UnsupportedError for an ICC profile, Exif or XMP
+// of more than 16 MiB, the bound of every codec of the module, and for
+// what DecodeAll would not read back: a gain map larger than the base
+// image, Primaries other than BT709 without an ICC profile, since the
+// package generates none and a JPEG file without one is read as sRGB,
+// and, where an int is 32 bits, a file of 2 GiB or more, which a byte
+// slice cannot hold for it to keep in memory. Errors from image/jpeg and
+// from w are returned as they are.
 //
 // EncodeAll keeps the whole file in memory before writing it, since the
 // primary image records the size of the gain map image and its own size:
@@ -142,6 +185,10 @@ func encode(m *Image, o *Options) ([]byte, error) {
 	if bb.Empty() || bb.Dx() > maxJPEGSide || bb.Dy() > maxJPEGSide {
 		return nil, FormatError(fmt.Sprintf("base image of %dx%d is not from 1x1 to %dx%d", bb.Dx(), bb.Dy(), maxJPEGSide, maxJPEGSide))
 	}
+	extra, err := checkMetadata(m)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkColour(m); err != nil {
 		return nil, err
 	}
@@ -165,7 +212,6 @@ func encode(m *Image, o *Options) ([]byte, error) {
 		if err := md.Validate(); err != nil {
 			return nil, publicError(err)
 		}
-		var err error
 		if iso, err = toISO(&md); err != nil {
 			return nil, err
 		}
@@ -182,7 +228,11 @@ func encode(m *Image, o *Options) ([]byte, error) {
 		return nil, err
 	}
 	if m.GainMap == nil {
-		p := appendICC(append([]byte(nil), base[:2]...), m.ICCProfile)
+		p := appendExif(append([]byte(nil), base[:2]...), m.Exif)
+		if len(m.XMP) != 0 {
+			p = appendSegment(p, markerAPP1, xmpNamespace, m.XMP)
+		}
+		p = appendICC(p, m.ICCProfile)
 		n, err := fileSize(maxBuffer, false, len(p), len(base)-2)
 		if err != nil {
 			return nil, err
@@ -206,7 +256,8 @@ func encode(m *Image, o *Options) ([]byte, error) {
 
 	var p []byte
 	p = append(p, base[:2]...)
-	p = appendSegment(p, markerAPP1, xmpNamespace, primaryXMP(len(gainMap)))
+	p = appendExif(p, m.Exif)
+	p = appendSegment(p, markerAPP1, xmpNamespace, primaryXMP(int64(len(gainMap)), extra))
 	p = appendSegment(p, markerAPP2, isoNamespace, []byte{0, 0, 0, 0})
 	p = appendICC(p, m.ICCProfile)
 	// The MP endian field follows the marker, the length and "MPF\0".
@@ -248,6 +299,66 @@ func fileSize(limit uint64, mpf bool, sizes ...int) (uint64, error) {
 		return 0, UnsupportedError(fmt.Sprintf("a file of %d bytes, more than the %d that a byte slice holds", total, limit))
 	}
 	return total, nil
+}
+
+// checkMetadata checks the ICC profile, the Exif and the XMP of m against
+// the bounds of the module and the segments that hold them, and returns
+// the properties of the XMP for an image with a gain map, whose packet
+// primaryXMP merges them into. Exif is written as the APP1 segment that
+// JPEG files hold it in, after an Exif identifier, and so must start with
+// the byte-order mark of TIFF-structured data, without that identifier.
+// The XMP of an image with a gain map is parsed by parseRDF, and must
+// hold no property in the namespaces whose properties primaryXMP writes
+// itself, hdrgm, Container and Item. Its merged packet is measured with
+// an Item:Length of ten digits, the most that a file smaller than 4 GiB
+// takes, since the gain map image is not encoded yet.
+func checkMetadata(m *Image) (*rdfPacket, error) {
+	for _, item := range []struct {
+		name string
+		data []byte
+	}{{"ICC profile", m.ICCProfile}, {"Exif", m.Exif}, {"XMP", m.XMP}} {
+		if len(item.data) > maxMetadata {
+			return nil, UnsupportedError(fmt.Sprintf("%s of %d bytes, more than %d", item.name, len(item.data), maxMetadata))
+		}
+	}
+	if len(m.Exif) != 0 {
+		if !bytes.HasPrefix(m.Exif, exifLittleEndian) && !bytes.HasPrefix(m.Exif, exifBigEndian) {
+			return nil, FormatError("Exif does not start with a byte-order mark, II*\\x00 or MM\\x00*")
+		}
+		if len(m.Exif) > maxExif {
+			return nil, FormatError(fmt.Sprintf("Exif of %d bytes, more than the %d that an APP1 segment holds", len(m.Exif), maxExif))
+		}
+	}
+	if len(m.XMP) == 0 {
+		return nil, nil
+	}
+	if m.GainMap == nil {
+		if len(m.XMP) > maxXMP {
+			return nil, FormatError(fmt.Sprintf("XMP packet of %d bytes, more than the %d that an APP1 segment holds", len(m.XMP), maxXMP))
+		}
+		return nil, nil
+	}
+	extra, err := parseRDF(m.XMP)
+	if err != nil {
+		return nil, err
+	}
+	for _, ns := range extra.namespaces() {
+		if ns == nsHDRGM || ns == nsContainer || ns == nsItem {
+			return nil, FormatError(fmt.Sprintf("XMP uses the namespace %s, whose properties EncodeAll writes itself", ns))
+		}
+	}
+	if n := len(primaryXMP(math.MaxUint32, extra)); n > maxXMP {
+		return nil, FormatError(fmt.Sprintf("XMP packet of %d bytes once merged with the container's, more than the %d that an APP1 segment holds", n, maxXMP))
+	}
+	return extra, nil
+}
+
+// appendExif appends the APP1 segment of exif, if it is not empty.
+func appendExif(b, exif []byte) []byte {
+	if len(exif) == 0 {
+		return b
+	}
+	return appendSegment(b, markerAPP1, exifSignature, exif)
 }
 
 // checkColour checks the ICC profile and the primaries of m against each

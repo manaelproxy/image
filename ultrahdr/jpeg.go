@@ -48,12 +48,14 @@ const (
 // jpegr.cpp, and jpeg_extract_marker_payload in jpegdecoderhelper.cpp),
 // followed by the NUL that ends them in the segment. The ICC identifier
 // and the two bytes after it are described in icc.h, and the MPF
-// signature in multipictureformat.h.
+// signature in multipictureformat.h. The Exif identifier is the one that
+// JPEG files put before the TIFF-structured Exif data in an APP1 segment.
 const (
-	xmpNamespace = "http://ns.adobe.com/xap/1.0/\x00"
-	isoNamespace = "urn:iso:std:iso:ts:21496:-1\x00"
-	iccSignature = "ICC_PROFILE\x00"
-	mpfSignature = "MPF\x00"
+	exifSignature = "Exif\x00\x00"
+	xmpNamespace  = "http://ns.adobe.com/xap/1.0/\x00"
+	isoNamespace  = "urn:iso:std:iso:ts:21496:-1\x00"
+	iccSignature  = "ICC_PROFILE\x00"
+	mpfSignature  = "MPF\x00"
 )
 
 // jpegImage is what the decoder reads from the marker segments of one JPEG

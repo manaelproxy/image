@@ -23,10 +23,13 @@ package ultrahdr
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"math"
+	"slices"
+	"strings"
 	"testing"
 
 	"manael.org/x/image/internal/gainmap"
@@ -438,5 +441,216 @@ func TestFileSize(t *testing.T) {
 		if _, err := fileSize(maxBuffer, true, 1<<30, 1<<30); !errors.As(err, &ue) {
 			t.Errorf("fileSize of 2 GiB: %v, want an UnsupportedError", err)
 		}
+	}
+}
+
+// segment is a marker segment of a JPEG image.
+type segment struct {
+	marker  byte
+	payload []byte
+}
+
+// headerSegments returns the marker segments of the JPEG image at the
+// start of b from SOI to its first scan, which image/jpeg and EncodeAll
+// write without fill bytes or extraneous data.
+func headerSegments(t *testing.T, b []byte) []segment {
+	t.Helper()
+	var segs []segment
+	for i := 2; ; {
+		if i+4 > len(b) || b[i] != 0xff {
+			t.Fatalf("no marker segment at offset %d", i)
+		}
+		m, n := b[i+1], int(b[i+2])<<8|int(b[i+3])
+		segs = append(segs, segment{m, b[i+4 : i+2+n]})
+		if m == markerSOS {
+			return segs
+		}
+		i += 2 + n
+	}
+}
+
+// testExif is big-endian Exif of a TIFF header and an empty IFD.
+var testExif = []byte("MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00")
+
+// TestEncodeAllMetadata checks the segments that EncodeAll writes for the
+// Exif and XMP of an image with and without a gain map: Exif in the first
+// segment after SOI, XMP after it, and the ISO 21496-1 version, the ICC
+// profile and MPF after that; the XMP as given without a gain map, and
+// merged with the container's otherwise, which DecodeAll reads.
+func TestEncodeAllMetadata(t *testing.T) {
+	icc := testICC(map[string][]byte{"cicp": cicpTag(1)})
+	xmps := []string{
+		testXMP,
+		`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`,
+		`<rdf:RDF xmlns:rdf="` + nsRDF + `"><rdf:Description rdf:about="" xmlns:a="u:a" a:b="c"/></rdf:RDF>`,
+	}
+	for _, gainMap := range []bool{false, true} {
+		for _, exif := range [][]byte{nil, testExif, []byte("II*\x00")} {
+			for _, xmp := range append([]string{""}, xmps...) {
+				name := fmt.Sprintf("gain-map=%t/exif=%d/xmp=%d", gainMap, len(exif), len(xmp))
+				t.Run(name, func(t *testing.T) {
+					m := &Image{Base: testRGBA(image.Rect(0, 0, 32, 24)), ICCProfile: icc, Exif: exif}
+					if xmp != "" {
+						m.XMP = []byte(xmp)
+					}
+					if gainMap {
+						m.GainMap, m.Metadata = testGray(8, 6), publicMetadata(&testMetadata)
+					}
+					file := encodeAll(t, m, nil)
+					d, err := DecodeAll(bytes.NewReader(file))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if (d.GainMap != nil) != gainMap || d.GainMapError != nil || !bytes.Equal(d.ICCProfile, icc) {
+						t.Fatalf("DecodeAll: gain map %v, %v, ICC profile of %d bytes", d.GainMap, d.GainMapError, len(d.ICCProfile))
+					}
+					segs := headerSegments(t, file)
+					var app []segment
+					for _, s := range segs {
+						if s.marker == markerAPP1 || s.marker == markerAPP2 {
+							app = append(app, s)
+						}
+					}
+					var want []string
+					if len(exif) != 0 {
+						want = append(want, exifSignature)
+					}
+					if len(xmp) != 0 || gainMap {
+						want = append(want, xmpNamespace)
+					}
+					if gainMap {
+						want = append(want, isoNamespace)
+					}
+					want = append(want, iccSignature)
+					if gainMap {
+						want = append(want, mpfSignature)
+					}
+					if len(app) != len(want) || segs[0].marker != app[0].marker {
+						t.Fatalf("%d APP1 and APP2 segments, want %q first", len(app), want)
+					}
+					for k, id := range want {
+						if !bytes.HasPrefix(app[k].payload, []byte(id)) {
+							t.Fatalf("APP segment %d starts with %q, want %q", k, app[k].payload[:min(len(app[k].payload), 12)], id)
+						}
+					}
+					if len(exif) != 0 && (app[0].marker != markerAPP1 || !bytes.Equal(app[0].payload[len(exifSignature):], exif)) {
+						t.Errorf("Exif segment % x, want the Exif % x", app[0].payload, exif)
+					}
+					primary, err := scanJPEG(file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					switch {
+					case !gainMap && !bytes.Equal(primary.xmp, m.XMP):
+						t.Errorf("XMP %q, want it as given", primary.xmp)
+					case gainMap && xmp != "":
+						p, err := parseRDF(m.XMP)
+						if err != nil {
+							t.Fatal(err)
+						}
+						q, err := parseRDF(primary.xmp)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if got, want := canonicalRDF(q, nsHDRGM, nsContainer), canonicalRDF(p); !slices.Equal(got, want) {
+							t.Errorf("merged XMP holds %q, want %q", got, want)
+						}
+					}
+					if gainMap {
+						gm, err := scanJPEG(file[primary.size:])
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, s := range headerSegments(t, file[primary.size:]) {
+							if s.marker == markerAPP1 && bytes.HasPrefix(s.payload, []byte(exifSignature)) {
+								t.Error("Exif in the gain map image")
+							}
+						}
+						if !bytes.Equal(gm.xmp, gainMapXMP(&testMetadata)) {
+							t.Errorf("gain map XMP %q", gm.xmp)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestEncodeAllMetadataErrors checks the errors that EncodeAll returns,
+// before writing anything, for Exif and XMP that it does not write, and
+// that it writes those at its bounds.
+func TestEncodeAllMetadataErrors(t *testing.T) {
+	big := func(prefix string, n int) []byte {
+		b := bytes.Repeat([]byte{'a'}, n)
+		copy(b, prefix)
+		return b
+	}
+	// An XMP packet with a property of n bytes, and the n that makes its
+	// merged packet as large as an APP1 segment holds.
+	sized := func(n int) []byte {
+		return fmt.Appendf(nil, `<rdf:RDF xmlns:rdf="%s"><rdf:Description xmlns:a="u:a" a:b="%s"/></rdf:RDF>`, nsRDF, strings.Repeat("v", n))
+	}
+	p, err := parseRDF(sized(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fits := maxXMP - len(primaryXMP(math.MaxUint32, p))
+	for _, tc := range []struct {
+		name    string
+		gainMap bool
+		icc     []byte
+		exif    []byte
+		xmp     []byte
+		want    error // nil, a FormatError or an UnsupportedError
+	}{
+		{"exif-without-byte-order-mark", false, nil, append([]byte(exifSignature), testExif...), nil, FormatError("")},
+		{"exif-short", false, nil, []byte("MM\x00"), nil, FormatError("")},
+		{"exif-largest", true, nil, big("II*\x00", maxExif), nil, nil},
+		{"exif-too-large-for-segment", false, nil, big("II*\x00", maxExif+1), nil, FormatError("")},
+		{"exif-too-large", false, nil, big("II*\x00", maxMetadata+1), nil, UnsupportedError("")},
+		{"icc-too-large", false, big("", maxMetadata+1), nil, nil, UnsupportedError("")},
+		{"xmp-largest", false, nil, nil, big("", maxXMP), nil},
+		{"xmp-too-large-for-segment", false, nil, nil, big("", maxXMP+1), FormatError("")},
+		{"xmp-too-large", true, nil, nil, big("", maxMetadata+1), UnsupportedError("")},
+		{"xmp-not-rdf", true, nil, nil, []byte("not XML"), FormatError("")},
+		{"xmp-not-rdf-without-gain-map", false, nil, nil, []byte("not XML"), nil},
+		{"xmp-hdrgm", true, nil, nil, []byte(`<rdf:RDF xmlns:rdf="` + nsRDF + `"><rdf:Description xmlns:h="` + nsHDRGM + `" h:Version="1.0"/></rdf:RDF>`), FormatError("")},
+		{"xmp-hdrgm-without-gain-map", false, nil, nil, []byte(`<rdf:RDF xmlns:rdf="` + nsRDF + `"><rdf:Description xmlns:h="` + nsHDRGM + `" h:Version="1.0"/></rdf:RDF>`), nil},
+		{"xmp-container", true, nil, nil, []byte(`<rdf:RDF xmlns:rdf="` + nsRDF + `" xmlns:a="u:a"><rdf:Description><a:b><c:Directory xmlns:c="` + nsContainer + `"/></a:b></rdf:Description></rdf:RDF>`), FormatError("")},
+		{"xmp-item", true, nil, nil, []byte(`<rdf:RDF xmlns:rdf="` + nsRDF + `" xmlns:a="u:a"><rdf:Description><a:b xmlns:i="` + nsItem + `" i:Length="1"/></rdf:Description></rdf:RDF>`), FormatError("")},
+		{"xmp-merged-largest", true, nil, nil, sized(fits), nil},
+		{"xmp-merged-too-large", true, nil, nil, sized(fits + 1), FormatError("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Image{Base: testRGBA(image.Rect(0, 0, 16, 12)), ICCProfile: tc.icc, Exif: tc.exif, XMP: tc.xmp}
+			if tc.gainMap {
+				m.GainMap, m.Metadata = testGray(4, 3), publicMetadata(&testMetadata)
+			}
+			var buf bytes.Buffer
+			err := EncodeAll(&buf, m, nil)
+			var fe FormatError
+			var ue UnsupportedError
+			switch tc.want.(type) {
+			case nil:
+				if err != nil {
+					t.Fatalf("EncodeAll: %v", err)
+				}
+				if _, err := DecodeAll(&buf); err != nil {
+					t.Errorf("DecodeAll: %v", err)
+				}
+				return
+			case FormatError:
+				if !errors.As(err, &fe) {
+					t.Errorf("EncodeAll: %v (%T), want a FormatError", err, err)
+				}
+			case UnsupportedError:
+				if !errors.As(err, &ue) {
+					t.Errorf("EncodeAll: %v (%T), want an UnsupportedError", err, err)
+				}
+			}
+			if buf.Len() != 0 {
+				t.Error("EncodeAll wrote before returning an error")
+			}
+		})
 	}
 }
