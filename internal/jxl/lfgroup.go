@@ -148,8 +148,12 @@ const (
 // h, with r, the reader of its section, in the order that the section
 // codes it (ProcessDCGroup in libjxl's lib/jxl/dec_frame.cc): the LF
 // image, the Modular channels of the frame that the LF group codes, and
-// the metadata of its blocks.
-func (lf *LF) decodeGroup(r *bitReader, h *Headers, fr *Frame, i int) (*LFGroup, error) {
+// the metadata of its blocks. A frame that uses an LF frame codes no LF
+// image, which is then the region of lfImage, and every block takes the
+// first context of the ranges of the LF samples, as libjxl's decoder
+// fills them with zeros (InitializePassesSharedState in
+// lib/jxl/passes_state.cc).
+func (lf *LF) decodeGroup(r *bitReader, h *Headers, fr *Frame, i int, lfImage *[3]Plane) (*LFGroup, error) {
 	d := &fr.Dimensions
 	gd := int(d.GroupDim)
 	gx, gy := i%int(d.LFGroupsX), i/int(d.LFGroupsX)
@@ -157,7 +161,15 @@ func (lf *LF) decodeGroup(r *bitReader, h *Headers, fr *Frame, i int) (*LFGroup,
 	g.Width = min(gd, int(d.BlocksX)-g.X0)
 	g.Height = min(gd, int(d.BlocksY)-g.Y0)
 	bitDepth := int(h.Metadata.BitDepth.BitsPerSample)
-	if err := lf.decodeLF(r, g, &fr.Header, d.lfStream(i), bitDepth); err != nil {
+	if lfImage != nil {
+		for c, p := range lfImage {
+			g.LF[c] = Plane{Width: g.Width, Height: g.Height, Pix: make([]float32, g.Width*g.Height)}
+			for y := range g.Height {
+				copy(g.LF[c].Pix[y*g.Width:(y+1)*g.Width], p.Pix[(g.Y0+y)*p.Width+g.X0:])
+			}
+		}
+		g.lfContexts = make([]uint8, g.Width*g.Height)
+	} else if err := lf.decodeLF(r, g, &fr.Header, d.lfStream(i), bitDepth); err != nil {
 		return nil, err
 	}
 	if err := lf.modular.decodeLFGroup(r, i); err != nil {

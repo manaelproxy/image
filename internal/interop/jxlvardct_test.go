@@ -990,29 +990,33 @@ func orient(p jxl.Plane, o uint32) jxl.Plane {
 	out := jxl.Plane{Width: ow, Height: oh, Pix: make([]float32, ow*oh)}
 	for y := range oh {
 		for x := range ow {
-			var v float32
-			switch o {
-			case 1:
-				v = at(x, y)
-			case 2:
-				v = at(w-1-x, y)
-			case 3:
-				v = at(w-1-x, h-1-y)
-			case 4:
-				v = at(x, h-1-y)
-			case 5:
-				v = at(y, x)
-			case 6:
-				v = at(y, h-1-x)
-			case 7:
-				v = at(w-1-y, h-1-x)
-			case 8:
-				v = at(w-1-y, x)
-			}
-			out.Pix[y*ow+x] = v
+			out.Pix[y*ow+x] = at(orientSource(x, y, w, h, o))
 		}
 	}
 	return out
+}
+
+// orientSource returns the position in an image of w × h pixels of the
+// pixel at x, y of the image that orientation o of the image headers
+// turns it into.
+func orientSource(x, y, w, h int, o uint32) (int, int) {
+	switch o {
+	case 2:
+		return w - 1 - x, y
+	case 3:
+		return w - 1 - x, h - 1 - y
+	case 4:
+		return x, h - 1 - y
+	case 5:
+		return y, x
+	case 6:
+		return y, h - 1 - x
+	case 7:
+		return w - 1 - y, h - 1 - x
+	case 8:
+		return w - 1 - y, x
+	}
+	return x, y
 }
 
 // TestJXLVarDCTColorJPEG reconstructs the colour channels of the VarDCT

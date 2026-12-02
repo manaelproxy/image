@@ -415,18 +415,7 @@ func FuzzDecodeVarDCT(f *testing.F) {
 	for _, cs := range codestreams {
 		f.Add(cs)
 	}
-	h, fh := varDCTHeaders(64, 64)
-	v := &testVarDCT{h: h, f: fh, quant: quantizer{globalScale: 1000, quantLF: 16}, groups: []testLFGroup{dct8Group(8, 8)}}
-	cs, _, _ := v.encode(f)
-	f.Add(cs)
-	for _, v := range []*testVarDCT{
-		histogramFrame(nil, nil),
-		hfTestFrame(Passes{NumPasses: 2, Shift: []uint32{1, 0}}, &testHF{numHistograms: 1, passes: []testHFPass{
-			{groups: []testHFGroup{{values: []uint32{2, p(5), 0, p(-2), 0, 1, p(1), 1, p(-3), 0, 0, 0, 1, 0, p(4), 0}}}},
-			{orders: lehmerOrders(1, []uint32{0}, []uint32{2, 1, 0}, []uint32{0}), groups: []testHFGroup{{values: make([]uint32, 9)}}},
-		}}),
-	} {
-		cs, _, _ := v.encode(f)
+	for _, cs := range varDCTSeeds(f) {
 		f.Add(cs)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -484,10 +473,34 @@ func FuzzDecodeVarDCT(f *testing.F) {
 	})
 }
 
+// varDCTSeeds returns the codestreams of VarDCT frames that the tests
+// write, of DCT8 varblocks, of several HF histograms, and of HF
+// coefficients in two passes, as seeds of FuzzDecodeVarDCT and
+// FuzzDecode.
+func varDCTSeeds(f *testing.F) [][]byte {
+	h, fh := varDCTHeaders(64, 64)
+	frames := []*testVarDCT{
+		{h: h, f: fh, quant: quantizer{globalScale: 1000, quantLF: 16}, groups: []testLFGroup{dct8Group(8, 8)}},
+		histogramFrame(nil, nil),
+		hfTestFrame(Passes{NumPasses: 2, Shift: []uint32{1, 0}}, &testHF{numHistograms: 1, passes: []testHFPass{
+			{groups: []testHFGroup{{values: []uint32{2, p(5), 0, p(-2), 0, 1, p(1), 1, p(-3), 0, 0, 0, 1, 0, p(4), 0}}}},
+			{orders: lehmerOrders(1, []uint32{0}, []uint32{2, 1, 0}, []uint32{0}), groups: []testHFGroup{{values: make([]uint32, 9)}}},
+		}}),
+	}
+	var seeds [][]byte
+	for _, v := range frames {
+		cs, _, _ := v.encode(f)
+		seeds = append(seeds, cs)
+	}
+	return seeds
+}
+
 // FuzzDecode decodes a codestream to its image, which must have a channel
 // of samples of the size of the image for each channel it has, held as
-// their bit depth says. It skips images and frames of more than
-// maxFuzzSamples samples, as FuzzDecodeModular does.
+// their bit depth says. It starts from the fixtures, lossless and lossy,
+// and the Modular and VarDCT frames that the tests write. It skips images
+// and frames of more than maxFuzzSamples samples, as FuzzDecodeModular
+// does.
 func FuzzDecode(f *testing.F) {
 	codestreams, _ := fixtureCodestreams(f)
 	for _, cs := range codestreams {
@@ -495,6 +508,9 @@ func FuzzDecode(f *testing.F) {
 	}
 	for _, g := range groupedFrames(f) {
 		cs, _, _ := g.encode(f)
+		f.Add(cs)
+	}
+	for _, cs := range varDCTSeeds(f) {
 		f.Add(cs)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {

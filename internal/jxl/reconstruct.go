@@ -54,6 +54,30 @@ import "errors"
 // dequantisation matrices of the transform types it uses and the
 // coefficients of its largest varblock.
 func ReconstructColor(h *Headers, fr *Frame, lf *LF, hf *HF) ([3]Plane, error) {
+	out, err := lf.reconstruct(h, fr, hf)
+	if err != nil {
+		return out, err
+	}
+	switch fr.Header.ColorTransform {
+	case ColorTransformXYB:
+		m := h.Transform.OpsinInverse
+		if m == nil {
+			m = &defaultOpsinInverse
+		}
+		xybToLinear(&out, m, h.Metadata.ToneMapping.IntensityTarget)
+	case ColorTransformYCbCr:
+		ycbcrToRGB(&out)
+	}
+	return out, nil
+}
+
+// reconstruct reconstructs the colour channels of the VarDCT frame fr as
+// ReconstructColor does, up to the restoration filters, and returns them
+// before the colour transform: X, Y and B, Cb, Y and Cr, or the channels
+// as coded. The LF image of a frame that uses an LF frame, which that
+// frame filtered, is not smoothed (FrameDecoder::FinalizeDC in libjxl's
+// lib/jxl/dec_frame.cc).
+func (lf *LF) reconstruct(h *Headers, fr *Frame, hf *HF) ([3]Plane, error) {
 	var out [3]Plane
 	f := &fr.Header
 	if f.Encoding != VarDCT {
@@ -63,7 +87,7 @@ func ReconstructColor(h *Headers, fr *Frame, lf *LF, hf *HF) ([3]Plane, error) {
 	cs := f.ChromaSubsampling
 
 	lfImage := lf.image(fr)
-	if f.Flags&FlagSkipAdaptiveLFSmoothing == 0 && cs.Is444() {
+	if f.Flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) == 0 && cs.Is444() {
 		smoothLF(&lfImage, lf.quant.lfSteps(&lf.lfFactors))
 	}
 
@@ -93,16 +117,6 @@ func ReconstructColor(h *Headers, fr *Frame, lf *LF, hf *HF) ([3]Plane, error) {
 		invSigma = lf.epfInvSigma(fr)
 	}
 	restore(&out, &f.Filter, invSigma, int(d.BlocksX))
-	switch f.ColorTransform {
-	case ColorTransformXYB:
-		m := h.Transform.OpsinInverse
-		if m == nil {
-			m = &defaultOpsinInverse
-		}
-		xybToLinear(&out, m, h.Metadata.ToneMapping.IntensityTarget)
-	case ColorTransformYCbCr:
-		ycbcrToRGB(&out)
-	}
 	return out, nil
 }
 
