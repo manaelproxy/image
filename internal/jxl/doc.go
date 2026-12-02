@@ -30,9 +30,10 @@
 // with the entropy encoder that the image encoders will share. It decodes
 // the channels of a Modular frame, from all of its sections, and undoes
 // its transforms, and decodes a still image of a single Modular frame to
-// its samples. It decodes the LF image, the metadata of the blocks and
-// the quantised HF coefficients of a VarDCT frame, and reconstructs its
-// colour channels from them, before the restoration filters. It encodes
+// its samples, with the restoration filters that the frame asks for. It
+// decodes the LF image, the metadata of the blocks and the quantised HF
+// coefficients of a VarDCT frame, and reconstructs its colour channels
+// from them, with the restoration filters. It encodes
 // the channels of an image of any size that level 5 allows as a lossless
 // Modular frame, in groups, with the RCT and palettes that make each
 // smallest, and writes an image.Image as such a frame in a file.
@@ -479,16 +480,60 @@
 // transform data, scaled so that 1 is the white of the intensity target;
 // and YCbCr to RGB as JFIF converts it, with the channels that it
 // subsamples upsampled first by three quarters of the nearer sample and
-// a quarter of the farther (Section 4.2.3). It does not apply the
-// restoration filters, which the frame header may ask for, or upsample a
-// frame. It returns an error for a Modular frame, and a FormatError for
-// a quantisation table whose weights are not valid, which DecodeHF
-// rejects first. What it allocates is
-// bounded by the blocks of the frame: about 24 bytes for each pixel of
-// the frame rounded up to whole blocks, the LF image twice, and at most
-// about 3 MB that do not depend on its size, for the dequantisation
-// matrices of the transform types it uses and the coefficients of its
-// largest varblock.
+// a quarter of the farther (Section 4.2.3). Before it converts them, it
+// applies the restoration filters that the frame header asks for, as
+// the next section describes. It does not upsample a frame. It returns
+// an error for a Modular frame, and a FormatError for a quantisation
+// table whose weights are not valid, which DecodeHF rejects first. What
+// it allocates is bounded by the blocks of the frame: about 24 bytes for
+// each pixel of the frame rounded up to whole blocks, 12 more while the
+// restoration filters apply, the LF image twice, 4 bytes for each block
+// for the sigma of the edge-preserving filter, and at most about 3 MB
+// that do not depend on its size, for the dequantisation matrices of
+// the transform types it uses and the coefficients of its largest
+// varblock.
+//
+// # Restoration filters
+//
+// The restoration filters of a frame (Sneyers et al. 2025, Section 7.2)
+// apply to its three colour channels at the size at which the frame codes
+// them, after the chroma is upsampled and before the colour transform,
+// in the order of the render pipeline of libjxl's decoder: the Gabor-like
+// transform, and then one to three iterations of the edge-preserving
+// filter. Each stage reads the output of the one before, mirrored at the
+// edges of the frame with the edge sample repeated, so the filters cross
+// the boundaries of groups.
+//
+// The Gabor-like transform (Section 7.2.1; GaborishStage in
+// lib/jxl/render_pipeline/stage_gaborish.cc) convolves each channel with
+// a 3 × 3 kernel of 1 at the centre, the first weight of the frame header
+// for the channel beside it and the second at the corners, divided by
+// its sum.
+//
+// The edge-preserving filter (Section 7.2.2; the stages of
+// lib/jxl/render_pipeline/stage_epf.cc) replaces each sample by the mean
+// of itself and of the samples around it, each weighed by
+// max(0, 1 − d · s / sigma), where d is its distance from the sample and
+// s a scale. One iteration weighs the four samples beside it by the sum
+// of the absolute differences between the plus sign of five samples
+// around each and that around the sample; a second then weighs them by
+// their own difference; and a third, first of all, weighs the twelve
+// samples within a Manhattan distance of 2 by the differences of their
+// plus signs. The differences of the three channels are summed, each
+// times the channel scale of the frame header, and the same weights
+// average the three channels. s is 1.65 times the sigma scale of the
+// iteration, times the border multiplier in the first and last row and
+// column of an 8 × 8 block. Sigma is that of each 8 × 8 block: in a
+// VarDCT frame, the quantisation multiplier of the frame header divided
+// by the global scale and the quantisation of the varblock, times the
+// factor of the sharpness of the block (ComputeSigma in lib/jxl/epf.cc),
+// and in a Modular frame the sigma of the frame header. A block whose
+// sigma is less than 0.3 is not filtered. libjxl's decoder ignores the
+// zero-flush fields of the frame header, and so does the package.
+//
+// The filters compute in float32 with the fused multiply-adds of
+// libjxl's stages, adding some terms in another order, and so differ
+// from libjxl's results by the rounding of float32.
 //
 // # Pixels
 //
@@ -526,17 +571,25 @@
 //     or not, adding weighted by alpha and multiplying, with the
 //     arithmetic of libjxl's PerformBlending, and the canvas that the
 //     frame does not cover is zero.
-//   - Where libjxl computes in floating point, to upsample or blend, the
-//     samples are its results, and integers of at most 16 bits are
-//     rounded from them to the nearest, half to even, as libjxl rounds
-//     them into a buffer of 16-bit samples; into one of 8 bits libjxl
-//     dithers them, which the package does not.
+//   - The colour channels of a frame with restoration filters are
+//     converted to floating point and filtered as the section above
+//     describes, with the sigma of the frame header for every block of
+//     the edge-preserving filter. The channel of a greyscale image is
+//     filtered as three equal ones, as libjxl's decoder copies it into
+//     R, G and B (ModularFrameDecoder::ModularImageToDecodedRect in
+//     lib/jxl/dec_modular.cc).
+//   - Where libjxl computes in floating point, to filter, upsample or
+//     blend, the samples are its results, within the rounding of float32
+//     for the filters, and integers of at most 16 bits are rounded from
+//     them to the nearest, half to even, as libjxl rounds them into a
+//     buffer of 16-bit samples; into one of 8 bits libjxl dithers them,
+//     which the package does not.
 //
 // The package returns an UnsupportedError for what it cannot decode yet:
 // an image of several frames, among them animations and layers that are
 // blended onto each other, a VarDCT frame, XYB or YCbCr in a Modular
-// frame, a frame that uses an LF frame, patches, splines and noise,
-// upsampling of the colour channels and the restoration filters.
+// frame, a frame that uses an LF frame, patches, splines and noise, and
+// upsampling of the colour channels.
 //
 // Decode takes untrusted input, and returns the errors of ParseFrame and
 // DecodeModular. What it allocates is bounded by the level of the
@@ -548,10 +601,13 @@
 // channel that it upsamples or blends takes, in addition, 4 bytes for
 // each of its samples at the resolution at which it is coded and for
 // each sample of the frame on the canvas, and a blended frame 4 bytes
-// for each sample of the canvas while it is converted. The channels of
-// the frame are released as each is converted. The work is a fixed
-// amount for each sample of the frame and of the canvas, of at most 25
-// multiply-adds to upsample one. An image or a frame of more samples
+// for each sample of the canvas while it is converted. A frame with
+// restoration filters takes 24 bytes for each sample of the frame while
+// its colour channels are filtered, and 4 for each 8 × 8 block. The
+// channels of the frame are released as each is converted. The work is
+// a fixed amount for each sample of the frame and of the canvas, of at
+// most 25 multiply-adds to upsample one and about 200 additions for each
+// iteration of the edge-preserving filter. An image or a frame of more samples
 // than an int can count on the platform, which only a 32-bit platform
 // reaches within a level, is unsupported.
 //

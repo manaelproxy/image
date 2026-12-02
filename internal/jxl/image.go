@@ -82,8 +82,6 @@ func checkRendered(fr *Frame) error {
 		return UnsupportedError("frame that uses an LF frame")
 	case f.Upsampling != 1:
 		return UnsupportedError("upsampling of the colour channels")
-	case f.Filter.Gaborish || f.Filter.EPFIterations != 0:
-		return UnsupportedError("restoration filters")
 	}
 	return nil
 }
@@ -115,6 +113,10 @@ type renderer struct {
 	numColor int
 	// width and height are the size of the frame.
 	width, height int
+	// filtered holds the colour channels in floating point once the
+	// restoration filters have applied to them, or is nil when the frame
+	// has none.
+	filtered []Plane
 }
 
 // render returns the image that the channels chans of frame fr decode to.
@@ -127,17 +129,22 @@ func render(h *Headers, fr *Frame, chans []Channel) (*Image, error) {
 		height:   int(fr.Dimensions.UpsampledHeight),
 	}
 	img := &Image{Width: int(h.Size.Width), Height: int(h.Size.Height), Channels: make([]Samples, len(chans))}
-	if needsBlending(r.f) {
+	blend := needsBlending(r.f)
+	// A frame that replaces the canvas has its size.
+	if !blend && (r.width != img.Width || r.height != img.Height) {
+		return nil, FormatError(fmt.Sprintf("frame of %d×%d replaces an image of %d×%d", r.width, r.height, img.Width, img.Height))
+	}
+	r.filter()
+	if blend {
 		r.blend(img)
 		return img, nil
 	}
-	// A frame that replaces the canvas has its size.
-	if r.width != img.Width || r.height != img.Height {
-		return nil, FormatError(fmt.Sprintf("frame of %d×%d replaces an image of %d×%d", r.width, r.height, img.Width, img.Height))
-	}
 	for c := range chans {
 		bd := r.bitDepth(c)
-		if r.upsampling(c) == 1 {
+		if c < len(r.filtered) {
+			img.Channels[c] = fromFloat(r.filtered[c].Pix, bd)
+			r.filtered[c].Pix = nil
+		} else if r.upsampling(c) == 1 {
 			img.Channels[c] = r.samples(c)
 		} else {
 			img.Channels[c] = fromFloat(r.plane(c, 0, 0, r.width, r.height), bd)
@@ -145,6 +152,38 @@ func render(h *Headers, fr *Frame, chans []Channel) (*Image, error) {
 		chans[c].Pix = nil
 	}
 	return img, nil
+}
+
+// filter applies the restoration filters of the frame, if it has any, to
+// its colour channels, converted to floating point into r.filtered
+// (Sneyers et al. 2025, Section 7.2), with the sigma of the frame header
+// for every block of the edge-preserving filter (FrameDecoder::FinalizeDC
+// in libjxl's lib/jxl/dec_frame.cc). The channel of a greyscale image is
+// filtered as three equal ones, as libjxl's decoder copies it into each
+// of R, G and B (ModularFrameDecoder::ModularImageToDecodedRect in
+// lib/jxl/dec_modular.cc), and the first of them is kept. The integer
+// channels are released.
+func (r *renderer) filter() {
+	f := &r.f.Filter
+	if !f.Gaborish && f.EPFIterations == 0 {
+		return
+	}
+	var ch [3]Plane
+	for c := range ch {
+		src := min(c, r.numColor-1)
+		ch[c] = Plane{Width: r.width, Height: r.height, Pix: make([]float32, r.width*r.height)}
+		r.toFloat(ch[c].Pix, r.chans[src].Pix, r.bitDepth(src))
+	}
+	for c := range r.numColor {
+		r.chans[c].Pix = nil
+	}
+	var invSigma []float32
+	blocksX := 0
+	if f.EPFIterations > 0 {
+		invSigma, blocksX = modularInvSigma(f, r.width, r.height)
+	}
+	restore(&ch, f, invSigma, blocksX)
+	r.filtered = ch[:r.numColor]
 }
 
 // bitDepth returns the bit depth of channel c.
@@ -280,6 +319,14 @@ func toInt(v, hi float32) uint16 {
 // plane returns the floating-point samples of channel c in the rectangle
 // from x0, y0 to x1, y1 of the frame, upsampled if the channel is.
 func (r *renderer) plane(c, x0, y0, x1, y1 int) []float32 {
+	if c < len(r.filtered) {
+		p := &r.filtered[c]
+		dst := make([]float32, (x1-x0)*(y1-y0))
+		for y := y0; y < y1; y++ {
+			copy(dst[(y-y0)*(x1-x0):], p.Pix[y*p.Width+x0:y*p.Width+x1])
+		}
+		return dst
+	}
 	ch := &r.chans[c]
 	bd := r.bitDepth(c)
 	up := r.upsampling(c)

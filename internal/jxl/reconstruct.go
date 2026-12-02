@@ -27,12 +27,14 @@ import "errors"
 // HfGlobal and groups DecodeHF decoded to hf, for the image of headers h
 // (Sneyers et al. 2025, Sections 4.2 and 6; FrameDecoder::FinalizeDC in
 // libjxl's lib/jxl/dec_frame.cc, DecodeGroupImpl in lib/jxl/dec_group.cc
-// and the colour stages of the render pipeline). It smooths the LF image
-// unless the frame header skips it, dequantises the HF coefficients of
-// each varblock, adds the lowest frequencies that the LF image gives,
-// inverts the transform of each varblock and converts the channels to
-// RGB. The restoration filters, which the frame header may ask for, are
-// not applied, and the colour channels are not upsampled.
+// and the render pipeline up to its colour stages). It smooths the LF
+// image unless the frame header skips it, dequantises the HF
+// coefficients of each varblock, adds the lowest frequencies that the LF
+// image gives, inverts the transform of each varblock, applies the
+// restoration filters that the frame header asks for (Section 7.2), with
+// the sigma of the edge-preserving filter of each block from the
+// quantisation of its varblock and its sharpness, and converts the
+// channels to RGB. The colour channels are not upsampled.
 //
 // It returns the R, G and B of the frame at the size at which it codes
 // its colour channels, Dimensions.Width × Dimensions.Height: linear
@@ -46,8 +48,10 @@ import "errors"
 // quantisation table that the frame codes whose weights are not valid,
 // which DecodeHF rejects first. What it allocates is bounded by the
 // blocks of the frame: about 24 bytes for each pixel of the frame
-// rounded up to whole blocks, the LF image twice, and at most about 3 MB
-// for the dequantisation matrices of the transform types it uses and the
+// rounded up to whole blocks, 12 more while the restoration filters
+// apply, the LF image twice, 4 bytes for each block for the sigma of
+// the edge-preserving filter, and at most about 3 MB for the
+// dequantisation matrices of the transform types it uses and the
 // coefficients of its largest varblock.
 func ReconstructColor(h *Headers, fr *Frame, lf *LF, hf *HF) ([3]Plane, error) {
 	var out [3]Plane
@@ -84,6 +88,11 @@ func ReconstructColor(h *Headers, fr *Frame, lf *LF, hf *HF) ([3]Plane, error) {
 		}
 		out[c] = p
 	}
+	var invSigma []float32
+	if f.Filter.EPFIterations > 0 {
+		invSigma = lf.epfInvSigma(fr)
+	}
+	restore(&out, &f.Filter, invSigma, int(d.BlocksX))
 	switch f.ColorTransform {
 	case ColorTransformXYB:
 		m := h.Transform.OpsinInverse

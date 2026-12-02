@@ -848,9 +848,9 @@ func checkColor(t *testing.T, got [3]jxl.Plane, want *npyImage, tolerance float6
 
 // TestJXLVarDCTColorCjxl reconstructs the colour channels of the lossy
 // VarDCT frames that cjxl writes from the corpus images, with the
-// restoration filters turned off, which jxl.ReconstructColor does not
-// apply, and compares them with the linear sRGB that djxl decodes the
-// files to. A sample may differ by 10^-4, a hundredth of the step of
+// restoration filters turned off, so that the reconstruction is checked
+// apart from them, and compares them with the linear sRGB that djxl
+// decodes the files to. A sample may differ by 10^-4, a hundredth of the step of
 // an 8-bit sample near black: libjxl computes in float32 in another
 // order, approximates the division of the quant biases, and the cube of
 // the inverse XYB transform makes small differences larger in bright
@@ -878,10 +878,103 @@ func TestJXLVarDCTColorCjxl(t *testing.T) {
 	}
 }
 
+// jxlRestorationCases are the options of cjxl for the lossy VarDCT frames
+// with restoration filters that the tests decode: the Gabor-like
+// transform alone, each number of iterations of the edge-preserving
+// filter alone, both, and the filters that cjxl chooses, at distances
+// from 0.5 to 6.
+var jxlRestorationCases = []struct {
+	name string
+	opts []string
+}{
+	{"gaborish-d1", []string{"-d", "1", "--gaborish=1", "--epf=0"}},
+	{"gaborish-d3", []string{"-d", "3", "--gaborish=1", "--epf=0"}},
+	{"epf1-d1", []string{"-d", "1", "--gaborish=0", "--epf=1"}},
+	{"epf2-d1", []string{"-d", "1", "--gaborish=0", "--epf=2"}},
+	{"epf3-d1", []string{"-d", "1", "--gaborish=0", "--epf=3"}},
+	{"epf3-d6", []string{"-d", "6", "--gaborish=0", "--epf=3"}},
+	{"both-d0.5", []string{"-d", "0.5", "--gaborish=1", "--epf=3"}},
+	{"both-d3", []string{"-d", "3", "--gaborish=1", "--epf=2"}},
+	{"both-d6", []string{"-d", "6", "--gaborish=1", "--epf=3"}},
+	{"default-d1", []string{"-d", "1"}},
+	{"default-d3", []string{"-d", "3"}},
+}
+
+// TestJXLVarDCTRestorationCjxl reconstructs the colour channels of the
+// lossy VarDCT frames that cjxl writes from the corpus images with the
+// restoration filters of jxlRestorationCases, which jxl.ReconstructColor
+// applies, and compares them with the linear sRGB that djxl decodes the
+// files to, within the tolerance of TestJXLVarDCTColorCjxl: the filters
+// add no more than the rounding of float32 in another order.
+func TestJXLVarDCTRestorationCjxl(t *testing.T) {
+	for _, c := range jxlVarDCTImages() {
+		t.Run(c.Name, func(t *testing.T) {
+			in := jxlModularInput(t, c.Image, false)
+			for _, rc := range jxlRestorationCases {
+				t.Run(rc.name, func(t *testing.T) {
+					data := cjxlEncode(t, t.TempDir(), in, append([]string{"--patches=0"}, rc.opts...)...)
+					p, err := parseJXL(data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					fr := p.frames[len(p.frames)-1]
+					f := &fr.Header.Filter
+					if fr.Header.Encoding != jxl.VarDCT {
+						t.Fatalf("cjxl wrote a frame of encoding %d", fr.Header.Encoding)
+					}
+					t.Logf("Gaborish %v, %d EPF iterations", f.Gaborish, f.EPFIterations)
+					got, err := reconstructColor(p, fr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					checkColor(t, got, djxlColor(t, data, "--color_space=RGB_D65_SRG_Rel_Lin"), 1e-4)
+				})
+			}
+		})
+	}
+}
+
+// jxlRestorationConformance are the bitstreams of the libjxl conformance
+// suite whose single VarDCT frame, of the size of the image, uses
+// restoration filters: XYB in colour with alpha, in grey, and with a
+// custom inverse XYB transform.
+var jxlRestorationConformance = []string{"alpha_premultiplied", "grayscale", "opsin_inverse"}
+
+// TestJXLVarDCTRestorationConformance reconstructs the colour channels
+// of the frames of jxlRestorationConformance, which jxl.ReconstructColor
+// filters, and compares them with the linear sRGB that djxl decodes,
+// oriented as the image headers say, within the tolerance of
+// TestJXLVarDCTRestorationCjxl.
+func TestJXLVarDCTRestorationConformance(t *testing.T) {
+	dir := jxlConformanceDir(t)
+	for _, name := range jxlRestorationConformance {
+		t.Run(name, func(t *testing.T) {
+			data := readFile(t, filepath.Join(dir, "testcases", name, "input.jxl"))
+			p, err := parseJXL(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fr := p.frames[len(p.frames)-1]
+			f := &fr.Header.Filter
+			if fr.Header.Encoding != jxl.VarDCT || !f.Gaborish && f.EPFIterations == 0 {
+				t.Fatalf("frame of encoding %v, Gaborish %v and %d EPF iterations", fr.Header.Encoding, f.Gaborish, f.EPFIterations)
+			}
+			t.Logf("Gaborish %v, %d EPF iterations", f.Gaborish, f.EPFIterations)
+			got, err := reconstructColor(p, fr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for c := range got {
+				got[c] = orient(got[c], p.headers.Metadata.Orientation)
+			}
+			checkColor(t, got, djxlColor(t, data, "--color_space=RGB_D65_SRG_Rel_Lin"), 1e-4)
+		})
+	}
+}
+
 // jxlVarDCTConformance are the bitstreams of the libjxl conformance suite
-// whose VarDCT frame uses no restoration filter, and so can be compared
-// with djxl: JPEG files recompressed by cjxl, of YCbCr in colour and of
-// one channel in grey.
+// whose VarDCT frame is a JPEG file recompressed by cjxl, of YCbCr in
+// colour and of one channel in grey, with no restoration filter.
 var jxlVarDCTConformance = []string{"bench_oriented_brg", "cafe", "grayscale_jpeg"}
 
 // orient returns p as orientation o of the image headers turns it, as

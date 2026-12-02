@@ -244,6 +244,72 @@ func TestJXLDecodeCjxl(t *testing.T) {
 	}
 }
 
+// jxlModularRestorationCases are the options of cjxl for the lossless
+// Modular frames with restoration filters that the tests decode: the
+// Gabor-like transform alone, each number of iterations of the
+// edge-preserving filter alone, and both.
+var jxlModularRestorationCases = []struct {
+	name string
+	opts []string
+}{
+	{"gaborish", []string{"--gaborish=1", "--epf=0"}},
+	{"epf1", []string{"--gaborish=0", "--epf=1"}},
+	{"epf2", []string{"--gaborish=0", "--epf=2"}},
+	{"epf3", []string{"--gaborish=0", "--epf=3"}},
+	{"both", []string{"--gaborish=1", "--epf=3"}},
+}
+
+// TestJXLDecodeRestorationCjxl decodes the Modular frames that cjxl
+// writes losslessly from the corpus images, greyscale, RGB and with
+// alpha, in 8 and 16 bits, with the restoration filters of
+// jxlModularRestorationCases, which the decoder applies to the colour
+// channels, with jxl.Decode, and compares them with the samples that
+// djxl decodes. The extra channels must be equal, and a colour sample
+// may differ by 1, where libjxl's sums, rounded in another order, round
+// to the other integer. cjxl writes a sigma of 1 for these frames, which
+// leaves most samples of 8 bits as they are; the conformance stream
+// grayscale_public_university, of sigma 20, and the unit tests filter
+// more.
+func TestJXLDecodeRestorationCjxl(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		if b := c.Image.Bounds(); b.Dx()*b.Dy() > 256*192 {
+			continue
+		}
+		t.Run(c.Name, func(t *testing.T) {
+			_, gray := c.Image.(*image.Gray)
+			for _, deep := range []bool{false, true} {
+				var in []byte
+				switch {
+				case deep && gray:
+					in = jxlGray16Input(t, c.Image)
+				default:
+					in = jxlModularInput(t, c.Image, deep)
+				}
+				for _, rc := range jxlModularRestorationCases {
+					name := fmt.Sprintf("%d-bit/%s", map[bool]int{false: 8, true: 16}[deep], rc.name)
+					t.Run(name, func(t *testing.T) {
+						data := cjxlEncode(t, t.TempDir(), in, append([]string{"-d", "0"}, rc.opts...)...)
+						p, img, err := decodeJXL(t, data)
+						if err != nil {
+							t.Fatal(err)
+						}
+						fr := p.frames[len(p.frames)-1]
+						f := &fr.Header.Filter
+						if fr.Header.Encoding != jxl.Modular || !f.Gaborish && f.EPFIterations == 0 {
+							t.Fatalf("frame of encoding %v, Gaborish %v and %d EPF iterations", fr.Header.Encoding, f.Gaborish, f.EPFIterations)
+						}
+						var color []int
+						for c := range len(img.Channels) - len(p.headers.Metadata.ExtraChannels) {
+							color = append(color, c)
+						}
+						checkAgainstDjxl(t, data, p.headers, img, 1, color...)
+					})
+				}
+			}
+		})
+	}
+}
+
 // TestJXLDecodeUpsampledAlpha decodes the files that cjxl writes from the
 // corpus images with alpha, the colour channels lossless and the alpha
 // channel downsampled by 2, 4 and 8, which the decoder upsamples: the
@@ -376,14 +442,14 @@ func TestJXLDecodeFloat(t *testing.T) {
 
 // jxlDecodeConformance are the test cases of the conformance suite that
 // jxl.Decode decodes: a single Modular frame of samples in the colour
-// space of the image, with no restoration filter. It returns an
-// UnsupportedError for the others.
+// space of the image. It returns an UnsupportedError for the others.
 var jxlDecodeConformance = []string{
-	"alpha_nonpremultiplied", // 12 bits, with alpha
-	"alpha_triangles",        // 9 bits, with alpha
-	"delta_palette",          // 8 bits, with a lossy palette
-	"lossless_pfm",           // 32-bit floating point
-	"lz77_flower",            // 8 bits
+	"alpha_nonpremultiplied",      // 12 bits, with alpha
+	"alpha_triangles",             // 9 bits, with alpha
+	"delta_palette",               // 8 bits, with a lossy palette
+	"grayscale_public_university", // 8 bits of grey, with restoration filters
+	"lossless_pfm",                // 32-bit floating point
+	"lz77_flower",                 // 8 bits
 }
 
 // TestJXLDecodeConformance decodes the bitstreams of the libjxl

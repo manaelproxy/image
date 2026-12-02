@@ -68,7 +68,8 @@ func lowestBasis(lf []float64) []float64 {
 // TestReconstructColor reconstructs a frame of 21 × 13 pixels, of a
 // DCT16 and two DCT8 to its right, with an LF image of its own, a
 // colour correlation for its tile, scales of X and B of 3 and 1, a
-// custom inverse XYB transform and the smoothing of the LF image skipped, and checks it against the pixels
+// custom inverse XYB transform, the smoothing of the LF image skipped and
+// no restoration filter, and checks it against the pixels
 // computed here from the decoded LF image and coefficients: each
 // coefficient dequantised by its weight of the library's table, its bias
 // of the custom transform and its scales, X and B adding Y times their
@@ -79,6 +80,7 @@ func lowestBasis(lf []float64) []float64 {
 func TestReconstructColor(t *testing.T) {
 	h, f := varDCTHeaders(21, 13)
 	f.Flags |= FlagSkipAdaptiveLFSmoothing
+	f.Filter.Gaborish, f.Filter.EPFIterations = false, 0
 	f.XQMScale, f.BQMScale = 3, 1
 	g := dct8Group(3, 2)
 	g.types[0] = int32(DCT16)
@@ -207,10 +209,10 @@ func TestReconstructColor(t *testing.T) {
 
 // TestReconstructColorFixtures reconstructs the colour channels of the
 // VarDCT frames of the fixtures, which cjxl wrote, and checks that they
-// are of the size of the frame and finite; their values are checked
-// against djxl by the interop tests, as the fixtures use the restoration
-// filters. Mutations of the fixtures whose HF decodes must reconstruct
-// too.
+// are of the size of the frame and finite; their values, which the
+// restoration filters of the fixtures change, are checked against djxl
+// by the interop tests. Mutations of the fixtures whose HF decodes must
+// reconstruct too.
 func TestReconstructColorFixtures(t *testing.T) {
 	for _, fx := range varDCTFixtures {
 		if fx.kind != "nil" {
