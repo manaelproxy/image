@@ -29,6 +29,7 @@ import (
 	"io"
 	"iter"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 )
@@ -1568,21 +1569,33 @@ func once(seen *bool, typ fourCC, parent string) error {
 func parseMovie(file []byte, start, end int) (*Sequence, []byte, int, error) {
 	var traks []trak
 	var mvhd bool
+	// movieTimescale is the timescale of the 'tkhd' and 'elst'
+	// durations.
+	var movieTimescale uint32
 	ids := make(map[uint32]bool)
 	err := eachBox(file[start:end:end], start, func(bx box) error {
 		switch bx.typ {
 		case cc("mvhd"):
 			// ISO/IEC 14496-12, Section 8.2.2. The movie timescale is
-			// that of the 'tkhd' and 'elst' durations, which are only
-			// compared with each other.
+			// that of the 'tkhd' and 'elst' durations.
 			if err := once(&mvhd, bx.typ, "moov"); err != nil {
 				return err
 			}
 			c := cursor{b: bx.payload}
-			if v, _ := c.fullBox(); c.short {
-				return FormatError("'mvhd' box too short")
-			} else if v > 1 {
+			v, _ := c.fullBox()
+			switch v {
+			case 0:
+				c.take(8) // creation_time and modification_time
+			case 1:
+				c.take(16)
+			default:
+				if c.short {
+					return FormatError("'mvhd' box too short")
+				}
 				return UnsupportedError("'mvhd' box version")
+			}
+			if movieTimescale = c.u32(); c.short {
+				return FormatError("'mvhd' box too short")
 			}
 		case cc("trak"):
 			if len(traks) == maxEntries {
@@ -1635,7 +1648,7 @@ func parseMovie(file []byte, start, end int) (*Sequence, []byte, int, error) {
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if seq.LoopCount, err = color.loopCount(); err != nil {
+	if seq.LoopCount, err = color.loopCount(movieTimescale, &seq.Color); err != nil {
 		return nil, nil, 0, err
 	}
 
@@ -1671,6 +1684,19 @@ func parseMovie(file []byte, start, end int) (*Sequence, []byte, int, error) {
 			return nil, nil, 0, err
 		}
 		seq.Premultiplied = refersTo(color.prem, alpha.id)
+		// The samples of the alpha track are paired with those of the
+		// colour track by their index, which holds only if its edit
+		// list, which places them in time, is that of the colour track
+		// or none.
+		if alpha.hasEdts {
+			n, err := alpha.loopCount(movieTimescale, seq.Alpha)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			if n != seq.LoopCount {
+				return nil, nil, 0, UnsupportedError("alpha track repeated another number of times than the colour track")
+			}
+		}
 	}
 	if err := checkSequence(seq); err != nil {
 		return nil, nil, 0, err
@@ -2394,10 +2420,13 @@ func (t *sampleTables) syncSamples(samples []Sample) error {
 
 // loopCount returns the number of times the track is played, from the
 // edit list of its 'edts' box (ISO/IEC 14496-12, Section 8.6.6), as
-// Sequence.LoopCount describes it. An edit list other than one edit of
-// the whole media from its start at the normal rate returns an
-// UnsupportedError.
-func (t *trak) loopCount() (int, error) {
+// Sequence.LoopCount describes it, for the track tr that it has read and
+// the movie timescale movieTimescale. An edit list other than one edit
+// of the whole media from its start at the normal rate returns an
+// UnsupportedError: an edit that presents part of the media, or the
+// media from another time, would not present the samples that Read
+// returns.
+func (t *trak) loopCount(movieTimescale uint32, tr *Track) (int, error) {
 	if !t.hasEdts {
 		return 1, nil
 	}
@@ -2433,7 +2462,7 @@ func (t *trak) loopCount() (int, error) {
 	if c.short && n != 0 {
 		return 0, FormatError("'elst' box too short")
 	}
-	if n != 1 || mediaTime != 0 || rate != 0x10000 {
+	if n != 1 || mediaTime != 0 || rate != 0x10000 || !wholeMedia(segment, movieTimescale, tr) {
 		return 0, UnsupportedError("edit list other than one edit of the whole media at the normal rate")
 	}
 	// ISO/IEC 14496-12, Section 8.6.6.3: with bit 0 of the flags set,
@@ -2455,6 +2484,32 @@ func (t *trak) loopCount() (int, error) {
 		return 0, UnsupportedError("loop count too large for this platform")
 	}
 	return max(int(count), 1), nil
+}
+
+// wholeMedia reports whether segment units of the movie timescale
+// movieTimescale are the duration of the samples of tr, in the timescale
+// of its media, rounded down or up to whole units, as a writer converts
+// it when the timescales differ.
+func wholeMedia(segment uint64, movieTimescale uint32, tr *Track) bool {
+	// At most MaxSamples durations of 32 bits each, so the sum fits in
+	// 64 bits, and its product with the movie timescale in 128.
+	var d uint64
+	for _, s := range tr.Samples {
+		d += uint64(s.Duration)
+	}
+	if movieTimescale == 0 {
+		// Without a movie timescale, segment_duration has no length.
+		return false
+	}
+	hi, lo := bits.Mul64(d, uint64(movieTimescale))
+	ts := uint64(tr.Timescale)
+	if hi >= ts {
+		// The duration is 2⁶⁴ units of the movie or more, which no
+		// segment_duration holds.
+		return false
+	}
+	q, r := bits.Div64(hi, lo, ts)
+	return segment == q || (r != 0 && q != math.MaxUint64 && segment == q+1)
 }
 
 // checkSequence reports a Sequence that Read would not return: an alpha

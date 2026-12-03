@@ -201,7 +201,7 @@ func sequenceFile(brands []string, before []byte, tracks ...*testTrack) []byte {
 	}
 	ftypBox := testBox("ftyp", ftyp)
 	moov := func(base uint64) []byte {
-		p := testBox("mvhd", fullBox(0, 0), u32(0), u32(0), u32(1000), u32(0), make([]byte, 80))
+		p := testBox("mvhd", fullBox(0, 0), u32(0), u32(0), u32(30), u32(0), make([]byte, 80))
 		for _, t := range tracks {
 			p = append(p, t.trakBox(base)...)
 			for _, s := range t.samples {

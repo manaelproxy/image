@@ -129,7 +129,10 @@ func writeSequence(s *heif.Sequence) []byte {
 	}
 	ftyp := box("ftyp", []byte("avis"), u32(0), []byte("avisavifmsf1miaf"))
 	moov := func(offset uint32) []byte {
-		p := box("mvhd", u32(0, 0, 0, 1000, 0), make([]byte, 80))
+		// The movie timescale is that of the colour track, so that the
+		// durations of the edit list and the track header are those
+		// of the media.
+		p := box("mvhd", u32(0, 0, 0, s.Color.Timescale, 0), make([]byte, 80))
 		p = append(p, trak(1, &s.Color, false, offset)...)
 		if s.Alpha != nil {
 			for _, sm := range s.Color.Samples {

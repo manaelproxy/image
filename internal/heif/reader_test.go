@@ -1429,6 +1429,9 @@ func TestReadSequence(t *testing.T) {
 }
 
 func TestReadSequenceVariants(t *testing.T) {
+	elst := func(v uint8, flags uint32, n uint32, entries ...[]byte) func(c *testTrack) {
+		return func(c *testTrack) { c.edts = testBox("elst", fullBox(v, flags), u32(n), cat(entries...)) }
+	}
 	for _, tc := range []struct {
 		name  string
 		build func() []byte
@@ -1455,6 +1458,47 @@ func TestReadSequenceVariants(t *testing.T) {
 		check: func(t *testing.T, s *Sequence) {
 			if s.LoopCount != 0 {
 				t.Errorf("LoopCount = %d, want 0", s.LoopCount)
+			}
+		},
+	}, {
+		name: "alpha tracks repeated as the colour track or without an edit list",
+		build: func() []byte {
+			c, a := colorTrack(2), alphaTrack(2)
+			c.edts, c.duration = repeatEdit(2), 6
+			a.edts, a.duration = repeatEdit(2), 6
+			b := sequenceFile(nil, nil, c, a)
+			if _, err := Read(bytes.NewReader(b), WithSequence); err != nil {
+				t.Fatalf("alpha track repeated as the colour track: %v", err)
+			}
+			a.edts = nil
+			return sequenceFile(nil, nil, c, a)
+		},
+		check: func(t *testing.T, s *Sequence) {
+			if s.LoopCount != 3 || s.Alpha == nil {
+				t.Errorf("LoopCount = %d, Alpha = %v, want 3 and an alpha track", s.LoopCount, s.Alpha)
+			}
+		},
+	}, {
+		name: "edit of the media rounded to the movie timescale",
+		build: func() []byte {
+			// 2 samples of 1/7 s are 8.57 units of the movie timescale
+			// 30: an edit of 8 or 9 units is the whole media.
+			for _, segment := range []uint32{7, 8, 9, 10} {
+				c := colorTrack(2)
+				c.timescale = 7
+				elst(0, 0, 1, u32(segment), u32(0), u32(0x10000))(c)
+				_, err := Read(bytes.NewReader(sequenceFile(nil, nil, c)), WithSequence)
+				if got, want := errorKind(err), map[bool]string{true: "nil", false: "unsupported"}[segment == 8 || segment == 9]; got != want {
+					t.Errorf("edit of %d units: %v (%s), want %s", segment, err, got, want)
+				}
+			}
+			c := colorTrack(2)
+			c.timescale = 7
+			return sequenceFile(nil, nil, c)
+		},
+		check: func(t *testing.T, s *Sequence) {
+			if s.LoopCount != 1 {
+				t.Errorf("LoopCount = %d, want 1", s.LoopCount)
 			}
 		},
 	}, {
@@ -1738,6 +1782,37 @@ func TestReadSequenceErrors(t *testing.T) {
 		{"repeated edit of no duration", one(elst(1, 1, 1, u64(0), u64(0), u32(0x10000))), "unsupported"},
 		{"'elst' version 2", one(elst(2, 1, 1, u64(0), u64(0), u32(0x10000))), "unsupported"},
 		{"'elst' too short", one(elst(1, 1, 1, u64(0))), "format"},
+		// colorTrack(2) holds 2 samples of duration 1 in the media
+		// timescale 30, the movie timescale of sequenceFile.
+		{"edit of part of the media", withAlpha(func(c, a *testTrack) { elst(0, 0, 1, u32(1), u32(0), u32(0x10000))(c) }), "unsupported"},
+		{"repeated edit of part of the media", withAlpha(func(c, a *testTrack) {
+			elst(0, 1, 1, u32(1), u32(0), u32(0x10000))(c)
+			c.duration = 6
+		}), "unsupported"},
+		{"edit longer than the media", withAlpha(func(c, a *testTrack) { elst(0, 0, 1, u32(3), u32(0), u32(0x10000))(c) }), "unsupported"},
+		{"edit in a movie timescale of 0", func() []byte {
+			c := colorTrack(2)
+			elst(0, 0, 1, u32(0), u32(0), u32(0x10000))(c)
+			nodes := parseTree(t, sequenceFile(nil, nil, c))
+			moov := find(t, nodes, "moov")
+			mvhd := testBox("mvhd", fullBox(0, 0), make([]byte, 96))
+			moov.data = cat(mvhd, moov.data[len(mvhd):])
+			return treeBytes(nodes)
+		}, "unsupported"},
+		{"alpha edit of a later media time", withAlpha(func(c, a *testTrack) {
+			elst(0, 0, 1, u32(2), u32(1), u32(0x10000))(a)
+		}), "unsupported"},
+		{"alpha edit of part of the media", withAlpha(func(c, a *testTrack) {
+			elst(0, 0, 1, u32(1), u32(0), u32(0x10000))(a)
+		}), "unsupported"},
+		{"alpha repeated another number of times", withAlpha(func(c, a *testTrack) {
+			c.edts, c.duration = repeatEdit(2), 6
+			a.edts, a.duration = repeatEdit(2), 4
+		}), "unsupported"},
+		{"alpha not repeated", withAlpha(func(c, a *testTrack) {
+			c.edts, c.duration = repeatEdit(2), 6
+			elst(0, 0, 1, u32(2), u32(0), u32(0x10000))(a)
+		}), "unsupported"},
 		{"two alpha tracks", func() []byte {
 			b := alphaTrack(2)
 			b.id = 3

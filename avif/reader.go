@@ -157,7 +157,7 @@ func DecodeFrameConfig(r io.Reader) (image.Config, error) {
 // edit of the whole media at the normal rate, for a sample that outputs
 // more than one frame or a frame of another size than its sample entry,
 // and for an alpha track whose samples differ in number or in duration
-// from the colour track's. It returns a FormatError for a first sample
+// from the colour track's, or whose edit list does. It returns a FormatError for a first sample
 // that is not a sync sample, a sync sample that does not start with a
 // sequence header and a shown key frame, a sequence header that differs
 // from the first or from the 'av1C' box, a sample that outputs no frame,

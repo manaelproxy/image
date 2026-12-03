@@ -134,7 +134,7 @@
 // list other than one edit of the whole media at the normal rate, a
 // sample that outputs more than one frame or a frame of another size
 // than its sample entry, and an alpha track whose samples differ from
-// the colour track's in number or in duration. It returns a FormatError
+// the colour track's in number or in duration, or whose edit list does. It returns a FormatError
 // for a sequence that breaks what AV1-ISOBMFF requires of an AV1 track:
 // a first sample that is not a sync sample, a sync sample without a
 // sequence header and a shown key frame, a sequence header that differs

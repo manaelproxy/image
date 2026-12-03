@@ -135,9 +135,11 @@
 // tracks, a sample entry with a 'clap', 'irot' or 'imir' box or a track
 // matrix other than the identity, a pixel aspect ratio other than 1:1, an
 // edit list other than one edit of the whole media at the normal rate,
-// an alpha track that is not AV1 or whose samples differ from the colour
-// track's in number or in duration, or one of another size, and samples
-// in another file. Composition offsets ('ctts'), which AV1-ISOBMFF
+// whose segment_duration is the duration of the samples, an alpha track
+// that is not AV1, whose samples differ from the colour track's in number
+// or in duration, of another size, or with an edit list that repeats it
+// another number of times than the colour track, so that the samples of
+// the two tracks pair up by their index, and samples in another file. Composition offsets ('ctts'), which AV1-ISOBMFF
 // Section 2.4 forbids, and an alpha track whose bit depth differs from
 // the colour track's, return a FormatError.
 //

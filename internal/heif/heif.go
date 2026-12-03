@@ -120,10 +120,12 @@ type Sequence struct {
 	// by alpha. It is false when there is no alpha track.
 	Premultiplied bool
 	// LoopCount is the number of times the sequence is played, from the
-	// edit list of the colour track, 0 meaning without end: 1 for a
-	// track without an edit list or whose edit is not repeated, and for
-	// a repeated edit the number of times its segment fits in the track
-	// duration, rounded up, or 0 for an indefinite track duration.
+	// edit list of the colour track, whose one edit spans the whole
+	// media, 0 meaning without end: 1 for a track without an edit list
+	// or whose edit is not repeated, and for a repeated edit the number
+	// of times its segment fits in the track duration, rounded up, or 0
+	// for an indefinite track duration. An edit list of the alpha track,
+	// if it has one, gives the same.
 	LoopCount int
 }
 
