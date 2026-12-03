@@ -3,9 +3,16 @@ version: "2"
 linters:
   enable:
     - errcheck
+    - godoclint
     - govet
     - staticcheck
   default: none
+  settings:
+    godoclint:
+      default: none
+      enable:
+        - pkg-doc
+        - single-pkg-doc
   exclusions:
     rules:
       - linters:
