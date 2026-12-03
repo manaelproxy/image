@@ -6,42 +6,36 @@ import (
 	"testing"
 )
 
-// TestInterUnsupported checks that a frame whose header allows one of
-// the inter prediction tools that the decoder does not decode returns
-// the UnsupportedError that names it for tiles of random data, whose
-// first blocks use the tool for some of the seeds, and no other
-// UnsupportedError.
-func TestInterUnsupported(t *testing.T) {
+// TestInterWarpRandomTiles checks that frames whose headers allow
+// local warped motion, or give the reference frames global motion other
+// than a translation, decode tiles of random data, whose blocks use
+// LOCALWARP and global warps for some of the seeds,
+// without an UnsupportedError: the decoder decodes every inter tool.
+func TestInterWarpRandomTiles(t *testing.T) {
 	one := int32(1 << warpedModelPrecBits)
 	for _, tc := range []struct {
-		// name is that of the case if want does not name it alone.
 		name  string
-		want  UnsupportedError
 		seq   func(*SequenceHeader)
 		frame func(*FrameHeader)
+		// reached reports whether u counts the blocks of the tool.
+		reached func(u *intraToolUse) bool
 	}{
-		{name: "local warped motion", want: "warped motion", seq: func(s *SequenceHeader) { s.EnableWarpedMotion = true }, frame: func(h *FrameHeader) {
+		{"local warped motion", func(s *SequenceHeader) { s.EnableWarpedMotion = true }, func(h *FrameHeader) {
 			h.IsMotionModeSwitchable, h.AllowWarpedMotion = true, true
-		}},
-		{name: "global warped motion", want: "warped motion", frame: func(h *FrameHeader) {
+		}, func(u *intraToolUse) bool { return u.localWarp > 0 }},
+		{"global warped motion", nil, func(h *FrameHeader) {
 			for ref := lastFrame; ref <= altrefFrame; ref++ {
 				h.GmType[ref], h.GmParams[ref] = RotZoom, [6]int32{3 << 10, -7 << 10, one + 2*20, 2 * 5, -2 * 5, one + 2*20}
 			}
-		}},
+		}, func(u *intraToolUse) bool { return u.globalWarp > 0 }},
 	} {
-		name := tc.name
-		if name == "" {
-			name = string(tc.want)
-		}
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			seq := interSequence(72, 56, 8, false, tc.seq)
-			found := false
-			for seed := uint64(0); seed < 64 && !found; seed++ {
+			var u intraToolUse
+			for seed := range uint64(64) {
 				b := newInterStreamBuilder(t, seq, TileInfo{UniformSpacing: true}, seed)
 				h := b.interHeader()
-				if tc.frame != nil {
-					tc.frame(h)
-				}
+				tc.frame(h)
 				if h.FrameSizeOverride {
 					derive(seq, h)
 				}
@@ -52,17 +46,16 @@ func TestInterUnsupported(t *testing.T) {
 					tile[i] = byte(r.Uint32())
 				}
 				d := b.d
+				d.uses = &u
 				_, err := d.decodeTemporalUnit(b.unit(hdr, [][]byte{tile}))
 				var ue UnsupportedError
-				switch {
-				case errors.Is(err, tc.want):
-					found = true
-				case errors.As(err, &ue):
-					t.Fatalf("seed %d: %v, want %v", seed, err, tc.want)
+				if errors.As(err, &ue) {
+					t.Fatalf("seed %d: %v", seed, err)
 				}
 			}
-			if !found {
-				t.Errorf("no seed returned %v", tc.want)
+			t.Logf("%d blocks of LOCALWARP, %d of them valid, and %d warped by global motion", u.localWarp, u.localValid, u.globalWarp)
+			if !tc.reached(&u) {
+				t.Error("no seed reached the tool")
 			}
 		})
 	}

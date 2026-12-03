@@ -14,8 +14,8 @@ import (
 // of the motion vector stack, motion vector differences, interpolation
 // filters and compound_type, or with skip mode where the frame allows
 // it, a block that predicts from one perhaps with inter-intra
-// prediction or OBMC, with the segment, the transform sizes and the levels chosen at
-// random among those the syntax can code.
+// prediction, OBMC or LOCALWARP, with the segment, the transform sizes
+// and the levels chosen at random among those the syntax can code.
 type interChooser struct{ randomChooser }
 
 func (c *interChooser) modes(t *tileCoder) {
@@ -70,11 +70,6 @@ func (c *interChooser) modes(t *tileCoder) {
 	b.yMode = nearestMV + predMode(r.IntN(4))
 	if forced {
 		b.yMode = globalMV
-	}
-	if b.yMode == globalMV && h.GmType[b.refFrame[0]] > Translation && !h.ForceIntegerMV &&
-		blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 && !t.isScaled(b.refFrame[0]) {
-		// The block warp process would predict the block.
-		b.yMode = nearestMV
 	}
 	switch b.yMode {
 	case newMV:
@@ -171,8 +166,7 @@ func chooseSkipMode(t *tileCoder) bool {
 // prediction if the frame and its segment allow it, and reports whether
 // it did: a random pair of reference frames, mode, entry of the motion
 // vector stack and differences of up to span units for the lists of
-// NEWMV, and a compound_type of chooseCompoundType. A block of GLOBAL_GLOBALMV that the
-// block warp process would predict takes NEAREST_NEARESTMV.
+// NEWMV, and a compound_type of chooseCompoundType.
 func chooseCompound(r *rand.Rand, t *tileCoder, span int32) bool {
 	h, b := t.f.hdr, &t.b
 	seg := b.segmentID
@@ -184,9 +178,6 @@ func chooseCompound(r *rand.Rand, t *tileCoder, span int32) bool {
 	t.findMVStack()
 	s := &t.stack
 	b.yMode = nearestNearestMV + predMode(r.IntN(compoundModes))
-	if t.globalWarp() {
-		b.yMode = nearestNearestMV
-	}
 	b.refMvIdx = 0
 	switch {
 	case b.yMode == newNewMV:
@@ -242,8 +233,9 @@ func chooseInterIntra(r *rand.Rand, t *tileCoder) {
 
 // chooseMotionMode gives the current block, an inter block that predicts
 // from one reference frame without skip mode, whose mode, motion vector
-// and inter-intra prediction are chosen, motion_mode OBMC one time in two
-// where read_motion_mode() codes it.
+// and inter-intra prediction are chosen, a motion_mode other than SIMPLE
+// one time in two where read_motion_mode() codes it, which chooseWarp
+// chooses.
 func chooseMotionMode(r *rand.Rand, t *tileCoder) {
 	b := &t.b
 	if r.IntN(2) > 0 {
@@ -256,8 +248,20 @@ func chooseMotionMode(r *rand.Rand, t *tileCoder) {
 		b.refFrame[1] = intraFrame
 	}
 	if t.readsMotionMode() {
-		b.motionMode = motionOBMC
+		b.motionMode = chooseWarp(r, t)
 	}
+}
+
+// chooseWarp returns OBMC or LOCALWARP, at random, for the current
+// block, for which read_motion_mode() codes use_obmc or motion_mode:
+// LOCALWARP only where it codes motion_mode, which the find warp samples
+// process decides.
+func chooseWarp(r *rand.Rand, t *tileCoder) motionMode {
+	t.findWarpSamples()
+	if t.allowsLocalWarp() && r.IntN(2) == 0 {
+		return motionLocalWarp
+	}
+	return motionOBMC
 }
 
 // interSegment gives the current block of an inter frame, whose skip

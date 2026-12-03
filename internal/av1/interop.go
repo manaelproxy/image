@@ -152,7 +152,11 @@ func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV
 // blocks with inter-intra prediction by interintra_mode, and
 // WedgeInterIntra those of them that blend with a wedge; OBMC counts the
 // blocks of motion_mode OBMC, and MotionModeOBMC those of them that code
-// it with motion_mode rather than use_obmc. It counts a block that uses
+// it with motion_mode rather than use_obmc; LocalWarp counts the blocks
+// of motion_mode LOCALWARP, LocalValid those of them that the warp
+// estimation and setup shear processes find valid, which the block warp
+// process predicts, and GlobalWarp the blocks that it predicts from the
+// global motion of a reference frame. It counts a block that uses
 // intra block copy or a transform size tree of an inter frame under
 // IntraBC and TxfmSplit.
 type IntraToolUse struct {
@@ -172,6 +176,7 @@ type IntraToolUse struct {
 	InterIntraModes                                [4]int
 	WedgeInterIntra                                int
 	OBMC, MotionModeOBMC                           int
+	LocalWarp, LocalValid, GlobalWarp              int
 }
 
 // exported returns the counts of u as IntraToolUse.
@@ -185,6 +190,7 @@ func (u *intraToolUse) exported() IntraToolUse {
 		Temporal: u.temporal, CompoundModes: u.compoundModes, Distance: u.distance, Unidirectional: u.unidirectional,
 		SkipMode: u.skipMode, Wedge: u.wedge, DiffWtd: u.diffWtd, InterIntraModes: u.interIntraModes,
 		WedgeInterIntra: u.wedgeInterIntra, OBMC: u.obmc, MotionModeOBMC: u.motionModeOBMC,
+		LocalWarp: u.localWarp, LocalValid: u.localValid, GlobalWarp: u.globalWarp,
 	}
 }
 
@@ -226,9 +232,10 @@ type Decoder struct {
 // the output process of Section 7.18 outputs for it, in order, with
 // film grain added where their parameters apply it. The frames may
 // share their samples with the reference frames, and must not be
-// changed. A frame with a block that uses a tool that the decoder does
-// not decode returns an UnsupportedError that names it; after an error,
-// what the decoder decodes is unspecified.
+// changed. A frame of a bit depth, a subsampling or a size that the
+// decoder does not decode, or a tile list OBU, returns an
+// UnsupportedError that names it; after an error, what the decoder
+// decodes is unspecified.
 func (d *Decoder) Decode(data []byte) ([]*ycbcr.Planes, error) {
 	d.d.uses = &d.uses
 	return d.d.decodeTemporalUnit(data)
@@ -242,9 +249,10 @@ func (d *Decoder) Use() IntraToolUse {
 
 // HeaderParser parses the temporal units of an AV1 bitstream in order,
 // as Decoder does, with the state of the reference frames that their
-// frame headers read and save, but decodes no tile, so that the headers
-// of the inter and switch frames that Decoder does not decode are parsed
-// too. It is built only with the interop build tag.
+// frame headers read and save, but decodes no tile, so that it parses
+// the headers of a stream without the work of decoding it, and those of
+// the frames that Decoder does not decode too. It is built only with the
+// interop build tag.
 type HeaderParser struct {
 	seq  *SequenceHeader
 	refs refState
@@ -822,8 +830,9 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 // take their headers in turn from a fixed list, each predicting with the
 // frame before it as its primary reference frame: switchable and fixed
 // interpolation filters, motion vectors of each precision, palettes,
-// global motion by a translation and of other types, with and without
-// force_integer_mv, the deltas of the
+// global motion by a translation and of other types, by which the block
+// warp process predicts blocks of GLOBALMV and GLOBAL_GLOBALMV without
+// force_integer_mv, with and without it, the deltas of the
 // loop filter by reference frame and mode, segments that set the
 // reference frame, skip and global motion, lossless segments, and
 // segment ids predicted from the frame before, among them from one that
@@ -843,7 +852,8 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 // under which read_motion_mode() codes motion_mode rather than use_obmc
 // where the find warp samples process finds samples; one block in two
 // that predicts from one reference frame and for which the syntax codes
-// either uses OBMC. The frames are split
+// either uses OBMC or, half the time where it codes motion_mode,
+// LOCALWARP. The frames are split
 // into 2 × 2 tiles where they have the superblocks for them. It returns
 // the sequence header, the temporal units, and what the frames decode
 // to, the reconstruction that writing them leaves. It is built only with
@@ -1257,10 +1267,6 @@ func (c *variedInterChooser) modes(t *tileCoder) {
 	if forced {
 		b.yMode = globalMV
 	}
-	if b.yMode == globalMV && h.GmType[b.refFrame[0]] > Translation && !h.ForceIntegerMV &&
-		blockWidth(b.miSize) >= 8 && blockHeight(b.miSize) >= 8 && !t.isScaled(b.refFrame[0]) {
-		b.yMode = nearestMV
-	}
 	b.refMvIdx = 0
 	switch b.yMode {
 	case newMV:
@@ -1364,8 +1370,7 @@ func variedSkipMode(t *tileCoder) bool {
 // if the frame and its segment allow it, and reports whether it did: a
 // random pair of reference frames, mode, entry of the motion vector
 // stack and differences for the lists of NEWMV, and a compound_type of
-// variedCompoundType. A block of GLOBAL_GLOBALMV that the block warp
-// process would predict takes NEAREST_NEARESTMV.
+// variedCompoundType.
 func (c *variedInterChooser) compound(t *tileCoder) bool {
 	h, b, r := t.f.hdr, &t.b, c.r
 	seg := b.segmentID
@@ -1377,9 +1382,6 @@ func (c *variedInterChooser) compound(t *tileCoder) bool {
 	t.findMVStack()
 	s := &t.stack
 	b.yMode = nearestNearestMV + predMode(r.IntN(compoundModes))
-	if t.globalWarp() {
-		b.yMode = nearestNearestMV
-	}
 	b.refMvIdx = 0
 	switch {
 	case b.yMode == newNewMV:
@@ -1435,8 +1437,9 @@ func variedInterIntra(r *rand.Rand, t *tileCoder) {
 
 // variedMotionMode gives the current block, an inter block that
 // predicts from one reference frame without skip mode, whose mode,
-// motion vector and inter-intra prediction are chosen, motion_mode OBMC
-// one time in two where read_motion_mode() codes it.
+// motion vector and inter-intra prediction are chosen, a motion_mode
+// other than SIMPLE one time in two where read_motion_mode() codes it:
+// OBMC, or LOCALWARP half the time where it codes motion_mode.
 func variedMotionMode(r *rand.Rand, t *tileCoder) {
 	b := &t.b
 	if r.IntN(2) > 0 {
@@ -1448,8 +1451,13 @@ func variedMotionMode(r *rand.Rand, t *tileCoder) {
 	if b.interintra {
 		b.refFrame[1] = intraFrame
 	}
-	if t.readsMotionMode() {
-		b.motionMode = motionOBMC
+	if !t.readsMotionMode() {
+		return
+	}
+	b.motionMode = motionOBMC
+	t.findWarpSamples()
+	if t.allowsLocalWarp() && r.IntN(2) == 0 {
+		b.motionMode = motionLocalWarp
 	}
 }
 

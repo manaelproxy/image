@@ -308,6 +308,7 @@ func streamCases(tb testing.TB) []streamCase {
 		scaledInterFrames(tb),
 		temporalInterFrames(tb).streamCase,
 		compoundInterFrames(tb),
+		warpedInterFrames(tb, warpedSeed),
 		// The tiles of an intra frame decode to other blocks in an
 		// inter frame, which end before the data.
 		{"intra tiles in an inter frame", []func(*unitBuilder){
@@ -377,6 +378,37 @@ func compoundInterFrames(tb testing.TB) streamCase {
 	h.IsMotionModeSwitchable, h.AllowWarpedMotion = true, true
 	b.inter(h)
 	c := streamCase{name: "compound prediction", want: b.want}
+	for _, data := range b.units {
+		c.units = append(c.units, func(u *unitBuilder) { u.data = append(u.data, data...) })
+	}
+	return c
+}
+
+// warpedSeed is the seed of warpedInterFrames, chosen so that its
+// frames code blocks of LOCALWARP whose LocalValid is 1 and 0, and
+// blocks of GLOBALMV and GLOBAL_GLOBALMV warped by global motion, which
+// TestWarpedStream checks.
+const warpedSeed = 2
+
+// warpedInterFrames returns a stream case of a key frame and three
+// inter frames, whose tiles interChooser writes with seed, which allow
+// warped motion and give their reference frames global motion of
+// rotation and zoom and of affine type, so that blocks of LOCALWARP and
+// of GLOBALMV and GLOBAL_GLOBALMV are predicted by the block warp
+// process.
+func warpedInterFrames(tb testing.TB, seed uint64) streamCase {
+	const one = 1 << warpedModelPrecBits
+	seq := interSequence(64, 48, 8, false, func(s *SequenceHeader) { s.EnableWarpedMotion = true })
+	b := newInterStreamBuilder(tb, seq, TileInfo{UniformSpacing: true}, seed)
+	for i := range 3 {
+		h := b.interHeader()
+		h.RefreshFrameFlags = 0x02 << i
+		h.ReferenceSelect, h.IsMotionModeSwitchable, h.AllowWarpedMotion = i > 0, true, true
+		h.GmType[lastFrame], h.GmParams[lastFrame] = RotZoom, [6]int32{3 << 10, -7 << 10, one + 2*20, 2 * 5, -2 * 5, one + 2*20}
+		h.GmType[goldenFrame], h.GmParams[goldenFrame] = Affine, [6]int32{-9 << 10, 4 << 10, one - 2*30, 2 * 7, 2 * 3, one + 2*11}
+		b.inter(h)
+	}
+	c := streamCase{name: "warped motion", want: b.want}
 	for _, data := range b.units {
 		c.units = append(c.units, func(u *unitBuilder) { u.data = append(u.data, data...) })
 	}
@@ -535,6 +567,26 @@ func TestStreamDecoder(t *testing.T) {
 	}
 }
 
+// TestWarpedStream checks that the stream case of warpedInterFrames,
+// which seeds FuzzDecodeTemporalUnits, decodes blocks of LOCALWARP whose
+// LocalValid is 1 and 0, and blocks of GLOBALMV and GLOBAL_GLOBALMV
+// warped by global motion, so that the fuzzer starts from them.
+func TestWarpedStream(t *testing.T) {
+	c := warpedInterFrames(t, warpedSeed)
+	var u intraToolUse
+	d := streamDecoder{uses: &u}
+	for i, data := range c.data(t) {
+		if _, err := d.decodeTemporalUnit(data); err != nil {
+			t.Fatalf("unit %d: %v", i, err)
+		}
+	}
+	t.Logf("%d blocks of LOCALWARP, %d of them valid, %d warped by global motion, %d of GLOBALMV and %d of GLOBAL_GLOBALMV",
+		u.localWarp, u.localValid, u.globalWarp, u.interModes[2], u.compoundModes[6])
+	if u.localValid == 0 || u.localWarp == u.localValid || u.globalWarp == 0 || u.interModes[2] == 0 || u.compoundModes[6] == 0 {
+		t.Error("want blocks of LOCALWARP with LocalValid 1 and 0, and blocks of GLOBALMV and GLOBAL_GLOBALMV warped by global motion")
+	}
+}
+
 // checkStreamError checks that err is of the kind of want, a
 // FormatError or an UnsupportedError.
 func checkStreamError(t *testing.T, err, want error) {
@@ -676,7 +728,9 @@ func TestRefStateSave(t *testing.T) {
 // save their own after the frame end update or without it; they code
 // the interpolation filters each way the frame header allows them, with
 // dual filters, motion vectors of each precision, global motion by a
-// translation, the deltas of the loop filter by reference frame and
+// translation and, warping blocks of GLOBALMV and GLOBAL_GLOBALMV, by
+// rotation and zoom and of affine type, the deltas of the loop filter by
+// reference frame and
 // mode, segments that set the reference frame, skip and global motion,
 // lossless segments, segment ids predicted from the previous frame,
 // several tiles, motion vector candidates projected from the motion
@@ -684,8 +738,9 @@ func TestRefStateSave(t *testing.T) {
 // precision, compound blocks of each compound_type and skip mode, from
 // reference frames before the frame and from one after it, which a frame
 // not shown holds, blocks with inter-intra prediction of each
-// interintra_mode, with a wedge and without, and blocks with OBMC, coded
-// by use_obmc and, in frames that allow warped motion, by motion_mode.
+// interintra_mode, with a wedge and without, blocks with OBMC, coded by
+// use_obmc and, in frames that allow warped motion, by motion_mode, and
+// blocks of LOCALWARP, whose LocalValid is 1 and 0.
 func TestStreamDecoderInter(t *testing.T) {
 	one := int32(1 << warpedModelPrecBits)
 	tiles := TileInfo{UniformSpacing: true, TileColsLog2: 1, TileRowsLog2: 1, ContextUpdateTileID: 2, TileSizeBytes: 4}
@@ -794,6 +849,13 @@ func TestStreamDecoderInter(t *testing.T) {
 				h.AllowHighPrecisionMV, h.IsMotionModeSwitchable, h.AllowWarpedMotion = true, true, true
 				h.GmType[goldenFrame], h.GmParams[goldenFrame] = RotZoom, [6]int32{-1 << 10, 2 << 10, one + 2*9, -2 * 4, 2 * 4, one + 2*9}
 			},
+			func(h *FrameHeader) {
+				h.IsMotionModeSwitchable, h.AllowWarpedMotion = true, true
+				h.GmType[lastFrame], h.GmParams[lastFrame] = Affine, [6]int32{-9 << 10, 4 << 10, one - 2*30, 2 * 7, 2 * 3, one + 2*11}
+			},
+			func(h *FrameHeader) {
+				h.InterpolationFilter, h.IsMotionModeSwitchable, h.AllowWarpedMotion = EightTapSharp, true, true
+			},
 		)},
 		{"one filter", interSequence(40, 32, 8, false, func(s *SequenceHeader) { s.EnableDualFilter = false }), TileInfo{UniformSpacing: true}, chain(
 			func(*FrameHeader) {},
@@ -859,11 +921,18 @@ func TestStreamDecoderInter(t *testing.T) {
 			if u.obmc > 0 {
 				t.Logf("%d blocks with OBMC, %d of them coded by motion_mode", u.obmc, u.motionModeOBMC)
 			}
+			if u.localWarp+u.globalWarp > 0 {
+				t.Logf("%d blocks of LOCALWARP, %d of them valid, and %d warped by global motion", u.localWarp, u.localValid, u.globalWarp)
+			}
 			total.add(&u)
 		})
 	}
 	if total.obmc == total.motionModeOBMC || total.motionModeOBMC == 0 {
 		t.Errorf("%d blocks with OBMC, %d of them coded by motion_mode: want some coded each way", total.obmc, total.motionModeOBMC)
+	}
+	if total.localValid == 0 || total.localWarp == total.localValid || total.globalWarp == 0 {
+		t.Errorf("%d blocks of LOCALWARP, %d of them valid, and %d warped by global motion: want LOCALWARP with LocalValid 1 and 0, and global warps",
+			total.localWarp, total.localValid, total.globalWarp)
 	}
 	for i, n := range total.interIntraModes {
 		if n == 0 {

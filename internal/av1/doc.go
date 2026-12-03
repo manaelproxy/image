@@ -287,9 +287,9 @@
 //
 // The tile syntax decodes the blocks of an inter frame that are intra,
 // as in an intra frame but for the CDF of y_mode, or predicted by a
-// translation from one reference frame, perhaps blended with an intra
-// prediction or with predictions from the motion vectors of its
-// neighbours, or, with compound prediction, from two: it reads
+// translation or a warp from one reference frame, perhaps blended with
+// an intra prediction or with predictions from the motion vectors of
+// its neighbours, or, with compound prediction, from two: it reads
 // inter_frame_mode_info() and the syntax below it (Sections 5.11.18 to
 // 5.11.32), with the segment ids that inter_segment_id() predicts from
 // the previous frame, the segmentation features that set the reference
@@ -357,6 +357,33 @@
 // that give the neighbour's prediction less the further a sample is
 // from the edge.
 //
+// A block of motion_mode LOCALWARP, which read_motion_mode() codes with
+// motion_mode where the frame allows local warped motion, is predicted
+// by an affine
+// model fitted to its surroundings: the warp estimation process of
+// Section 7.11.3.8 fits LocalWarpParams by least squares to the samples
+// that the find warp samples process found, the centres of the blocks
+// around it and where their motion vectors move them, with the
+// approximate division of the resolve divisor process of Section
+// 7.11.3.7, and the setup shear process of Section 7.11.3.6 splits the
+// model into a horizontal and a vertical shear, which must be small
+// enough for LocalValid to be 1. The block warp process of Section
+// 7.11.3.5 then predicts each plane of 8 × 8 samples or more in parts of
+// 8 × 8 samples: it projects the centre of each part by the model, and
+// filters the reference frame around it with the filters of
+// Warped_Filters, across the rows by one shear and down the columns by
+// the other. A block of GLOBALMV or GLOBAL_GLOBALMV whose reference
+// frame has global motion of ROTZOOM or AFFINE is predicted from that
+// reference frame by the block warp process in the same way, with
+// gm_params as the model, where the setup shear process finds it valid.
+// Global motion warps no block with force_integer_mv, nor from a
+// reference frame that is_scaled(), and neither warps a region narrower
+// or shorter than 8 samples, which the chroma of a block of 8 luma
+// samples is in 4:2:0: such a region, and a block of LOCALWARP whose
+// LocalValid is 0, is predicted by the translation of its motion
+// vector, which for GLOBALMV is the one that the setup global MV
+// process gives.
+//
 // A reference frame may be of another size than the frame, as
 // frame_size_with_refs() and superres let a stream code it (Section
 // 5.9.7): the reference frames are saved at UpscaledWidth, and a frame
@@ -383,11 +410,8 @@
 // at each position, and scales it to the reference frame of the block
 // when the temporal sample process of Section 7.10.2.6 reads it.
 //
-// The tool that the decoder does not decode yet, warped motion, returns
-// an UnsupportedError where the syntax reads it: a block of motion_mode
-// LOCALWARP, and one that the block warp process would predict from
-// global motion. The writing direction codes inter frames too, which
-// only the tests write: it codes neither.
+// The writing direction codes inter frames too, with every tool that
+// the decoder reads, though only the tests write them.
 //
 // # Encoding
 //
