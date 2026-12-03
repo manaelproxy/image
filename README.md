@@ -275,7 +275,7 @@ APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLev
 
 `hdrpng.Options` holds only the `CompressionLevel`, applied to the image data and to the ICC profile, and a nil `*Options` means `png.DefaultCompression`.
 
-No `Options` sets how many goroutines an encoder or a decoder runs in, since the output does not depend on it; see [Concurrency and cancellation](#concurrency-and-cancellation).
+`avif.Options` also holds `MaxGoroutines`, the most goroutines that the AV1 encoder searches in, which the output does not depend on; see [Concurrency and cancellation](#concurrency-and-cancellation). No other `Options` sets how many goroutines an encoder runs in, since every other encoder runs in one, and no decoder takes options.
 
 ### Image bounds
 
@@ -532,13 +532,13 @@ The AV1 encoder lays the frame out in whole superblocks of 16-bit samples, so wh
 
 The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, may run in any number of goroutines at once, each with its own reader or writer. `ultrahdr.Image.HDR`, `ultrahdr.GenerateGainMap` and `ultrahdr.EncodeAll` only read the `Image` and `LinearImage` they are given, so several goroutines may call them on the same ones as long as none of them changes them.
 
-The AV1 encoder that `avif.Encode` uses searches in up to `GOMAXPROCS` goroutines besides the one that calls it, and writes the same bytes whatever their number, so no option sets it. It runs in fewer when the image is small, as the AVIF results under Compression describe, and each goroutine holds about 2 MiB of scratch space while the encode runs.
+The AV1 encoder that `avif.Encode` uses searches in up to `GOMAXPROCS` goroutines besides the one that calls it, or up to `avif.Options.MaxGoroutines` if that is fewer, and writes the same bytes whatever their number. It runs in fewer when the image is small, as the AVIF results under Compression describe, and each goroutine holds about 2 MiB of scratch space while the encode runs.
 
 The AV1 decoder that `avif.Decode` uses decodes the tiles of a frame in up to `GOMAXPROCS` goroutines, and in no more than the frame has tiles, and returns the same image, or the same error, whatever their number. A frame of one tile, which is what the AV1 encoder writes for any image up to 4096 samples wide and 4096 × 2304 samples in area, decodes in the goroutine that calls it. Each goroutine holds about 90 KiB of scratch space, and contexts in proportion to the width and height of the frame, from one tile to the next, so that the memory a decode holds does not grow with the number of tiles.
 
 Every other encoder and decoder runs in the goroutine that calls it.
 
-A server that encodes many images at once bounds how many encodes run, as it bounds decodes, and the Go scheduler shares the cores among their goroutines; the only way to keep one encode to fewer goroutines is a lower `GOMAXPROCS` for the whole program.
+A server that encodes many images at once bounds how many encodes run, as it bounds decodes, and the Go scheduler shares the cores among their goroutines. Bounding AVIF encodes to K does not bound them to K cores, since each may search in up to `GOMAXPROCS` goroutines, so such a server also sets `MaxGoroutines` to keep each encode to fewer goroutines, and so to fewer cores and less scratch space, without lowering `GOMAXPROCS` for the whole program. When every core is already busy with other encodes, searching one image in several goroutines adds no throughput, only the synchronisation of the wavefront and its scratch space, and `MaxGoroutines` 1 keeps each encode to the goroutine that calls it. The option plays the part of libavif's `maxThreads` and `avifenc`'s `-j`.
 
 As in `image/jpeg` and `image/png`, they take no context. A reader that returns an error stops `Decode` or `DecodeAll` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation. `ultrahdr.DecodeAll` and `avif.Decode` read their input to the end before they decode either image, so such a reader stops them before they decode anything, and `ultrahdr.Image.HDR` and `ultrahdr.GenerateGainMap` run to their end once called. `ultrahdr.EncodeAll` compresses both images before it writes the file, so an error from its writer does not stop it early.
 

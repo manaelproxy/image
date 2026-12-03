@@ -205,9 +205,14 @@
 // once called. On one goroutine it allocates about 13 bytes per pixel in
 // all for an opaque image and 18 for one with alpha, and the AV1
 // encoder's search runs in up to GOMAXPROCS goroutines besides the
-// caller's, each of which allocates about 2 MiB of scratch space more.
-// The output does not depend on how many goroutines the search runs in,
-// so no option sets it. Encode rejects a nil image, or one of a size
+// caller's, or up to Options.MaxGoroutines if that is fewer, each of
+// which allocates about 2 MiB of scratch space more. The output does not
+// depend on how many goroutines the search runs in. A program that runs
+// many encodes at once bounds how many run, and can set MaxGoroutines to
+// keep each to fewer goroutines, and so to fewer cores and less scratch
+// space, without lowering GOMAXPROCS for the whole program: when every
+// core is busy with other encodes, searching one image in several
+// goroutines adds no throughput. Encode rejects a nil image, or one of a size
 // outside 1x1 to 65536x65536, with a FormatError before anything is
 // allocated or written. Where an int is 32 bits it also rejects, with an
 // UnsupportedError, an image whose frame, rounded up to whole superblocks

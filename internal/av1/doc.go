@@ -451,12 +451,13 @@
 // MAX_TILE_WIDTH, or larger than MAX_TILE_AREA, is split into the fewest
 // uniformly spaced tiles that the limits allow.
 //
-// The search runs in up to GOMAXPROCS goroutines, and the output is the
-// same whatever their number. As rdEncoder describes, each row of
-// superblocks of a tile is searched by one goroutine, a superblock once
-// the row above has been searched past the superblock above right of
-// it, and the calling goroutine writes the superblocks in order as they
-// are searched. A superblock's search reads only the reconstruction and
+// The search runs in up to GOMAXPROCS goroutines, or fewer if
+// Options.MaxGoroutines says so, and the output is the same whatever
+// their number. As rdEncoder describes, each row of superblocks of a
+// tile is searched by one goroutine, a superblock once the row above
+// has been searched past the superblock above right of it, and the
+// calling goroutine writes the superblocks in order as they are
+// searched. A superblock's search reads only the reconstruction and
 // the contexts of its neighbours, which are then final, and costs the
 // symbols with the default CDFs rather than with those that the writing
 // adapts, so it chooses as it would in one goroutine. The search is what

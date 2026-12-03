@@ -29,6 +29,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"reflect"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -832,6 +833,49 @@ func planeSSE(want, got *image.YCbCr, p int) int {
 		}
 	}
 	return sse
+}
+
+// TestEncodeMaxGoroutines checks that Options.MaxGoroutines reaches the
+// search capped at GOMAXPROCS, zero or a negative value leaving it at
+// GOMAXPROCS, and that Encode writes the same bytes with 1 and 3 as
+// without it. The image has three rows of four superblocks, which up to
+// two goroutines search; TestEncodeWorkers checks the search in more
+// goroutines than GOMAXPROCS allows here.
+func TestEncodeMaxGoroutines(t *testing.T) {
+	procs := runtime.GOMAXPROCS(0)
+	for _, tc := range []struct{ max, workers int }{
+		{0, 0},
+		{-1, 0},
+		{math.MinInt, 0},
+		{1, 1},
+		{3, min(3, procs)},
+		{procs, procs},
+		{procs + 1, procs},
+		{math.MaxInt, procs},
+	} {
+		p, err := (&Options{MaxGoroutines: tc.max}).params()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.workers != tc.workers {
+			t.Errorf("MaxGoroutines %d with GOMAXPROCS %d searches in up to %d goroutines, want %d", tc.max, procs, p.workers, tc.workers)
+		}
+	}
+
+	img := toYCbCr420(imagetest.Corpus()[1].Image)
+	want, err := Encode(img, &Options{Quality: DefaultQuality})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{1, 3} {
+		got, err := Encode(img, &Options{Quality: DefaultQuality, MaxGoroutines: n})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Data, want.Data) {
+			t.Errorf("MaxGoroutines %d writes %d bytes that differ from the %d without it", n, len(got.Data), len(want.Data))
+		}
+	}
 }
 
 // TestPredChooserBest checks that the encoder's modes for a frame of one

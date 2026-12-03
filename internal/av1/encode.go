@@ -23,6 +23,7 @@ package av1
 import (
 	"image"
 	"math"
+	"runtime"
 
 	"manael.org/x/image/internal/ycbcr"
 )
@@ -72,6 +73,12 @@ type Options struct {
 	// it is nil, the colour primaries, transfer characteristics and
 	// matrix coefficients are unspecified and the range is full.
 	Color *Color
+	// MaxGoroutines is the most goroutines that the search of Encode
+	// runs in. Zero or a negative value means GOMAXPROCS, and a value
+	// above GOMAXPROCS changes nothing, so that the search runs in
+	// min(MaxGoroutines, GOMAXPROCS) goroutines at most. The output is
+	// the same whatever the value.
+	MaxGoroutines int
 }
 
 // Color is a colour description of the color_config syntax (Section
@@ -133,22 +140,36 @@ func (c *Color) apply(cc *ColorConfig) {
 // largest size the block allows. The partitions, the modes and their
 // angle deltas, the transform types and the skip flags are chosen by
 // the rate-distortion search that rdChooser describes, which runs in up
-// to GOMAXPROCS goroutines; the output does not depend on how many. The
-// loop filter, CDEF, loop restoration, chroma from luma, filter intra,
-// the intra edge filter, palette, intra block copy, quantizer matrices,
-// segmentation and delta q are left off.
+// to o.MaxGoroutines goroutines, and in no more than GOMAXPROCS; the
+// output does not depend on how many. The loop filter, CDEF, loop
+// restoration, chroma from luma, filter intra, the intra edge filter,
+// palette, intra block copy, quantizer matrices, segmentation and delta
+// q are left off.
 func Encode(img image.Image, o *Options) (*Encoded, error) {
-	q := DefaultQuality
-	var c *Color
-	if o != nil {
-		q, c = o.Quality, o.Color
-		if c != nil {
-			if err := c.check(); err != nil {
-				return nil, err
-			}
+	p, err := o.params()
+	if err != nil {
+		return nil, err
+	}
+	return encode(img, p)
+}
+
+// params returns the encodeParams that Encode codes with for the options
+// o, which may be nil, and a FormatError for a colour description that
+// the sequence header cannot carry.
+func (o *Options) params() (encodeParams, error) {
+	if o == nil {
+		return encodeParams{baseQIdx: baseQIdxForQuality(DefaultQuality)}, nil
+	}
+	if o.Color != nil {
+		if err := o.Color.check(); err != nil {
+			return encodeParams{}, err
 		}
 	}
-	return encode(img, encodeParams{baseQIdx: baseQIdxForQuality(q), color: c})
+	p := encodeParams{baseQIdx: baseQIdxForQuality(o.Quality), color: o.Color}
+	if o.MaxGoroutines > 0 {
+		p.workers = min(o.MaxGoroutines, runtime.GOMAXPROCS(0))
+	}
+	return p, nil
 }
 
 // baseQIdxForQuality returns the base_q_idx for quality, clamped to
@@ -195,7 +216,8 @@ type encodeParams struct {
 	// rdChooser, in the calling goroutine.
 	choose func(src *source) blockChooser
 	// workers, if not 0, is how many goroutines rdChooser searches in at
-	// most, rather than GOMAXPROCS.
+	// most, rather than GOMAXPROCS: Options.MaxGoroutines, capped at
+	// GOMAXPROCS, and for the tests any number.
 	workers int
 	// baseQIdx is base_q_idx.
 	baseQIdx uint8
