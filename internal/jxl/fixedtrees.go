@@ -31,12 +31,13 @@ import "slices"
 // smallest.
 //
 // The contexts of the leaves are those of the local gradients, quantised
-// into a few ranges, which LOCO-I and JPEG-LS (ISO/IEC 14495-1, 1999)
-// draw from the differences of the neighbours around a sample, here W −
-// NW and NW − N, properties 10 and 11 of Sneyers et al. 2025, Section
-// 5.2.1; the largest error of the self-correcting predictor around the
-// sample, property 15; and the error of the same sample of the channel
-// before, property 19, against the gradient of its own neighbours.
+// into a few ranges or into their signs alone, which LOCO-I and JPEG-LS
+// (ISO/IEC 14495-1, 1999) draw from the differences of the neighbours
+// around a sample, here W − NW and NW − N, properties 10 and 11 of
+// Sneyers et al. 2025, Section 5.2.1; the largest error of the
+// self-correcting predictor around the sample, property 15; and the error
+// of the same sample of the channel before, property 19, against the
+// gradient of its own neighbours.
 
 // fixedTreeChannels is the number of channels that have leaves of their
 // own in each fixed tree.
@@ -181,6 +182,10 @@ var (
 	}
 )
 
+// signCuts split a difference into its sign, negative, zero or positive,
+// at every bit depth: it is zero across a flat area whatever the depth.
+var signCuts = []int32{-1, 0}
+
 // The properties that the fixed trees decide on (Section 5.2.1).
 const (
 	channelProp  = 0
@@ -208,7 +213,16 @@ const (
 //     before at the same position, in ranges of two widths, so that what
 //     is common to the channels, such as an edge, is coded once; if none
 //     does, the first channels by the gradient predictor with contexts by
-//     the local gradients.
+//     the local gradients;
+//   - the left and top predictors of Section 5.2.3, W and N, each with a
+//     context for each channel, which code a channel, or the indices of
+//     a palette, whose values follow its rows or its columns, as those
+//     of a gradient do, in fewer bits than the gradient predictor, with
+//     a tree that costs no more than the first;
+//   - and the gradient predictor with contexts by the signs of the local
+//     gradients alone, which separate the samples of flat areas from
+//     those at an edge in one direction or the other, for every channel
+//     but an index channel.
 //
 // An index channel has a single leaf in each, of the predictor of the
 // first channels.
@@ -249,6 +263,17 @@ func fixedTrees(roles []channelRole, bits uint32) [][]maNode {
 			}
 		}
 	}
+	for _, p := range []uint8{predictorW, predictorN} {
+		trees = append(trees, perChannel(roles, func(channelRole) *treeSpec { return leafSpec(p) }))
+	}
+	trees = append(trees, perChannel(roles, func(r channelRole) *treeSpec {
+		if r == roleIndex {
+			return leafSpec(predictorGradient)
+		}
+		return bucketTree(wMinusNWProp, signCuts, func(int) *treeSpec {
+			return bucketTree(nwMinusNProp, signCuts, func(int) *treeSpec { return leafSpec(predictorGradient) })
+		})
+	}))
 	out := make([][]maNode, len(trees))
 	for i, t := range trees {
 		out[i] = layoutTree(t)

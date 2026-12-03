@@ -81,13 +81,13 @@ func TestFixedTreeLeaves(t *testing.T) {
 		roles []channelRole
 		trees int
 	}{
-		{"one", []channelRole{roleFirst}, 3},
-		{"index", []channelRole{roleIndex}, 3},
-		{"rgb", []channelRole{roleFirst, roleFollow, roleFollow}, 6},
-		{"subsampled", []channelRole{roleFirst, roleFirst}, 3},
-		{"palette", []channelRole{roleFirst, roleIndex}, 3},
-		{"palette-alpha", []channelRole{roleFirst, roleIndex, roleFollow}, 6},
-		{"channel-palettes", []channelRole{roleFirst, roleFirst, roleIndex, roleFollow, roleIndex, roleIndex, roleFollow, roleFollow}, 6},
+		{"one", []channelRole{roleFirst}, 6},
+		{"index", []channelRole{roleIndex}, 6},
+		{"rgb", []channelRole{roleFirst, roleFollow, roleFollow}, 9},
+		{"subsampled", []channelRole{roleFirst, roleFirst}, 6},
+		{"palette", []channelRole{roleFirst, roleIndex}, 6},
+		{"palette-alpha", []channelRole{roleFirst, roleIndex, roleFollow}, 9},
+		{"channel-palettes", []channelRole{roleFirst, roleFirst, roleIndex, roleFollow, roleIndex, roleIndex, roleFollow, roleFollow}, 9},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
