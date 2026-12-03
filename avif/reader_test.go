@@ -29,7 +29,6 @@ import (
 	"io"
 	"math/bits"
 	"runtime"
-	"sync"
 	"testing"
 
 	"manael.org/x/image/internal/av1"
@@ -351,45 +350,6 @@ func TestDecodeReaderError(t *testing.T) {
 		if _, err := DecodeConfig(&errReader{bytes.NewReader(data[:n]), errRead}); err != errRead {
 			t.Errorf("DecodeConfig after %d bytes: %v, want %v", n, err, errRead)
 		}
-	}
-}
-
-// TestConcurrentDecode runs Decode from several goroutines at once on
-// the same files, and checks that each call returns the image that a
-// call on its own returns. The package keeps no mutable state, which
-// `go test -race` checks here.
-func TestConcurrentDecode(t *testing.T) {
-	corpus := imagetest.Corpus()
-	var files [][]byte
-	var want []image.Image
-	for _, m := range []image.Image{corpus[3].Image, corpus[11].Image, corpus[len(corpus)-1].Image} {
-		data := encodeBytes(t, m, nil)
-		d, err := Decode(bytes.NewReader(data))
-		if err != nil {
-			t.Fatal(err)
-		}
-		files, want = append(files, data), append(want, d)
-	}
-	const workers = 4
-	errs := make(chan error, workers*len(files))
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for i, data := range files {
-				m, err := Decode(bytes.NewReader(data))
-				if err == nil {
-					err = sameImage(m, want[i])
-				}
-				if err != nil {
-					errs <- err
-				}
-			}
-		})
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"math"
 	"reflect"
 	"runtime"
 	"testing"
@@ -752,6 +753,130 @@ func TestReadLargeDeclaredSize(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	if grown := after.TotalAlloc - before.TotalAlloc; grown > 4<<20 {
 		t.Errorf("Read allocated %d bytes for a %d-byte file", grown, len(in))
+	}
+}
+
+// iloc64 returns an 'iloc' box of version 1 with 8-byte offsets,
+// lengths and base offsets, which places the items with IDs 1 and 2 by
+// construction_method method as iloc does.
+func iloc64(method uint8, base uint64, extents ...[][2]uint64) *node {
+	p := cat(fullBox(1, 0), []byte{0x88, 0x80}, u16(uint16(len(extents))))
+	for i, es := range extents {
+		p = cat(p, u16(uint16(i+1)), u16(uint16(method)), u16(0), u64(base), u16(uint16(len(es))))
+		for _, e := range es {
+			p = cat(p, u64(e[0]), u64(e[1]))
+		}
+	}
+	return leaf("iloc", p)
+}
+
+// TestReadSizesPast32Bits checks that the 64-bit sizes of boxes and the
+// 8-byte offsets, lengths and base offsets of 'iloc' are compared as
+// 64-bit values. Each size or offset is a valid one plus 2^31, which an
+// int of 32 bits turns negative, or plus 2^32 or more, which it
+// truncates to the valid one and so reads the file as valid. The 386
+// job in CI runs it with an int of 32 bits.
+func TestReadSizesPast32Bits(t *testing.T) {
+	// items replaces the 'iloc' box with one of 8-byte fields that
+	// places the primary item, which Write puts first in 'mdat', shift
+	// bytes later and grow bytes longer than its data, from base.
+	// mdatHeader is the size of the header of the 'mdat' box, which
+	// follows the 'meta' box.
+	items := func(tr *testTree, base, shift, grow uint64, mdatHeader int) {
+		tr.relocate = func(int) {
+			s := uint64(len(tr.nodes[0].bytes()) + len(tr.nodes[1].bytes()) + mdatHeader)
+			tr.nodes[1].kids[2] = iloc64(0, base, [][2]uint64{{s + shift, 100 + grow}}, [][2]uint64{{s + 100, 40}})
+		}
+		// The box is of the same size whatever its fields, so the
+		// offsets are right once relocate is called again.
+		tr.relocate(0)
+	}
+	// largeBox returns a box of type typ with a 64-bit size of extra
+	// bytes more than its payload.
+	largeBox := func(typ string, extra uint64, payload []byte) *node {
+		return &node{raw: cat(u32(1), []byte(typ), u64(16+uint64(len(payload))+extra), payload)}
+	}
+	tests := []struct {
+		name string
+		edit func(t *testing.T, tr *testTree)
+		kind string
+		// head is the kind without data, if it differs.
+		head string
+	}{
+		// The offsets are right, so that the cases below differ from
+		// a valid file only in what they add.
+		{"8-byte 'iloc' fields", func(t *testing.T, tr *testTree) { items(tr, 0, 0, 0, 8) }, "nil", ""},
+		{"'mdat' with a 64-bit size", func(t *testing.T, tr *testTree) {
+			items(tr, 0, 0, 0, 16)
+			mdat := tr.find(t, "mdat")
+			mdat.raw = largeBox("mdat", 0, mdat.data).raw
+		}, "nil", ""},
+
+		// Box sizes at the file level.
+		{"'free' box 2^31 bytes larger", func(t *testing.T, tr *testTree) {
+			tr.nodes = append(tr.nodes[:1], append([]*node{largeBox("free", 1<<31, nil)}, tr.nodes[1:]...)...)
+		}, "eof", ""},
+		{"'free' box 2^32 bytes larger", func(t *testing.T, tr *testTree) {
+			tr.nodes = append(tr.nodes[:1], append([]*node{largeBox("free", 1<<32, nil)}, tr.nodes[1:]...)...)
+		}, "eof", ""},
+		{"'free' box of the largest size", func(t *testing.T, tr *testTree) {
+			tr.nodes = append(tr.nodes[:1], append([]*node{{raw: cat(u32(1), []byte("free"), u64(math.MaxUint64))}}, tr.nodes[1:]...)...)
+		}, "eof", ""},
+		{"'meta' box 2^32 bytes larger", func(t *testing.T, tr *testTree) {
+			tr.nodes[1] = largeBox("meta", 1<<32, tr.nodes[1].bytes()[8:])
+		}, "eof", ""},
+		{"'mdat' box 2^32 bytes larger", func(t *testing.T, tr *testTree) {
+			items(tr, 0, 0, 0, 16)
+			mdat := tr.find(t, "mdat")
+			mdat.raw = largeBox("mdat", 1<<32, mdat.data).raw
+		}, "eof", "nil"},
+
+		// Box sizes inside another box.
+		{"box in 'meta' 2^32 bytes larger", func(t *testing.T, tr *testTree) {
+			m := tr.find(t, "meta")
+			m.kids = append(m.kids, largeBox("free", 1<<32, nil))
+		}, "format", ""},
+		{"box in 'meta' of the largest size", func(t *testing.T, tr *testTree) {
+			m := tr.find(t, "meta")
+			m.kids = append(m.kids, &node{raw: cat(u32(1), []byte("free"), u64(math.MaxUint64))})
+		}, "format", ""},
+
+		// 'iloc' fields, which are checked against the file only with
+		// data.
+		{"extent offset 2^31 later", func(t *testing.T, tr *testTree) { items(tr, 0, 1<<31, 0, 8) }, "eof", "nil"},
+		{"extent offset 2^32 later", func(t *testing.T, tr *testTree) { items(tr, 0, 1<<32, 0, 8) }, "eof", "nil"},
+		{"base_offset of 2^32", func(t *testing.T, tr *testTree) { items(tr, 1<<32, 0, 0, 8) }, "eof", "nil"},
+		{"extent length 2^31 longer", func(t *testing.T, tr *testTree) { items(tr, 0, 0, 1<<31, 8) }, "eof", "nil"},
+		{"extent length 2^32 longer", func(t *testing.T, tr *testTree) { items(tr, 0, 0, 1<<32, 8) }, "eof", "nil"},
+		{"extent offset 2^32 into 'idat'", func(t *testing.T, tr *testTree) {
+			f := testFile(true)
+			m := tr.find(t, "meta")
+			m.kids = append(m.kids, leaf("idat", f.Primary.Data, f.Alpha.Data))
+			m.kids[2] = iloc64(1, 0, [][2]uint64{{1 << 32, 100}}, [][2]uint64{{100, 40}})
+		}, "format", ""},
+		{"extent length 2^32 longer in 'idat'", func(t *testing.T, tr *testTree) {
+			f := testFile(true)
+			m := tr.find(t, "meta")
+			m.kids = append(m.kids, leaf("idat", f.Primary.Data, f.Alpha.Data))
+			m.kids[2] = iloc64(1, 0, [][2]uint64{{0, 1<<32 + 100}}, [][2]uint64{{100, 40}})
+		}, "format", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := newTree(t, testFile(true))
+			tt.edit(t, tr)
+			_, errFull, _, errHead := readBoth(tr.bytes(t))
+			if got := errorKind(errFull); got != tt.kind {
+				t.Errorf("Read returned %v (%s), want %s", errFull, got, tt.kind)
+			}
+			head := tt.head
+			if head == "" {
+				head = tt.kind
+			}
+			if got := errorKind(errHead); got != head {
+				t.Errorf("Read without data returned %v (%s), want %s", errHead, got, head)
+			}
+		})
 	}
 }
 

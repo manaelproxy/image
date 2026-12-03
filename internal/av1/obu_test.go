@@ -47,6 +47,10 @@ func TestReadOBU(t *testing.T) {
 		{name: "size truncated", data: []byte{0x0a, 0x80}, err: io.ErrUnexpectedEOF},
 		{name: "payload truncated", data: []byte{0x0a, 0x03, 0x00, 0x00}, err: io.ErrUnexpectedEOF},
 		{name: "size too large", data: []byte{0x0a, 0x80, 0x80, 0x80, 0x80, 0x10}, err: FormatError("")},
+		// Sizes that an int of 32 bits cannot hold, so that they are
+		// compared with the data before they become one.
+		{name: "size of 2^31 truncated", data: []byte{0x0a, 0x80, 0x80, 0x80, 0x80, 0x08, 0x00}, err: io.ErrUnexpectedEOF},
+		{name: "largest size truncated", data: []byte{0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x00}, err: io.ErrUnexpectedEOF},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			o, n, err := ReadOBU(c.data)
