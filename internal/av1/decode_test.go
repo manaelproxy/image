@@ -148,17 +148,25 @@ func TestCheckDecodable(t *testing.T) {
 
 // maxDecodeBytes is the most that Image.Decode allocates in one
 // goroutine for each luma sample of a frame whose sides are rounded up
-// to multiples of 128, as its documentation states.
-const maxDecodeBytes = 24
+// to multiples of 128, and maxDecodeFixed what it allocates besides,
+// for tables and buffers of a row or a column of superblocks that small
+// frames do not amortise, as its documentation states.
+const (
+	maxDecodeBytes = 24
+	maxDecodeFixed = 512 << 10
+)
 
-// TestDecodeMemory checks maxDecodeBytes on the frames that allocate
+// TestDecodeMemory checks maxDecodeBytes and maxDecodeFixed on the
+// frames that allocate
 // the most: frames of 128 × 128 superblocks, at 10 bits, with the loop
 // filter, CDEF, loop restoration in every plane and film grain, each of
 // which keeps a copy of the frame, and with superres at the smallest
 // denominator, which codes the widest frame to upscale, or without it.
-// A frame of whole superblocks shows the cost per sample, and frames of
-// one superblock and a sample more and of 16 × 16 samples the rounding
-// and the fixed tables. Every frame is one tile, which decodes in the
+// Large frames of whole superblocks show the cost per sample; frames of
+// one to four superblocks, where the tables and the buffers of a row or a
+// column of superblocks weigh the most, show the fixed cost; and frames
+// of one superblock and a sample more, of 64 × 64 and of 16 × 16 samples
+// show the rounding. Every frame is one tile, which decodes in the
 // calling goroutine. The race detector moves more of the decoder's
 // values to the heap, so the test runs without it.
 func TestDecodeMemory(t *testing.T) {
@@ -174,7 +182,7 @@ func TestDecodeMemory(t *testing.T) {
 	if photo == nil {
 		t.Fatal("no photograph in the corpus")
 	}
-	sizes := []image.Point{{640, 512}, {750, 562}, {129, 129}, {16, 16}}
+	sizes := []image.Point{{640, 512}, {750, 562}, {128, 128}, {256, 128}, {128, 256}, {256, 256}, {129, 129}, {64, 64}, {16, 16}}
 	types := [3]RestorationType{RestoreSwitchable, RestoreWiener, RestoreSgrproj}
 	for _, size := range sizes {
 		sub := photo.(interface {
@@ -237,8 +245,8 @@ func TestDecodeMemory(t *testing.T) {
 				}
 				samples := uint64((size.X+127)&^127) * uint64((size.Y+127)&^127)
 				n := after.TotalAlloc - before.TotalAlloc
-				if n > maxDecodeBytes*samples {
-					t.Errorf("Decode allocated %d bytes, %.2f per sample of the frame rounded up to superblocks, want at most %d", n, float64(n)/float64(samples), maxDecodeBytes)
+				if n > maxDecodeBytes*samples+maxDecodeFixed {
+					t.Errorf("Decode allocated %d bytes for %d samples of the frame rounded up to superblocks, want at most %d per sample and %d more", n, samples, maxDecodeBytes, maxDecodeFixed)
 				}
 			})
 		}

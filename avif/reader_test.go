@@ -732,16 +732,21 @@ func TestDecodeConfigLargestImage(t *testing.T) {
 
 // maxDecodeBytes is the most that Decode allocates for each pixel of the
 // frame with its sides rounded up to multiples of 128, besides the file,
-// as the package documentation states: up to 24 for each of the colour
-// and the alpha frames, which TestDecodeMemory in internal/av1 checks on
-// the frames that take the most, 8 for the conversion, and 8 for the
-// copy that a transformative property makes.
-const maxDecodeBytes = 24 + 24 + 8 + 8
+// and maxDecodeFixed what it allocates besides, as the package
+// documentation states: up to 24 bytes per pixel and 512 KiB for each of
+// the colour and the alpha frames, which TestDecodeMemory in
+// internal/av1 checks on the frames that take the most, 8 bytes per
+// pixel for the conversion, and 8 for the copy that a transformative
+// property makes.
+const (
+	maxDecodeBytes = 24 + 24 + 8 + 8
+	maxDecodeFixed = 2 * 512 << 10
+)
 
-// TestDecodeMemory checks maxDecodeBytes on the files under testdata,
-// which avifenc wrote with each conversion, alpha, 10 bits, film grain,
-// tiles and the transformative properties, and on those that Encode
-// writes for the images of the corpus with alpha.
+// TestDecodeMemory checks maxDecodeBytes and maxDecodeFixed on the files
+// under testdata, which avifenc wrote with each conversion, alpha, 10
+// bits, film grain, tiles and the transformative properties, and on
+// those that Encode writes for the images of the corpus with alpha.
 func TestDecodeMemory(t *testing.T) {
 	if raceEnabled {
 		t.Skip("measures allocations, which the race detector adds to")
@@ -772,8 +777,8 @@ func TestDecodeMemory(t *testing.T) {
 			}
 			pixels := uint64((c.Width+127)&^127) * uint64((c.Height+127)&^127)
 			n := after.TotalAlloc - before.TotalAlloc
-			if n > maxDecodeBytes*pixels+2*uint64(len(data)) {
-				t.Errorf("Decode allocated %d bytes for a %d-byte file, %.2f per pixel of the frame rounded up to superblocks, want at most %d", n, len(data), float64(n)/float64(pixels), maxDecodeBytes)
+			if n > maxDecodeBytes*pixels+maxDecodeFixed+2*uint64(len(data)) {
+				t.Errorf("Decode allocated %d bytes for a %d-byte file and %d pixels of the frame rounded up to superblocks, want at most %d per pixel and %d more", n, len(data), pixels, maxDecodeBytes, maxDecodeFixed)
 			}
 		})
 	}

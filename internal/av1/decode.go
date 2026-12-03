@@ -78,8 +78,9 @@ func ParseImage(data []byte) (*Image, error) {
 //
 // Decode allocates at most 24 bytes for each luma sample of the frame
 // with its sides rounded up to multiples of 128, the largest
-// superblock, whatever coding tools the frame uses, besides the scratch
-// space of each goroutine more than one that decodes tiles.
+// superblock, and 512 KiB more, for tables and the buffers of a row or a
+// column of superblocks, whatever coding tools the frame uses, besides
+// the scratch space of each goroutine more than one that decodes tiles.
 func (m *Image) Decode() (*ycbcr.Planes, error) {
 	d := streamDecoder{seq: m.Sequence}
 	return d.decode(&m.frame)
