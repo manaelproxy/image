@@ -42,16 +42,18 @@ type Encoded struct {
 	// (AVIF, Section 2.1).
 	Data []byte
 	// Reconstruction is the image that the decoding process outputs for
-	// Data: an *image.YCbCr with 4:2:0 subsampling, or an *image.Gray for
-	// a monochrome image, with bounds at the origin.
+	// Data, for an 8-bit frame: an *image.YCbCr with 4:2:0 subsampling,
+	// or an *image.Gray for a monochrome image, with bounds at the
+	// origin. It is nil for a 10-bit frame.
 	Reconstruction image.Image
-	// samples holds, at its bit depth, the samples that the decoding
-	// process outputs for a frame of more than 8 bits or one that applies
-	// film grain, which only the tests' choosers code and whose
+	// Samples holds, at their bit depth, the samples that the decoding
+	// process outputs for a 10-bit frame, or for one that applies film
+	// grain, which only the tests' choosers code, and whose
 	// Reconstruction is nil. It is nil for any other frame, so that the
 	// output of Encode does not keep CurrFrame, a second and larger copy
-	// of Reconstruction.
-	samples *ycbcr.Planes
+	// of Reconstruction. Its planes are those of CurrFrame, whose strides
+	// cover whole superblocks.
+	Samples *ycbcr.Planes
 }
 
 // Quality bounds, as in image/jpeg, and the quality that Encode uses
@@ -118,6 +120,7 @@ func (c *Color) apply(cc *ColorConfig) {
 // if o is nil. It returns an UnsupportedError for any other image, and
 // for one wider or higher than 65536 samples or empty, and a FormatError
 // for a colour description that the sequence header cannot carry.
+// EncodePlanes encodes planes of 8-bit or 10-bit samples.
 //
 // The samples are coded as they are: Encode converts no colour, and
 // o.Color only describes them.
@@ -151,6 +154,40 @@ func Encode(img image.Image, o *Options) (*Encoded, error) {
 		return nil, err
 	}
 	return encode(img, p)
+}
+
+// EncodePlanes encodes p as an AV1 still picture at its bit depth, 8 or
+// 10: 4:2:0 planes as a 4:2:0 frame, or monochrome ones as a monochrome
+// frame, in profile 0, the Main profile, which codes both depths
+// (Sections 5.5.2 and 6.4.1). It codes them as Encode codes an image,
+// with the same search, and maps a quality onto the same base_q_idx at
+// either depth, as avifenc 1.4.2 maps its -q at -d 8 and -d 10. The
+// quantizer steps of a 10-bit frame, Dc_Qlookup[ 1 ] and Ac_Qlookup[ 1 ]
+// of Section 7.12.2, are four times those of an 8-bit frame from about
+// index 100 up, as its samples are four times as large, and finer than
+// that below, down to the same step at index 0, so that at the higher
+// qualities a 10-bit frame keeps more than the 8-bit one of the same
+// quality. An 8-bit
+// frame is the one that Encode codes for an image of the same samples.
+// A 10-bit frame has no Reconstruction: its Samples hold what the
+// decoding process outputs.
+//
+// EncodePlanes returns an UnsupportedError for 12-bit samples, for 4:4:4
+// or 4:2:2 planes, and for planes that Encode would not encode for their
+// size, and a FormatError for planes that do not hold the samples their
+// fields describe, for a sample of 1 << BitDepth or more, rather than
+// code it clipped, and for a colour description that the sequence header
+// cannot carry. It does not change p.
+func EncodePlanes(p *ycbcr.Planes, o *Options) (*Encoded, error) {
+	params, err := o.params()
+	if err != nil {
+		return nil, err
+	}
+	src, err := newPlanesSource(p)
+	if err != nil {
+		return nil, err
+	}
+	return encodeSource(src, params)
 }
 
 // params returns the encodeParams that Encode codes with for the options
@@ -221,11 +258,11 @@ type encodeParams struct {
 	workers int
 	// baseQIdx is base_q_idx.
 	baseQIdx uint8
-	// bitDepth, if not 0, is BitDepth, 8 or 10, rather than 8, for the
-	// tests' choosers, and only with choose: rdChooser searches over the
-	// 8-bit samples of the source. A chooser that reads the source reads
-	// each sample multiplied by 1 << (bitDepth - 8), the same value in
-	// the larger range.
+	// bitDepth, if not 0, is BitDepth, 10, of a frame coded from an
+	// 8-bit source, for the tests' choosers, and only with choose:
+	// rdChooser searches over the samples of the source at their own bit
+	// depth. A chooser that reads the source reads each sample multiplied
+	// by 1 << (bitDepth - 8), the same value in the larger range.
 	bitDepth int
 	// color, if not nil, is the colour description of the sequence
 	// header, which Encode has checked.
@@ -287,22 +324,36 @@ type encodeParams struct {
 	levels *[]int32
 }
 
-// source is the image being encoded, as 8-bit planes.
+// source is the image being encoded, as planes of 8-bit samples or of
+// 10-bit samples.
 type source struct {
 	planes        [3]srcPlane
 	numPlanes     int
 	width, height int
+	// bitDepth is the bit depth of the samples, 8 or 10, which the frame
+	// is coded at.
+	bitDepth int
 }
 
-// srcPlane is one plane of a source image.
+// srcPlane is one plane of a source image: its samples are in pix for a
+// source of 8 bits, and in pix16 for one of 10.
 type srcPlane struct {
 	pix           []uint8
+	pix16         []uint16
 	stride        int
 	width, height int
 }
 
+// sample returns the sample at x, y of the plane.
+func (p *srcPlane) sample(x, y int) int32 {
+	if p.pix16 != nil {
+		return int32(p.pix16[y*p.stride+x])
+	}
+	return int32(p.pix[y*p.stride+x])
+}
+
 func newSource(img image.Image) (*source, error) {
-	var s source
+	s := source{bitDepth: 8}
 	switch m := img.(type) {
 	case *image.YCbCr:
 		if m.SubsampleRatio != image.YCbCrSubsampleRatio420 {
@@ -326,6 +377,51 @@ func newSource(img image.Image) (*source, error) {
 	}
 	if err := CheckSize(s.width, s.height); err != nil {
 		return nil, err
+	}
+	return &s, nil
+}
+
+// newPlanesSource returns the source of the planes p, as EncodePlanes
+// describes.
+func newPlanesSource(p *ycbcr.Planes) (*source, error) {
+	switch p.BitDepth {
+	case 8, 10:
+	case 12:
+		return nil, UnsupportedError("12-bit samples")
+	default:
+		return nil, FormatError("bit depth other than 8, 10 and 12")
+	}
+	if !p.SubsamplingX || !p.SubsamplingY {
+		if p.Monochrome {
+			return nil, FormatError("monochrome planes without subsampling")
+		}
+		return nil, UnsupportedError("chroma subsampling other than 4:2:0")
+	}
+	if err := CheckSize(p.Width, p.Height); err != nil {
+		return nil, err
+	}
+	s := source{bitDepth: p.BitDepth, width: p.Width, height: p.Height, numPlanes: 3}
+	s.planes[0] = srcPlane{pix16: p.Y, stride: p.YStride, width: p.Width, height: p.Height}
+	if p.Monochrome {
+		s.numPlanes = 1
+	} else {
+		cw, ch := (p.Width+1)>>1, (p.Height+1)>>1
+		s.planes[1] = srcPlane{pix16: p.Cb, stride: p.CStride, width: cw, height: ch}
+		s.planes[2] = srcPlane{pix16: p.Cr, stride: p.CStride, width: cw, height: ch}
+	}
+	maxV := uint16(1)<<p.BitDepth - 1
+	for i := range s.numPlanes {
+		sp := &s.planes[i]
+		if sp.stride < sp.width || len(sp.pix16) < sp.width || (len(sp.pix16)-sp.width)/sp.stride < sp.height-1 {
+			return nil, FormatError("planes smaller than their dimensions")
+		}
+		for y := range sp.height {
+			for _, v := range sp.pix16[y*sp.stride:][:sp.width] {
+				if v > maxV {
+					return nil, FormatError("sample out of the range of the bit depth")
+				}
+			}
+		}
 	}
 	return &s, nil
 }
@@ -362,7 +458,13 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	if err != nil {
 		return nil, err
 	}
+	return encodeSource(src, p)
+}
+
+// encodeSource encodes src with the parameters p.
+func encodeSource(src *source, p encodeParams) (*Encoded, error) {
 	seq := encoderSequence(src)
+	seq.ColorConfig.BitDepth = src.bitDepth
 	if p.bitDepth != 0 {
 		seq.ColorConfig.BitDepth = p.bitDepth
 	}
@@ -461,11 +563,11 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 	f.wrapUp()
 	switch {
 	case p.filmGrain != nil:
-		e.samples = f.output()
+		e.Samples = f.output()
 	case f.bitDepth == 8:
 		e.Reconstruction = f.image(width, src.height)
 	default:
-		e.samples = f.planes(width, src.height)
+		e.Samples = f.planes(width, src.height)
 	}
 	return e, nil
 }
@@ -473,9 +575,10 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 // encoderSequence returns the sequence header that Encode writes for
 // src: a reduced still picture header for an 8-bit 4:2:0 or monochrome
 // image in profile 0, with every coding tool that the encoder does not
-// use disabled. The colour description is left unspecified, and the
-// range is the full range of the samples of image.YCbCr and image.Gray,
-// unless Options.Color replaces them.
+// use disabled, which encodeSource then gives the bit depth of src. The
+// colour description is left unspecified, and the range is the full
+// range of the samples of image.YCbCr and image.Gray, unless
+// Options.Color replaces them.
 func encoderSequence(src *source) *SequenceHeader {
 	return &SequenceHeader{
 		StillPicture:               true,
@@ -573,7 +676,8 @@ func (f *frameState) image(width, height int) image.Image {
 // quantizes with and the tests compare the encoder's against: it splits
 // every block down to target, and gives each block the modes and angle
 // deltas whose prediction has the least squared error against src,
-// whose samples it scales to the bit depth of the frame. It
+// whose samples it scales to the bit depth of the frame, if that is
+// larger. It
 // quantizes the residual of each transform block, scaled by its
 // quantizer matrix if it has one, with the transform type, among those
 // the block can code, whose reconstruction has the least squared error,
@@ -676,11 +780,11 @@ func (c *predChooser) sse(t *tileCoder, p int) uint64 {
 	x0, y0 := b.miCol>>subX*4, b.miRow>>subY*4
 	x1 := min(x0+blockWidth(planeSz), sp.width)
 	y1 := min(y0+blockHeight(planeSz), sp.height)
-	shift := f.bitDepth - 8
+	shift := f.bitDepth - c.src.bitDepth
 	var sum uint64
 	for y := y0; y < y1; y++ {
 		for x := x0; x < x1; x++ {
-			d := int(cp.pix[y*cp.stride+x]) - int(sp.pix[y*sp.stride+x])<<shift
+			d := int(cp.pix[y*cp.stride+x]) - int(sp.sample(x, y))<<shift
 			sum += uint64(d * d)
 		}
 	}
@@ -708,10 +812,10 @@ func (c *predChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []t
 	pw, ph := min(w, max(sp.width-x, 0)), min(h, max(sp.height-y, 0))
 	res := c.residual[:w*h]
 	clear(res)
-	shift := f.bitDepth - 8
+	shift := f.bitDepth - c.src.bitDepth
 	for i := range ph {
 		for j := range pw {
-			res[i*w+j] = int32(sp.pix[(y+i)*sp.stride+x+j])<<shift - int32(cp.pix[(y+i)*cp.stride+x+j])
+			res[i*w+j] = sp.sample(x+j, y+i)<<shift - int32(cp.pix[(y+i)*cp.stride+x+j])
 		}
 	}
 	maxV := int32(1)<<f.bitDepth - 1

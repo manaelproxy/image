@@ -152,7 +152,10 @@ func webpBenchEncoders() []benchEncoder {
 // converted to 4:2:0 outside the timed loop, as toYCbCr420 converts it,
 // and its output is wrapped in a file by av1AVIF inside it, rather than
 // encoded with avif.Encode, which converts the image with internal/ycbcr
-// and adds an alpha image.
+// and adds an alpha image. At quality 75 both also code 10-bit frames,
+// avifenc with -d 10 and av1.EncodePlanes from the 10-bit planes that
+// toPlanes10 converts outside the timed loop; avifdec decodes them to
+// 8 bits to be scored against the image.
 func avifBenchEncoders() []benchEncoder {
 	decode := func(b *testing.B, data []byte) image.Image { return avifdecDecode(b, data) }
 	var encs []benchEncoder
@@ -176,6 +179,29 @@ func avifBenchEncoders() []benchEncoder {
 			decode: decode,
 		})
 	}
+	// 10-bit frames at the default quality, which avifenc codes at the
+	// same base_q_idx as an 8-bit one.
+	encs = append(encs, benchEncoder{
+		name: "avifenc-d10-q75",
+		prepare: func(b *testing.B, m image.Image) func() []byte {
+			threads := strconv.Itoa(runtime.GOMAXPROCS(0))
+			return avifencEncoder("-q", "75", "-d", "10", "-y", "420", "-s", "6", "-j", threads)(b, m)
+		},
+		decode: decode,
+	}, benchEncoder{
+		name: "av1-d10-q75",
+		prepare: func(b *testing.B, m image.Image) func() []byte {
+			planes := toPlanes10(m, false)
+			return func() []byte {
+				e, err := av1.EncodePlanes(planes, &av1.Options{Quality: 75})
+				if err != nil {
+					b.Fatal(err)
+				}
+				return av1AVIF(b, e)
+			}
+		},
+		decode: decode,
+	})
 	return encs
 }
 

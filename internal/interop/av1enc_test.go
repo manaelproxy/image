@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ import (
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/ycbcr"
 )
 
 // TestAV1EncodeAvifdec encodes the corpus with av1.Encode, as 4:2:0 and
@@ -84,6 +86,121 @@ func TestAV1EncodeAvifdec(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestAV1EncodePlanesAvifdec is TestAV1EncodeAvifdec for 10-bit
+// frames: it encodes the corpus as 10-bit planes with
+// av1.EncodePlanesBaseQIdx, as 4:2:0 and as monochrome, and a frame wide
+// enough for two tile columns, and decodes the output with avifdec. The
+// decoded planes must equal the encoder's reconstruction exactly, the
+// lossless frames the planes, and the others must reach a floor against
+// the planes that catches gross errors.
+func TestAV1EncodePlanesAvifdec(t *testing.T) {
+	type input struct {
+		name   string
+		planes *ycbcr.Planes
+	}
+	var inputs []input
+	for _, c := range imagetest.Corpus() {
+		if c.Kind == imagetest.Alpha {
+			continue
+		}
+		inputs = append(inputs, input{c.Name + "/420p10", toPlanes10(c.Image, false)}, input{c.Name + "/400p10", toPlanes10(c.Image, true)})
+	}
+	wide := toPlanes10(image.NewGray(image.Rect(0, 0, 4160, 24)), false)
+	for i := range wide.Y {
+		wide.Y[i] = uint16(i*7) & 1023
+	}
+	inputs = append(inputs, input{"two-tile-columns/420p10", wide})
+	for _, in := range inputs {
+		for _, q := range []uint8{0, 40, 128, 200} {
+			t.Run(fmt.Sprintf("%s/q%d", in.name, q), func(t *testing.T) {
+				e, err := av1.EncodePlanesBaseQIdx(in.planes, q)
+				if err != nil {
+					t.Fatalf("EncodePlanes: %v", err)
+				}
+				got := avifdecPlanes(t, av1AVIF(t, e))
+				if d := compareSamples(got, e.Samples); d != "" {
+					t.Errorf("avifdec against the encoder's reconstruction: %s", d)
+				}
+				if q == 0 {
+					if d := compareSamples(got, in.planes); d != "" {
+						t.Errorf("lossless frame against the planes: %s", d)
+					}
+					return
+				}
+				if p := in.planes; p.Width >= 8 && p.Height >= 8 {
+					if psnr := samplesPSNR(in.planes, got); psnr < minAV1PSNR {
+						t.Errorf("PSNR %.2f dB against the planes, want at least %d dB", psnr, minAV1PSNR)
+					}
+				}
+			})
+		}
+	}
+}
+
+// toPlanes10 converts m to 10-bit 4:2:0 planes, or monochrome ones if
+// mono is set, by the BT.601 matrix in the full range from the 16-bit
+// colour of each pixel, each chroma sample the mean of the two by two
+// pixels it covers, so that the samples use all ten bits rather than
+// being 8-bit ones shifted.
+func toPlanes10(m image.Image, mono bool) *ycbcr.Planes {
+	b := m.Bounds()
+	w, h := b.Dx(), b.Dy()
+	cw, ch := (w+1)/2, (h+1)/2
+	p := &ycbcr.Planes{Width: w, Height: h, BitDepth: 10, Monochrome: mono, SubsamplingX: true, SubsamplingY: true,
+		Y: make([]uint16, w*h), YStride: w}
+	var cb, cr []float64
+	var n []int
+	if !mono {
+		p.Cb, p.Cr, p.CStride = make([]uint16, cw*ch), make([]uint16, cw*ch), cw
+		cb, cr, n = make([]float64, cw*ch), make([]float64, cw*ch), make([]int, cw*ch)
+	}
+	for y := range h {
+		for x := range w {
+			r, g, bl, _ := m.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			rf, gf, bf := float64(r)/0xffff, float64(g)/0xffff, float64(bl)/0xffff
+			yf := 0.299*rf + 0.587*gf + 0.114*bf
+			p.Y[y*w+x] = uint16(math.Round(yf * 1023))
+			if !mono {
+				i := y/2*cw + x/2
+				cb[i] += (bf-yf)/1.772 + 0.5
+				cr[i] += (rf-yf)/1.402 + 0.5
+				n[i]++
+			}
+		}
+	}
+	for i := range n {
+		p.Cb[i] = uint16(min(max(math.Round(cb[i]/float64(n[i])*1023), 0), 1023))
+		p.Cr[i] = uint16(min(max(math.Round(cr[i]/float64(n[i])*1023), 0), 1023))
+	}
+	return p
+}
+
+// samplesPSNR returns the PSNR of got against want, planes of the same
+// format, over their samples, relative to the range of their bit depth.
+func samplesPSNR(want, got *ycbcr.Planes) float64 {
+	var sse, n float64
+	add := func(w, g []uint16, ws, gs, width, height int) {
+		for y := range height {
+			for x := range width {
+				d := float64(w[y*ws+x]) - float64(g[y*gs+x])
+				sse += d * d
+			}
+		}
+		n += float64(width * height)
+	}
+	add(want.Y, got.Y, want.YStride, got.YStride, want.Width, want.Height)
+	if !want.Monochrome {
+		cw, ch := (want.Width+1)/2, (want.Height+1)/2
+		add(want.Cb, got.Cb, want.CStride, got.CStride, cw, ch)
+		add(want.Cr, got.Cr, want.CStride, got.CStride, cw, ch)
+	}
+	if sse == 0 {
+		return math.Inf(1)
+	}
+	peak := float64(int(1)<<want.BitDepth - 1)
+	return 10 * math.Log10(peak*peak*n/sse)
 }
 
 // TestAV1EncodeVariedAvifdec encodes corpus images with

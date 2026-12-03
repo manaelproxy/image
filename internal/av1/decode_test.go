@@ -65,7 +65,7 @@ func TestParseImage(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Decode: %v", err)
 			}
-			want := e.samples
+			want := e.Samples
 			if want == nil {
 				want = decodeEncoded(t, e, nil).output()
 			}
