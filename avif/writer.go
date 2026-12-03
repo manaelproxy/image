@@ -21,6 +21,7 @@
 package avif
 
 import (
+	"bytes"
 	"fmt"
 	"image"
 	"io"
@@ -47,6 +48,33 @@ type Options struct {
 	// which keeps the Y′CbCr samples that the image is converted to,
 	// but not its RGB colour, which the conversion rounds.
 	Quality int
+
+	// ICCProfile, Exif and XMP are the metadata that Encode writes with
+	// the image, which an image.Image cannot carry, each nil or empty for
+	// none, as in webp.Options. They are written as they are given and
+	// not parsed, so a caller that rotates the pixels passes Exif and XMP
+	// whose orientation it has reset, or none.
+	//
+	// ICCProfile is an ICC profile, written in a 'colr' property of
+	// colour_type 'prof' of the colour image, beside the 'nclx' property
+	// that gives the matrix coefficients and range of its samples, which
+	// the profile does not. The colour values of the image are then taken
+	// to be in the profile's colour space rather than sRGB, so the colour
+	// primaries and transfer characteristics that the file declares in
+	// the 'nclx' property and the sequence header are unspecified (2).
+	// The alpha image gets no profile, as AVIF Section 4.1 says.
+	//
+	// Exif is the TIFF-structured Exif data, starting with its byte-order
+	// mark, "II*\x00" or "MM\x00*", without the "Exif\x00\x00" identifier
+	// that JPEG puts before it, as PNG's eXIf chunk holds it; it is
+	// written in an 'Exif' item whose exif_tiff_header_offset is 0. XMP is
+	// the serialized XMP packet in UTF-8, written in a 'mime' item of
+	// content type application/rdf+xml. Both items describe the colour
+	// image by a 'cdsc' reference (ISO/IEC 23008-12, Annex A, to which
+	// AVIF Section 2.3 refers).
+	ICCProfile []byte
+	Exif       []byte
+	XMP        []byte
 }
 
 // The colour description that Encode writes, in the sequence header and
@@ -55,10 +83,50 @@ type Options struct {
 // colour values of an image.Image are taken to have, and the matrix
 // coefficients of BT.601 (6) in the full range, by which image/color
 // defines the samples of an *image.YCbCr (ITU-T H.273, Tables 2 to 4).
+// With an ICC profile, which gives the colour space instead, the colour
+// primaries and transfer characteristics are unspecified (2), so that
+// the file does not claim sRGB for colour values in, say, Display P3,
+// and the matrix coefficients and range stay those of the samples.
 var (
 	sequenceColor = av1.Color{ColorPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: ycbcr.BT601, FullRange: true}
 	itemColor     = heif.NCLX{ColourPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: ycbcr.BT601, FullRange: true}
+
+	profileSequenceColor = av1.Color{ColorPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: ycbcr.BT601, FullRange: true}
+	profileItemColor     = heif.NCLX{ColourPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: ycbcr.BT601, FullRange: true}
 )
+
+// Exif byte-order marks, the first four bytes of TIFF-structured Exif
+// data: "II" for little-endian or "MM" for big-endian, then the number 42
+// as a uint16 in that byte order.
+var (
+	exifLittleEndian = []byte("II*\x00")
+	exifBigEndian    = []byte("MM\x00*")
+)
+
+// metadata returns the metadata of o, checked against the forms and
+// bounds that Options documents: Exif that does not start with a
+// byte-order mark returns a FormatError, and an item of more than 16 MiB
+// an UnsupportedError.
+func (o *Options) metadata() (heif.Metadata, error) {
+	if o == nil {
+		return heif.Metadata{}, nil
+	}
+	md := heif.Metadata{ICCProfile: o.ICCProfile, Exif: o.Exif, XMP: o.XMP}
+	// heif.MaxMetadataSize is the bound of 16 MiB, which heif.Write
+	// checks too, but only once the frames have been coded.
+	if err := md.Check(); err != nil {
+		return heif.Metadata{}, convertError(err)
+	}
+	// The Exif item holds the Exif from the TIFF header on, which starts
+	// with its byte-order mark (ISO/IEC 23008-12, Annex A, ExifDataBlock,
+	// whose exif_tiff_header_offset Encode writes as 0). A caller that
+	// passes JPEG's form, with the "Exif\x00\x00" identifier, gets an
+	// error rather than a file whose offset points at the identifier.
+	if len(md.Exif) != 0 && !bytes.HasPrefix(md.Exif, exifLittleEndian) && !bytes.HasPrefix(md.Exif, exifBigEndian) {
+		return heif.Metadata{}, FormatError("Exif does not start with a byte-order mark, II*\\x00 or MM\\x00*")
+	}
+	return md, nil
+}
 
 // Encode writes the image m to w in AVIF format. A nil o encodes at
 // DefaultQuality.
@@ -74,10 +142,15 @@ var (
 // frame; an image whose colour model is color.GrayModel or
 // color.Gray16Model is coded as a monochrome frame of its luma. Its
 // colour values are taken to be sRGB, which the file says in both the
-// sequence header and a 'colr' property. An *image.YCbCr with 4:2:0
-// subsampling whose bounds start at even coordinates is coded as it is,
-// since image/color defines its samples by the same equations, and so is
-// an *image.Gray.
+// sequence header and a 'colr' property, or to be in the colour space
+// of the ICC profile of o, which the file then holds. An *image.YCbCr
+// with 4:2:0 subsampling whose bounds start at even coordinates is coded
+// as it is, since image/color defines its samples by the same equations,
+// and so is an *image.Gray.
+//
+// The metadata of o is checked before anything is written, too: Exif
+// that does not start with a byte-order mark returns a FormatError, and
+// an ICC profile, Exif or XMP of more than 16 MiB an UnsupportedError.
 //
 // Alpha is kept exactly, rounded to 8 bits: an image that is not opaque
 // gets an alpha auxiliary image (AVIF Section 4.1), coded losslessly
@@ -87,8 +160,8 @@ var (
 // first, as color.NRGBA64Model does, and that of a fully transparent
 // pixel becomes black.
 //
-// The file holds one still image and no metadata. An error from w is
-// returned as is.
+// The file holds one still image and the metadata of o, as Options
+// describes. An error from w is returned as is.
 func Encode(w io.Writer, m image.Image, o *Options) error {
 	e, err := encode(m, o)
 	if err != nil {
@@ -105,8 +178,9 @@ type encoded struct {
 	color, alpha *av1.Encoded
 }
 
-// encode checks m's size, converts it to Y′CbCr samples and its alpha
-// image, codes both and lays out the items of the file.
+// encode checks m's size and the metadata of o, converts m to Y′CbCr
+// samples and its alpha image, codes both and lays out the items of the
+// file.
 func encode(m image.Image, o *Options) (*encoded, error) {
 	if m == nil {
 		return nil, FormatError("nil image")
@@ -120,22 +194,28 @@ func encode(m image.Image, o *Options) (*encoded, error) {
 	if err := av1.CheckSize(b.Dx(), b.Dy()); err != nil {
 		return nil, convertError(err)
 	}
+	md, err := o.metadata()
+	if err != nil {
+		return nil, err
+	}
 	quality := DefaultQuality
 	if o != nil {
 		quality = min(max(o.Quality, av1.MinQuality), av1.MaxQuality)
+	}
+	c, n := sequenceColor, itemColor
+	if len(md.ICCProfile) != 0 {
+		c, n = profileSequenceColor, profileItemColor
 	}
 
 	planes, alpha, err := ycbcr.FromImage(m, ycbcr.Format{MatrixCoefficients: ycbcr.BT601, FullRange: true})
 	if err != nil {
 		return nil, convertError(err)
 	}
-	c := sequenceColor
 	ce, err := av1.Encode(planes, &av1.Options{Quality: quality, Color: &c})
 	if err != nil {
 		return nil, convertError(err)
 	}
-	e := &encoded{file: &heif.File{Primary: item(ce)}, color: ce}
-	n := itemColor
+	e := &encoded{file: &heif.File{Primary: item(ce), Metadata: md}, color: ce}
 	e.file.Primary.Color = &n
 	if alpha != nil {
 		// The alpha image is monochrome, of the bit depth of the colour

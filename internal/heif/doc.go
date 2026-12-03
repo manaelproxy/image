@@ -108,8 +108,13 @@
 //
 // Write writes a File as a single primary AV1 image item and an optional
 // alpha auxiliary image, with the minimum set of boxes of Section 9.1.1
-// and a 'colr' box when the File has a colour description. Each item's
-// data is written to one extent of an 'mdat' box after the 'meta' box.
+// and a 'colr' box when the File has a colour description. The metadata
+// of the File is written where Read finds it: the ICC profile in a 'colr'
+// box of colour_type 'prof' of the primary item, and the Exif and XMP in
+// an 'Exif' item with an exif_tiff_header_offset of 0 and a 'mime' item
+// of content_type application/rdf+xml, each linked to the primary item
+// by a 'cdsc' reference. Each item's data is written to one extent of an
+// 'mdat' box after the 'meta' box, the image items' first.
 // Write checks the File as Read would, and returns a FormatError or an
 // UnsupportedError before writing anything if Read would not return it
 // again.

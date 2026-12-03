@@ -85,18 +85,18 @@ The decoder is an AV1 Main profile decoder, because the AOMedia Patent License c
 
 The decoder is judged conformant on the AV1 Main profile streams of the [Argon conformance suite](https://aomedia.org/av1-video-decoder-verification-tool/), version 2.1.1: it decodes all 977 streams of its `profile0_core`, `profile0_core_special`, `profile0_not_annexb`, `profile0_not_annexb_special` and `profile0_stress` sets to the reference MD5 of each. It does not implement large scale tile decoding, which the specification makes optional, so the suite's `profile0_large_scale_tile` sets are not run; PATENTS.md records this evidence and the sets left out.
 
-| Feature                                                  | Decode                    | Encode                     |
-| -------------------------------------------------------- | ------------------------- | -------------------------- |
-| AV1 Main profile: 8-bit and 10-bit, 4:2:0 and monochrome | Supported                 | 8-bit 4:2:0 and monochrome |
-| Film grain synthesis                                     | Supported                 | Not in scope               |
-| Alpha auxiliary image                                    | Straight or premultiplied | Supported, lossless        |
-| Colour description (`colr` of type `nclx`)               | BT.709, BT.601, BT.2020   | sRGB, BT.601, full range   |
-| HDR transfer functions (PQ, HLG) and 10-bit encoding     | Later                     | Later                      |
-| AV1 High profile (4:4:4), Professional profile (12-bit)  | Later                     | Not in scope               |
-| Grid (`grid`) derived images                             | Later                     | Not in scope               |
-| Transformative properties (`clap`, `irot`, `imir`)       | Supported                 | Not written                |
-| Image sequences (`avis`)                                 | Not in scope              | Not in scope               |
-| Metadata (ICC, Exif, XMP)                                | Returned                  | Not written                |
+| Feature                                                  | Decode                    | Encode                                  |
+| -------------------------------------------------------- | ------------------------- | --------------------------------------- |
+| AV1 Main profile: 8-bit and 10-bit, 4:2:0 and monochrome | Supported                 | 8-bit 4:2:0 and monochrome              |
+| Film grain synthesis                                     | Supported                 | Not in scope                            |
+| Alpha auxiliary image                                    | Straight or premultiplied | Supported, lossless                     |
+| Colour description (`colr` of type `nclx`)               | BT.709, BT.601, BT.2020   | sRGB or ICC profile, BT.601, full range |
+| HDR transfer functions (PQ, HLG) and 10-bit encoding     | Later                     | Later                                   |
+| AV1 High profile (4:4:4), Professional profile (12-bit)  | Later                     | Not in scope                            |
+| Grid (`grid`) derived images                             | Later                     | Not in scope                            |
+| Transformative properties (`clap`, `irot`, `imir`)       | Supported                 | Not written                             |
+| Image sequences (`avis`)                                 | Not in scope              | Not in scope                            |
+| Metadata (ICC, Exif, XMP)                                | Returned                  | Written as given                        |
 
 `avif.Decode` reads the container with `internal/heif`, decodes the AV1 frames of the primary item and its alpha image with the decoder in `internal/av1`, and converts their samples with `internal/ycbcr` to the image types described under [Image types](#image-types), all three written from the specifications. The image of an item is the first frame of its AV1 data, the shown key frame that AVIF Section 2.1 and AV1-ISOBMFF Section 2.4 require it to start with, with film grain added if the frame applies it.
 
@@ -109,6 +109,8 @@ The decoder is judged conformant on the AV1 Main profile streams of the [Argon c
 `avif.Encode` converts the image to 8-bit Y′CbCr with 4:2:0 chroma subsampling, by the BT.601 matrix in the full range, with the colour handling of `internal/ycbcr`, or to a monochrome frame when its colour model is greyscale; codes it as an AV1 intra frame with the encoder in `internal/av1`; and writes the container with `internal/heif`, all three written from the specifications.
 
 The colour values of an `image.Image` are taken to be sRGB, which the file says with the BT.709 colour primaries, the sRGB transfer characteristics and the BT.601 matrix in the full range (1, 13 and 6 in ITU-T H.273), in both the sequence header and a `colr` property, so that an `*image.YCbCr` with 4:2:0 subsampling is coded as it is.
+
+With an ICC profile in `avif.Options`, the colour values are taken to be in the profile's colour space instead, and the file says so with unspecified colour primaries and transfer characteristics (2 and 2) beside the same matrix and range, in both places, as `avifenc` writes a file with a profile, so that it does not claim sRGB for, say, Display P3. The profile is written in a `colr` property of type `prof` of the colour image, beside its `nclx` property, which gives the matrix and range that the profile does not; the alpha image gets neither, as AVIF Section 4.1 says its `colr` property should be omitted.
 
 An image that is not opaque gets an alpha auxiliary image, a monochrome frame coded losslessly at every quality, so that its alpha is kept exactly, rounded to 8 bits.
 
@@ -267,7 +269,7 @@ The conversion inverts the equations of ITU-T H.273, Section 8.3, for BT.709, BT
 
 ### Options
 
-`Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`, and the metadata fields described under [Metadata](#metadata). `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
+`Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`. `webp.Options` and `avif.Options` hold the metadata fields described under [Metadata](#metadata). `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
 
 APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLevel` of `png.Encoder`, applied to every image and to the ICC profile, and `ReduceFrames`, described with `apng.EncodeAll` below; a nil `*Options` means `png.DefaultCompression` with frames written as they are given.
 
@@ -287,9 +289,9 @@ Lossless WebP also keeps the colour of fully transparent pixels, as `image/png` 
 
 ### Metadata
 
-The `webp`, `apng`, `hdrpng` and `ultrahdr` encoders write the ICC profile, Exif and XMP metadata that the caller gives, and `webp.DecodeAll`, `apng.DecodeAll`, `hdrpng.Decode`, `ultrahdr.DecodeAll` and `avif.DecodeAll` return those that a file holds, so that an image converted to WebP, APNG, HDR PNG or Ultra HDR keeps its colours and its metadata, and a WebP, APNG, HDR PNG or Ultra HDR file read is written again with them. The AVIF encoder writes none. Keeping the metadata is the library's job and dropping it the caller's choice: a caller leaves out what it does not want.
+The `webp`, `apng`, `hdrpng`, `ultrahdr` and `avif` encoders write the ICC profile, Exif and XMP metadata that the caller gives, and `webp.DecodeAll`, `apng.DecodeAll`, `hdrpng.Decode`, `ultrahdr.DecodeAll` and `avif.DecodeAll` return those that a file holds, so that an image converted to WebP, APNG, HDR PNG, Ultra HDR or AVIF keeps its colours and its metadata, and a file read is written again with them. Keeping the metadata is the library's job and dropping it the caller's choice: a caller leaves out what it does not want.
 
-Each item is a `[]byte` field named `ICCProfile`, `Exif` or `XMP`, as `hdrpng` and `ultrahdr` name the ICC profile. `webp.Options` holds them for `Encode`, whose `image.Image` cannot carry them, and `webp.Animation` for `EncodeAll`, which returns a `FormatError` when they are set in its `Options`, so that an animation has one source of metadata. `apng.Animation` holds them for `apng.DecodeAll` and `apng.EncodeAll`, and `apng.Options` has no such fields. `hdrpng.Image` holds `Exif` and `XMP` for `hdrpng.Decode` and `hdrpng.Encode` beside `Pixels` and `Color`, whose `ICCProfile` is the profile of the `iCCP` colour chunk, and `hdrpng.Config` has neither. `ultrahdr.Image` holds `Exif` and `XMP` for `ultrahdr.DecodeAll` and `ultrahdr.EncodeAll` beside `ICCProfile`. `avif.Animation` holds them for `avif.DecodeAll`, which returns a still AVIF file as an animation of one frame, as `webp.DecodeAll` does, with the image that `avif.Decode` returns and the colour model and size that `avif.DecodeConfig` returns.
+Each item is a `[]byte` field named `ICCProfile`, `Exif` or `XMP`, as `hdrpng` and `ultrahdr` name the ICC profile. `webp.Options` holds them for `Encode`, whose `image.Image` cannot carry them, and `webp.Animation` for `EncodeAll`, which returns a `FormatError` when they are set in its `Options`, so that an animation has one source of metadata. `apng.Animation` holds them for `apng.DecodeAll` and `apng.EncodeAll`, and `apng.Options` has no such fields. `hdrpng.Image` holds `Exif` and `XMP` for `hdrpng.Decode` and `hdrpng.Encode` beside `Pixels` and `Color`, whose `ICCProfile` is the profile of the `iCCP` colour chunk, and `hdrpng.Config` has neither. `ultrahdr.Image` holds `Exif` and `XMP` for `ultrahdr.DecodeAll` and `ultrahdr.EncodeAll` beside `ICCProfile`. `avif.Animation` holds them for `avif.DecodeAll`, which returns a still AVIF file as an animation of one frame, as `webp.DecodeAll` does, with the image that `avif.Decode` returns and the colour model and size that `avif.DecodeConfig` returns. `avif.Options` holds them for `avif.Encode`, as `webp.Options` does, since the package writes no animation; a file that `avif.DecodeAll` read is written again by passing the frame to `avif.Encode` with the metadata of the `Animation` in its `Options`.
 
 `webp.DecodeAll` returns the metadata in the `Animation`, of a still file as of an animated one, and `Decode` and `DecodeConfig` skip it, since an `image.Image` cannot carry it. It reads a still file to its end for the `EXIF` and `XMP ` chunks that follow the image data, so a file cut short after its image data returns `io.ErrUnexpectedEOF` from `DecodeAll` though `Decode` reads it. The chunks are taken as the file holds them, wherever they are and whatever the `VP8X` flags say, as the `ALPH` chunk is. A second chunk of a kind returns a `FormatError`, and a chunk of more than 16 MiB an `UnsupportedError`, before anything is allocated for it.
 
@@ -324,6 +326,8 @@ The primary image of an Ultra HDR file with a gain map has one XMP packet, which
 `ultrahdr.DecodeAll` returns the XMP packet of the primary image byte for byte when the file signals no gain map. The packet of a file that signals one, by `hdrgm:Version` or an ISO 21496-1 segment, also holds the container's `hdrgm:Version` and GContainer directory, which describe the file rather than the image and which `Image.GainMap` and `Image.Metadata` return. `DecodeAll` parses it as `EncodeAll` parses the caller's XMP, leaves out the properties in the `hdrgm`, `Container` and `Item` namespaces or that use them, and returns the others serialized again as RDF/XML in a packet of their own, which holds their names, values and languages but not the bytes of the file, as `EncodeAll`'s merged packet does.
 
 `Image.XMP` is nil instead when no other property remains, when the packet is not RDF/XML in the form that `EncodeAll` reads, whose properties then cannot be told from the container's, and when the packet serialized again would be longer than the 65504 bytes that a segment holds, which writing a long `xml:lang` again with each property in its scope, or a long prefix that the packet declares once with each name in its namespace, can make it. Extended XMP is not read, and the gain map image's XMP is returned only as `Image.Metadata`.
+
+`avif.Encode` writes the ICC profile in a `colr` property of colour type `prof` of the primary item, as described under [AVIF](#avif), and the Exif and XMP in the metadata items of HEIF that `avif.DecodeAll` reads: an `Exif` item whose 4-byte `exif_tiff_header_offset` is 0, followed by the Exif from its byte-order mark, and a `mime` item of content type `application/rdf+xml` without a content encoding, holding the XMP as it is, each with a `cdsc` reference to the primary item. Their data follows that of the image items in the `mdat` box.
 
 `avif.DecodeAll` returns the metadata of the primary item, and `avif.Decode` and `avif.DecodeConfig` skip it. The ICC profile is that of the item's `colr` property of colour type `prof` or `rICC`. The Exif and XMP are the data of the metadata items that a `cdsc` reference links to the primary item, which AVIF Section 9.1.2 lists among the boxes a reader is expected to understand: an `Exif` item and a `mime` item of content type `application/rdf+xml`, as HEIF stores them. Of several items of a kind, the first in the order of the `iinf` box is returned and the others are not read.
 

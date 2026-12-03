@@ -229,12 +229,16 @@ type atOnly struct{ image.Image }
 // fuzzNilOptions is the quality at which FuzzEncode passes nil options.
 const fuzzNilOptions = 0xff
 
-// FuzzEncode encodes images of each type, content, origin and quality
-// with Encode, and checks the properties that Encode documents: it
-// succeeds for every image of a valid size, and writes a file that
-// internal/heif reads, whose items match the frames that encode returns,
-// whose alpha is exact and whose colour image is monochrome exactly
-// for a greyscale image. Decode must return the reconstruction that
+// FuzzEncode encodes images of each type, content, origin and quality,
+// with an ICC profile, Exif and XMP, with Encode, and checks the
+// properties that Encode documents: it succeeds for every image of a
+// valid size with Exif that is empty or starts with a byte-order mark,
+// and otherwise returns a FormatError before writing anything, and writes
+// a file that internal/heif reads, whose items match the frames that
+// encode returns, whose alpha is exact, whose colour image is monochrome
+// exactly for a greyscale image, and whose colour description and
+// metadata are those of the options, which DecodeAll returns byte for
+// byte. Decode must return the reconstruction that
 // av1.Encode returns for its frames, converted as checkFile converts it;
 // internal/interop checks Decode against a decoder of its own. The
 // quality is Options.Quality, clamped from 0 and from 101 up, and the
@@ -253,32 +257,44 @@ func FuzzEncode(f *testing.F) {
 		}
 		return m.Pix
 	}
-	f.Add(uint8(0), uint8(16), int8(0), int8(0), uint8(75), gradient(17, 9, 0x80))
-	f.Add(uint8(1), uint8(8), int8(-3), int8(5), uint8(100), gradient(9, 9, 0x40))
-	f.Add(uint8(2), uint8(0), int8(1), int8(1), uint8(1), []byte{0x00})
-	f.Add(uint8(3), uint8(4), int8(0), int8(-1), uint8(50), bytes.Repeat([]byte{0x10, 0x80, 0xf0}, 32))
-	f.Add(uint8(4), uint8(5), int8(2), int8(0), uint8(20), gradient(10, 6, 0xff))
-	f.Add(uint8(5), uint8(7), int8(2), int8(0), uint8(90), bytes.Repeat([]byte{0x03, 0xff, 0x00, 0x7f, 0x80}, 40))
-	f.Add(uint8(6), uint8(10), int8(-1), int8(3), uint8(100), gradient(10, 8, 0x30))
-	f.Add(uint8(7), uint8(5), int8(1), int8(-2), uint8(fuzzNilOptions), gradient(10, 6, 0x90))
-	f.Add(uint8(8), uint8(6), int8(0), int8(0), uint8(60), gradient(6, 7, 0x20))
-	f.Add(uint8(9), uint8(11), int8(2), int8(4), uint8(100), append([]byte{1}, gradient(11, 5, 0x70)...))
-	f.Add(uint8(10), uint8(12), int8(0), int8(2), uint8(100), append([]byte{0}, gradient(12, 6, 0x50)...))
-	f.Add(uint8(10), uint8(9), int8(3), int8(1), uint8(40), append([]byte{5}, gradient(9, 6, 0xc0)...))
-	f.Add(uint8(11), uint8(8), int8(0), int8(-4), uint8(30), gradient(8, 2, 0x10))
-	f.Add(uint8(12), uint8(7), int8(-2), int8(0), uint8(200), gradient(7, 3, 0x60))
-	f.Add(uint8(13), uint8(6), int8(1), int8(1), uint8(100), append([]byte{2}, gradient(6, 5, 0xa0)...))
-	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, quality uint8, pix []byte) {
+	f.Add(uint8(0), uint8(16), int8(0), int8(0), uint8(75), gradient(17, 9, 0x80), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(1), uint8(8), int8(-3), int8(5), uint8(100), gradient(9, 9, 0x40), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(2), uint8(0), int8(1), int8(1), uint8(1), []byte{0x00}, []byte{}, []byte{}, []byte{})
+	f.Add(uint8(3), uint8(4), int8(0), int8(-1), uint8(50), bytes.Repeat([]byte{0x10, 0x80, 0xf0}, 32), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(4), uint8(5), int8(2), int8(0), uint8(20), gradient(10, 6, 0xff), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(5), uint8(7), int8(2), int8(0), uint8(90), bytes.Repeat([]byte{0x03, 0xff, 0x00, 0x7f, 0x80}, 40), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(6), uint8(10), int8(-1), int8(3), uint8(100), gradient(10, 8, 0x30), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(7), uint8(5), int8(1), int8(-2), uint8(fuzzNilOptions), gradient(10, 6, 0x90), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(8), uint8(6), int8(0), int8(0), uint8(60), gradient(6, 7, 0x20), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(9), uint8(11), int8(2), int8(4), uint8(100), append([]byte{1}, gradient(11, 5, 0x70)...), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(10), uint8(12), int8(0), int8(2), uint8(100), append([]byte{0}, gradient(12, 6, 0x50)...), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(10), uint8(9), int8(3), int8(1), uint8(40), append([]byte{5}, gradient(9, 6, 0xc0)...), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(11), uint8(8), int8(0), int8(-4), uint8(30), gradient(8, 2, 0x10), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(12), uint8(7), int8(-2), int8(0), uint8(200), gradient(7, 3, 0x60), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(13), uint8(6), int8(1), int8(1), uint8(100), append([]byte{2}, gradient(6, 5, 0xa0)...), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(0), uint8(6), int8(0), int8(0), uint8(70), gradient(7, 5, 0x60), []byte("icc"), []byte("MM\x00*exif"), []byte("<x:xmpmeta/>"))
+	f.Add(uint8(2), uint8(4), int8(0), int8(0), uint8(100), gradient(5, 3, 0xff), []byte("icc"), []byte{}, []byte{})
+	f.Add(uint8(3), uint8(4), int8(0), int8(0), uint8(50), gradient(4, 4, 0xff), []byte{}, []byte("II*\x00"), []byte{})
+	f.Add(uint8(0), uint8(4), int8(0), int8(0), uint8(50), gradient(4, 4, 0xff), []byte{}, []byte("Exif\x00\x00MM\x00*"), []byte{})
+	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, quality uint8, pix, icc, exif, xmp []byte) {
 		src := fuzzImage(kind, int(width)%64+1, int(x0), int(y0), pix)
 		if src == nil {
 			return
 		}
-		o, q := &Options{Quality: int(quality)}, min(max(int(quality), 1), 100)
+		o, q := &Options{Quality: int(quality), ICCProfile: icc, Exif: exif, XMP: xmp}, min(max(int(quality), 1), 100)
 		if quality == fuzzNilOptions {
 			o, q = nil, DefaultQuality
 		}
 		var buf bytes.Buffer
-		if err := Encode(&buf, src, o); err != nil {
+		err := Encode(&buf, src, o)
+		if o != nil && len(exif) != 0 && !bytes.HasPrefix(exif, []byte("II*\x00")) && !bytes.HasPrefix(exif, []byte("MM\x00*")) {
+			var fe FormatError
+			if !errors.As(err, &fe) || buf.Len() != 0 {
+				t.Fatalf("Encode with Exif %q: %v, %d bytes written; want a FormatError and none", exif, err, buf.Len())
+			}
+			return
+		}
+		if err != nil {
 			t.Fatalf("Encode of %T %v: %v", src, src.Bounds(), err)
 		}
 		e, err := encode(src, o)
@@ -286,6 +302,14 @@ func FuzzEncode(f *testing.F) {
 			t.Fatal(err)
 		}
 		want := checkFile(t, buf.Bytes(), src, e)
+		a, err := DecodeAll(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatalf("DecodeAll: %v", err)
+		}
+		if o != nil && (!bytes.Equal(a.ICCProfile, icc) || !bytes.Equal(a.Exif, exif) || !bytes.Equal(a.XMP, xmp)) ||
+			o == nil && (a.ICCProfile != nil || a.Exif != nil || a.XMP != nil) {
+			t.Fatalf("DecodeAll returned the ICC profile %q, Exif %q and XMP %q, for options %+v", a.ICCProfile, a.Exif, a.XMP, o)
+		}
 		got, err := Decode(bytes.NewReader(buf.Bytes()))
 		if err != nil {
 			t.Fatalf("Decode: %v", err)
@@ -328,12 +352,16 @@ func FuzzDecode(f *testing.F) {
 	for _, fx := range fixtures {
 		f.Add(readFixture(f, fx.name))
 	}
-	for _, m := range []image.Image{
-		fuzzImage(0, 9, 0, 0, bytes.Repeat([]byte{0x10, 0x80, 0xf0, 0x40}, 9*5)),
-		fuzzImage(2, 7, 0, 0, bytes.Repeat([]byte{0x33, 0xcc}, 21)),
+	for _, e := range []struct {
+		m image.Image
+		o *Options
+	}{
+		{fuzzImage(0, 9, 0, 0, bytes.Repeat([]byte{0x10, 0x80, 0xf0, 0x40}, 9*5)), &Options{Quality: 60}},
+		{fuzzImage(2, 7, 0, 0, bytes.Repeat([]byte{0x33, 0xcc}, 21)), &Options{Quality: 60}},
+		{fuzzImage(0, 5, 0, 0, bytes.Repeat([]byte{0x10, 0x80, 0xf0, 0x40}, 5*3)), &Options{Quality: 60, ICCProfile: []byte("icc"), Exif: []byte("MM\x00*exif"), XMP: []byte("<x:xmpmeta/>")}},
 	} {
 		var buf bytes.Buffer
-		if err := Encode(&buf, m, &Options{Quality: 60}); err != nil {
+		if err := Encode(&buf, e.m, e.o); err != nil {
 			f.Fatal(err)
 		}
 		f.Add(buf.Bytes())

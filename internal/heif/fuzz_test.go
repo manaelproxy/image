@@ -28,7 +28,8 @@ import (
 
 // FuzzRead checks that Read returns a documented error or a File, and
 // that a File it returns is returned again, without data too, and can be
-// written and read back unchanged but for Uncropped, which Write ignores.
+// written and read back unchanged, with the metadata that Read returns
+// with it, but for Uncropped, which Write ignores.
 func FuzzRead(f *testing.F) {
 	for _, alpha := range []bool{false, true} {
 		file := testFile(alpha)
@@ -85,17 +86,22 @@ func FuzzRead(f *testing.F) {
 				}
 			}
 		}
+		src := full
+		if errMeta == nil {
+			src = md
+		}
 		var buf bytes.Buffer
-		if err := Write(&buf, full); err != nil {
+		if err := Write(&buf, src); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
-		again, err := Read(&buf, WithData)
+		again, err := Read(&buf, WithMetadata)
 		if err != nil {
 			t.Fatalf("Read of Write's output: %v", err)
 		}
-		// Write writes the primary item and its alpha image alone, so
-		// the file it writes holds no un-cropped image.
-		want := *full
+		// Write writes the primary item, its alpha image and its
+		// metadata alone, so the file it writes holds no un-cropped
+		// image.
+		want := *src
 		want.Uncropped = false
 		if !reflect.DeepEqual(again, &want) {
 			t.Fatalf("Read of Write's output returned\n%+v\nwant\n%+v", again, &want)
@@ -103,11 +109,25 @@ func FuzzRead(f *testing.F) {
 	})
 }
 
+// FuzzWrite checks that Write writes a File of any fields and metadata
+// that Read returns again WithMetadata, or returns a FormatError or an
+// UnsupportedError before writing anything.
 func FuzzWrite(f *testing.F) {
-	f.Add(uint32(33), uint32(17), []byte{0x04, 0x0c, 0x00}, []byte{0x04, 0x1c, 0x00}, []byte("data"), []byte("alpha"), uint8(0))
-	f.Add(uint32(1), uint32(1), []byte{0x3f, 0x40, 0x1f}, []byte{}, []byte{0}, []byte{}, uint8(0xff))
-	f.Fuzz(func(t *testing.T, width, height uint32, primary, alpha, data, alphaData []byte, opts uint8) {
+	f.Add(uint32(33), uint32(17), []byte{0x04, 0x0c, 0x00}, []byte{0x04, 0x1c, 0x00}, []byte("data"), []byte("alpha"), uint8(0), []byte{}, []byte{}, []byte{})
+	f.Add(uint32(1), uint32(1), []byte{0x3f, 0x40, 0x1f}, []byte{}, []byte{0}, []byte{}, uint8(0xff), []byte("icc"), []byte("MM\x00*exif"), []byte("<x:xmpmeta/>"))
+	f.Add(uint32(8), uint32(8), []byte{0x04, 0x0c, 0x00}, []byte{0x04, 0x1c, 0x00}, []byte("data"), []byte("alpha"), uint8(17), []byte{}, []byte("II*\x00"), []byte{})
+	f.Fuzz(func(t *testing.T, width, height uint32, primary, alpha, data, alphaData []byte, opts uint8, icc, exif, xmp []byte) {
 		file := &File{Primary: Image{Width: width, Height: height, Config: fuzzConfig(primary), Data: data}}
+		// Read returns nil for metadata that the file does not hold or
+		// holds empty.
+		for _, md := range []struct {
+			dst *[]byte
+			src []byte
+		}{{&file.Metadata.ICCProfile, icc}, {&file.Metadata.Exif, exif}, {&file.Metadata.XMP, xmp}} {
+			if len(md.src) != 0 {
+				*md.dst = md.src
+			}
+		}
 		if opts&1 != 0 {
 			file.Primary.Color = &NCLX{ColourPrimaries: uint16(opts), TransferCharacteristics: uint16(opts) << 3, MatrixCoefficients: 9, FullRange: opts&2 != 0}
 		}
@@ -132,7 +152,7 @@ func FuzzWrite(f *testing.F) {
 			}
 			return
 		}
-		got, err := Read(&buf, WithData)
+		got, err := Read(&buf, WithMetadata)
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}

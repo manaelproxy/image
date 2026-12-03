@@ -20,6 +20,8 @@
 
 package heif
 
+import "fmt"
+
 // FormatError reports that the input is not a valid AVIF file, or that a
 // File given to Write could not be read back.
 type FormatError string
@@ -86,7 +88,7 @@ type File struct {
 	// ignores the field.
 	Uncropped bool
 	// Metadata is the metadata of the primary item, which Read returns
-	// only WithMetadata. Write ignores it.
+	// only WithMetadata, and which Write writes.
 	Metadata Metadata
 }
 
@@ -333,6 +335,23 @@ func checkImage(m *Image, alpha bool) error {
 		}
 		if m.Color != nil {
 			return FormatError("alpha image with colour information")
+		}
+	}
+	return nil
+}
+
+// Check reports metadata that Read would not return, which Write
+// rejects: an item of more than MaxMetadataSize bytes, for which it
+// returns an UnsupportedError. Read returns any bytes within that bound,
+// so that Write writes what it reads; checking the form of the metadata
+// is left to the caller.
+func (md *Metadata) Check() error {
+	for _, item := range []struct {
+		name string
+		data []byte
+	}{{"ICC profile", md.ICCProfile}, {"Exif", md.Exif}, {"XMP", md.XMP}} {
+		if len(item.data) > MaxMetadataSize {
+			return UnsupportedError(fmt.Sprintf("%s of %d bytes, more than %d", item.name, len(item.data), MaxMetadataSize))
 		}
 	}
 	return nil
