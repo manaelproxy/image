@@ -263,7 +263,7 @@ type HeaderParser struct {
 // with the frames before it in the stream. After an error, what it
 // parses is unspecified.
 func (p *HeaderParser) Parse(data []byte) (*TemporalUnit, error) {
-	tu, err := parseTemporalUnit(data, p.seq, &p.refs)
+	tu, err := parseTemporalUnit(data, p.seq, &p.refs, false)
 	if err != nil {
 		return nil, err
 	}
@@ -967,7 +967,7 @@ func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 	// apply decodes the OBUs data, which the next frame is written
 	// against.
 	apply := func(data []byte) (*TemporalUnit, error) {
-		tu, err := parseTemporalUnit(data, seq, &refs)
+		tu, err := parseTemporalUnit(data, seq, &refs, false)
 		if err != nil {
 			return nil, err
 		}

@@ -430,7 +430,7 @@ func newInterStreamBuilder(tb testing.TB, seq *SequenceHeader, tiles TileInfo, s
 // returns what the parser read of it.
 func (b *interStreamBuilder) add(data []byte) *TemporalUnit {
 	b.tb.Helper()
-	tu, err := parseTemporalUnit(data, b.seq, &b.refs)
+	tu, err := parseTemporalUnit(data, b.seq, &b.refs, false)
 	if err != nil {
 		b.tb.Fatalf("unit %d: %v", len(b.units), err)
 	}

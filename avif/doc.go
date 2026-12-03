@@ -104,7 +104,8 @@
 //
 // The AV1 data of an image item is a temporal unit whose first frame is
 // a shown key frame, and the image is that frame, with film grain added
-// if it applies it.
+// if it applies it. The OBUs after that frame and its tiles, which
+// cannot change it, are not read.
 //
 // # Encoding
 //
@@ -152,6 +153,17 @@
 // item of which it checks against a bound of 16 MiB before it allocates
 // anything for it.
 //
+// All four copy the data of an image item that the file splits into
+// several extents into one, and DecodeAll copies the metadata out of
+// the file. The data of the items they read, and the ICC profile, may not
+// overlap, so that the copies add up to no more than the file, and a
+// file whose data does returns a FormatError. Parsing the container takes
+// at most 4 MiB besides the file, however large its 'meta' box: they
+// return an UnsupportedError for more than 4096 items, item references
+// of the kinds they read, or extents of an item they read, or for a
+// property association past the 4096th property, and they skip the
+// entries of items that the file does not declare.
+//
 // They return an UnsupportedError for a frame of more than 2²⁶ luma
 // samples, such as 8192x8192 or 65536x1024, more than the levels of AV1
 // allow but its unconstrained level 31, so DecodeFrameConfig never
@@ -164,14 +176,16 @@
 // transformative properties, so what it allocates follows the size of
 // the frame that DecodeFrameConfig reports, not the size of the image
 // that DecodeConfig reports, which a clean aperture can make as small as
-// one pixel. Decode allocates, besides the file, at most 64 bytes for
-// each pixel of the frame with its sides rounded up to multiples of 128,
-// the largest AV1 superblock, and 1 MiB more, whatever coding tools the
-// file uses: of each pixel's 64 bytes, up to 24 for the colour frame, 24
-// for the alpha frame, 8 for the conversion to an *image.NRGBA64 or
-// *image.RGBA64 at most, and 8 for the copy that a rotation, a mirror or
-// a crop at an odd origin of 4:2:0 samples makes, and 512 KiB for each
-// frame's tables and buffers of a row or a column of superblocks. Decoding the photograph of 750x562 pixels that avifenc writes
+// one pixel. Decode allocates, besides the file and the copies of its
+// data, at most 64 bytes for each pixel of the frame with its sides
+// rounded up to multiples of 128, the largest AV1 superblock, and 5 MiB
+// more, whatever coding tools the file uses: of each pixel's 64 bytes, up
+// to 24 for the colour frame, 24 for the alpha frame, 8 for the
+// conversion to an *image.NRGBA64 or *image.RGBA64 at most, and 8 for the
+// copy that a rotation, a mirror or a crop at an odd origin of 4:2:0
+// samples makes, and of the 5 MiB, 512 KiB for each frame's tables and
+// buffers of a row or a column of superblocks and 4 MiB for the
+// container. Decoding the photograph of 750x562 pixels that avifenc writes
 // at quality 75 takes about 9 bytes per pixel for an 8-bit opaque image
 // and 18 for a 10-bit one with alpha. The tiles of a frame are decoded
 // in up to GOMAXPROCS goroutines, and in no more than the frame has
@@ -184,12 +198,14 @@
 // itself, as the package example shows:
 //
 //   - It limits the bytes it reads, for example with io.LimitReader or
-//     http.MaxBytesReader, since Decode keeps the whole file in memory.
+//     http.MaxBytesReader, since Decode keeps the whole file in memory,
+//     and counts that limit twice, for the file and the copies of its
+//     data.
 //   - It calls DecodeFrameConfig first and rejects a file whose frame,
-//     with its sides rounded up, exceeds its memory budget at 64 bytes per
-//     pixel and 1 MiB before calling Decode. DecodeFrameConfig reads the file to
-//     its end, so the program keeps the bytes it reads and gives them to
-//     Decode, rather than reading the input twice.
+//     with its sides rounded up, exceeds its memory budget at 64 bytes
+//     per pixel and 5 MiB before calling Decode. DecodeFrameConfig reads
+//     the file to its end, so the program keeps the bytes it reads and
+//     gives them to Decode, rather than reading the input twice.
 //   - It bounds how many decodes run at once. Like image/jpeg and
 //     image/png, Decode takes no context: a reader that returns an error,
 //     such as one that checks a context, stops Decode only while it is

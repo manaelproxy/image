@@ -21,7 +21,6 @@
 package avif
 
 import (
-	"bytes"
 	"errors"
 	"image"
 	"image/color"
@@ -145,14 +144,14 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The metadata is copied out of the file, which DecodeAll does not
-	// keep, so that it does not hold the whole file in memory.
+	// heif.Read returns the metadata as copies, so that the Animation
+	// does not keep the whole file in memory.
 	return &Animation{
 		Config:     f.config(),
 		Frames:     []Frame{{Image: m}},
-		ICCProfile: bytes.Clone(f.metadata.ICCProfile),
-		Exif:       bytes.Clone(f.metadata.Exif),
-		XMP:        bytes.Clone(f.metadata.XMP),
+		ICCProfile: f.metadata.ICCProfile,
+		Exif:       f.metadata.Exif,
+		XMP:        f.metadata.XMP,
 	}, nil
 }
 

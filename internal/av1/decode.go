@@ -37,19 +37,21 @@ type Image struct {
 // whose first frame is a key frame with show_frame set (AV1-ISOBMFF,
 // Section 2.4). That frame is the item's image. A sync sample may hold
 // more frames after it, which never change a frame decoded before them,
-// so their headers are parsed, against the reference frames that the
-// first frame leaves, but their tiles are not decoded.
+// so ParseImage reads none of the OBUs after the first frame and its
+// tiles: a frame header of a few bytes, such as one with
+// show_existing_frame, would otherwise take more than a kilobyte to
+// parse and keep, whatever the size of the frame.
 //
-// It splits data as ParseTemporalUnit does, and returns a FormatError
-// for data without a sequence header or a frame, or whose first frame
-// is not a shown key frame. It also returns the UnsupportedError that
+// It splits data as ParseTemporalUnit does, up to the end of the first
+// frame, and returns a FormatError for data without a sequence header
+// or a frame, or whose first frame is not a shown key frame. It also returns the UnsupportedError that
 // Image.Decode would return for a frame other than 8-bit or 10-bit
 // 4:2:0 or monochrome, or of more than maxFrameSamples luma samples, so
 // that a caller learns of it before anything is allocated for the
 // frame. The tiles alias data.
 func ParseImage(data []byte) (*Image, error) {
 	var refs refState
-	tu, err := parseTemporalUnit(data, nil, &refs)
+	tu, err := parseTemporalUnit(data, nil, &refs, true)
 	if err != nil {
 		return nil, err
 	}

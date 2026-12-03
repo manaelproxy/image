@@ -94,7 +94,8 @@ type File struct {
 
 // Metadata is the ICC profile, Exif and XMP of the primary item, each nil
 // when the file holds none or holds it empty. They are returned as the
-// file codes them, and not parsed.
+// file codes them, and not parsed, in slices that Read allocates for
+// them rather than in the file.
 type Metadata struct {
 	// ICCProfile is the ICC profile of the item's 'colr' property of
 	// colour_type 'prof' or 'rICC' (ISO/IEC 14496-12,

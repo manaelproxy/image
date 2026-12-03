@@ -337,7 +337,28 @@ func TestReadErrors(t *testing.T) {
 		{"extents longer than 'idat'", func(t *testing.T, tr *testTree) {
 			*meta(tr) = append(*meta(tr), leaf("idat", make([]byte, 8)))
 			tr.nodes[1].kids[2] = iloc(1, 0, [][2]uint32{{0, 8}, {0, 8}})
-		}, "unsupported", ""},
+		}, "format", ""},
+
+		// Item data that overlaps, which is checked in the file only
+		// with data.
+		{"overlapping extents of an item", func(t *testing.T, tr *testTree) {
+			tr.relocate = func(start int) {
+				s := uint32(start)
+				tr.nodes[1].kids[2] = iloc(0, 0, [][2]uint32{{s, 60}, {s + 59, 41}}, [][2]uint32{{s + 100, 40}})
+			}
+			tr.relocate(0)
+		}, "format", "nil"},
+		{"alpha image data in the primary item's", func(t *testing.T, tr *testTree) {
+			tr.relocate = func(start int) {
+				s := uint32(start)
+				tr.nodes[1].kids[2] = iloc(0, 0, [][2]uint32{{s, 100}}, [][2]uint32{{s + 60, 40}})
+			}
+			tr.relocate(0)
+		}, "format", "nil"},
+		{"alpha image data in 'idat' in the primary item's", func(t *testing.T, tr *testTree) {
+			*meta(tr) = append(*meta(tr), leaf("idat", make([]byte, 16)))
+			tr.nodes[1].kids[2] = iloc(1, 0, [][2]uint32{{0, 8}}, [][2]uint32{{7, 8}})
+		}, "format", ""},
 
 		// 'iref'.
 		{"'iref' version", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "iref").prefix = fullBox(2, 0) }, "unsupported", ""},
@@ -892,10 +913,13 @@ func TestReadManyAuxiliaryReferences(t *testing.T) {
 	index := byte(len(ipco.kids))
 	ipma := tr.find(t, "meta", "iprp", "ipma")
 	iref := tr.find(t, "meta", "iref")
+	iinf := tr.find(t, "meta", "iinf")
 	for id := uint16(3); id < 3+items; id++ {
+		iinf.kids = append(iinf.kids, leaf("infe", fullBox(2, 0), u16(id), u16(0), []byte("av01"), []byte{0}))
 		ipma.data = cat(ipma.data, u16(id), []byte{1, index})
 		iref.kids = append(iref.kids, leaf("auxl", u16(id), u16(1), u16(1)))
 	}
+	iinf.prefix = cat(fullBox(0, 0), u16(2+items))
 	binary.BigEndian.PutUint32(ipma.data[4:], 2+items)
 	for range repeats {
 		iref.kids = append(iref.kids, leaf("auxl", u16(3), u16(1), u16(1)))
@@ -911,6 +935,154 @@ func TestReadManyAuxiliaryReferences(t *testing.T) {
 	}
 	if grown := after.TotalAlloc - before.TotalAlloc; grown > 32*uint64(len(b)) {
 		t.Errorf("Read allocated %d bytes for a %d-byte file", grown, len(b))
+	}
+}
+
+// maxMetaAlloc is the most that Read allocates for the 'meta' box besides
+// the file, which the avif package documents.
+const maxMetaAlloc = 4 << 20
+
+// largestMeta returns a tree of a file whose 'meta' box holds as much as
+// Read keeps of one: maxEntries items, the primary item and the alpha
+// image in maxEntries extents each, an 'ipma' entry of 255 associations
+// for every other item, maxEntries properties and as many more that no
+// entry can point at, and maxEntries 'cdsc' references.
+func largestMeta(t *testing.T) *testTree {
+	f := testFile(true)
+	f.Primary.Data, f.Alpha.Data = testData(maxEntries, 1), testData(maxEntries, 2)
+	tr := newTree(t, f)
+	tr.relocate = func(start int) {
+		var p, a [][2]uint32
+		for i := range maxEntries {
+			p = append(p, [2]uint32{uint32(start + i), 1})
+			a = append(a, [2]uint32{uint32(start + maxEntries + i), 1})
+		}
+		tr.nodes[1].kids[2] = iloc(0, 0, p, a)
+	}
+	tr.relocate(0)
+	iinf := tr.find(t, "meta", "iinf")
+	ipma := tr.find(t, "meta", "iprp", "ipma")
+	ipco := tr.find(t, "meta", "iprp", "ipco")
+	iref := tr.find(t, "meta", "iref")
+	assoc := bytes.Repeat([]byte{1}, 255)
+	for id := uint16(3); id <= maxEntries; id++ {
+		iinf.kids = append(iinf.kids, leaf("infe", fullBox(2, 0), u16(id), u16(0), []byte("av01"), []byte{0}))
+		ipma.data = append(append(binary.BigEndian.AppendUint16(ipma.data, id), 255), assoc...)
+	}
+	iinf.prefix = cat(fullBox(0, 0), u16(maxEntries))
+	binary.BigEndian.PutUint32(ipma.data[4:], maxEntries)
+	for len(ipco.kids) < 2*maxEntries {
+		ipco.kids = append(ipco.kids, leaf("abcd"))
+	}
+	for id := uint16(3); len(iref.kids) < maxEntries; id++ {
+		iref.kids = append(iref.kids, leaf("cdsc", u16(id), u16(1), u16(1)))
+	}
+	return tr
+}
+
+// TestReadLargestMeta checks that Read allocates at most maxMetaAlloc
+// besides the file for the largest 'meta' box that it reads, with or
+// without the data and the metadata.
+func TestReadLargestMeta(t *testing.T) {
+	if raceEnabled {
+		t.Skip("measures allocations, which the race detector adds to")
+	}
+	b := largestMeta(t).bytes(t)
+	for _, d := range []Detail{HeadersOnly, WithData, WithMetadata} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		f, err := Read(bytes.NewReader(b), d)
+		runtime.ReadMemStats(&after)
+		if err != nil || f.Alpha == nil {
+			t.Fatalf("Read(%d) returned %+v, %v", d, f, err)
+		}
+		// The file is read into a buffer that grows, which allocates up
+		// to twice its size.
+		if grown := after.TotalAlloc - before.TotalAlloc; grown > 2*uint64(len(b))+maxMetaAlloc {
+			t.Errorf("Read(%d) allocated %d bytes for a %d-byte file, want at most twice the file and %d", d, grown, len(b), maxMetaAlloc)
+		}
+	}
+}
+
+// TestReadEntryLimits checks that a file with one entry more than
+// maxEntries of a kind that Read keeps returns an UnsupportedError.
+func TestReadEntryLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(t *testing.T, tr *testTree)
+	}{
+		{"items", func(t *testing.T, tr *testTree) {
+			iinf := tr.find(t, "meta", "iinf")
+			iinf.kids = append(iinf.kids, leaf("infe", fullBox(2, 0), u16(maxEntries+1), u16(0), []byte("av01"), []byte{0}))
+			iinf.prefix = cat(fullBox(0, 0), u16(maxEntries+1))
+		}},
+		{"item references", func(t *testing.T, tr *testTree) {
+			iref := tr.find(t, "meta", "iref")
+			iref.kids = append(iref.kids, leaf("cdsc", u16(3), u16(1), u16(1)))
+		}},
+		{"extents", func(t *testing.T, tr *testTree) {
+			tr.relocate = func(start int) {
+				var p [][2]uint32
+				for i := range maxEntries + 1 {
+					p = append(p, [2]uint32{uint32(start + i), 1})
+				}
+				tr.nodes[1].kids[2] = iloc(0, 0, p, [][2]uint32{{uint32(start + 2*maxEntries), 1}})
+			}
+			tr.relocate(0)
+		}},
+		{"property_index", func(t *testing.T, tr *testTree) {
+			ipma := tr.find(t, "meta", "iprp", "ipma")
+			ipma.data = cat(fullBox(0, 1), u32(1), u16(1), []byte{1}, u16(maxEntries+1))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := largestMeta(t)
+			tc.edit(t, tr)
+			if _, err := Read(bytes.NewReader(tr.bytes(t)), WithData); errorKind(err) != "unsupported" {
+				t.Errorf("Read returned %v, want an UnsupportedError", err)
+			}
+		})
+	}
+}
+
+// TestReadUndeclaredItems checks that Read reads past the 'iloc', 'ipma'
+// and 'iref' entries of items that 'iinf' does not declare, duplicates
+// included, without keeping them, so that what it allocates does not
+// grow with their number, and that an 'auxl' reference to the primary
+// item from such an item is malformed.
+func TestReadUndeclaredItems(t *testing.T) {
+	const entries = 60000
+	tr := newTree(t, testFile(true))
+	iloc := tr.find(t, "meta", "iloc")
+	ipma := tr.find(t, "meta", "iprp", "ipma")
+	iref := tr.find(t, "meta", "iref")
+	locs := append([]byte(nil), iloc.data...)
+	for i := range entries {
+		id := uint16(3 + i%2)
+		locs = append(binary.BigEndian.AppendUint16(locs, id), 0, 0, 0, 0)
+		ipma.data = append(binary.BigEndian.AppendUint16(ipma.data, id), 0)
+		iref.kids = append(iref.kids, leaf("abcd", u16(id), u16(1), u16(1)))
+	}
+	binary.BigEndian.PutUint16(locs[6:], 2+entries)
+	binary.BigEndian.PutUint32(ipma.data[4:], 2+entries)
+	iloc.data = locs
+	b := tr.bytes(t)
+	if !raceEnabled {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := Read(bytes.NewReader(b), WithData)
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if grown := after.TotalAlloc - before.TotalAlloc; grown > 2*uint64(len(b))+64<<10 {
+			t.Errorf("Read allocated %d bytes for a %d-byte file", grown, len(b))
+		}
+	}
+
+	iref.kids = append(iref.kids, leaf("auxl", u16(3), u16(1), u16(1)))
+	if _, err := Read(bytes.NewReader(tr.bytes(t)), WithData); errorKind(err) != "format" {
+		t.Errorf("Read of an 'auxl' reference from an undeclared item returned %v, want a FormatError", err)
 	}
 }
 
@@ -1137,6 +1309,26 @@ func TestReadMetadataErrors(t *testing.T) {
 			iloc := tr.find(t, "meta", "iloc")
 			binary.BigEndian.PutUint32(iloc.data[len(iloc.data)-4:], 100)
 		}, "eof"},
+		{"XMP item in the primary item's data", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "mime", xmpInfe, []byte("x"), 1)
+			iloc := tr.find(t, "meta", "iloc")
+			binary.BigEndian.PutUint32(iloc.data[len(iloc.data)-8:], uint32(tr.dataStart+99))
+		}, "format"},
+		{"XMP item in the ICC profile", func(t *testing.T, tr *testTree) {
+			profile := []byte("an ICC profile")
+			tr.addProperty(t, 1, false, leaf("colr", []byte("prof"), profile))
+			tr.addMetadataItem(t, 3, "mime", xmpInfe, []byte("x"), 1)
+			i := bytes.Index(tr.bytes(t), profile)
+			iloc := tr.find(t, "meta", "iloc")
+			binary.BigEndian.PutUint32(iloc.data[len(iloc.data)-8:], uint32(i+len(profile)-1))
+		}, "format"},
+		{"XMP item in the Exif item's data", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", "abcd"), 1)
+			tr.addMetadataItem(t, 4, "mime", xmpInfe, []byte("x"), 1)
+			iloc := tr.find(t, "meta", "iloc")
+			p := iloc.data
+			binary.BigEndian.PutUint32(p[len(p)-8:], binary.BigEndian.Uint32(p[len(p)-22:])+7)
+		}, "format"},
 		{"Exif item larger than 16 MiB", func(t *testing.T, tr *testTree) {
 			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", "x"), 1)
 			iloc := tr.find(t, "meta", "iloc")

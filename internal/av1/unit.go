@@ -68,20 +68,25 @@ type Tile struct {
 //
 // The tiles alias data.
 func ParseTemporalUnit(data []byte, seq *SequenceHeader) (*TemporalUnit, error) {
-	return parseTemporalUnit(data, seq, nil)
+	return parseTemporalUnit(data, seq, nil, false)
 }
 
 // parseTemporalUnit is ParseTemporalUnit, which parses the frame headers
 // with the state of the reference frames refs, if it is not nil, and
 // saves each frame into it as the reference frame update process does
-// once the frame is decoded, so that the next header reads it.
-func parseTemporalUnit(data []byte, seq *SequenceHeader, refs *refState) (*TemporalUnit, error) {
+// once the frame is decoded, so that the next header reads it. With
+// firstOnly, it stops once it has read the first frame and all its
+// tiles, and reads none of the OBUs after them.
+func parseTemporalUnit(data []byte, seq *SequenceHeader, refs *refState, firstOnly bool) (*TemporalUnit, error) {
 	tu := &TemporalUnit{Sequence: seq}
 	var (
 		seqPayload []byte // Of the sequence header read in data, if any.
 		frame      *Frame // The frame whose tile groups are being read.
 	)
 	for first := true; len(data) > 0; first = false {
+		if firstOnly && len(tu.Frames) > 0 && frame == nil {
+			break
+		}
 		o, n, err := ReadOBU(data)
 		if err != nil {
 			return nil, err

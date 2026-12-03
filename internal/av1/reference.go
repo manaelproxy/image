@@ -232,7 +232,7 @@ func (d *streamDecoder) maxSamples() uint64 {
 // frame, a FormatError. Either leaves the decoder in an unspecified
 // state.
 func (d *streamDecoder) decodeTemporalUnit(data []byte) ([]*ycbcr.Planes, error) {
-	tu, err := parseTemporalUnit(data, d.seq, &d.hdrs)
+	tu, err := parseTemporalUnit(data, d.seq, &d.hdrs, false)
 	if err != nil {
 		return nil, err
 	}
