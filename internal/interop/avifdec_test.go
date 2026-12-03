@@ -110,7 +110,8 @@ func TestAVIFDecodeFixtures(t *testing.T) {
 // for data the image that ycbcr.ToImage converts avifdec's planes to,
 // transformed as checkAVIFTransforms checks if the file has
 // transformative properties, and its colour model and size, or both the
-// UnsupportedError for a file that ToImage does not convert. It also checks that a frame whose
+// UnsupportedError for a file that ToImage does not convert, and that
+// avif.DecodeFrameConfig returns the size of avifdec's planes. It also checks that a frame whose
 // sequence header asks for film grain applies it, and that the file
 // avifenc wrote with tiles has them, so that the variants test what
 // they are named for.
@@ -140,6 +141,9 @@ func checkAVIFDecode(t *testing.T, data []byte) {
 	}
 	if b := got.Bounds(); cfg.Width != b.Dx() || cfg.Height != b.Dy() || cfg.ColorModel != got.ColorModel() {
 		t.Errorf("DecodeConfig %d × %d with %v, want %d × %d with the colour model of %T", cfg.Width, cfg.Height, cfg.ColorModel, b.Dx(), b.Dy(), got)
+	}
+	if fc, err := avif.DecodeFrameConfig(bytes.NewReader(data)); err != nil || fc.Width != want.Bounds().Dx() || fc.Height != want.Bounds().Dy() || fc.ColorModel != cfg.ColorModel {
+		t.Errorf("DecodeFrameConfig %d × %d with %v, %v; want the %v of avifdec's planes with %v", fc.Width, fc.Height, fc.ColorModel, err, want.Bounds(), cfg.ColorModel)
 	}
 	m, err := av1.ParseImage(f.Primary.Data)
 	if err != nil {

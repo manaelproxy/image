@@ -28,10 +28,11 @@
 // conversion alike, and the package imports nothing outside the
 // standard library.
 //
-// Decode, DecodeConfig and Encode follow image/jpeg and image/png, and
-// importing the package registers the "avif" format with
-// image.RegisterFormat, for a file whose 'ftyp' box has the major brand
-// 'avif'. The AV1 decoder conforms to the Main profile, which the
+// Decode, DecodeConfig and Encode follow image/jpeg and image/png, with
+// DecodeFrameConfig besides, which reports the size of the frame that
+// Decode decodes, and importing the package registers the "avif" format
+// with image.RegisterFormat, for a file whose 'ftyp' box has the major
+// brand 'avif'. The AV1 decoder conforms to the Main profile, which the
 // AOMedia Patent License requires of a decoder it covers: it decodes
 // every Main profile stream of the Argon conformance suite to its
 // reference output. See the repository README for the scope, limitations
@@ -77,18 +78,18 @@
 // converted, so the values are those that the file codes, and an ICC
 // profile is not applied.
 //
-// Decode and DecodeConfig return an UnsupportedError rather than an
-// image they would misread or misplace: an image sequence (the 'avis'
-// brand), a grid or other derived image, a layered image, a 'clap'
-// property whose size or edges are not whole pixels, an alpha image
-// with transformative properties other than the primary item's, 12-bit,
-// 4:4:4 and 4:2:2 samples, the PQ and HLG transfer characteristics, and
-// matrices other than BT.709, BT.601 and BT.2020 non-constant
-// luminance. A file that breaks a requirement of AVIF that they check,
-// such as an 'av1C' or 'ispe' property that does not match the AV1
-// data, an alpha image in the limited range, a clean aperture outside
-// the image, or one not anchored at the top left of the image without
-// the un-cropped image as another item (Section 2.2.3), returns a
+// Decode, DecodeConfig and DecodeFrameConfig return an UnsupportedError
+// rather than an image they would misread or misplace: an image sequence
+// (the 'avis' brand), a grid or other derived image, a layered image, a
+// 'clap' property whose size or edges are not whole pixels, an alpha
+// image with transformative properties other than the primary item's,
+// 12-bit, 4:4:4 and 4:2:2 samples, the PQ and HLG transfer
+// characteristics, and matrices other than BT.709, BT.601 and BT.2020
+// non-constant luminance. A file that breaks a requirement of AVIF that
+// they check, such as an 'av1C' or 'ispe' property that does not match
+// the AV1 data, an alpha image in the limited range, a clean aperture
+// outside the image, or one not anchored at the top left of the image
+// without the un-cropped image as another item (Section 2.2.3), returns a
 // FormatError.
 //
 // The AV1 data of an image item is a temporal unit whose first frame is
@@ -117,30 +118,35 @@
 //
 // # Resources
 //
-// Decode and DecodeConfig read the file to its end and keep it in
-// memory; no allocation is sized from a field of the file before the
-// bytes it describes have been read. DecodeConfig parses the container
-// and the headers of the AV1 data but decodes no tile, so it allocates
-// in proportion to the file, whatever the size of the image. Decode
-// checks the size of each frame against the 'ispe' property before it
-// allocates the frame, and returns an UnsupportedError for a frame of
-// more than 2²⁶ luma samples, such as 8192x8192, more than the levels of
-// AV1 allow but its unconstrained level 31.
+// Decode, DecodeConfig and DecodeFrameConfig read the file to its end and
+// keep it in memory; no allocation is sized from a field of the file
+// before the bytes it describes have been read. DecodeConfig and
+// DecodeFrameConfig parse the container and the headers of the AV1 data
+// but decode no tile, so they allocate in proportion to the file,
+// whatever the size of the image. Decode checks the size of each frame
+// against the 'ispe' property before it allocates the frame, and returns
+// an UnsupportedError for a frame of more than 2²⁶ luma samples, such as
+// 8192x8192, more than the levels of AV1 allow but its unconstrained
+// level 31.
 //
-// A file of a few hundred bytes can declare an image that large, so a
+// A file of a few hundred bytes can declare a frame that large, so a
 // caller decoding untrusted input limits the bytes it reads and checks
-// the size that DecodeConfig reports against its budget before calling
-// Decode, giving Decode the bytes that DecodeConfig read, as the example
-// shows. Decoding the photograph of 750x562 pixels that avifenc writes at
-// quality 75 allocates, besides the file, about 9 bytes per pixel for an
-// 8-bit opaque image, 13 with alpha, 6 for a monochrome one, and 15 and
-// 18 for the same at 10 bits, which the conversion to *image.NRGBA64
-// takes 8 of. A rotation or a mirror allocates the pixels of the image
-// once more; a crop alone allocates nothing more, but for a 4:2:0 image
-// cropped at an odd origin, which is returned as 4:4:4. The tiles of a
-// frame are decoded in up to GOMAXPROCS goroutines, and in no more than
-// the frame has tiles, each of which holds about 90 KiB of scratch space
-// more; the image is the same whatever their number.
+// the size of the frame that DecodeFrameConfig reports against its budget
+// before calling Decode, giving Decode the bytes that DecodeFrameConfig
+// read, as the example shows. Decode decodes the whole frame before it
+// applies the transformative properties, so the size that DecodeConfig
+// reports, which a clean aperture can make far smaller than the frame,
+// does not bound what it allocates. Decoding the photograph of 750x562
+// pixels that avifenc writes at quality 75 allocates, besides the file,
+// about 9 bytes per pixel of the frame for an 8-bit opaque image, 13 with
+// alpha, 6 for a monochrome one, and 15 and 18 for the same at 10 bits,
+// which the conversion to *image.NRGBA64 takes 8 of. A rotation or a
+// mirror allocates the pixels of the image once more; a crop alone
+// allocates nothing more, but for a 4:2:0 image cropped at an odd origin,
+// which is returned as 4:4:4. The tiles of a frame are decoded in up to
+// GOMAXPROCS goroutines, and in no more than the frame has tiles, each of
+// which holds about 90 KiB of scratch space more; the image is the same
+// whatever their number.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image. On one goroutine it allocates about 13 bytes per pixel in
@@ -155,10 +161,11 @@
 // of 128x128 samples, holds 2³⁰ samples or more, since its memory could
 // not be counted.
 //
-// The package keeps no mutable state, so Decode, DecodeConfig and Encode
-// may be called from any number of goroutines at once, each with its
-// own reader or writer. Like image/jpeg, they take no context and run to
-// their end once called; an error from the reader stops Decode only
-// while it reads the file, before it decodes anything. A server that
-// decodes or encodes many images bounds how many run at once.
+// The package keeps no mutable state, so Decode, DecodeConfig,
+// DecodeFrameConfig and Encode may be called from any number of
+// goroutines at once, each with its own reader or writer. Like
+// image/jpeg, they take no context and run to their end once called; an
+// error from the reader stops Decode only while it reads the file, before
+// it decodes anything. A server that decodes or encodes many images
+// bounds how many run at once.
 package avif

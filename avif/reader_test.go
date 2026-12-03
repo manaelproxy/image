@@ -63,7 +63,8 @@ func TestDecodeEncoded(t *testing.T) {
 
 // checkDecode decodes data with Decode and DecodeConfig, and checks
 // that they agree on the colour model and size and that the image's
-// bounds start at the origin.
+// bounds start at the origin, and that DecodeFrameConfig reports the
+// same colour model and a frame of at least as many pixels.
 func checkDecode(t *testing.T, data []byte) image.Image {
 	t.Helper()
 	m, err := Decode(bytes.NewReader(data))
@@ -80,6 +81,13 @@ func checkDecode(t *testing.T, data []byte) image.Image {
 	}
 	if c.Width != b.Dx() || c.Height != b.Dy() || c.ColorModel != m.ColorModel() {
 		t.Errorf("DecodeConfig %d × %d with %v, want %d × %d with the colour model of %T", c.Width, c.Height, c.ColorModel, b.Dx(), b.Dy(), m)
+	}
+	fc, err := DecodeFrameConfig(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("DecodeFrameConfig: %v", err)
+	}
+	if fc.ColorModel != c.ColorModel || fc.Width*fc.Height < c.Width*c.Height {
+		t.Errorf("DecodeFrameConfig %d × %d with %v, for an image of %d × %d with %v", fc.Width, fc.Height, fc.ColorModel, c.Width, c.Height, c.ColorModel)
 	}
 	return m
 }
@@ -162,9 +170,10 @@ func alphaItem(t *testing.T, m image.Image, c *av1.Color) *heif.Image {
 	return &a
 }
 
-// TestDecodeErrors checks that Decode and DecodeConfig return the same
-// error for files that break a requirement of AVIF that they check, or
-// that use a feature outside the package's scope.
+// TestDecodeErrors checks that Decode, DecodeConfig and
+// DecodeFrameConfig return the same kind of error for files that break
+// a requirement of AVIF that they check, or that use a feature outside
+// the package's scope.
 func TestDecodeErrors(t *testing.T) {
 	opaque := imagetest.Corpus()[1].Image // photo-rgba, 256 × 192
 	alpha := imagetest.Corpus()[12].Image // alpha-ramp, 128 × 96
@@ -269,12 +278,13 @@ func TestDecodeErrors(t *testing.T) {
 				t.Errorf("Decode returned %T with an error", m)
 			}
 			_, cfgErr := DecodeConfig(bytes.NewReader(data))
+			_, frameErr := DecodeFrameConfig(bytes.NewReader(data))
 			var fe FormatError
 			var ue UnsupportedError
 			for _, e := range []struct {
 				what string
 				err  error
-			}{{"Decode", err}, {"DecodeConfig", cfgErr}} {
+			}{{"Decode", err}, {"DecodeConfig", cfgErr}, {"DecodeFrameConfig", frameErr}} {
 				var ok bool
 				switch tc.reason {
 				case isFormat:
@@ -407,7 +417,8 @@ func TestDecodeColorModels(t *testing.T) {
 // properties of the primary item, in their order of association, to the
 // colour image and its alpha image: the image must be of the type that
 // Decode returns for the file without them, with the pixels that
-// transformRef places, and DecodeConfig must report its size. The alpha
+// transformRef places, DecodeConfig must report its size, and
+// DecodeFrameConfig the size of the frame. The alpha
 // image carries the same properties, as libavif writes them, or none.
 func TestDecodeTransforms(t *testing.T) {
 	irot := func(n uint8) heif.Transform { return heif.Transform{Kind: heif.RotationTransform, Angle: n} }
@@ -444,9 +455,13 @@ func TestDecodeTransforms(t *testing.T) {
 					if f.Alpha != nil && alpha == "same" {
 						f.Alpha.Transforms = tc.ts
 					}
-					got := checkDecode(t, writeFile(t, f))
+					data := writeFile(t, f)
+					got := checkDecode(t, data)
 					if fmt.Sprintf("%T", got) != fmt.Sprintf("%T", plain) {
 						t.Errorf("%T, want %T", got, plain)
+					}
+					if fc, err := DecodeFrameConfig(bytes.NewReader(data)); err != nil || fc.Width != w || fc.Height != h {
+						t.Errorf("DecodeFrameConfig %d × %d, %v; want the frame of %d × %d", fc.Width, fc.Height, err, w, h)
 					}
 					ref := tc.ref(newTransformRef(w, h))
 					if err := sameColors(got, ref.apply(plain)); err != nil {

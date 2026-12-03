@@ -74,7 +74,8 @@ func Decode(r io.Reader) (image.Image, error) {
 
 // DecodeConfig returns the colour model and dimensions of an AVIF image
 // without decoding it. The colour model and dimensions are those of the
-// image that Decode returns, after its transformative properties.
+// image that Decode returns, after its transformative properties;
+// DecodeFrameConfig returns those of the frame that Decode decodes.
 //
 // DecodeConfig reads r to its end, as Decode does, and parses the
 // container and the headers of the AV1 data, but decodes no tile, so it
@@ -88,6 +89,26 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 		return image.Config{}, err
 	}
 	return image.Config{ColorModel: f.model, Width: f.width, Height: f.height}, nil
+}
+
+// DecodeFrameConfig returns the colour model and dimensions of the
+// coded frame of an AVIF image, before its transformative properties,
+// without decoding it. Decode decodes and converts the whole frame
+// before it crops, rotates or mirrors it, so the time and memory that
+// Decode takes follow this size, not the size that DecodeConfig
+// reports, which a clean aperture can make far smaller than the frame.
+// A caller that decodes untrusted input checks this size against its
+// budget, as the example shows.
+//
+// DecodeFrameConfig reads r to its end and returns the errors that
+// DecodeConfig returns, for the same files. The colour model is that of
+// the image that Decode returns.
+func DecodeFrameConfig(r io.Reader) (image.Config, error) {
+	f, err := read(r)
+	if err != nil {
+		return image.Config{}, err
+	}
+	return image.Config{ColorModel: f.model, Width: f.color.Header.UpscaledWidth, Height: f.color.Header.FrameHeight}, nil
 }
 
 // file is what read makes of an AVIF file: the parsed AV1 data of its
