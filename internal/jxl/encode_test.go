@@ -580,13 +580,16 @@ func TestQualityQuantizer(t *testing.T) {
 }
 
 // TestEncodeLossyImageQuality checks that the file that EncodeLossyImage
-// writes from a photograph does not grow, and its PSNR does not rise by
-// more than psnrSlack, as the quality falls from 100 to 1, every 3, and
-// that the options are clamped: nil gives DefaultQuality, and a quality
-// out of range the nearest in it. A coarser step can bring a coefficient
-// nearer its reconstruction by chance, which over the few blocks of the
-// part of the photograph that the race detector encodes raises the PSNR
-// by 0.04 dB from quality 28 to 25.
+// writes from a photograph does not grow by more than sizeSlack, and its
+// PSNR does not rise by more than psnrSlack, as the quality falls from
+// 100 to 1, every 3, and that the options are clamped: nil gives
+// DefaultQuality, and a quality out of range the nearest in it. A coarser
+// step can bring a coefficient nearer its reconstruction by chance, and
+// can make another partition into varblocks cost least, which codes the
+// image better or in more bytes: over the photograph, the PSNR rises by
+// 0.08 dB from quality 28 to 25, and over the 64 varblocks of the part
+// of it that the race detector encodes, by 0.37 dB from quality 28 to 25,
+// and the file grows by a byte from quality 64 to 61.
 func TestEncodeLossyImageQuality(t *testing.T) {
 	m := imagetest.Corpus()[1].Image
 	if raceEnabled {
@@ -601,13 +604,16 @@ func TestEncodeLossyImageQuality(t *testing.T) {
 		}
 		return buf.Bytes()
 	}
-	const psnrSlack = 0.1
+	psnrSlack, sizeSlack := 0.1, 1.0
+	if raceEnabled {
+		psnrSlack, sizeSlack = 0.5, 1.02
+	}
 	lastSize, lastPSNR := 0, math.Inf(1)
 	for quality := 100; quality >= 1; quality -= 3 {
 		data := encode(&LossyOptions{Quality: quality})
 		e := decodeFile(t, data)
 		psnr := e.checkLossy(t, want, b.Dx(), b.Dy(), false, false, false, 8, 5)
-		if lastSize != 0 && (len(data) > lastSize || psnr > lastPSNR+psnrSlack) {
+		if lastSize != 0 && (float64(len(data)) > float64(lastSize)*sizeSlack || psnr > lastPSNR+psnrSlack) {
 			t.Errorf("quality %d: %d bytes at %.2f dB, after %d at %.2f", quality, len(data), psnr, lastSize, lastPSNR)
 		}
 		lastSize, lastPSNR = len(data), psnr

@@ -26,29 +26,16 @@ import (
 )
 
 // encodeHF returns the HfGlobal section and the section of each group, in
-// that order, of the one pass of an XYB VarDCT frame of header f and
-// layout d, whose X, Y and B are xyb, of d.Width × d.Height samples each,
-// quantised with q, and whose varblocks are each a DCT8 of quantisation
-// quant: what DecodeHF reads after the sections of encodeLF. quantizeHF
-// quantises the coefficients, and hfSymbols gives their symbols, which
-// one entropy code that HfGlobal holds codes in every group. The
-// sections are not padded. It returns an error for a quantisation that
-// checkQuantization rejects, and errHFRange for a coefficient that
-// quantizeHF rejects.
+// that order, of the one pass of an XYB VarDCT frame of layout d whose
+// groups, with their varblocks and quantised HF coefficients, quantizeHF
+// gives: what DecodeHF reads after the sections of encodeLF. hfSymbols
+// gives the symbols of the coefficients, which one entropy code that
+// HfGlobal holds codes in every group. The sections are not padded.
 //
-// It allocates the quantised coefficients of the frame, 12 bytes for
-// each pixel rounded up to whole blocks, and the symbols of one group at
-// a time, at most 8 bytes for each of its coefficients, which it makes
-// twice: once to count them and once to write them.
-func encodeHF(xyb *[3]Plane, f *FrameHeader, d *FrameDimensions, q quantizer, quant int32) ([]*bitWriter, error) {
-	if err := checkQuantization(q, quant); err != nil {
-		return nil, err
-	}
-	var tables [numQuantTables]quantEncoding // the defaults
-	groups, err := quantizeHF(xyb, d, frameDequantizer(f, q, &tables), quant)
-	if err != nil {
-		return nil, err
-	}
+// It allocates the symbols of one group at a time, at most 8 bytes for
+// each of its coefficients, which it makes twice: once to count them and
+// once to write them.
+func encodeHF(groups []HFGroup, d *FrameDimensions) ([]*bitWriter, error) {
 	bc := defaultBlockContexts()
 	numContexts := bc.numContexts * (numNonZeroContexts + numCoeffContexts)
 	bins := make([]*valueBins, numContexts)
@@ -76,10 +63,11 @@ func encodeHF(xyb *[3]Plane, f *FrameHeader, d *FrameDimensions, q quantizer, qu
 }
 
 // writeHFGlobal writes HfGlobal of an XYB VarDCT frame of layout d and
-// one pass, whose varblocks are DCT8s, as readHFGlobal reads it: the
-// default quantisation tables, one set of histograms, in as many bits as
-// the number of groups less 1 needs, no permuted coefficient orders, and
-// code, the entropy code of the HF coefficients of every group.
+// one pass as readHFGlobal reads it: the default quantisation tables of
+// every transform type, one set of histograms, in as many bits as the
+// number of groups less 1 needs, no permuted coefficient orders, so that
+// the varblocks of every type take their natural order, and code, the
+// entropy code of the HF coefficients of every group.
 func writeHFGlobal(w *bitWriter, d *FrameDimensions, code *sharedCode) {
 	w.bool(true) // the default quantisation tables
 	w.u(uint(bits.Len64(d.NumGroups()-1)), 0)

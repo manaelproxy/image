@@ -20,37 +20,7 @@
 
 package jxl
 
-import (
-	"math"
-	"testing"
-)
-
-// TestDCT8 checks that idct2D inverts dct8 and that the first coefficient
-// is the mean of the block, for a block inside a plane and one past its
-// edges, whose pixels repeat the last column and row.
-func TestDCT8(t *testing.T) {
-	p := randomXYB(13, 11, 7)[1]
-	for _, at := range [][2]int{{0, 0}, {8, 8}} {
-		var c [64]float32
-		dct8(&p, at[0], at[1], c[:])
-		var px [64]float32
-		coeffs := c
-		idct2D(coeffs[:], 8, 8, px[:], 8, make([]float32, idctScratch(8, 8)))
-		var mean float64
-		for y := range 8 {
-			for x := range 8 {
-				want := p.Pix[min(at[1]+y, p.Height-1)*p.Width+min(at[0]+x, p.Width-1)]
-				mean += float64(want) / 64
-				if d := math.Abs(float64(px[y*8+x] - want)); d > 1e-6 {
-					t.Errorf("block at %d, %d: pixel %d, %d is %g, want %g", at[0], at[1], x, y, px[y*8+x], want)
-				}
-			}
-		}
-		if d := math.Abs(float64(c[0]) - mean); d > 1e-6 {
-			t.Errorf("block at %d, %d: first coefficient %g, mean %g", at[0], at[1], c[0], mean)
-		}
-	}
-}
+import "testing"
 
 // TestQuantizeHFDeadZone checks the dead zone of quantizeHF: a Y
 // coefficient just below hfZeroThreshold steps is quantised to 0, one
@@ -86,11 +56,11 @@ func TestQuantizeHFDeadZone(t *testing.T) {
 				xyb[i] = Plane{Width: 8, Height: 8, Pix: make([]float32, 64)}
 			}
 			idct2D(coeffs[:], 8, 8, xyb[1].Pix, 8, make([]float32, idctScratch(8, 8)))
-			groups, err := quantizeHF(&xyb, &d, dq, quant)
+			qf, err := quantizeHF(&xyb, &d, dq, q.lfSteps(&defaultLFFactors), quant)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := groups[0].Coeffs[1][k]; got != c.want {
+			if got := qf.groups[0].Coeffs[1][k]; got != c.want {
 				t.Errorf("position %d, %g steps: quantised to %d, want %d", k, c.steps, got, c.want)
 			}
 		}

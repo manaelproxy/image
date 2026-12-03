@@ -24,6 +24,7 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"testing"
 )
 
@@ -79,12 +80,13 @@ func randomXYB(width, height int, seed uint64) [3]Plane {
 }
 
 // checkEncodedLF checks what DecodeLF decodes of the frame fr of codestream cs,
-// of headers h, against the XYB samples xyb that encodeLF encoded with
-// the quantiser q and quantisation quant: every block is a DCT8 varblock
-// of quantisation quant, with sharpness 0 and no colour correlation, and
-// each sample of the dequantised LF image is within half a step of the
-// mean of its block, and of a millionth of the sample more for the
-// rounding of float32.
+// of headers h, against the XYB samples xyb that writeVarDCTFrame
+// encoded with the quantiser q and quantisation quant: the varblocks are
+// those that quantizeHF chooses, each of quantisation quant, and cover
+// every block once, with sharpness 0 and no colour correlation, and each
+// sample of the dequantised LF image is within half a step of the LF
+// sample of its block that quantizeHF gives, and of a millionth of the
+// sample more for the rounding of float32.
 func checkEncodedLF(t *testing.T, cs []byte, h *Headers, fr *Frame, xyb *[3]Plane, q quantizer, quant int32) {
 	t.Helper()
 	lf, err := DecodeLF(cs, h, fr)
@@ -96,19 +98,36 @@ func checkEncodedLF(t *testing.T, cs []byte, h *Headers, fr *Frame, xyb *[3]Plan
 		t.Fatalf("%d LF groups, want %d", len(lf.Groups), d.NumLFGroups())
 	}
 	steps := q.lfSteps(&defaultLFFactors)
-	var means [3]Plane
-	for c := range means {
-		means[c] = lfMeans(&xyb[c], d)
+	var tables [numQuantTables]quantEncoding
+	qf, err := quantizeHF(xyb, d, frameDequantizer(&fr.Header, q, &tables), q.lfSteps(&defaultLFFactors), quant)
+	if err != nil {
+		t.Fatal(err)
 	}
 	for i := range lf.Groups {
 		g := &lf.Groups[i]
-		if len(g.Varblocks) != g.Width*g.Height {
-			t.Fatalf("LF group %d: %d varblocks for %d blocks", i, len(g.Varblocks), g.Width*g.Height)
+		var want []Varblock
+		for y := g.Y0; y < g.Y0+g.Height; y++ {
+			for x := g.X0; x < g.X0+g.Width; x++ {
+				if tt := qf.types[y*int(d.BlocksX)+x]; tt != noVarblock {
+					want = append(want, Varblock{X: x, Y: y, Type: tt, Quant: quant})
+				}
+			}
 		}
-		for j, v := range g.Varblocks {
-			x, y := g.X0+j%g.Width, g.Y0+j/g.Width
-			if v != (Varblock{X: x, Y: y, Type: DCT8, Quant: quant}) {
-				t.Fatalf("LF group %d: varblock %d is %+v", i, j, v)
+		if !slices.Equal(g.Varblocks, want) {
+			t.Fatalf("LF group %d: varblocks %+v, want %+v", i, g.Varblocks, want)
+		}
+		covered := make([]int, g.Width*g.Height)
+		for _, v := range g.Varblocks {
+			bw, bh := v.Type.Blocks()
+			for y := v.Y; y < v.Y+bh; y++ {
+				for x := v.X; x < v.X+bw; x++ {
+					covered[(y-g.Y0)*g.Width+x-g.X0]++
+				}
+			}
+		}
+		for j, n := range covered {
+			if n != 1 {
+				t.Fatalf("LF group %d: block %d covered %d times", i, j, n)
 			}
 		}
 		for j := range g.Sharpness {
@@ -129,7 +148,7 @@ func checkEncodedLF(t *testing.T, cs []byte, h *Headers, fr *Frame, xyb *[3]Plan
 			for y := range p.Height {
 				for x := range p.Width {
 					got := p.Pix[y*p.Width+x]
-					want := means[c].Pix[(g.Y0+y)*means[c].Width+g.X0+x]
+					want := qf.lf[c].Pix[(g.Y0+y)*qf.lf[c].Width+g.X0+x]
 					if diff := math.Abs(float64(got - want)); diff > float64(steps[c])/2+1e-6*math.Abs(float64(want)) {
 						t.Fatalf("LF group %d: LF of channel %d at %d, %d is %g, want %g within %g", i, c, x, y, got, want, steps[c]/2)
 					}
@@ -191,11 +210,15 @@ func TestEncodeLFErrors(t *testing.T) {
 			t.Errorf("quantisation %d: no error", quant)
 		}
 	}
-	for _, v := range []float32{float32(math.NaN()), float32(math.Inf(1)), 1e30} {
+	// Samples that are all the same have HF coefficients of 0, and so
+	// only the LF image out of range.
+	for _, v := range []float32{1e30, -1e30} {
 		bad := randomXYB(16, 8, 1)
-		bad[1].Pix[5] = v
+		for i := range bad[1].Pix {
+			bad[1].Pix[i] = v
+		}
 		if _, _, _, err := encodeVarDCTFrame(t, &bad, quantizer{globalScale: 5000, quantLF: 20}, 1); !errors.Is(err, errLFRange) {
-			t.Errorf("Y sample %g: error %v, want %v", v, err, errLFRange)
+			t.Errorf("Y samples %g: error %v, want %v", v, err, errLFRange)
 		}
 	}
 }
