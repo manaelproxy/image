@@ -30,6 +30,19 @@ import (
 // holds it.
 const maxHFCoefficient = math.MaxInt32
 
+// hfZeroThreshold is the dead zone of quantizeHF, a fixed fraction of
+// the step: an HF coefficient of magnitude below it, in steps, is
+// quantised to 0, and every other is rounded to the nearest integer. A
+// coefficient just over half a step would cost a non-zero token whose
+// bits are worth more than the error it removes, so a dead zone wider
+// than rounding's makes the files smaller at the same quality, as the
+// quantisers of MPEG-2 Test Model 5 and of the H.264 reference software
+// widen theirs, and as PIK zeroes the coefficients below a fraction of
+// their step. It is one constant, chosen on the benchmark corpus with
+// BenchmarkJXLSize, the same for every coefficient, channel, image and
+// quality: nothing is tried, measured or adapted, as PATENTS.md records.
+const hfZeroThreshold = 0.7
+
 // errHFRange is returned for an HF coefficient that the quantiser takes
 // beyond maxHFCoefficient, or that is not finite.
 var errHFRange = errors.New("jxl: HF coefficient beyond the range of the quantiser")
@@ -90,15 +103,15 @@ func dct8(p *Plane, x0, y0 int, out []float32) {
 // X, Y and B are xyb, of d.Width × d.Height samples each, and whose
 // varblocks are each a DCT8 of quantisation quant, with the quantised HF
 // coefficients of each, as DecodeHF returns them. dq gives the steps:
-// each coefficient but the lowest frequency, which the LF image gives,
-// is divided by the weight of the DCT8 quantisation table at its position
+// each coefficient but the lowest frequency, which the LF image gives, is
+// divided by the weight of the DCT8 quantisation table at its position
 // and channel, by the global scale divided by quant and, for X and B, by
-// their scales, and rounded to the nearest integer. X and B are quantised
-// less the dequantised Y, as dequantize computes it, times the ratios of
-// the default colour correlation, 0 for X and 1 for B, which the decoder
-// adds back (Sneyers et al. 2025, Sections 6.3 and 6.4.1). It returns
-// errHFRange for a coefficient beyond maxHFCoefficient or that is not
-// finite.
+// their scales, and rounded to the nearest integer, or to 0 below
+// hfZeroThreshold. X and B are quantised less the dequantised Y, as
+// dequantize computes it, times the ratios of the default colour
+// correlation, 0 for X and 1 for B, which the decoder adds back (Sneyers
+// et al. 2025, Sections 6.3 and 6.4.1). It returns errHFRange for a
+// coefficient beyond maxHFCoefficient or that is not finite.
 func quantizeHF(xyb *[3]Plane, d *FrameDimensions, dq *dequantizer, quant int32) ([]HFGroup, error) {
 	m, err := dq.matrix(DCT8)
 	if err != nil {
@@ -146,7 +159,11 @@ func quantizeHF(xyb *[3]Plane, d *FrameDimensions, dq *dequantizer, quant int32)
 						if c != 1 {
 							v -= ratios[c] * y[k]
 						}
-						r := math.Round(float64(v / steps[c][k]))
+						x := float64(v / steps[c][k])
+						var r float64
+						if !(math.Abs(x) < hfZeroThreshold) {
+							r = math.Round(x)
+						}
 						if !(math.Abs(r) <= maxHFCoefficient) {
 							return nil, errHFRange
 						}
