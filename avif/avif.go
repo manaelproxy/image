@@ -23,6 +23,7 @@ package avif
 import (
 	"errors"
 	"image"
+	"time"
 
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/heif"
@@ -43,14 +44,24 @@ type UnsupportedError string
 
 func (e UnsupportedError) Error() string { return "avif: unsupported feature: " + string(e) }
 
-// Animation is an AVIF file as DecodeAll returns it. The package reads
-// still files only, which DecodeAll returns as an animation of one frame,
-// as webp.DecodeAll does, so that a caller reads the metadata of an AVIF
-// file as it reads that of an animated one.
+// Animation is an AVIF file as DecodeAll returns it: the frames of an
+// image sequence, or the image of a still file as an animation of one
+// frame, as webp.DecodeAll returns a still WebP file, so that a caller
+// reads the metadata of every AVIF file in one way.
 type Animation struct {
-	// Config is the colour model and size of the image, as DecodeConfig
-	// returns them.
+	// Config is the colour model and size of the frames: those of the
+	// image that DecodeConfig returns for a still file, and for a
+	// sequence the size of the sample entry of its colour track, which
+	// every frame has.
 	Config image.Config
+	// LoopCount is the number of times the animation is played, 0
+	// meaning without end. It is 1 for a still file, and for a sequence
+	// whose colour track has no edit list or an edit list that is not
+	// repeated (ISO/IEC 14496-12, EditListBox); for a repeated edit, 0
+	// if the track's duration is indefinite, and otherwise the number of
+	// times the edit fits in the track's duration, rounded up, as
+	// libavif reads it.
+	LoopCount int
 	// Frames are the frames in display order: one, for a still file.
 	Frames []Frame
 
@@ -69,9 +80,14 @@ type Animation struct {
 
 // Frame is one frame of an Animation.
 type Frame struct {
-	// Image is the frame as Decode returns it, after the transformative
-	// properties of the primary item.
+	// Image is the frame as Decode returns it: for a still file after
+	// the transformative properties of the primary item, which a
+	// sequence does not have.
 	Image image.Image
+	// Duration is how long the frame is displayed: that of its sample,
+	// in the timescale of its track, rounded to the nearest nanosecond,
+	// and 0 for a still file.
+	Duration time.Duration
 }
 
 // av1Config returns the 'av1C' property whose fields are those of the

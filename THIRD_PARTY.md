@@ -26,7 +26,7 @@ That JPEG was decoded with `image/jpeg`, each 2 × 2 block of 8-bit RGB values w
 
 ## `avif/testdata/*.avif`
 
-Small AVIF files written by an encoder independent of this repository, so that `avif.Decode` is tested on files it did not write, in each of the image types that it returns, with film grain and with tiles, with the transformative properties `clap`, `irot` and `imir`, and with a colour description that it does not convert, and `avif.DecodeAll` on the ICC profile, Exif and XMP that `avifenc` stores.
+Small AVIF files written by an encoder independent of this repository, so that `avif.Decode` is tested on files it did not write, in each of the image types that it returns, with film grain and with tiles, with the transformative properties `clap`, `irot` and `imir`, and with a colour description that it does not convert, and `avif.DecodeAll` on image sequences and on the ICC profile, Exif and XMP that `avifenc` stores.
 
 Their pixels come from these images of the generated corpus of `internal/imagetest`, written with `image/png` exactly as `writeInputPNG` in `internal/interop` writes them:
 
@@ -55,6 +55,27 @@ The AVIF files were encoded by the pinned `avifenc` 1.4.2 (aom 3.14.1) that `scr
 The metadata of `metadata.avif` was written for this repository, and is not a valid ICC profile or Exif of any image: `icc.bin` holds the 35 bytes `an ICC profile, which is not parsed`, `exif.bin` the 20 bytes `printf 'Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\0'` writes, a JPEG Exif identifier before an empty big-endian TIFF structure, and `xmp.xml` the 37 bytes `<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`, each without a newline.
 
 The tests of the `avif` package pin the image that `avif.Decode` returns for each by its type, size and the SHA-256 of its pixels, and `TestAVIFDecodeFixtures` in `internal/interop` checks that it is exactly the image that `ycbcr.ToImage` converts the planes that `avifdec` decodes to, transformed for the last three as `avifdec` transforms the PNG files it writes.
+
+The image sequences test `avif.DecodeAll`, with alpha, at 10 bits premultiplied with a key frame every two frames, and monochrome with metadata, at three timescales, with durations of their own, and played three times, without end and once. Their frames are canvases of the sequences of `internal/imagetest`, written with `image/png` as `writeInputPNG` writes them, each named after its sequence and its index in `Sequences()[i].Canvases()`:
+
+- `anim-lossless-2`: SHA-256 `3a8f94e10d231d835e13dd91f33f0043ede19ee96ba7fc3c3db46a2c1a4f5dbf`
+- `anim-lossless-3`: SHA-256 `0380969d0b2fb29cf3c64007c262abe2fbcbc59351b74ee17faec1ac679fb2b2`
+- `anim-lossless-4`: SHA-256 `95f491004ec87e577933dd54cca395a512bdee46c3835dddbbf442f89dfb6189`
+- `anim-lossless-5`: SHA-256 `facb64a2b2f8c774c828dc75b21cdd0530f62ab1d15a479aefe5015393fe830a`
+- `anim-lossy-2`: SHA-256 `72b1de3f6ea996c4251f8597c0a4778653d2096c4b7551617506871b287913b9`
+- `anim-lossy-3`: SHA-256 `612f64a4ce0f5c06f8669142974752390f67ed7138120da2ec40c184d5bc5461`
+- `anim-mixed-3`: SHA-256 `5ae343e2bfe4d3d076df584c7b8642fac3fb1ce4086e9fd8a63db49f48b1126a`
+- `anim-mixed-4`: SHA-256 `29573bebfead72aca6b77eafbb27dcd0c9c557d2539c07f34cb42bafda1e5fe0`
+
+They were encoded by the same `avifenc`, with fixed creation and modification times so that the commands write them again byte for byte, and are kept unmodified. `icc.bin`, `exif.bin` and `xmp.xml` are those of `metadata.avif`:
+
+| File                                | Command                                                                                                                                                                                                                                                     | SHA-256                                                            |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `sequence-alpha.avif`               | `avifenc -s 8 -q 60 --qalpha 60 -y 420 --creation-time 1 --modification-time 1 --timescale 1000 --repetition-count 2 --duration 1 anim-lossless-2.png --duration 60 anim-lossless-3.png --duration 1 anim-lossless-4.png --duration 40 anim-lossless-5.png` | `cbb1faf7cab44c2e112f100140baa4c36a0001e541f52cf95473c86f4ea857e2` |
+| `sequence-10bit-premultiplied.avif` | `avifenc -s 8 -q 40 -d 10 -y 420 --premultiply -k 2 --creation-time 1 --modification-time 1 --fps 25 anim-lossy-2.png anim-lossy-3.png anim-lossy-2.png anim-lossy-3.png`                                                                                   | `1b9c89ecd6731559770c985aad933d381df426ac98532a1e2819ebb0d11f169c` |
+| `sequence-monochrome.avif`          | `avifenc -s 8 -q 60 -y 400 --creation-time 1 --modification-time 1 --repetition-count 0 --icc icc.bin --exif exif.bin --xmp xmp.xml anim-mixed-3.png anim-mixed-4.png anim-mixed-3.png`                                                                     | `c0469ec120e0c076c498ae2f69f33ca890302029c5c3e572ef99315bd11e0d03` |
+
+The tests of the `avif` package pin the type and size of the frames that `avif.DecodeAll` returns for each, the SHA-256 of the pixels and the duration of each frame, and the loop count, and `TestAVIFDecodeFixtures` checks the frames against those that `avifdec --index all` decodes, and the durations and repeat count against what `avifdec --info` reports.
 
 The licences of libavif and aom apply to their source code, which is not part of the repository; only the files `avifenc` wrote are.
 

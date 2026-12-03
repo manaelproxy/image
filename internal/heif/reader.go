@@ -81,11 +81,12 @@ const maxEntries = 4096
 // io.ErrUnexpectedEOF.
 func Read(r io.Reader, d Detail) (*File, error) {
 	data := d >= WithData
+	sequences := d >= WithSequence
 	s := scanner{r: r, keep: data}
 	var ftyp, meta []byte
-	var metaStart, metaEnd int
+	var metaStart, metaEnd, moovStart, moovEnd int
 	var metaPos uint64 // The file offset of the payload of 'meta'.
-	seenMeta := false
+	var seenMeta, seenMoov, avis bool
 	for i := 0; ; i++ {
 		typ, size, toEOF, err := s.header()
 		if err == io.EOF {
@@ -110,7 +111,7 @@ func Read(r io.Reader, d Detail) (*File, error) {
 			if ftyp, err = s.payload(size, toEOF, true); err != nil {
 				return nil, err
 			}
-			if err := checkBrands(ftyp); err != nil {
+			if avis, err = checkBrands(ftyp, sequences); err != nil {
 				return nil, err
 			}
 		case cc("meta"):
@@ -125,7 +126,20 @@ func Read(r io.Reader, d Detail) (*File, error) {
 			}
 			metaEnd = len(s.buf)
 		case cc("moov"):
-			return nil, UnsupportedError("image sequence ('moov' box)")
+			if !sequences {
+				return nil, UnsupportedError("image sequence ('moov' box)")
+			}
+			if seenMoov {
+				return nil, FormatError("more than one 'moov' box")
+			}
+			seenMoov = true
+			// The scanner keeps the whole file, so the payload starts
+			// at its offset in the file.
+			moovStart = len(s.buf)
+			if _, err := s.payload(size, toEOF, true); err != nil {
+				return nil, err
+			}
+			moovEnd = len(s.buf)
 		default:
 			if _, err := s.payload(size, toEOF, false); err != nil {
 				return nil, err
@@ -134,6 +148,15 @@ func Read(r io.Reader, d Detail) (*File, error) {
 		if toEOF || (seenMeta && !data) {
 			break
 		}
+	}
+	if sequences && (seenMoov || avis) {
+		// AVIF Section 6.3: a file with the 'avis' brand holds an
+		// image sequence, so one that ends without its 'moov' box is
+		// taken to be truncated, as one without its 'meta' box is.
+		if !seenMoov {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return readSequence(s.buf, moovStart, moovEnd, seenMeta, metaStart, metaEnd, metaPos)
 	}
 	if !seenMeta {
 		// The 'meta' box is required, so a file that ends without
@@ -153,22 +176,63 @@ func Read(r io.Reader, d Detail) (*File, error) {
 	if err != nil || d < WithMetadata {
 		return f, err
 	}
-	if f.Metadata, err = m.metadata(s.buf); err != nil {
+	if f.Metadata, err = m.metadata(s.buf, true); err != nil {
 		return nil, err
+	}
+	return f, nil
+}
+
+// readSequence returns the image sequence of the whole file, from its
+// 'moov' box, and its metadata: the ICC profile of the colour track's
+// sample entry, and the Exif and XMP of the primary item of its 'meta'
+// box, if it has one. AVIF Section 6.3 expects a sequence file to hold an
+// image item too, but the sequence does not depend on it, so the items
+// are not read beyond the metadata, and the data of the primary item,
+// which writers such as libavif share with the first sample, is not
+// claimed.
+func readSequence(file []byte, moovStart, moovEnd int, seenMeta bool, metaStart, metaEnd int, metaPos uint64) (*File, error) {
+	seq, icc, iccPos, err := parseMovie(file, moovStart, moovEnd)
+	if err != nil {
+		return nil, err
+	}
+	f := &File{Sequence: seq}
+	if seenMeta {
+		m, err := parseMeta(file[metaStart:metaEnd:metaEnd])
+		if err != nil {
+			return nil, err
+		}
+		m.metaPos = metaPos
+		// The profile is copied out of the file as the metadata items
+		// are, so that none of them may take its bytes too.
+		if len(icc) > 0 {
+			m.used = append(m.used, span{uint64(iccPos), uint64(iccPos + len(icc))})
+		}
+		if f.Metadata, err = m.metadata(file, false); err != nil {
+			return nil, err
+		}
+	}
+	if len(icc) > MaxMetadataSize {
+		return nil, UnsupportedError(fmt.Sprintf("ICC profile of %d bytes, more than %d", len(icc), MaxMetadataSize))
+	}
+	if len(icc) > 0 {
+		f.Metadata.ICCProfile = bytes.Clone(icc)
 	}
 	return f, nil
 }
 
 // checkBrands checks the payload of the 'ftyp' box (ISO/IEC 14496-12,
 // FileTypeBox): a major_brand and minor_version followed by
-// compatible_brands to the end of the box. The 'avif' brand identifies a
-// file whose primary item is an AV1 image item, and 'avis' one with an AV1
-// image sequence (AVIF Sections 6.2 and 6.3).
-func checkBrands(b []byte) error {
+// compatible_brands to the end of the box, and reports the 'avis' brand.
+// The 'avif' brand identifies a file whose primary item is an AV1 image
+// item, and 'avis' one with an AV1 image sequence (AVIF Sections 6.2 and
+// 6.3). Unless sequences are read, the 'avis' brand returns an
+// UnsupportedError; otherwise a file needs one of the two, as AVIF
+// Section 7 requires.
+func checkBrands(b []byte, sequences bool) (bool, error) {
 	if len(b) < 8 || len(b)%4 != 0 {
-		return FormatError("'ftyp' box size is not 8 plus a multiple of 4")
+		return false, FormatError("'ftyp' box size is not 8 plus a multiple of 4")
 	}
-	var avif bool
+	var avif, avis bool
 	for i := 0; i < len(b); i += 4 {
 		if i == 4 {
 			continue // minor_version
@@ -177,13 +241,19 @@ func checkBrands(b []byte) error {
 		case cc("avif"):
 			avif = true
 		case cc("avis"):
-			return UnsupportedError("image sequence ('avis' brand)")
+			if !sequences {
+				return false, UnsupportedError("image sequence ('avis' brand)")
+			}
+			avis = true
 		}
 	}
-	if !avif {
-		return UnsupportedError("file without the 'avif' brand")
+	if !avif && !avis {
+		if sequences {
+			return false, UnsupportedError("file without the 'avif' or 'avis' brand")
+		}
+		return false, UnsupportedError("file without the 'avif' brand")
 	}
-	return nil
+	return avis, nil
 }
 
 // scanner reads the boxes at the file level from a stream, keeping the
@@ -1284,14 +1354,23 @@ func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64, fresh b
 // FormatError if they overlap each other or bytes taken before.
 func (m *meta) claim(spans []span) error {
 	used := slices.Concat(m.used, spans)
-	slices.SortFunc(used, func(a, b span) int { return cmp.Compare(a.start, b.start) })
-	for i := 1; i < len(used); i++ {
-		if used[i].start < used[i-1].end {
-			return FormatError("item data that overlaps other item data")
-		}
+	if overlapping(used) {
+		return FormatError("item data that overlaps other item data")
 	}
 	m.used = used
 	return nil
+}
+
+// overlapping sorts spans by their start and reports whether any two
+// overlap.
+func overlapping(spans []span) bool {
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
+	for i := 1; i < len(spans); i++ {
+		if spans[i].start < spans[i-1].end {
+			return true
+		}
+	}
+	return false
 }
 
 // metadata returns the metadata of the primary item, from the whole file:
@@ -1300,18 +1379,22 @@ func (m *meta) claim(spans []span) error {
 // links to the primary item, and of each kind the first in the order of
 // the 'iinf' box is read; the others are not. Each item is checked against
 // MaxMetadataSize before anything is allocated for it, and returned as a
-// copy, so that the caller need not keep the file.
-func (m *meta) metadata(file []byte) (Metadata, error) {
+// copy, so that the caller need not keep the file. Without icc, the ICC
+// profile of the primary item is not read, as for an image sequence,
+// whose profile is that of its sample entry.
+func (m *meta) metadata(file []byte, icc bool) (Metadata, error) {
 	var md Metadata
-	icc, err := m.iccProfile(m.primary)
-	if err != nil {
-		return Metadata{}, err
-	}
-	if len(icc) > MaxMetadataSize {
-		return Metadata{}, UnsupportedError(fmt.Sprintf("ICC profile of %d bytes, more than %d", len(icc), MaxMetadataSize))
-	}
-	if len(icc) > 0 {
-		md.ICCProfile = bytes.Clone(icc)
+	if icc {
+		p, err := m.iccProfile(m.primary)
+		if err != nil {
+			return Metadata{}, err
+		}
+		if len(p) > MaxMetadataSize {
+			return Metadata{}, UnsupportedError(fmt.Sprintf("ICC profile of %d bytes, more than %d", len(p), MaxMetadataSize))
+		}
+		if len(p) > 0 {
+			md.ICCProfile = bytes.Clone(p)
+		}
 	}
 	describes := make(map[uint32]bool)
 	for _, r := range m.cdsc {
@@ -1427,4 +1510,979 @@ func (m *meta) iccProfile(id uint32) ([]byte, error) {
 		}
 	}
 	return nil, nil
+}
+
+// trak is what parseMovie keeps of a 'trak' box (ISO/IEC 14496-12,
+// Section 8.3.1) until it has chosen the tracks it reads.
+type trak struct {
+	id uint32
+	// identity reports a 'tkhd' matrix that is the identity, which
+	// leaves the frames as they are decoded.
+	identity bool
+	// duration is the duration of the track in the timescale of the
+	// movie, and indefinite reports that 'tkhd' gives it as all ones
+	// bits, which ISO/IEC 14496-12 makes an indefinite duration.
+	duration   uint64
+	indefinite bool
+	handler    fourCC
+	timescale  uint32
+	// auxl and prem are the track_IDs of the 'tref' boxes of those
+	// types, 4 bytes each.
+	auxl, prem []byte
+	edts       []byte
+	hasEdts    bool
+	dinf, stbl box
+	hasMinf    bool
+	hasDinf    bool
+	hasStbl    bool
+}
+
+// refersTo reports whether the track_IDs ids, 4 bytes each, hold id.
+func refersTo(ids []byte, id uint32) bool {
+	for b := ids; len(b) >= 4; b = b[4:] {
+		if binary.BigEndian.Uint32(b) == id {
+			return true
+		}
+	}
+	return false
+}
+
+// once returns a FormatError for a box of a kind that has been seen
+// before in its parent, and marks it seen.
+func once(seen *bool, typ fourCC, parent string) error {
+	if *seen {
+		return FormatError("more than one " + typ.String() + " box in '" + parent + "'")
+	}
+	*seen = true
+	return nil
+}
+
+// parseMovie parses the 'moov' box (ISO/IEC 14496-12, MovieBox) at
+// file[start:end] and returns the image sequence it holds, with the ICC
+// profile of the colour track's sample entry and its offset in the file.
+// The colour track is the first track of the handler type 'pict' (AVIF
+// Section 3) whose sample entry is 'av01'; its alpha track is the track
+// of the handler type 'auxv' that an 'auxl' track reference links to it
+// and whose 'auxi' box gives the aux_track_type of alpha (AVIF Section
+// 4.1). Other tracks are not read beyond their headers.
+func parseMovie(file []byte, start, end int) (*Sequence, []byte, int, error) {
+	var traks []trak
+	var mvhd bool
+	ids := make(map[uint32]bool)
+	err := eachBox(file[start:end:end], start, func(bx box) error {
+		switch bx.typ {
+		case cc("mvhd"):
+			// ISO/IEC 14496-12, Section 8.2.2. The movie timescale is
+			// that of the 'tkhd' and 'elst' durations, which are only
+			// compared with each other.
+			if err := once(&mvhd, bx.typ, "moov"); err != nil {
+				return err
+			}
+			c := cursor{b: bx.payload}
+			if v, _ := c.fullBox(); c.short {
+				return FormatError("'mvhd' box too short")
+			} else if v > 1 {
+				return UnsupportedError("'mvhd' box version")
+			}
+		case cc("trak"):
+			if len(traks) == maxEntries {
+				return UnsupportedError(fmt.Sprintf("more than %d tracks", maxEntries))
+			}
+			t, err := parseTrak(bx)
+			if err != nil {
+				return err
+			}
+			if ids[t.id] {
+				return FormatError("more than one track of a track_ID")
+			}
+			ids[t.id] = true
+			traks = append(traks, t)
+		case cc("mvex"):
+			return UnsupportedError("movie fragments ('mvex' box)")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if !mvhd {
+		return nil, nil, 0, FormatError("no 'mvhd' box in 'moov'")
+	}
+
+	var color *trak
+	var colorEntry box
+	for i := range traks {
+		t := &traks[i]
+		if t.handler != cc("pict") {
+			continue
+		}
+		e, err := t.sampleEntry()
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if e.typ == cc("av01") {
+			color, colorEntry = t, e
+			break
+		}
+	}
+	if color == nil {
+		return nil, nil, 0, UnsupportedError("image sequence without a 'pict' track of 'av01' samples")
+	}
+	seq := new(Sequence)
+	// spans are the bytes of the file that the samples take.
+	var spans []span
+	icc, iccPos, err := color.read(&seq.Color, colorEntry, file, false, &spans)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if seq.LoopCount, err = color.loopCount(); err != nil {
+		return nil, nil, 0, err
+	}
+
+	var alpha *trak
+	var alphaEntry box
+	for i := range traks {
+		t := &traks[i]
+		if t.handler != cc("auxv") || !refersTo(t.auxl, color.id) {
+			continue
+		}
+		e, err := t.sampleEntry()
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		aux, err := auxTrackType(e)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if aux != AlphaAuxType {
+			continue
+		}
+		if e.typ != cc("av01") {
+			return nil, nil, 0, UnsupportedError("alpha track of " + e.typ.String() + " samples")
+		}
+		if alpha != nil {
+			return nil, nil, 0, FormatError("more than one alpha track for the colour track")
+		}
+		alpha, alphaEntry = t, e
+	}
+	if alpha != nil {
+		seq.Alpha = new(Track)
+		if _, _, err := alpha.read(seq.Alpha, alphaEntry, file, true, &spans); err != nil {
+			return nil, nil, 0, err
+		}
+		seq.Premultiplied = refersTo(color.prem, alpha.id)
+	}
+	if err := checkSequence(seq); err != nil {
+		return nil, nil, 0, err
+	}
+	// Samples that overlap would let a small file make the decoder read
+	// the same bytes many times over, and no writer shares them.
+	if overlapping(spans) {
+		return nil, nil, 0, FormatError("samples that overlap")
+	}
+	return seq, icc, iccPos, nil
+}
+
+// parseTrak parses a 'trak' box: its 'tkhd' and 'tref' boxes, its
+// 'edts' box, which loopCount parses, and its 'mdia' box.
+func parseTrak(bx box) (trak, error) {
+	var t trak
+	var tkhd, tref, edts, mdia bool
+	err := eachBox(bx.payload, bx.off, func(b box) error {
+		switch b.typ {
+		case cc("tkhd"):
+			if err := once(&tkhd, b.typ, "trak"); err != nil {
+				return err
+			}
+			return t.parseHeader(b.payload)
+		case cc("tref"):
+			// ISO/IEC 14496-12, Section 8.3.3: TrackReferenceTypeBoxes
+			// of track_IDs.
+			if err := once(&tref, b.typ, "trak"); err != nil {
+				return err
+			}
+			return eachBox(b.payload, b.off, func(r box) error {
+				if len(r.payload)%4 != 0 {
+					return FormatError("track reference of a partial track_ID")
+				}
+				switch r.typ {
+				case cc("auxl"):
+					t.auxl = append(t.auxl, r.payload...)
+				case cc("prem"):
+					t.prem = append(t.prem, r.payload...)
+				}
+				return nil
+			})
+		case cc("edts"):
+			if err := once(&edts, b.typ, "trak"); err != nil {
+				return err
+			}
+			t.edts, t.hasEdts = b.payload, true
+		case cc("mdia"):
+			if err := once(&mdia, b.typ, "trak"); err != nil {
+				return err
+			}
+			return t.parseMedia(b)
+		}
+		return nil
+	})
+	switch {
+	case err != nil:
+		return trak{}, err
+	case !tkhd:
+		return trak{}, FormatError("no 'tkhd' box in 'trak'")
+	case !mdia:
+		return trak{}, FormatError("no 'mdia' box in 'trak'")
+	}
+	return t, nil
+}
+
+// identityMatrix is the matrix of a 'tkhd' box that leaves the frames as
+// they are, in the fixed-point formats of ISO/IEC 14496-12, Section
+// 6.2.2: 16.16 for a, b, c, d, x and y, and 2.30 for u, v and w.
+var identityMatrix = [9]uint32{0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000}
+
+// parseHeader parses a TrackHeaderBox (ISO/IEC 14496-12, Section
+// 8.3.2).
+func (t *trak) parseHeader(b []byte) error {
+	c := cursor{b: b}
+	switch v, _ := c.fullBox(); v {
+	case 0:
+		c.u32() // creation_time
+		c.u32() // modification_time
+		t.id = c.u32()
+		c.u32() // reserved
+		d := c.u32()
+		t.duration, t.indefinite = uint64(d), d == math.MaxUint32
+	case 1:
+		c.uint(8)
+		c.uint(8)
+		t.id = c.u32()
+		c.u32()
+		t.duration = c.uint(8)
+		t.indefinite = t.duration == math.MaxUint64
+	default:
+		if c.short {
+			return FormatError("'tkhd' box too short")
+		}
+		return UnsupportedError("'tkhd' box version")
+	}
+	// reserved, layer, alternate_group, volume and reserved.
+	c.take(16)
+	t.identity = true
+	for _, want := range identityMatrix {
+		if c.u32() != want {
+			t.identity = false
+		}
+	}
+	c.u32() // width
+	c.u32() // height
+	if c.short {
+		return FormatError("'tkhd' box too short")
+	}
+	if t.id == 0 {
+		return FormatError("track_ID of 0")
+	}
+	return nil
+}
+
+// parseMedia parses a 'mdia' box (ISO/IEC 14496-12, Section 8.4.1): the
+// timescale of its 'mdhd' box, the handler type of its 'hdlr' box, and
+// the 'dinf' and 'stbl' boxes of its 'minf' box, which read parses.
+func (t *trak) parseMedia(bx box) error {
+	var mdhd, hdlr, minf bool
+	err := eachBox(bx.payload, bx.off, func(b box) error {
+		c := cursor{b: b.payload}
+		switch b.typ {
+		case cc("mdhd"):
+			// ISO/IEC 14496-12, Section 8.4.2.
+			if err := once(&mdhd, b.typ, "mdia"); err != nil {
+				return err
+			}
+			switch v, _ := c.fullBox(); v {
+			case 0:
+				c.take(8)
+			case 1:
+				c.take(16)
+			default:
+				if c.short {
+					return FormatError("'mdhd' box too short")
+				}
+				return UnsupportedError("'mdhd' box version")
+			}
+			t.timescale = c.u32()
+			if c.short {
+				return FormatError("'mdhd' box too short")
+			}
+		case cc("hdlr"):
+			// ISO/IEC 14496-12, Section 8.4.3.
+			if err := once(&hdlr, b.typ, "mdia"); err != nil {
+				return err
+			}
+			c.fullBox()
+			c.u32() // pre_defined
+			t.handler = c.fourCC()
+			if c.short {
+				return FormatError("'hdlr' box too short")
+			}
+		case cc("minf"):
+			// ISO/IEC 14496-12, Section 8.4.4.
+			if err := once(&minf, b.typ, "mdia"); err != nil {
+				return err
+			}
+			t.hasMinf = true
+			return eachBox(b.payload, b.off, func(m box) error {
+				switch m.typ {
+				case cc("dinf"):
+					if err := once(&t.hasDinf, m.typ, "minf"); err != nil {
+						return err
+					}
+					t.dinf = m
+				case cc("stbl"):
+					if err := once(&t.hasStbl, m.typ, "minf"); err != nil {
+						return err
+					}
+					t.stbl = m
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	switch {
+	case err != nil:
+		return err
+	case !mdhd:
+		return FormatError("no 'mdhd' box in 'mdia'")
+	case !hdlr:
+		return FormatError("no 'hdlr' box in 'mdia'")
+	}
+	return nil
+}
+
+// sampleEntry returns the sample entry of the track's 'stsd' box
+// (ISO/IEC 14496-12, Section 8.5.2), of which AVIF Section 3 allows only
+// one.
+func (t *trak) sampleEntry() (box, error) {
+	if !t.hasMinf || !t.hasStbl {
+		return box{}, FormatError("track without a 'minf' box with an 'stbl' box")
+	}
+	var stsd box
+	var seen bool
+	err := eachBox(t.stbl.payload, t.stbl.off, func(b box) error {
+		if b.typ != cc("stsd") {
+			return nil
+		}
+		if err := once(&seen, b.typ, "stbl"); err != nil {
+			return err
+		}
+		stsd = b
+		return nil
+	})
+	if err != nil {
+		return box{}, err
+	}
+	if !seen {
+		return box{}, FormatError("no 'stsd' box in 'stbl'")
+	}
+	c := cursor{b: stsd.payload}
+	v, _ := c.fullBox()
+	n := c.u32()
+	switch {
+	case c.short:
+		return box{}, FormatError("'stsd' box too short")
+	case v != 0:
+		return box{}, UnsupportedError("'stsd' box version")
+	case n != 1:
+		return box{}, FormatError("image sequence track without exactly one sample entry")
+	}
+	e, rest, err := nextBox(c.b)
+	if err != nil {
+		return box{}, err
+	}
+	if len(rest) != 0 {
+		return box{}, FormatError("'stsd' box with more than its one sample entry")
+	}
+	// The entry ends the payload of 'stsd'.
+	e.off = stsd.off + len(stsd.payload) - len(e.payload)
+	return e, nil
+}
+
+// visualSampleEntrySize is the size of the fields of a VisualSampleEntry
+// (ISO/IEC 14496-12, Section 12.1.3) before the boxes it holds.
+const visualSampleEntrySize = 78
+
+// auxTrackType returns the aux_track_type of the 'auxi' box
+// (ISO/IEC 23008-12, AuxiliaryTypeInfoBox) of the visual sample entry e,
+// or "" if it has none.
+func auxTrackType(e box) (string, error) {
+	if len(e.payload) < visualSampleEntrySize {
+		return "", FormatError(e.typ.String() + " sample entry too short")
+	}
+	var t string
+	var seen bool
+	err := eachBox(e.payload[visualSampleEntrySize:], e.off+visualSampleEntrySize, func(b box) error {
+		if b.typ != cc("auxi") {
+			return nil
+		}
+		if err := once(&seen, b.typ, "sample entry"); err != nil {
+			return err
+		}
+		c := cursor{b: b.payload}
+		if v, _ := c.fullBox(); c.short {
+			return FormatError("'auxi' box too short")
+		} else if v != 0 {
+			return UnsupportedError("'auxi' box version")
+		}
+		var ok bool
+		if t, ok = c.cString(); !ok {
+			return FormatError("'auxi' aux_track_type is not terminated")
+		}
+		return nil
+	})
+	return t, err
+}
+
+// read reads the track t, whose sample entry is e, into tr, and returns
+// the ICC profile of the sample entry and its offset in file, the whole
+// file. alpha reads it as an alpha track. The bytes of the file that the
+// samples take are appended to spans.
+func (t *trak) read(tr *Track, e box, file []byte, alpha bool, spans *[]span) ([]byte, int, error) {
+	if !t.identity {
+		return nil, 0, UnsupportedError("image sequence track with a transformation matrix")
+	}
+	if t.timescale == 0 {
+		return nil, 0, FormatError("'mdhd' timescale of 0")
+	}
+	tr.Timescale = t.timescale
+	ref, icc, iccPos, err := tr.parseSampleEntry(e, alpha)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !t.hasDinf {
+		return nil, 0, FormatError("no 'dinf' box in 'minf'")
+	}
+	if err := checkDataReference(t.dinf, ref); err != nil {
+		return nil, 0, err
+	}
+	if err := tr.parseSamples(t.stbl, file, spans); err != nil {
+		return nil, 0, err
+	}
+	return icc, iccPos, nil
+}
+
+// parseSampleEntry parses an 'av01' sample entry, an AV1SampleEntry
+// (AV1-ISOBMFF, Section 2.2.3), into tr: its size, its 'av1C' box and
+// the 'nclx' colour information of its 'colr' box. It returns its
+// data_reference_index, and the ICC profile of a 'colr' box of
+// colour_type 'prof' or 'rICC' with its offset in the file.
+func (tr *Track) parseSampleEntry(e box, alpha bool) (uint16, []byte, int, error) {
+	c := cursor{b: e.payload}
+	c.take(6) // reserved
+	ref := c.u16()
+	c.take(16) // pre_defined and reserved
+	w, h := c.u16(), c.u16()
+	c.take(visualSampleEntrySize - 28)
+	if c.short {
+		return 0, nil, 0, FormatError("'av01' sample entry too short")
+	}
+	tr.Width, tr.Height = uint32(w), uint32(h)
+	var av1C, nclx, prof bool
+	var icc []byte
+	var iccPos int
+	err := eachBox(c.b, e.off+visualSampleEntrySize, func(b box) error {
+		c := cursor{b: b.payload}
+		switch b.typ {
+		case cc("av1C"):
+			cfg, ok, err := parseAV1Config(b.payload)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return UnsupportedError("'av1C' version")
+			}
+			if err := once(&av1C, b.typ, "av01"); err != nil {
+				return err
+			}
+			tr.Config = cfg
+		case cc("colr"):
+			// ISO/IEC 14496-12, ColourInformationBox. AVIF Section 4.1:
+			// readers ignore the colour information of an alpha
+			// sequence.
+			if alpha {
+				return nil
+			}
+			switch c.fourCC() {
+			case cc("nclx"):
+				var n NCLX
+				n.ColourPrimaries, n.TransferCharacteristics, n.MatrixCoefficients = c.u16(), c.u16(), c.u16()
+				n.FullRange = c.u8()&0x80 != 0
+				if c.short {
+					return FormatError("'colr' box too short")
+				}
+				if err := once(&nclx, b.typ, "av01"); err != nil {
+					return err
+				}
+				tr.Color = &n
+			case cc("rICC"), cc("prof"):
+				if err := once(&prof, b.typ, "av01"); err != nil {
+					return err
+				}
+				if len(c.b) > 0 {
+					icc, iccPos = c.b, b.off+4
+				}
+			}
+		case cc("pasp"):
+			// ISO/IEC 14496-12, PixelAspectRatioBox.
+			hs, vs := c.u32(), c.u32()
+			if c.short {
+				return FormatError("'pasp' box too short")
+			}
+			if hs != vs || hs == 0 {
+				return UnsupportedError("'pasp' pixel aspect ratio other than 1:1")
+			}
+		case cc("clap"), cc("irot"), cc("imir"):
+			return UnsupportedError("transformative " + b.typ.String() + " box in an image sequence track")
+		}
+		return nil
+	})
+	switch {
+	case err != nil:
+		return 0, nil, 0, err
+	case !av1C:
+		return 0, nil, 0, FormatError("'av01' sample entry without an 'av1C' box")
+	case tr.Width == 0 || tr.Height == 0:
+		return 0, nil, 0, FormatError("'av01' sample entry with a zero dimension")
+	case alpha && !tr.Config.Monochrome:
+		return 0, nil, 0, FormatError("alpha sequence is not monochrome")
+	}
+	return ref, icc, iccPos, nil
+}
+
+// checkDataReference checks that the data reference ref of a sample
+// entry, an index into the 'dref' box of dinf (ISO/IEC 14496-12, Section
+// 8.7.2), is the file itself: a 'url ' or 'urn ' entry with the flag
+// that says the media data is in the same file.
+func checkDataReference(dinf box, ref uint16) error {
+	var dref box
+	var seen bool
+	err := eachBox(dinf.payload, dinf.off, func(b box) error {
+		if b.typ != cc("dref") {
+			return nil
+		}
+		dref = b
+		return once(&seen, b.typ, "dinf")
+	})
+	if err != nil {
+		return err
+	}
+	if !seen {
+		return FormatError("no 'dref' box in 'dinf'")
+	}
+	c := cursor{b: dref.payload}
+	c.fullBox()
+	n := c.u32()
+	if c.short {
+		return FormatError("'dref' box too short")
+	}
+	if ref == 0 || uint32(ref) > n {
+		return FormatError("data_reference_index outside the 'dref' box")
+	}
+	var i int
+	var self bool
+	err = eachBox(c.b, 0, func(b box) error {
+		i++
+		if i != int(ref) {
+			return nil
+		}
+		ec := cursor{b: b.payload}
+		_, flags := ec.fullBox()
+		if ec.short {
+			return FormatError(b.typ.String() + " data entry too short")
+		}
+		self = (b.typ == cc("url ") || b.typ == cc("urn ")) && flags&1 != 0
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if i < int(ref) {
+		return FormatError("data_reference_index outside the 'dref' box")
+	}
+	if !self {
+		return UnsupportedError("sample data in another file")
+	}
+	return nil
+}
+
+// sampleTables are the boxes of an 'stbl' box that parseSamples reads.
+type sampleTables struct {
+	stts, stss, stsc, stsz, stz2, stco, co64 []byte
+	seen                                     map[fourCC]bool
+}
+
+// parseSamples reads the samples of the track from its sample table,
+// stbl (ISO/IEC 14496-12, Section 8.5.1), and their data from file, the
+// whole file: their sizes from 'stsz' or 'stz2', their chunks from
+// 'stsc' and the offsets of the chunks from 'stco' or 'co64', their
+// durations from 'stts' and the sync samples from 'stss'. The tables
+// are checked against each other and against the bytes of their boxes
+// before anything is sized from them, and no more than MaxSamples
+// samples are kept. A 'ctts' box returns a FormatError, as AV1-ISOBMFF
+// Section 2.4 forbids composition offsets. The bytes of the file that
+// the samples take are appended to spans.
+func (tr *Track) parseSamples(stbl box, file []byte, spans *[]span) error {
+	t := sampleTables{seen: make(map[fourCC]bool)}
+	err := eachBox(stbl.payload, stbl.off, func(b box) error {
+		var dst *[]byte
+		switch b.typ {
+		case cc("stts"):
+			dst = &t.stts
+		case cc("stss"):
+			dst = &t.stss
+		case cc("stsc"):
+			dst = &t.stsc
+		case cc("stsz"):
+			dst = &t.stsz
+		case cc("stz2"):
+			dst = &t.stz2
+		case cc("stco"):
+			dst = &t.stco
+		case cc("co64"):
+			dst = &t.co64
+		case cc("ctts"):
+			return FormatError("'ctts' box in an AV1 track")
+		default:
+			return nil
+		}
+		if t.seen[b.typ] {
+			return FormatError("more than one " + b.typ.String() + " box in 'stbl'")
+		}
+		t.seen[b.typ] = true
+		// Every table is a FullBox of version 0.
+		c := cursor{b: b.payload}
+		if v, _ := c.fullBox(); c.short {
+			return FormatError(b.typ.String() + " box too short")
+		} else if v != 0 {
+			return UnsupportedError(b.typ.String() + " box version")
+		}
+		*dst = c.b
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	switch {
+	case !t.seen[cc("stts")] || !t.seen[cc("stsc")]:
+		return FormatError("'stbl' box without an 'stts' and an 'stsc' box")
+	case t.seen[cc("stsz")] == t.seen[cc("stz2")]:
+		return FormatError("'stbl' box without exactly one 'stsz' or 'stz2' box")
+	case t.seen[cc("stco")] == t.seen[cc("co64")]:
+		return FormatError("'stbl' box without exactly one 'stco' or 'co64' box")
+	}
+	sizes, n, err := t.sizes()
+	if err != nil {
+		return err
+	}
+	tr.Samples = make([]Sample, n)
+	if err := t.place(tr.Samples, sizes, file, spans); err != nil {
+		return err
+	}
+	if err := t.durations(tr.Samples); err != nil {
+		return err
+	}
+	return t.syncSamples(tr.Samples)
+}
+
+// sizes returns the function that gives the size of each sample, from
+// 'stsz' or 'stz2' (ISO/IEC 14496-12, Section 8.7.3), and the number of
+// samples, which is at least 1 and at most MaxSamples.
+func (t *sampleTables) sizes() (func(i int) uint64, int, error) {
+	if t.seen[cc("stsz")] {
+		c := cursor{b: t.stsz}
+		size, count := c.u32(), c.u32()
+		if c.short {
+			return nil, 0, FormatError("'stsz' box too short")
+		}
+		if err := checkSampleCount(count); err != nil {
+			return nil, 0, err
+		}
+		if size != 0 {
+			return func(int) uint64 { return uint64(size) }, int(count), nil
+		}
+		entries := c.take(4 * int(count))
+		if c.short {
+			return nil, 0, FormatError("'stsz' box too short for its sample_count")
+		}
+		return func(i int) uint64 { return uint64(binary.BigEndian.Uint32(entries[4*i:])) }, int(count), nil
+	}
+	c := cursor{b: t.stz2}
+	c.take(3) // reserved
+	field := c.u8()
+	count := c.u32()
+	if c.short {
+		return nil, 0, FormatError("'stz2' box too short")
+	}
+	if err := checkSampleCount(count); err != nil {
+		return nil, 0, err
+	}
+	var size func(i int) uint64
+	var entries []byte
+	switch field {
+	case 4:
+		entries = c.take((int(count) + 1) / 2)
+		size = func(i int) uint64 { return uint64(entries[i/2] >> (4 - 4*(i%2)) & 15) }
+	case 8:
+		entries = c.take(int(count))
+		size = func(i int) uint64 { return uint64(entries[i]) }
+	case 16:
+		entries = c.take(2 * int(count))
+		size = func(i int) uint64 { return uint64(binary.BigEndian.Uint16(entries[2*i:])) }
+	default:
+		return nil, 0, FormatError("'stz2' field_size other than 4, 8 or 16")
+	}
+	if c.short {
+		return nil, 0, FormatError("'stz2' box too short for its sample_count")
+	}
+	return size, int(count), nil
+}
+
+// checkSampleCount checks the number of samples of a track.
+func checkSampleCount(n uint32) error {
+	if n == 0 {
+		return FormatError("image sequence track without samples")
+	}
+	if n > MaxSamples {
+		return UnsupportedError(fmt.Sprintf("image sequence of more than %d samples", MaxSamples))
+	}
+	return nil
+}
+
+// place sets the data of each sample from the chunks that 'stsc'
+// (ISO/IEC 14496-12, Section 8.7.4) assigns it to, at the chunk offsets
+// of 'stco' or 'co64' (Section 8.7.5): the samples of a chunk follow
+// each other from its offset. Each chunk is visited once, as the runs of
+// 'stsc' start at increasing chunks, so the work is bounded by the sizes
+// of the boxes and by MaxSamples. A sample past the end of the file
+// returns io.ErrUnexpectedEOF. The bytes of each sample are appended to
+// spans.
+func (t *sampleTables) place(samples []Sample, size func(int) uint64, file []byte, spans *[]span) error {
+	wide := t.seen[cc("co64")]
+	chunks := t.stco
+	if wide {
+		chunks = t.co64
+	}
+	c := cursor{b: chunks}
+	numChunks := c.u32()
+	w := 4
+	if wide {
+		w = 8
+	}
+	offsets, ok := c.entries(numChunks, w)
+	if !ok {
+		return FormatError("chunk offset box too short for its entry_count")
+	}
+	chunkOffset := func(i uint32) uint64 {
+		if wide {
+			return binary.BigEndian.Uint64(offsets[8*i:])
+		}
+		return uint64(binary.BigEndian.Uint32(offsets[4*i:]))
+	}
+	sc := cursor{b: t.stsc}
+	runs := sc.u32()
+	entries, ok := sc.entries(runs, 12)
+	if !ok {
+		return FormatError("'stsc' box too short for its entry_count")
+	}
+	next := 0
+	for r := range int(runs) {
+		e := entries[12*r:]
+		first := binary.BigEndian.Uint32(e)
+		perChunk := binary.BigEndian.Uint32(e[4:])
+		if binary.BigEndian.Uint32(e[8:]) != 1 {
+			return FormatError("'stsc' sample_description_index other than that of the one sample entry")
+		}
+		last := numChunks
+		if r+1 < int(runs) {
+			last = binary.BigEndian.Uint32(entries[12*(r+1):]) - 1
+		}
+		// The runs start at chunk 1 and at increasing chunks after it,
+		// each up to the chunk before the next run.
+		if r == 0 && first != 1 || first == 0 || first > last || last > numChunks {
+			return FormatError("'stsc' runs that do not cover the chunks in order")
+		}
+		for ch := first; ch <= last; ch++ {
+			off := chunkOffset(ch - 1)
+			for range perChunk {
+				if next == len(samples) {
+					return FormatError("more samples in the chunks than in the sample size box")
+				}
+				end := off + size(next)
+				if end < off {
+					return FormatError("sample offset overflows")
+				}
+				if end > uint64(len(file)) {
+					return io.ErrUnexpectedEOF
+				}
+				samples[next].Data = file[off:end:end]
+				*spans = append(*spans, span{off, end})
+				next++
+				off = end
+			}
+		}
+	}
+	if next != len(samples) {
+		return FormatError("fewer samples in the chunks than in the sample size box")
+	}
+	return nil
+}
+
+// durations sets the duration of each sample from 'stts' (ISO/IEC
+// 14496-12, Section 8.6.1.2), whose runs must count every sample.
+func (t *sampleTables) durations(samples []Sample) error {
+	c := cursor{b: t.stts}
+	runs := c.u32()
+	entries, ok := c.entries(runs, 8)
+	if !ok {
+		return FormatError("'stts' box too short for its entry_count")
+	}
+	next := 0
+	for r := range int(runs) {
+		n := binary.BigEndian.Uint32(entries[8*r:])
+		d := binary.BigEndian.Uint32(entries[8*r+4:])
+		if uint64(n) > uint64(len(samples)-next) {
+			return FormatError("more samples in 'stts' than in the track")
+		}
+		for i := range int(n) {
+			samples[next+i].Duration = d
+		}
+		next += int(n)
+	}
+	if next != len(samples) {
+		return FormatError("fewer samples in 'stts' than in the track")
+	}
+	return nil
+}
+
+// syncSamples marks the sync samples, those that 'stss' (ISO/IEC
+// 14496-12, Section 8.6.2) lists in increasing order, or every sample
+// when the track has no 'stss' box.
+func (t *sampleTables) syncSamples(samples []Sample) error {
+	if !t.seen[cc("stss")] {
+		for i := range samples {
+			samples[i].Sync = true
+		}
+		return nil
+	}
+	c := cursor{b: t.stss}
+	n := c.u32()
+	entries, ok := c.entries(n, 4)
+	if !ok {
+		return FormatError("'stss' box too short for its entry_count")
+	}
+	prev := uint32(0)
+	for i := range int(n) {
+		s := binary.BigEndian.Uint32(entries[4*i:])
+		if s <= prev || uint64(s) > uint64(len(samples)) {
+			return FormatError("'stss' sample_number out of order or outside the track")
+		}
+		samples[s-1].Sync = true
+		prev = s
+	}
+	return nil
+}
+
+// loopCount returns the number of times the track is played, from the
+// edit list of its 'edts' box (ISO/IEC 14496-12, Section 8.6.6), as
+// Sequence.LoopCount describes it. An edit list other than one edit of
+// the whole media from its start at the normal rate returns an
+// UnsupportedError.
+func (t *trak) loopCount() (int, error) {
+	if !t.hasEdts {
+		return 1, nil
+	}
+	var elst []byte
+	var seen bool
+	err := eachBox(t.edts, 0, func(b box) error {
+		if b.typ != cc("elst") {
+			return nil
+		}
+		elst = b.payload
+		return once(&seen, b.typ, "edts")
+	})
+	if err != nil || !seen {
+		return 1, err
+	}
+	c := cursor{b: elst}
+	v, flags := c.fullBox()
+	n := c.u32()
+	var segment uint64
+	var mediaTime int64
+	switch v {
+	case 0:
+		segment, mediaTime = uint64(c.u32()), int64(int32(c.u32()))
+	case 1:
+		segment, mediaTime = c.uint(8), int64(c.uint(8))
+	default:
+		if c.short {
+			return 0, FormatError("'elst' box too short")
+		}
+		return 0, UnsupportedError("'elst' box version")
+	}
+	rate := c.u32() // media_rate_integer and media_rate_fraction
+	if c.short && n != 0 {
+		return 0, FormatError("'elst' box too short")
+	}
+	if n != 1 || mediaTime != 0 || rate != 0x10000 {
+		return 0, UnsupportedError("edit list other than one edit of the whole media at the normal rate")
+	}
+	// ISO/IEC 14496-12, Section 8.6.6.3: with bit 0 of the flags set,
+	// the edit list is repeated for the duration of the track.
+	if flags&1 == 0 {
+		return 1, nil
+	}
+	if t.indefinite {
+		return 0, nil
+	}
+	if segment == 0 {
+		return 0, UnsupportedError("repeated edit of segment_duration 0")
+	}
+	count := t.duration / segment
+	if t.duration%segment != 0 {
+		count++
+	}
+	if count > uint64(maxInt) {
+		return 0, UnsupportedError("loop count too large for this platform")
+	}
+	return max(int(count), 1), nil
+}
+
+// checkSequence reports a Sequence that Read would not return: an alpha
+// track whose bit depth differs from the colour track's, which AVIF
+// Section 4.1 forbids, or whose size or samples, in number or in
+// duration, differ from the colour track's, which the specifications do
+// not pair.
+func checkSequence(s *Sequence) error {
+	a := s.Alpha
+	if a == nil {
+		return nil
+	}
+	c := &s.Color
+	switch {
+	case a.Config.BitDepth() != c.Config.BitDepth():
+		return FormatError("alpha sequence bit depth differs from the colour sequence's")
+	case a.Width != c.Width || a.Height != c.Height:
+		return UnsupportedError("alpha sequence size differs from the colour sequence's")
+	case len(a.Samples) != len(c.Samples):
+		return UnsupportedError("alpha sequence of another number of samples than the colour sequence")
+	}
+	for i := range c.Samples {
+		// The durations are compared in seconds, as their timescales
+		// may differ: d_c / t_c = d_a / t_a, whose products of 32-bit
+		// fields a uint64 holds.
+		if uint64(c.Samples[i].Duration)*uint64(a.Timescale) != uint64(a.Samples[i].Duration)*uint64(c.Timescale) {
+			return UnsupportedError("alpha sequence of other sample durations than the colour sequence")
+		}
+	}
+	return nil
 }

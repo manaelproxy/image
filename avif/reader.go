@@ -27,6 +27,7 @@ import (
 	"io"
 	"reflect"
 	"slices"
+	"time"
 
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/heif"
@@ -116,17 +117,31 @@ func DecodeFrameConfig(r io.Reader) (image.Config, error) {
 	return image.Config{ColorModel: f.model, Width: f.color.Header.UpscaledWidth, Height: f.color.Header.FrameHeight}, nil
 }
 
-// DecodeAll reads an AVIF file from r and returns it as an Animation of
-// one frame, the image that Decode returns, with the ICC profile, Exif
-// and XMP metadata of the primary item, which Decode skips.
+// DecodeAll reads an AVIF file from r and returns it as an Animation:
+// the frames of an image sequence, a file with a 'moov' box or the
+// 'avis' brand (AVIF Section 6.3), with their durations and loop count,
+// or, for a still file, one frame, the image that Decode returns, played
+// once. The Animation holds the ICC profile, Exif and XMP metadata
+// besides, which Decode skips.
+//
+// Each frame of a sequence is a sample of its colour track, the first
+// track of the handler type 'pict' whose samples are AV1, decoded with
+// the frames before it, and returned as Decode returns a still image,
+// with the alpha of the sample of the same index of the alpha track, an
+// auxiliary track of the alpha type that refers to the colour track
+// (AVIF Section 4.1). Its duration is that of the sample, rounded to the
+// nearest nanosecond. The loop count is that of the edit list of the
+// colour track, as Animation.LoopCount describes it.
 //
 // The ICC profile is that of the 'colr' property of colour_type 'prof' or
-// 'rICC'. The Exif and XMP are the data of the metadata items that a
-// 'cdsc' reference links to the primary item: an 'Exif' item, from the
-// TIFF header that its exif_tiff_header_offset locates, returned whatever
-// the bytes there are, and a 'mime' item of content type
-// application/rdf+xml. Of several items of a kind, the first in the order
-// of the 'iinf' box is returned and the others are not read.
+// 'rICC' of the primary item, or of the 'colr' box of the sample entry of
+// the colour track for a sequence. The Exif and XMP are the data of the
+// metadata items that a 'cdsc' reference links to the primary item, in a
+// sequence file too: an 'Exif' item, from the TIFF header that its
+// exif_tiff_header_offset locates, returned whatever the bytes there
+// are, and a 'mime' item of content type application/rdf+xml. Of several
+// items of a kind, the first in the order of the 'iinf' box is returned
+// and the others are not read.
 //
 // DecodeAll returns the errors that Decode returns, and checks the
 // metadata besides, so that it may fail on a file that Decode reads. Each
@@ -135,8 +150,27 @@ func DecodeFrameConfig(r io.Reader) (image.Config, error) {
 // metadata item and XMP with a content encoding, which DecodeAll does not
 // undo. An exif_tiff_header_offset past the end of its item returns a
 // FormatError.
+//
+// A sequence returns an UnsupportedError for more than 65536 samples, for
+// a sample entry with a 'clap', 'irot' or 'imir' box or a track header
+// with a matrix other than the identity, for an edit list other than one
+// edit of the whole media at the normal rate, for a sample that outputs
+// more than one frame or a frame of another size than its sample entry,
+// and for an alpha track whose samples differ in number or in duration
+// from the colour track's. It returns a FormatError for a first sample
+// that is not a sync sample, a sync sample that does not start with a
+// sequence header and a shown key frame, a sequence header that differs
+// from the first or from the 'av1C' box, a sample that outputs no frame,
+// and a 'ctts' box, which AV1-ISOBMFF Section 2.4 forbids.
 func DecodeAll(r io.Reader) (*Animation, error) {
-	f, err := read(r, heif.WithMetadata)
+	h, err := heif.Read(r, heif.WithSequence)
+	if err != nil {
+		return nil, convertError(err)
+	}
+	if h.Sequence != nil {
+		return decodeSequence(h)
+	}
+	f, err := parse(h)
 	if err != nil {
 		return nil, err
 	}
@@ -148,11 +182,206 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 	// does not keep the whole file in memory.
 	return &Animation{
 		Config:     f.config(),
+		LoopCount:  1,
 		Frames:     []Frame{{Image: m}},
 		ICCProfile: f.metadata.ICCProfile,
 		Exif:       f.metadata.Exif,
 		XMP:        f.metadata.XMP,
 	}, nil
+}
+
+// decodeSequence decodes the image sequence of h, which heif.Read has
+// read with its metadata.
+func decodeSequence(h *heif.File) (*Animation, error) {
+	s := h.Sequence
+	color, err := openTrack(&s.Color)
+	if err != nil {
+		return nil, err
+	}
+	var alpha *track
+	if s.Alpha != nil {
+		if alpha, err = openTrack(s.Alpha); err != nil {
+			return nil, err
+		}
+		// AVIF Section 4.1 requires an alpha sequence to be in the
+		// full range; heif.Read checks that it is monochrome and of the
+		// bit depth and size of the colour sequence.
+		if !alpha.first.Sequence.ColorConfig.ColorRange {
+			return nil, FormatError("alpha sequence in the limited range")
+		}
+	}
+	cc := &color.first.Sequence.ColorConfig
+	var colr *ycbcr.Description
+	if n := s.Color.Color; n != nil {
+		colr = &ycbcr.Description{
+			ColourPrimaries:         n.ColourPrimaries,
+			TransferCharacteristics: n.TransferCharacteristics,
+			MatrixCoefficients:      n.MatrixCoefficients,
+			FullRange:               n.FullRange,
+		}
+	}
+	desc := ycbcr.Describe(ycbcr.Description{
+		ColourPrimaries:         uint16(cc.ColorPrimaries),
+		TransferCharacteristics: uint16(cc.TransferCharacteristics),
+		MatrixCoefficients:      uint16(cc.MatrixCoefficients),
+		FullRange:               cc.ColorRange,
+	}, colr)
+	var alphaFormat *ycbcr.Planes
+	if alpha != nil {
+		alphaFormat = format(alpha.first)
+	}
+	model, err := ycbcr.ColorModel(format(color.first), desc, alphaFormat, s.Premultiplied)
+	if err != nil {
+		return nil, convertError(err)
+	}
+	a := &Animation{
+		Config:     image.Config{ColorModel: model, Width: int(s.Color.Width), Height: int(s.Color.Height)},
+		LoopCount:  s.LoopCount,
+		Frames:     make([]Frame, len(s.Color.Samples)),
+		ICCProfile: h.Metadata.ICCProfile,
+		Exif:       h.Metadata.Exif,
+		XMP:        h.Metadata.XMP,
+	}
+	for i := range a.Frames {
+		p, err := color.next(i)
+		if err != nil {
+			return nil, err
+		}
+		var ap *ycbcr.Planes
+		if alpha != nil {
+			if ap, err = alpha.next(i); err != nil {
+				return nil, err
+			}
+		}
+		m, err := ycbcr.ToImage(p, desc, ap, s.Premultiplied)
+		if err != nil {
+			return nil, convertError(err)
+		}
+		a.Frames[i] = Frame{Image: m, Duration: duration(s.Color.Samples[i].Duration, s.Color.Timescale)}
+	}
+	return a, nil
+}
+
+// duration returns d units of a second of timescale ts, which is not 0,
+// as a time.Duration rounded to the nearest nanosecond. The product of
+// a 32-bit d and 10⁹ fits in a uint64, and the quotient in an int64.
+func duration(d, ts uint32) time.Duration {
+	return time.Duration((uint64(d)*uint64(time.Second) + uint64(ts)/2) / uint64(ts))
+}
+
+// track decodes the samples of an image sequence track in order.
+type track struct {
+	tr *heif.Track
+	// first is the sequence header and the first frame of the first
+	// sample, which every sync sample must repeat the sequence header
+	// of.
+	first  *av1.Image
+	stream av1.Stream
+	// seq is the sequence header in force in stream that has been
+	// checked against that of first.
+	seq *av1.SequenceHeader
+}
+
+// openTrack checks the first sample of tr, which must be a sync sample,
+// against its sample entry, and returns a track that decodes its
+// samples.
+func openTrack(tr *heif.Track) (*track, error) {
+	if !tr.Samples[0].Sync {
+		return nil, FormatError("image sequence whose first sample is not a sync sample")
+	}
+	img, err := parseSyncSample(tr.Samples[0].Data)
+	if err != nil {
+		return nil, err
+	}
+	// AV1-ISOBMFF Section 2.3.4 requires the fields of 'av1C' to match
+	// the sequence header of the samples, and Section 2.2.4 the size of
+	// the sample entry to be its largest frame size.
+	got := tr.Config
+	got.InitialPresentationDelayPresent, got.InitialPresentationDelayMinusOne, got.ConfigOBUs = false, 0, nil
+	if !reflect.DeepEqual(got, av1Config(img.Sequence)) {
+		return nil, FormatError("'av1C' box that does not match the sequence header")
+	}
+	if uint64(img.Sequence.MaxFrameWidth) != uint64(tr.Width) || uint64(img.Sequence.MaxFrameHeight) != uint64(tr.Height) {
+		return nil, FormatError("sample entry size other than the largest frame size of the sequence header")
+	}
+	if err := checkFrameSize(tr, img.Header.UpscaledWidth, img.Header.FrameHeight); err != nil {
+		return nil, err
+	}
+	return &track{tr: tr, first: img}, nil
+}
+
+// parseSyncSample parses the start of a sync sample, which AV1-ISOBMFF
+// Section 2.4 requires to be a temporal unit with a sequence header
+// before its first frame, a shown key frame, as av1.ParseImage requires
+// of the data of an image item.
+func parseSyncSample(data []byte) (*av1.Image, error) {
+	img, err := av1.ParseImage(data)
+	if err != nil {
+		return nil, sampleError(err)
+	}
+	return img, nil
+}
+
+// sampleError returns the error of the AV1 decoder for a sample as the
+// package's own: a sample is complete, as heif.Read has checked that it
+// lies in the file, so an OBU that does not fit in it is malformed
+// rather than cut short.
+func sampleError(err error) error {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return FormatError("OBU past the end of an AV1 sample")
+	}
+	return convertError(err)
+}
+
+// checkFrameSize returns the UnsupportedError of a frame of w × h
+// samples in a track whose sample entry gives another size: AV1 allows a
+// frame smaller than the largest size of its sequence header, but the
+// frames of an Animation share its size.
+func checkFrameSize(tr *heif.Track, w, h int) error {
+	if uint64(w) != uint64(tr.Width) || uint64(h) != uint64(tr.Height) {
+		return UnsupportedError("frame of another size than its sample entry")
+	}
+	return nil
+}
+
+// next decodes sample i, the sample after the one decoded before, and
+// returns the frame it outputs.
+func (t *track) next(i int) (*ycbcr.Planes, error) {
+	sm := &t.tr.Samples[i]
+	if sm.Sync && i > 0 {
+		img, err := parseSyncSample(sm.Data)
+		if err != nil {
+			return nil, err
+		}
+		// AVIF Section 3: the sequence headers of a track are
+		// identical.
+		if !reflect.DeepEqual(img.Sequence, t.first.Sequence) {
+			return nil, FormatError("sequence header that differs from that of the first sample")
+		}
+	}
+	out, err := t.stream.Decode(sm.Data)
+	if err != nil {
+		return nil, sampleError(err)
+	}
+	if seq := t.stream.Sequence(); seq != t.seq {
+		if !reflect.DeepEqual(seq, t.first.Sequence) {
+			return nil, FormatError("sequence header that differs from that of the first sample")
+		}
+		t.seq = seq
+	}
+	// AV1-ISOBMFF Section 2.4: a sample is a temporal unit, of which
+	// one frame is presented.
+	switch {
+	case len(out) == 0:
+		return nil, FormatError("AV1 sample that outputs no frame")
+	case len(out) > 1:
+		return nil, UnsupportedError("AV1 sample that outputs more than one frame")
+	}
+	p := out[0]
+	if err := checkFrameSize(t.tr, p.Width, p.Height); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // file is what read makes of an AVIF file: the parsed AV1 data of its
@@ -185,6 +414,13 @@ func read(r io.Reader, d heif.Detail) (*file, error) {
 	if err != nil {
 		return nil, convertError(err)
 	}
+	return parse(h)
+}
+
+// parse parses the headers of the AV1 data of the items of a still file
+// that heif.Read has read, as read does.
+func parse(h *heif.File) (*file, error) {
+	var err error
 	f := &file{premultiplied: h.Premultiplied, metadata: h.Metadata}
 	if f.color, err = parseItem(&h.Primary); err != nil {
 		return nil, err

@@ -42,6 +42,17 @@ func (c *cursor) take(n int) []byte {
 	return p
 }
 
+// entries returns the next n entries of size bytes each, n having been
+// read from the box, and reports whether the box holds them, as it
+// must before anything is sized from n.
+func (c *cursor) entries(n uint32, size int) ([]byte, bool) {
+	if c.short || uint64(n)*uint64(size) > uint64(len(c.b)) {
+		c.short = true
+		return nil, false
+	}
+	return c.take(int(n) * size), true
+}
+
 func (c *cursor) u8() uint8 {
 	if p := c.take(1); p != nil {
 		return p[0]

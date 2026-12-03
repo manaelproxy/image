@@ -29,7 +29,9 @@ import (
 // FuzzRead checks that Read returns a documented error or a File, and
 // that a File it returns is returned again, without data too, and can be
 // written and read back unchanged, with the metadata that Read returns
-// with it, but for Uncropped, which Write ignores.
+// with it, but for Uncropped, which Write ignores. WithSequence, it
+// checks that Read returns a Sequence within its limits, or for a still
+// file what it returns WithMetadata.
 func FuzzRead(f *testing.F) {
 	for _, alpha := range []bool{false, true} {
 		file := testFile(alpha)
@@ -53,7 +55,22 @@ func FuzzRead(f *testing.F) {
 		}
 		f.Add(b)
 	}
+	// Image sequences, with an alpha track and with repetition.
+	c, a := colorTrack(2), alphaTrack(2)
+	c.tref, c.edts, c.duration = testBox("prem", u32(2)), repeatEdit(2), 6
+	f.Add(sequenceFile(nil, nil, c, a))
+	c = colorTrack(3)
+	c.stss, c.perChunk = cat(u32(1), u32(1)), 2
+	f.Add(sequenceFile(nil, nil, c))
 	f.Fuzz(func(t *testing.T, b []byte) {
+		seq, errSeq := Read(bytes.NewReader(b), WithSequence)
+		if k := errorKind(errSeq); k != "nil" && k != "format" && k != "unsupported" && k != "eof" {
+			t.Fatalf("Read WithSequence returned %v", errSeq)
+		}
+		if errSeq == nil && seq.Sequence != nil {
+			checkFuzzedSequence(t, seq.Sequence)
+			return
+		}
 		full, errFull, head, errHead := readBoth(b)
 		for _, err := range []error{errFull, errHead} {
 			if k := errorKind(err); k != "nil" && k != "format" && k != "unsupported" && k != "eof" {
@@ -79,6 +96,9 @@ func FuzzRead(f *testing.F) {
 			want.Metadata = md.Metadata
 			if !reflect.DeepEqual(md, &want) {
 				t.Fatalf("Read WithMetadata returned %+v; WithData %+v", md, full)
+			}
+			if errSeq != nil || !reflect.DeepEqual(seq, md) {
+				t.Fatalf("Read WithSequence returned %+v, %v; WithMetadata %+v", seq, errSeq, md)
 			}
 			for _, m := range [][]byte{md.Metadata.ICCProfile, md.Metadata.Exif, md.Metadata.XMP} {
 				if m != nil && (len(m) == 0 || len(m) > MaxMetadataSize) {
@@ -107,6 +127,33 @@ func FuzzRead(f *testing.F) {
 			t.Fatalf("Read of Write's output returned\n%+v\nwant\n%+v", again, &want)
 		}
 	})
+}
+
+// checkFuzzedSequence checks a Sequence that Read returned against the
+// limits that Read documents.
+func checkFuzzedSequence(t *testing.T, s *Sequence) {
+	t.Helper()
+	if s.LoopCount < 0 {
+		t.Fatalf("LoopCount %d", s.LoopCount)
+	}
+	for _, tr := range []*Track{&s.Color, s.Alpha} {
+		if tr == nil {
+			continue
+		}
+		if n := len(tr.Samples); n == 0 || n > MaxSamples {
+			t.Fatalf("%d samples", n)
+		}
+		if tr.Width == 0 || tr.Height == 0 || tr.Timescale == 0 {
+			t.Fatalf("track of %dx%d, timescale %d", tr.Width, tr.Height, tr.Timescale)
+		}
+	}
+	if a := s.Alpha; a != nil {
+		if len(a.Samples) != len(s.Color.Samples) || !a.Config.Monochrome || a.Color != nil {
+			t.Fatalf("alpha track %+v", a)
+		}
+	} else if s.Premultiplied {
+		t.Fatal("premultiplied without an alpha track")
+	}
 }
 
 // FuzzWrite checks that Write writes a File of any fields and metadata
