@@ -180,21 +180,27 @@ func TestDecodeErrors(t *testing.T) {
 			b := encodeBytes(t, opaque, nil)
 			return b[:len(b)-1]
 		}, isEOF},
-		{"rotation", func(t *testing.T) []byte {
+		{"'clap' outside the image", func(t *testing.T) []byte {
 			f := encodedFile(t, opaque)
-			f.Primary.Transforms = []heif.Transform{{Kind: heif.RotationTransform, Angle: 1}}
+			f.Primary.Transforms = []heif.Transform{clap(image.Rect(0, 0, 257, 100), 256, 192)}
 			return writeFile(t, f)
-		}, isUnsupported},
-		{"mirror", func(t *testing.T) []byte {
+		}, isFormat},
+		{"'clap' not anchored at the top left", func(t *testing.T) []byte {
 			f := encodedFile(t, opaque)
-			f.Primary.Transforms = []heif.Transform{{Kind: heif.MirrorTransform}}
+			f.Primary.Transforms = []heif.Transform{clap(image.Rect(28, 46, 228, 146), 256, 192)}
 			return writeFile(t, f)
-		}, isUnsupported},
-		{"clean aperture", func(t *testing.T) []byte {
+		}, isFormat},
+		{"'clap' of a fractional size", func(t *testing.T) []byte {
 			f := encodedFile(t, opaque)
 			f.Primary.Transforms = []heif.Transform{{Kind: heif.CleanApertureTransform, Aperture: heif.CleanAperture{
-				WidthN: 100, WidthD: 1, HeightN: 100, HeightD: 1, HorizOffD: 1, VertOffD: 1,
+				WidthN: 201, WidthD: 2, HeightN: 100, HeightD: 1, HorizOffN: -155, HorizOffD: 2, VertOffN: -46, VertOffD: 1,
 			}}}
+			return writeFile(t, f)
+		}, isUnsupported},
+		{"alpha image with other transformative properties", func(t *testing.T) []byte {
+			f := encodedFile(t, alpha)
+			f.Primary.Transforms = []heif.Transform{{Kind: heif.RotationTransform, Angle: 1}}
+			f.Alpha.Transforms = []heif.Transform{{Kind: heif.RotationTransform, Angle: 3}}
 			return writeFile(t, f)
 		}, isUnsupported},
 		{"PQ", func(t *testing.T) []byte {
@@ -395,4 +401,149 @@ func TestDecodeColorModels(t *testing.T) {
 			t.Errorf("colour model of %T: %v, want %v", tc.m, c.ColorModel, tc.want)
 		}
 	}
+}
+
+// TestDecodeTransforms checks that Decode applies the transformative
+// properties of the primary item, in their order of association, to the
+// colour image and its alpha image: the image must be of the type that
+// Decode returns for the file without them, with the pixels that
+// transformRef places, and DecodeConfig must report its size. The alpha
+// image carries the same properties, as libavif writes them, or none.
+func TestDecodeTransforms(t *testing.T) {
+	irot := func(n uint8) heif.Transform { return heif.Transform{Kind: heif.RotationTransform, Angle: n} }
+	imir := func(axis uint8) heif.Transform { return heif.Transform{Kind: heif.MirrorTransform, Axis: axis} }
+	corpus := imagetest.Corpus()
+	for _, c := range []imagetest.Case{corpus[2], corpus[3], corpus[12], corpus[14], corpus[21], corpus[23]} {
+		b := c.Image.Bounds()
+		w, h := b.Dx(), b.Dy()
+		for _, tc := range []struct {
+			name string
+			ts   []heif.Transform
+			ref  func(transformRef) transformRef
+		}{
+			{"crop", []heif.Transform{clap(image.Rect(0, 0, w-3, h/2+1), w, h)}, func(r transformRef) transformRef {
+				return r.crop(image.Rect(0, 0, w-3, h/2+1))
+			}},
+			{"rotate 90", []heif.Transform{irot(1)}, func(r transformRef) transformRef { return r.rotate(1) }},
+			{"rotate 180", []heif.Transform{irot(2)}, func(r transformRef) transformRef { return r.rotate(2) }},
+			{"mirror top and bottom", []heif.Transform{imir(0)}, func(r transformRef) transformRef { return r.mirror(0) }},
+			{"mirror left and right", []heif.Transform{imir(1)}, func(r transformRef) transformRef { return r.mirror(1) }},
+			{"crop, rotate 270 and mirror left and right", []heif.Transform{clap(image.Rect(0, 0, w-1, h), w, h), irot(3), imir(1)}, func(r transformRef) transformRef {
+				return r.crop(image.Rect(0, 0, w-1, h)).rotate(3).mirror(1)
+			}},
+			{"mirror before rotate", []heif.Transform{imir(0), irot(1)}, func(r transformRef) transformRef { return r.mirror(0).rotate(1) }},
+		} {
+			for _, alpha := range []string{"same", "none"} {
+				t.Run(c.Name+"/"+tc.name+"/alpha "+alpha, func(t *testing.T) {
+					f := encodedFile(t, c.Image)
+					if alpha == "none" && f.Alpha == nil {
+						t.Skip("no alpha image")
+					}
+					plain := checkDecode(t, writeFile(t, f))
+					f.Primary.Transforms = tc.ts
+					if f.Alpha != nil && alpha == "same" {
+						f.Alpha.Transforms = tc.ts
+					}
+					got := checkDecode(t, writeFile(t, f))
+					if fmt.Sprintf("%T", got) != fmt.Sprintf("%T", plain) {
+						t.Errorf("%T, want %T", got, plain)
+					}
+					ref := tc.ref(newTransformRef(w, h))
+					if err := sameColors(got, ref.apply(plain)); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestDecodeUncropped checks that a clean aperture that is not anchored
+// at the top left of the image is applied when the file holds the
+// un-cropped image as another item, as AVIF Section 2.2.3 allows, and
+// that a 4:2:0 image cropped at an odd origin is returned with 4:4:4
+// chroma, each pixel taking the chroma sample that covered it.
+func TestDecodeUncropped(t *testing.T) {
+	m := imagetest.Corpus()[2].Image // photo-ycbcr420, 256 × 192
+	f := encodedFile(t, m)
+	plain := checkDecode(t, writeFile(t, f))
+	crop := image.Rect(31, 17, 200, 150)
+	f.Primary.Transforms = []heif.Transform{clap(crop, 256, 192)}
+	data := writeFile(t, f)
+	var fe FormatError
+	if _, err := Decode(bytes.NewReader(data)); !errors.As(err, &fe) {
+		t.Fatalf("Decode without the un-cropped image: %v, want a FormatError", err)
+	}
+	got := checkDecode(t, withUncropped(t, data))
+	ycc, ok := got.(*image.YCbCr)
+	if !ok || ycc.SubsampleRatio != image.YCbCrSubsampleRatio444 {
+		t.Fatalf("%T, want a 4:4:4 *image.YCbCr", got)
+	}
+	if err := sameColors(got, newTransformRef(256, 192).crop(crop).apply(plain)); err != nil {
+		t.Error(err)
+	}
+}
+
+// withUncropped returns the file that heif.Write wrote, data, with a
+// second item that is not hidden: an item of type 'av01' that shares
+// the primary item's 'ispe' property and its data, as the un-cropped
+// image of AVIF Section 2.2.3.
+func withUncropped(t *testing.T, data []byte) []byte {
+	t.Helper()
+	// heif.Write writes item IDs 1 and 2 with an 'infe' box of version 2
+	// for each, an 'iloc' box of version 0 with 4-byte offsets and
+	// lengths and no base offset, and an 'ipma' box of version 0 with
+	// 1-byte indices, the first property of the primary item being its
+	// 'ispe'. Item 3 is added after them, and its data is the primary
+	// item's extent.
+	out := append([]byte(nil), data...)
+	edit := func(box string, f func(payload []byte) []byte) {
+		i := bytes.Index(out, []byte(box))
+		if i < 4 {
+			t.Fatalf("no %q box", box)
+		}
+		start := i - 4
+		size := int(uint32(out[start])<<24 | uint32(out[start+1])<<16 | uint32(out[start+2])<<8 | uint32(out[start+3]))
+		payload := f(append([]byte(nil), out[i+4:start+size]...))
+		n := len(payload) + 8
+		box8 := append([]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}, box...)
+		grow := n - size
+		out = append(out[:start:start], append(append(box8, payload...), out[start+size:]...)...)
+		// Grow the boxes that contain this one: 'meta', and 'iprp' for
+		// 'ipma'.
+		for _, parent := range []string{"meta", "iprp"} {
+			j := bytes.Index(out, []byte(parent)) - 4
+			if j < 0 || j > start {
+				continue
+			}
+			ps := int(uint32(out[j])<<24|uint32(out[j+1])<<16|uint32(out[j+2])<<8|uint32(out[j+3])) + grow
+			out[j], out[j+1], out[j+2], out[j+3] = byte(ps>>24), byte(ps>>16), byte(ps>>8), byte(ps)
+		}
+	}
+	edit("iinf", func(p []byte) []byte {
+		p[5]++ // entry_count, 16 bits after the FullBox header
+		return append(p, 0, 0, 0, 21, 'i', 'n', 'f', 'e', 2, 0, 0, 0, 0, 3, 0, 0, 'a', 'v', '0', '1', 0)
+	})
+	edit("ipma", func(p []byte) []byte {
+		p[7]++ // entry_count, 32 bits after the FullBox header
+		return append(p, 0, 3, 1, 1)
+	})
+	edit("iloc", func(p []byte) []byte {
+		// Each entry is an item_ID, a data_reference_index and an
+		// extent_count of 16 bits and an extent_offset and an
+		// extent_length of 32. The 'mdat' box comes after the 'meta'
+		// box, which grows by the 'infe' box, the 'ipma' entry and the
+		// 'iloc' entry, so every offset moves by as much.
+		const entry, grow = 14, 21 + 4 + 14
+		p[7]++ // item_count, 16 bits after the FullBox header and sizes
+		p = append(p, 0, 3)
+		p = append(p, p[8+2:8+entry]...)
+		for k := range int(p[7]) {
+			e := p[8+entry*k+6:]
+			off := int(uint32(e[0])<<24|uint32(e[1])<<16|uint32(e[2])<<8|uint32(e[3])) + grow
+			e[0], e[1], e[2], e[3] = byte(off>>24), byte(off>>16), byte(off>>8), byte(off)
+		}
+		return p
+	})
+	return out
 }

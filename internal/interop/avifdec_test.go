@@ -27,12 +27,14 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"manael.org/x/image/avif"
 	"manael.org/x/image/internal/av1"
+	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/imagetest"
 )
 
@@ -106,8 +108,9 @@ func TestAVIFDecodeFixtures(t *testing.T) {
 
 // checkAVIFDecode checks that avif.Decode and avif.DecodeConfig return
 // for data the image that ycbcr.ToImage converts avifdec's planes to,
-// and its colour model and size, or both the UnsupportedError for a
-// file that ToImage does not convert. It also checks that a frame whose
+// transformed as checkAVIFTransforms checks if the file has
+// transformative properties, and its colour model and size, or both the
+// UnsupportedError for a file that ToImage does not convert. It also checks that a frame whose
 // sequence header asks for film grain applies it, and that the file
 // avifenc wrote with tiles has them, so that the variants test what
 // they are named for.
@@ -130,7 +133,9 @@ func checkAVIFDecode(t *testing.T, data []byte) {
 	if cfgErr != nil {
 		t.Fatalf("DecodeConfig: %v", cfgErr)
 	}
-	if err := sameImage(got, want); err != nil {
+	if len(f.Primary.Transforms) > 0 {
+		checkAVIFTransforms(t, data, f, got, want)
+	} else if err := sameImage(got, want); err != nil {
 		t.Errorf("against avifdec: %v", err)
 	}
 	if b := got.Bounds(); cfg.Width != b.Dx() || cfg.Height != b.Dy() || cfg.ColorModel != got.ColorModel() {
@@ -181,4 +186,237 @@ func sameImage(got, want image.Image) error {
 		}
 	}
 	return nil
+}
+
+// avifTransformVariants are the transformative properties that
+// TestAVIFDecodeTransforms has avifenc write, as its options for an
+// image of w × h pixels: crops anchored at the top left, which AVIF
+// Section 2.2.3 requires, each rotation and mirror, and all three. A
+// variant has no options for an image that its crop would leave whole:
+// avifdec takes a 'clap' of the whole image to be invalid and then
+// applies none of the properties, though HEIF makes it a crop that
+// changes nothing.
+var avifTransformVariants = []struct {
+	name string
+	args func(w, h int) []string
+}{
+	{"crop", func(w, h int) []string { return avifCrop(w, h, max(w-3, 1), h/2+1) }},
+	{"irot-1", func(int, int) []string { return []string{"--irot", "1"} }},
+	{"irot-2", func(int, int) []string { return []string{"--irot", "2"} }},
+	{"irot-3", func(int, int) []string { return []string{"--irot", "3"} }},
+	{"imir-0", func(int, int) []string { return []string{"--imir", "0"} }},
+	{"imir-1", func(int, int) []string { return []string{"--imir", "1"} }},
+	{"crop-irot-imir", func(w, h int) []string {
+		c := avifCrop(w, h, max(w-1, 1), max(h-1, 1))
+		if c == nil {
+			return nil
+		}
+		return append(c, "--irot", "3", "--imir", "1")
+	}},
+}
+
+// avifCrop returns the avifenc options of a crop of an image of w × h
+// pixels to its top left cw × ch pixels, or nil when that is the whole
+// image.
+func avifCrop(w, h, cw, ch int) []string {
+	if cw == w && ch == h {
+		return nil
+	}
+	return []string{"--crop", fmt.Sprintf("0,0,%d,%d", cw, ch)}
+}
+
+// TestAVIFDecodeTransforms has avifenc write the corpus in 8-bit 4:2:0
+// with each of avifTransformVariants, and in 10-bit 4:2:0 and 8-bit
+// monochrome with some of them, and checks each file as
+// checkAVIFDecode does: avif.Decode must apply the properties as
+// avifdec does when it writes a PNG file. A crop that avifenc writes at
+// another origin, without the un-cropped image as another item, must
+// return a FormatError from Decode and DecodeConfig.
+func TestAVIFDecodeTransforms(t *testing.T) {
+	formats := []struct {
+		name string
+		args []string
+		all  bool
+	}{
+		{"8-bit-420", []string{"-d", "8", "-y", "420"}, true},
+		{"10-bit-420", []string{"-d", "10", "-y", "420"}, false},
+		{"8-bit-mono", []string{"-d", "8", "-y", "400"}, false},
+	}
+	for _, c := range imagetest.Corpus() {
+		b := c.Image.Bounds()
+		w, h := b.Dx(), b.Dy()
+		for _, fm := range formats {
+			for _, v := range avifTransformVariants {
+				if !fm.all && v.name != "irot-1" && v.name != "crop-irot-imir" {
+					continue
+				}
+				t.Run(c.Name+"/"+fm.name+"/"+v.name, func(t *testing.T) {
+					opts := v.args(w, h)
+					if opts == nil {
+						t.Skip("the crop leaves the image whole")
+					}
+					args := append([]string{"-q", "75", "--qalpha", "75", "-s", "10"}, fm.args...)
+					checkAVIFDecode(t, avifencEncode(t, c.Image, append(args, opts...)...))
+				})
+			}
+		}
+		if w < 2 || h < 2 {
+			continue
+		}
+		t.Run(c.Name+"/crop-not-anchored", func(t *testing.T) {
+			data := avifencEncode(t, c.Image, "-q", "75", "-s", "10", "-y", "420", "--crop", fmt.Sprintf("1,1,%d,%d", w-1, h-1))
+			var fe, cfe avif.FormatError
+			_, err := avif.Decode(bytes.NewReader(data))
+			_, cfgErr := avif.DecodeConfig(bytes.NewReader(data))
+			if !errors.As(err, &fe) || !errors.As(cfgErr, &cfe) {
+				t.Errorf("Decode: %v, DecodeConfig: %v; want a FormatError", err, cfgErr)
+			}
+		})
+	}
+}
+
+// checkAVIFTransforms checks that got, which avif.Decode returned for
+// data, a file f with transformative properties, is want, the image
+// that ycbcr.ToImage converts avifdec's planes of the frame to,
+// transformed as avifTransformRef places it: of the type of want, with
+// its pixels, and for 4:2:0 Y′CbCr, still 4:2:0 exactly when each 2 × 2
+// block of the image comes from one 2 × 2 block of the frame and 4:4:4
+// otherwise. It first checks the model against avifdec, which applies
+// the properties when it writes a PNG file but not a Y4M file: the PNG
+// file avifdec writes for data must be the one it writes for f without
+// its properties, placed as the model places it.
+func checkAVIFTransforms(t *testing.T, data []byte, f *heif.File, got, want image.Image) {
+	t.Helper()
+	ref := avifTransformRef(t, f)
+	plain := *f
+	plain.Primary.Transforms = nil
+	if plain.Alpha != nil {
+		a := *plain.Alpha
+		a.Transforms = nil
+		plain.Alpha = &a
+	}
+	var buf bytes.Buffer
+	if err := heif.Write(&buf, &plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := sameImage(rgba64(avifdecDecode(t, data)), ref.apply(avifdecDecode(t, buf.Bytes()))); err != nil {
+		t.Fatalf("model against avifdec: %v", err)
+	}
+	if fmt.Sprintf("%T", got) != fmt.Sprintf("%T", want) {
+		t.Errorf("%T, want %T", got, want)
+	}
+	if err := sameImage(rgba64(got), ref.apply(want)); err != nil {
+		t.Errorf("against avifdec: %v", err)
+	}
+	ratio := image.YCbCrSubsampleRatio444
+	if ref.subsampled() {
+		ratio = image.YCbCrSubsampleRatio420
+	}
+	var r image.YCbCrSubsampleRatio
+	switch m := got.(type) {
+	case *image.YCbCr:
+		r = m.SubsampleRatio
+	case *image.NYCbCrA:
+		r = m.SubsampleRatio
+	default:
+		return
+	}
+	if r != ratio {
+		t.Errorf("%T of %v, want %v", got, r, ratio)
+	}
+}
+
+// avifTransform is a plain model of the transformative properties of an
+// image: the size of the image they output, and for each of its pixels
+// the pixel of the frame it comes from, found by applying each property
+// in turn as its definition reads.
+type avifTransform struct {
+	w, h int
+	at   func(x, y int) (int, int)
+}
+
+// avifTransformRef returns the model of the transformative properties of
+// the primary item of f, in their order of association: a 'clap' crops
+// to its clean aperture, whose centre is the centre of the image moved
+// by its offsets (ISO/IEC 14496-12, CleanApertureBox); an 'irot' turns
+// the image anticlockwise by its angle; and an 'imir' exchanges the top
+// and bottom of the image for axis 0 and its left and right for axis 1
+// (ISO/IEC 23008-12:2022, Section 6.5.12).
+func avifTransformRef(tb testing.TB, f *heif.File) avifTransform {
+	tb.Helper()
+	r := avifTransform{int(f.Primary.Width), int(f.Primary.Height), func(x, y int) (int, int) { return x, y }}
+	for _, t := range f.Primary.Transforms {
+		prev := r
+		switch t.Kind {
+		case heif.CleanApertureTransform:
+			a := t.Aperture
+			cw := big.NewRat(int64(a.WidthN), int64(a.WidthD))
+			ch := big.NewRat(int64(a.HeightN), int64(a.HeightD))
+			edge := func(n int32, d uint32, size int, clean *big.Rat) int {
+				e := new(big.Rat).Sub(big.NewRat(int64(size), 1), clean)
+				e.Quo(e, big.NewRat(2, 1)).Add(e, big.NewRat(int64(n), int64(d)))
+				if !e.IsInt() || !cw.IsInt() || !ch.IsInt() {
+					tb.Fatalf("'clap' %+v is not of whole pixels", a)
+				}
+				return int(e.Num().Int64())
+			}
+			x0, y0 := edge(a.HorizOffN, a.HorizOffD, prev.w, cw), edge(a.VertOffN, a.VertOffD, prev.h, ch)
+			r = avifTransform{int(cw.Num().Int64()), int(ch.Num().Int64()), func(x, y int) (int, int) { return prev.at(x0+x, y0+y) }}
+		case heif.RotationTransform:
+			for range t.Angle {
+				p := r
+				r = avifTransform{p.h, p.w, func(x, y int) (int, int) { return p.at(p.w-1-y, x) }}
+			}
+		case heif.MirrorTransform:
+			if t.Axis == 0 {
+				r.at = func(x, y int) (int, int) { return prev.at(x, prev.h-1-y) }
+			} else {
+				r.at = func(x, y int) (int, int) { return prev.at(prev.w-1-x, y) }
+			}
+		}
+	}
+	return r
+}
+
+// apply returns src placed as the model places it, as an *image.RGBA64
+// of its 16-bit RGBA.
+func (r avifTransform) apply(src image.Image) *image.RGBA64 {
+	out := image.NewRGBA64(image.Rect(0, 0, r.w, r.h))
+	for y := range r.h {
+		for x := range r.w {
+			out.Set(x, y, src.At(r.at(x, y)))
+		}
+	}
+	return out
+}
+
+// subsampled reports whether the 2 × 2 blocks of the image, from the top
+// left, each come from one 2 × 2 block of the frame, by trying every
+// pixel.
+func (r avifTransform) subsampled() bool {
+	blocks := make(map[image.Point]image.Point)
+	for y := range r.h {
+		for x := range r.w {
+			sx, sy := r.at(x, y)
+			b, s := image.Pt(x/2, y/2), image.Pt(sx/2, sy/2)
+			if c, ok := blocks[b]; ok && c != s {
+				return false
+			}
+			blocks[b] = s
+		}
+	}
+	return true
+}
+
+// rgba64 returns the 16-bit RGBA of the pixels of m as an
+// *image.RGBA64.
+func rgba64(m image.Image) *image.RGBA64 {
+	b := m.Bounds()
+	out := image.NewRGBA64(b)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			out.Set(x, y, m.At(x, y))
+		}
+	}
+	return out
 }

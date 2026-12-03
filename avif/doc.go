@@ -59,6 +59,18 @@
 //   - Colour premultiplied by alpha, which a 'prem' reference signals:
 //     an *image.RGBA, or an *image.RGBA64 for 10-bit samples.
 //
+// The transformative properties of the primary item, 'clap', 'irot' and
+// 'imir', crop, rotate and mirror the image in their order of
+// association, as HEIF defines them, and its alpha image with it, whether
+// the alpha image carries the same properties, as libavif writes them, or
+// none, so that the image and the size that DecodeConfig reports are
+// those after them. The image keeps its type, but 4:2:0 samples whose
+// chroma cannot stay aligned with the transformed luma, as when the image
+// is rotated or mirrored across an odd width or height, are returned as
+// an *image.YCbCr or *image.NYCbCrA with 4:4:4 subsampling, each pixel
+// taking the chroma sample that covered it, so that every pixel keeps its
+// colour.
+//
 // The colour description that applies is that of the item's 'colr'
 // property of type 'nclx', and that of the AV1 sequence header when it
 // has none. The colour primaries and transfer characteristics are not
@@ -67,13 +79,17 @@
 //
 // Decode and DecodeConfig return an UnsupportedError rather than an
 // image they would misread or misplace: an image sequence (the 'avis'
-// brand), a grid or other derived image, a layered image, the
-// transformative properties 'clap', 'irot' and 'imir', 12-bit, 4:4:4
-// and 4:2:2 samples, the PQ and HLG transfer characteristics, and
+// brand), a grid or other derived image, a layered image, a 'clap'
+// property whose size or edges are not whole pixels, an alpha image
+// with transformative properties other than the primary item's, 12-bit,
+// 4:4:4 and 4:2:2 samples, the PQ and HLG transfer characteristics, and
 // matrices other than BT.709, BT.601 and BT.2020 non-constant
 // luminance. A file that breaks a requirement of AVIF that they check,
 // such as an 'av1C' or 'ispe' property that does not match the AV1
-// data, or an alpha image in the limited range, returns a FormatError.
+// data, an alpha image in the limited range, a clean aperture outside
+// the image, or one not anchored at the top left of the image without
+// the un-cropped image as another item (Section 2.2.3), returns a
+// FormatError.
 //
 // The AV1 data of an image item is a temporal unit whose first frame is
 // a shown key frame, and the image is that frame, with film grain added
@@ -115,14 +131,16 @@
 // caller decoding untrusted input limits the bytes it reads and checks
 // the size that DecodeConfig reports against its budget before calling
 // Decode, giving Decode the bytes that DecodeConfig read, as the example
-// shows. Decoding the photograph of 750x562 pixels that avifenc writes
-// at quality 75 allocates, besides the file, about 9 bytes per pixel for
-// an 8-bit opaque image, 13 with alpha, 6 for a monochrome one, and 15
-// and 18 for the same at 10 bits, which the conversion to
-// *image.NRGBA64 takes 8 of. The tiles of a frame are decoded in up to
-// GOMAXPROCS goroutines, and in no more than the frame has tiles, each
-// of which holds about 90 KiB of scratch space more; the image is the
-// same whatever their number.
+// shows. Decoding the photograph of 750x562 pixels that avifenc writes at
+// quality 75 allocates, besides the file, about 9 bytes per pixel for an
+// 8-bit opaque image, 13 with alpha, 6 for a monochrome one, and 15 and
+// 18 for the same at 10 bits, which the conversion to *image.NRGBA64
+// takes 8 of. A rotation or a mirror allocates the pixels of the image
+// once more; a crop alone allocates nothing more, but for a 4:2:0 image
+// cropped at an odd origin, which is returned as 4:4:4. The tiles of a
+// frame are decoded in up to GOMAXPROCS goroutines, and in no more than
+// the frame has tiles, each of which holds about 90 KiB of scratch space
+// more; the image is the same whatever their number.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image. On one goroutine it allocates about 13 bytes per pixel in

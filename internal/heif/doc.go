@@ -65,6 +65,12 @@
 // does not decode ICC profiles, which it checks for duplicates only;
 // those are left to the AV1 decoder and its caller.
 //
+// For a primary item with a 'clap' property, Read reports whether the
+// file holds another image item, not hidden, that may be its un-cropped
+// image, which AVIF Section 2.2.3 requires when the clean aperture is not
+// anchored at the top left of the image, so that its caller can check
+// that requirement.
+//
 // # Scope
 //
 // The following return an UnsupportedError:

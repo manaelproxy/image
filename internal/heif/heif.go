@@ -52,6 +52,15 @@ type File struct {
 	// item to the alpha image: the colour values have been multiplied
 	// by alpha. It is false when there is no alpha image.
 	Premultiplied bool
+	// Uncropped reports that the primary item has a 'clap' property and
+	// that the file holds another image item, not hidden, not an
+	// auxiliary image and with an 'ispe' property of the primary item's
+	// size: the un-cropped image that AVIF Section 2.2.3 requires a file
+	// to include when its clean aperture is not anchored at the top left
+	// of the image. Read does not check that the item holds the same
+	// image, which it does not decode. Write writes no such item and
+	// ignores the field.
+	Uncropped bool
 }
 
 // Image is an AV1 image item (AVIF Section 2.1) and the properties
@@ -198,8 +207,9 @@ type Transform struct {
 	// Angle is the anticlockwise rotation of a RotationTransform, in
 	// units of 90 degrees, 0 to 3.
 	Angle uint8
-	// Axis is the axis of a MirrorTransform: 0 for a vertical axis,
-	// which mirrors left and right, and 1 for a horizontal axis.
+	// Axis is the axis of a MirrorTransform, as ISO/IEC 23008-12:2022,
+	// Section 6.5.12, defines it: 0 exchanges the top and bottom of the
+	// image, and 1 its left and right.
 	Axis uint8
 }
 
