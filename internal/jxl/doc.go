@@ -762,17 +762,17 @@
 // restricted set of coding tools, for the reasons PATENTS.md gives:
 // every varblock is a DCT8, DCT16, DCT32, DCT16x8, DCT8x16, DCT32x16 or
 // DCT16x32 with the one quantisation of the frame, the quantisation
-// tables, coefficient orders and colour correlation are the defaults,
-// and the frame header turns off the Gabor-like transform and the
-// edge-preserving filter, leaving the adaptive smoothing of the LF image
-// on. It leaves out the other transforms, AFV, those smaller than 8 × 8,
-// the DCT32x8 and DCT8x32 and those larger than 32 × 32, an adaptive
-// quantisation field, quantisation tables, orders and a colour
-// correlation estimated from the image, both filters, and patches,
-// splines, noise, LF frames and progressive passes: any of them is added
-// only after the claims that PATENTS.md lists for it are read again.
-// Without them most of its files are larger than those of cjxl at its
-// default effort at the same SSIM.
+// tables and coefficient orders are the defaults, the colour correlation
+// of each tile is fitted by robust least squares, and the frame header
+// turns off the Gabor-like transform and the edge-preserving filter,
+// leaving the adaptive smoothing of the LF image on. It leaves out the
+// other transforms, AFV, those smaller than 8 × 8, the DCT32x8 and
+// DCT8x32 and those larger than 32 × 32, an adaptive quantisation field,
+// quantisation tables and orders estimated from the image, both filters,
+// and patches, splines, noise, LF frames and progressive passes: any of
+// them is added only after the claims that PATENTS.md lists for it are
+// read again. Without them most of its files are larger than those of
+// cjxl at its default effort at the same SSIM.
 //
 // linearToXYB converts linear RGB to XYB as the inverse of xybToLinear
 // with the default inverse XYB transform (Sneyers et al. 2025, Section
@@ -794,10 +794,18 @@
 // rounds it to the nearest integer, or to 0 if it is less than 0.7 of a
 // step, a dead zone that saves the bits of tokens worth less than their
 // error, B less the dequantised Y that the default colour correlation
-// adds back. It allocates the quantised coefficients of the frame, 12
-// bytes for each pixel rounded up to whole blocks, the LF image, 12
-// bytes for each block, and the varblocks tried in a row of areas of a
-// group, 84 KB for each area of the row, at most 0.7 MB.
+// adds back. Once the varblocks of a tile of 64 × 64 pixels are chosen,
+// fitTile fits the ratios of X and of B to the dequantised Y of their HF
+// coefficients by least squares, each error counted in steps, the large
+// ones weighed down by Huber's loss and the ratios pulled towards the
+// defaults by a fixed weight, rounds them to the factors of a byte that
+// the HF metadata codes (Section 6.3), and
+// quantises X and B again, less the dequantised Y times those ratios,
+// which the decoder adds back. It allocates the quantised coefficients
+// of the frame, 12 bytes for each pixel rounded up to whole blocks, the
+// LF image, 12 bytes for each block, the varblocks tried in an area, 84
+// KB, and the coefficients and LF samples of those chosen in a row of
+// tiles of a group, 12 bytes for each pixel of the row, at most 0.2 MB.
 //
 // encodeLF writes LfGlobal, with the default LF dequantisation factors,
 // block context map and colour correlation and the quantiser it is
@@ -805,10 +813,11 @@
 // the nearest step, B less the dequantised Y that the default colour
 // correlation adds back, as a Modular stream of Y, X and B with the
 // fixed tree that makes it smallest and no transforms, and the HF
-// metadata, the type of each varblock in the raster order of its first
-// block and the one quantisation. It allocates the quantised LF image,
-// 12 bytes for each block, and the streams of one LF group at a time
-// with each fixed tree.
+// metadata, the factors of the colour correlation of each tile, the
+// type of each varblock in the raster order of its first block and the
+// one quantisation. It allocates the quantised LF image, 12 bytes for
+// each block, and the streams of one LF group at a time with each fixed
+// tree.
 //
 // encodeHF writes HfGlobal and the section of each group. HfGlobal holds
 // the default quantisation tables and coefficient orders, one set of

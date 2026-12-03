@@ -116,6 +116,15 @@ type hfEncoder struct {
 	// to squared steps.
 	muls, ratios [3]float32
 	weights      [3]float64
+	// cfl is the colour correlation of the frame, the default, and
+	// tiles the factors of its tiles, which fitTile sets.
+	cfl   colorCorrelation
+	tiles colorTiles
+	// fit holds the HF coefficients of X, the dequantised Y and the HF
+	// coefficients of B of the varblocks of a tile, which fitTile fits,
+	// and fitScratch the scratch of their DCT.
+	fit        [3][]float32
+	fitScratch []float32
 	// steps holds the steps of each transform type, as it is first
 	// used.
 	steps [numTransformTypes]*[3][]float32
@@ -137,12 +146,18 @@ type hfEncoder struct {
 	llf     []float32
 	scratch []float32
 	// ints and floats hold the coefficients and LF samples of the
-	// varblocks tried, which alloc gives out, candidates those of the
-	// partition being tried and quads those of the best partitions of
-	// the quadrants of an area.
+	// varblocks tried in an area, which alloc gives out, candidates
+	// those of the partition being tried and quads those of the best
+	// partitions of the quadrants of an area.
 	ints              []int32
 	floats            []float32
 	candidates, quads []codedVarblock
+	// keptInts and keptFloats hold the coefficients and LF samples of
+	// the varblocks chosen in a row of tiles of a group, which keep
+	// copies there, so that the buffers of alloc are free again after
+	// each area.
+	keptInts   []int32
+	keptFloats []float32
 }
 
 // maxEncodedBlocks is the number of blocks of the largest varblock that
@@ -166,9 +181,19 @@ func newHFEncoder(xyb *[3]Plane, d *FrameDimensions, dq *dequantizer, lfSteps [3
 	}
 	scale := dq.invGlobalScale / float32(quant)
 	e.muls = [3]float32{scale * dq.xMul, scale, scale * dq.bMul}
-	cfl := colorCorrelation{colorFactor: defaultColorFactor, baseB: 1}
-	xRatio, bRatio := cfl.ratios(0, 0)
+	e.cfl = colorCorrelation{colorFactor: defaultColorFactor, baseB: 1}
+	xRatio, bRatio := e.cfl.ratios(0, 0)
 	e.ratios = [3]float32{xRatio, 0, bRatio}
+	tilesX := (e.blocksX + colorTileBlocks - 1) / colorTileBlocks
+	tilesY := (e.blocksY + colorTileBlocks - 1) / colorTileBlocks
+	e.tiles = colorTiles{tilesX: tilesX, x: make([]int32, tilesX*tilesY), b: make([]int32, tilesX*tilesY)}
+	for c := range e.fit {
+		e.fit[c] = make([]float32, 64*colorTileBlocks*colorTileBlocks)
+	}
+	e.fitScratch = make([]float32, fdctScratch(8*areaBlocks, 8*areaBlocks))
+	rowBlocks := int(d.GroupDim) / 8 * colorTileBlocks
+	e.keptInts = make([]int32, 0, 3*64*rowBlocks)
+	e.keptFloats = make([]float32, 0, 3*rowBlocks)
 	for c := range e.coeffs {
 		e.coeffs[c] = make([]float32, 64*maxEncodedBlocks)
 		for i := range e.rows[c] {
@@ -227,17 +252,39 @@ func (e *hfEncoder) alloc(n, m int) ([]int32, []float32) {
 }
 
 // reset makes the buffers of alloc free for the varblocks of the next
-// areas: those that it returned before are no longer used.
+// area: those that it returned before are no longer used.
 func (e *hfEncoder) reset() {
 	e.ints, e.floats = e.ints[:0], e.floats[:0]
+}
+
+// keep returns cv with its coefficients and LF samples copied from the
+// buffers of alloc to those of the varblocks chosen in a row of tiles,
+// which resetKept makes free again. Those hold every block of a row of
+// tiles of a group once, so they never grow.
+func (e *hfEncoder) keep(cv codedVarblock) codedVarblock {
+	for c := range cv.q {
+		i, f := len(e.keptInts), len(e.keptFloats)
+		e.keptInts = append(e.keptInts, cv.q[c]...)
+		e.keptFloats = append(e.keptFloats, cv.lf[c]...)
+		cv.q[c] = e.keptInts[i:len(e.keptInts):len(e.keptInts)]
+		cv.lf[c] = e.keptFloats[f:len(e.keptFloats):len(e.keptFloats)]
+	}
+	return cv
+}
+
+// resetKept makes the buffers of keep free for the varblocks of the next
+// row of tiles: those that it returned before are no longer used.
+func (e *hfEncoder) resetKept() {
+	e.keptInts, e.keptFloats = e.keptInts[:0], e.keptFloats[:0]
 }
 
 // code returns the varblock of type t whose first block is at bx, by, in
 // the area that chooseArea last took the DCTs of the rows of,
 // quantised, and its cost: the DCT of its columns completes that of the
-// varblock. Each HF coefficient of each channel, Y first,
-// is divided by its step, X and B less the dequantised Y times their
-// ratios, which the decoder adds back, and rounded to the nearest
+// varblock. Each HF coefficient of each channel, Y first, is divided by
+// its step, X and B less the dequantised Y times the ratios of the
+// default colour correlation, which fitTile replaces with those of the
+// tile once its varblocks are chosen, and rounded to the nearest
 // integer, or to 0 below hfZeroThreshold (Sneyers et al. 2025, Sections
 // 6.3 and 6.4.1). Its lowest frequencies are left to the LF samples of
 // its blocks, whose error after quantizeLF quantises them, as the
@@ -292,7 +339,7 @@ func (e *hfEncoder) code(t TransformType, bx, by int) (codedVarblock, float64, e
 					sse += d * d
 				}
 			}
-			s, err := e.quantize(c, coeffs[k:(a+1)*w], q[k:(a+1)*w], st[k:(a+1)*w], e.yRec[k:(a+1)*w])
+			s, err := e.quantize(c, e.ratios[c], coeffs[k:(a+1)*w], q[k:(a+1)*w], st[k:(a+1)*w], e.yRec[k:(a+1)*w])
 			if err != nil {
 				return codedVarblock{}, 0, err
 			}
@@ -306,10 +353,9 @@ func (e *hfEncoder) code(t TransformType, bx, by int) (codedVarblock, float64, e
 // quantize writes to q the HF coefficients coeffs of channel c quantised
 // with the steps st, as code describes, and returns their squared error.
 // yRec holds the dequantised Y at the same positions, which X and B less
-// their ratios times it, and which quantize writes for Y.
-func (e *hfEncoder) quantize(c int, coeffs []float32, q []int32, st, yRec []float32) (float64, error) {
+// ratio times it, and which quantize writes for Y.
+func (e *hfEncoder) quantize(c int, ratio float32, coeffs []float32, q []int32, st, yRec []float32) (float64, error) {
 	var sse float64
-	ratio := e.ratios[c]
 	for k, v := range coeffs {
 		if c != 1 {
 			v -= ratio * yRec[k]
