@@ -27,6 +27,8 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math/bits"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -561,4 +563,218 @@ func withUncropped(t *testing.T, data []byte) []byte {
 		return p
 	})
 	return out
+}
+
+// largeItem returns an image item whose AV1 data declares a frame of
+// width × height luma samples at bitDepth bits, without the tiles that
+// would code it: the sequence and frame headers of the frame that
+// av1.Encode codes for the small image m, with the size changed, and one
+// byte of data for each tile. DecodeConfig parses the headers but
+// decodes no tile, so it reads the item as a whole image.
+func largeItem(t *testing.T, m image.Image, width, height, bitDepth int) heif.Image {
+	t.Helper()
+	e, err := av1.Encode(m, &av1.Options{Quality: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	small, err := av1.ParseImage(e.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq := *small.Sequence
+	seq.FrameWidthBits = bits.Len(uint(width - 1))
+	seq.FrameHeightBits = bits.Len(uint(height - 1))
+	seq.MaxFrameWidth, seq.MaxFrameHeight = width, height
+	seq.ColorConfig.BitDepth = bitDepth
+	hdr := *small.Header
+	hdr.UpscaledWidth, hdr.FrameWidth, hdr.FrameHeight = width, width, height
+	hdr.RenderWidth, hdr.RenderHeight = width, height
+	hdr.MiCols, hdr.MiRows = 2*((width+7)>>3), 2*((height+7)>>3)
+	hdr.TileInfo = uniformTiles(hdr.MiCols, hdr.MiRows)
+
+	seqPayload, err := av1.AppendSequenceHeader(nil, &seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := av1.OBUHeader{Type: av1.OBUFrame}
+	payload, err := av1.AppendFrameHeader(nil, &seq, h, &hdr, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tiles := make([][]byte, hdr.TileInfo.NumTiles())
+	for i := range tiles {
+		tiles[i] = []byte{0x80}
+	}
+	if payload, err = av1.AppendTileGroup(payload, &hdr, 0, tiles, true); err != nil {
+		t.Fatal(err)
+	}
+	data := av1.AppendOBU(nil, av1.OBUHeader{Type: av1.OBUSequenceHeader}, seqPayload)
+	return item(&av1.Encoded{Sequence: &seq, Data: av1.AppendOBU(data, h, payload)})
+}
+
+// uniformTiles returns the tile info of tile_info() (AV1 Section 5.9.15)
+// for a frame of miCols × miRows mode info units in 64 × 64
+// superblocks, with uniform_tile_spacing_flag set and as few tiles as
+// MAX_TILE_WIDTH and MAX_TILE_AREA allow, each of whose sizes but the
+// last's is coded in one byte.
+func uniformTiles(miCols, miRows int) av1.TileInfo {
+	const sbShift, maxTileWidthSb, maxTileAreaSb = 4, 4096 >> 6, 4096 * 2304 >> 12
+	tileLog2 := func(blkSize, target int) int {
+		k := 0
+		for blkSize<<k < target {
+			k++
+		}
+		return k
+	}
+	starts := func(n, log2, mi int) []int {
+		size := (n + 1<<log2 - 1) >> log2
+		var s []int
+		for sb := 0; sb < n; sb += size {
+			s = append(s, sb<<sbShift)
+		}
+		return append(s, mi)
+	}
+	sbCols, sbRows := (miCols+15)>>sbShift, (miRows+15)>>sbShift
+	colsLog2 := tileLog2(maxTileWidthSb, sbCols)
+	rowsLog2 := max(tileLog2(maxTileAreaSb, sbRows*sbCols)-colsLog2, 0)
+	ti := av1.TileInfo{
+		UniformSpacing: true, TileColsLog2: colsLog2, TileRowsLog2: rowsLog2,
+		MiColStarts: starts(sbCols, colsLog2, miCols), MiRowStarts: starts(sbRows, rowsLog2, miRows),
+	}
+	ti.TileCols, ti.TileRows = len(ti.MiColStarts)-1, len(ti.MiRowStarts)-1
+	if ti.NumTiles() > 1 {
+		ti.TileSizeBytes = 1
+	}
+	return ti
+}
+
+// TestDecodeConfigLargestImage checks the check that the package
+// documentation asks a caller decoding untrusted input to make before
+// Decode: files of a few hundred bytes that declare a frame of 2²⁶ luma
+// samples, the most that Decode decodes, report its size through
+// DecodeFrameConfig, and the size of the image through DecodeConfig,
+// without allocating for it, with an alpha image of the same size as
+// well. A clean aperture of one pixel makes the image that small but not
+// the frame. A frame of more samples returns the UnsupportedError of
+// Decode from both too, so that the size DecodeFrameConfig reports never
+// exceeds the limit.
+func TestDecodeConfigLargestImage(t *testing.T) {
+	ycc := image.NewYCbCr(image.Rect(0, 0, 16, 16), image.YCbCrSubsampleRatio420)
+	gray := image.NewGray(image.Rect(0, 0, 16, 16))
+	for _, tc := range []struct {
+		name                    string
+		width, height, bitDepth int
+		color, alpha            image.Image
+		crop                    bool
+		model                   color.Model // nil for an UnsupportedError
+	}{
+		{"8-bit 8192 × 8192", 8192, 8192, 8, ycc, nil, false, color.YCbCrModel},
+		{"10-bit 8192 × 8192 with alpha", 8192, 8192, 10, ycc, gray, false, color.NRGBA64Model},
+		{"8-bit monochrome 65536 × 1024", 65536, 1024, 8, gray, nil, false, color.GrayModel},
+		{"8-bit 8192 × 8192 cropped to 1 × 1", 8192, 8192, 8, ycc, gray, true, color.NYCbCrAModel},
+		{"8-bit 8192 × 8193", 8192, 8193, 8, ycc, nil, false, nil},
+		{"8-bit 65536 × 65536 with alpha", 65536, 65536, 8, ycc, gray, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := encodedFile(t, ycc)
+			p := largeItem(t, tc.color, tc.width, tc.height, tc.bitDepth)
+			f.Primary.Width, f.Primary.Height, f.Primary.Config, f.Primary.Data = p.Width, p.Height, p.Config, p.Data
+			if tc.alpha != nil {
+				a := largeItem(t, tc.alpha, tc.width, tc.height, tc.bitDepth)
+				f.Alpha = &a
+			}
+			wantW, wantH := tc.width, tc.height
+			if tc.crop {
+				f.Primary.Transforms = []heif.Transform{clap(image.Rect(0, 0, 1, 1), tc.width, tc.height)}
+				f.Alpha.Transforms = f.Primary.Transforms
+				wantW, wantH = 1, 1
+			}
+			data := writeFile(t, f)
+
+			for _, d := range []struct {
+				name          string
+				decode        func(io.Reader) (image.Config, error)
+				width, height int
+			}{
+				{"DecodeConfig", DecodeConfig, wantW, wantH},
+				{"DecodeFrameConfig", DecodeFrameConfig, tc.width, tc.height},
+			} {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				c, err := d.decode(bytes.NewReader(data))
+				runtime.ReadMemStats(&after)
+				if tc.model == nil {
+					var ue UnsupportedError
+					if !errors.As(err, &ue) {
+						t.Errorf("%s of %d bytes: %v, want an UnsupportedError", d.name, len(data), err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("%s of %d bytes: %v", d.name, len(data), err)
+				}
+				if c.Width != d.width || c.Height != d.height || c.ColorModel != tc.model {
+					t.Errorf("%s = %d × %d %v, want %d × %d %v", d.name, c.Width, c.Height, c.ColorModel, d.width, d.height, tc.model)
+				}
+				if n := after.TotalAlloc - before.TotalAlloc; n > 1<<16 {
+					t.Errorf("%s allocated %d bytes for a %d-byte file", d.name, n, len(data))
+				}
+			}
+			if tc.model == nil {
+				var ue UnsupportedError
+				if _, err := Decode(bytes.NewReader(data)); !errors.As(err, &ue) {
+					t.Errorf("Decode of %d bytes: %v, want an UnsupportedError", len(data), err)
+				}
+			}
+		})
+	}
+}
+
+// maxDecodeBytes is the most that Decode allocates for each pixel of the
+// frame with its sides rounded up to multiples of 128, besides the file,
+// as the package documentation states: up to 24 for each of the colour
+// and the alpha frames, which TestDecodeMemory in internal/av1 checks on
+// the frames that take the most, 8 for the conversion, and 8 for the
+// copy that a transformative property makes.
+const maxDecodeBytes = 24 + 24 + 8 + 8
+
+// TestDecodeMemory checks maxDecodeBytes on the files under testdata,
+// which avifenc wrote with each conversion, alpha, 10 bits, film grain,
+// tiles and the transformative properties, and on those that Encode
+// writes for the images of the corpus with alpha.
+func TestDecodeMemory(t *testing.T) {
+	if raceEnabled {
+		t.Skip("measures allocations, which the race detector adds to")
+	}
+	files := map[string][]byte{}
+	for _, fx := range fixtures {
+		if fx.typ != "" {
+			files[fx.name] = readFixture(t, fx.name)
+		}
+	}
+	for _, c := range testCorpus() {
+		if c.Kind == imagetest.Alpha {
+			files[c.Name] = encodeBytes(t, c.Image, nil)
+		}
+	}
+	for name, data := range files {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := Decode(bytes.NewReader(data))
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := DecodeFrameConfig(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pixels := uint64((c.Width+127)&^127) * uint64((c.Height+127)&^127)
+			n := after.TotalAlloc - before.TotalAlloc
+			if n > maxDecodeBytes*pixels+2*uint64(len(data)) {
+				t.Errorf("Decode allocated %d bytes for a %d-byte file, %.2f per pixel of the frame rounded up to superblocks, want at most %d", n, len(data), float64(n)/float64(pixels), maxDecodeBytes)
+			}
+		})
+	}
 }
