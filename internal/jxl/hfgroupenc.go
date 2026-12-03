@@ -60,6 +60,7 @@ type quantizedFrame struct {
 	groups []HFGroup
 	lf     [3]Plane
 	types  []TransformType
+	tiles  colorTiles
 }
 
 // noVarblock marks, in quantizedFrame.types, a block that is not the
@@ -70,20 +71,24 @@ const noVarblock = numTransformTypes
 // layout d, whose X, Y and B are xyb, of d.Width × d.Height samples each,
 // and whose varblocks all have quantisation quant: in each group, the
 // varblocks of each area of 4 × 4 blocks that an hfEncoder chooses with
-// the steps of dq and the steps lfSteps of the LF image, quantised as it quantises them, and the LF samples of
-// their blocks. It returns errHFRange for a coefficient beyond
+// the steps of dq and the steps lfSteps of the LF image, quantised as it quantises them, the LF samples of
+// their blocks, and the factors of the colour correlation of each tile
+// that fitTile fits. It returns errHFRange for a coefficient beyond
 // maxHFCoefficient or that is not finite.
 //
-// The areas are chosen a row of a group at a time, whose varblocks are
-// then put in the raster order of their first blocks, so that the
-// encoder holds the candidates of one row of areas at once.
+// The areas are chosen a tile of 2 × 2 areas at a time, and fitTile
+// then fits the colour correlation of the tile to its varblocks and
+// quantises their X and B again. The tiles are taken a row of a group at
+// a time, whose varblocks are then put in the raster order of their
+// first blocks. The encoder holds the candidates of one area at a time,
+// and the varblocks chosen in one row of tiles.
 func quantizeHF(xyb *[3]Plane, d *FrameDimensions, dq *dequantizer, lfSteps [3]float32, quant int32) (*quantizedFrame, error) {
 	e, err := newHFEncoder(xyb, d, dq, lfSteps, quant)
 	if err != nil {
 		return nil, err
 	}
 	bx, by := int(d.BlocksX), int(d.BlocksY)
-	qf := &quantizedFrame{groups: make([]HFGroup, d.NumGroups()), types: make([]TransformType, bx*by)}
+	qf := &quantizedFrame{groups: make([]HFGroup, d.NumGroups()), types: make([]TransformType, bx*by), tiles: e.tiles}
 	for c := range qf.lf {
 		qf.lf[c] = Plane{Width: bx, Height: by, Pix: make([]float32, bx*by)}
 	}
@@ -100,11 +105,24 @@ func quantizeHF(xyb *[3]Plane, d *FrameDimensions, dq *dequantizer, lfSteps [3]f
 		for c := range g.Coeffs {
 			g.Coeffs[c] = make([]int32, 0, 64*g.Width*g.Height)
 		}
-		for y0 := g.Y0; y0 < g.Y0+g.Height; y0 += areaBlocks {
-			e.reset()
+		for ty := g.Y0; ty < g.Y0+g.Height; ty += colorTileBlocks {
+			e.resetKept()
 			row = row[:0]
-			for x0 := g.X0; x0 < g.X0+g.Width; x0 += areaBlocks {
-				if row, err = e.chooseArea(x0, y0, row); err != nil {
+			for tx := g.X0; tx < g.X0+g.Width; tx += colorTileBlocks {
+				n := len(row)
+				for y0 := ty; y0 < min(ty+colorTileBlocks, g.Y0+g.Height); y0 += areaBlocks {
+					for x0 := tx; x0 < min(tx+colorTileBlocks, g.X0+g.Width); x0 += areaBlocks {
+						e.reset()
+						a := len(row)
+						if row, err = e.chooseArea(x0, y0, row); err != nil {
+							return nil, err
+						}
+						for j := a; j < len(row); j++ {
+							row[j] = e.keep(row[j])
+						}
+					}
+				}
+				if err := e.fitTile(tx, ty, row[n:]); err != nil {
 					return nil, err
 				}
 			}

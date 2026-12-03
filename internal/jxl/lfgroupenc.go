@@ -92,11 +92,12 @@ func quantizeLF(means *[3]Plane, q *quantizer) ([3]Channel, error) {
 // may be.
 //
 // The HF metadata codes the number of varblocks that start in the LF
-// group less 1, and four channels: colour correlation factors of 0 for X
-// and for B in every tile, the transform type and the quantisation less
+// group less 1, and four channels: the factors of the colour correlation
+// of X and of B of each tile of the LF group, taken from tiles, those of
+// the frame, the transform type and the quantisation less
 // 1 of each varblock, in the raster order of their first blocks, and the
 // sharpness of each block, 0, which no filter uses.
-func writeLFGroup(w *bitWriter, d *FrameDimensions, i int, lf *[3]Channel, types []TransformType, quant int32) {
+func writeLFGroup(w *bitWriter, d *FrameDimensions, i int, lf *[3]Channel, types []TransformType, tiles *colorTiles, quant int32) {
 	gd := int(d.GroupDim)
 	gx, gy := i%int(d.LFGroupsX), i/int(d.LFGroupsX)
 	x0, y0 := gx*gd, gy*gd
@@ -141,9 +142,17 @@ func writeLFGroup(w *bitWriter, d *FrameDimensions, i int, lf *[3]Channel, types
 	for j := range count {
 		varblocks.Pix[count+j] = quant - 1
 	}
+	yToX := Channel{Width: tilesX, Height: tilesY, HShift: 3, VShift: 3, Pix: make([]int32, tilesX*tilesY)}
+	yToB := Channel{Width: tilesX, Height: tilesY, HShift: 3, VShift: 3, Pix: make([]int32, tilesX*tilesY)}
+	tx0, ty0 := x0/colorTileBlocks, y0/colorTileBlocks
+	for y := range tilesY {
+		row := (ty0+y)*tiles.tilesX + tx0
+		copy(yToX.Pix[y*tilesX:(y+1)*tilesX], tiles.x[row:])
+		copy(yToB.Pix[y*tilesX:(y+1)*tilesX], tiles.b[row:])
+	}
 	chans := []Channel{
-		{Width: tilesX, Height: tilesY, HShift: 3, VShift: 3, Pix: make([]int32, tilesX*tilesY)},
-		{Width: tilesX, Height: tilesY, HShift: 3, VShift: 3, Pix: make([]int32, tilesX*tilesY)},
+		yToX,
+		yToB,
 		varblocks,
 		{Width: width, Height: height, Pix: make([]int32, blocks)},
 	}

@@ -30,16 +30,17 @@ import (
 // ReconstructColor read them, with a deliberately restricted set of
 // coding tools, for the reasons PATENTS.md gives: every varblock is a
 // DCT of 8 to 32 pixels a side, of one or two squares, every varblock of
-// a frame has the same quantisation, the quantisation tables,
-// coefficient orders and colour correlation are the defaults, none
-// estimated from the image, and the frame has neither the Gabor-like
-// transform nor the edge-preserving filter. This file writes the headers
-// of an XYB image, the frame header, its table of contents and LfGlobal,
-// and maps a quality to the quantiser; varblockenc.go chooses the
-// varblocks, idctenc.go transforms them, hfgroupenc.go quantises them
-// and gives the symbols of their HF coefficients, lfgroupenc.go writes
-// the LF groups, hfglobalenc.go HfGlobal and the groups, and the Modular
-// encoder the extra channels.
+// a frame has the same quantisation, the quantisation tables and
+// coefficient orders are the defaults, none estimated from the image,
+// the colour correlation of each tile is fitted by robust least squares,
+// and the frame has neither the Gabor-like transform nor the
+// edge-preserving filter. This file writes the headers of an XYB image,
+// the frame header, its table of contents and LfGlobal, fits the colour
+// correlation of each tile, and maps a quality to the quantiser;
+// varblockenc.go chooses the varblocks, idctenc.go transforms them,
+// hfgroupenc.go quantises them and gives the symbols of their HF
+// coefficients, lfgroupenc.go writes the LF groups, hfglobalenc.go
+// HfGlobal and the groups, and the Modular encoder the extra channels.
 
 // writeVarDCTFrame writes the only frame of an XYB image of metadata m and
 // the given size, whose X, Y and B are xyb, of size.Width × size.Height
@@ -198,14 +199,174 @@ func checkQuantization(q quantizer, quant int32) error {
 // writeVarDCTLFGlobal writes LfGlobal of an XYB VarDCT frame up to its
 // Modular streams, as readLFGlobal and readVarDCT read it: the default
 // LF dequantisation factors, the quantiser q, the default block context
-// map and the default colour correlation. encodeExtraChannels gives the
-// rest.
+// map and the default colour correlation, whose colour factor of 84,
+// which gives the factors of the tiles their steps, made the files
+// smaller on the benchmark corpus than finer ones did.
+// encodeExtraChannels gives the rest.
 func writeVarDCTLFGlobal(w *bitWriter, q quantizer) {
 	w.bool(true) // the default LF dequantisation factors
 	w.u32(globalScaleDist, q.globalScale)
 	w.u32(quantLFDist, q.quantLF)
 	w.bool(true) // the default block context map
 	w.bool(true) // the default colour correlation
+}
+
+// colorTiles holds the factors of the colour correlation of X and of B
+// of each tile of colorTileBlocks × colorTileBlocks blocks of a frame,
+// tilesX across, row by row, as the HF metadata codes them.
+type colorTiles struct {
+	tilesX int
+	x, b   []int32
+}
+
+// Constants of fitTile, each chosen once on the benchmark corpus with
+// BenchmarkJXLSize, the same for every tile, image and quality.
+const (
+	// colorRidge is the weight, in squared steps, with which fitTile
+	// pulls the ratios of a tile towards those of the default colour
+	// correlation: the fit takes it as that much more of a dequantised Y
+	// whose X and B the default ratios predict exactly. A tile whose Y
+	// holds little keeps the default factors, which the decoder
+	// predicts better than a ratio fitted to a few coefficients, and
+	// whose HF metadata codes them in fewer bits.
+	colorRidge = 128
+	// colorHuberSteps is the error, in steps, beyond which fitTile
+	// weighs an error by its magnitude rather than its square, and
+	// colorFitIterations the number of times it fits the ratio again
+	// with the weights of the errors of the ratio before.
+	colorHuberSteps    = 0.25
+	colorFitIterations = 4
+)
+
+// fitTile sets the factors of the colour correlation of the tile whose
+// first block is at tx, ty from vbs, the varblocks chosen for it, and
+// quantises their X and B again with them, which hfEncoder chose and
+// quantised with the default ratios (Sneyers et al. 2025, Section 6.3).
+// Y, which the decoder does not predict, is quantised as it was.
+//
+// For each of X and B, the ratio r to Y minimises
+//
+//	Σ_k ρ((c_k − r·ŷ_k) / s_k) + colorRidge · (r − r₀)²
+//
+// over the HF coefficients c_k of the channel in the varblocks, ŷ_k the
+// dequantised Y at the same position, which the decoder multiplies by
+// the ratio, s_k the step of the channel at it, so that each error is
+// counted in steps, as quantisation counts it, and r₀ the ratio of the
+// default colour correlation. ρ is Huber's loss, the square of an error
+// up to colorHuberSteps and linear beyond it, so that the few large
+// coefficients, whose quantisation error the ratio hardly changes, do
+// not pull the ratio away from the many small ones that the dead zone
+// sets to 0, whose error is all that the ratio leaves of them. The
+// ratio is found by iteratively reweighted least squares from r₀: each
+// of colorFitIterations steps solves the weighted least squares
+//
+//	r = (Σ_k w_k·c_k·ŷ_k / s_k² + colorRidge·r₀) / (Σ_k w_k·ŷ_k² / s_k² + colorRidge)
+//
+// with w_k = min(1, colorHuberSteps / |e_k|) for the error e_k, in
+// steps, of the ratio of the step before. colorFactorOf rounds the
+// ratio to the nearest factor of a byte that the HF metadata codes. It
+// returns errHFRange for a coefficient beyond maxHFCoefficient or that
+// is not finite.
+func (e *hfEncoder) fitTile(tx, ty int, vbs []codedVarblock) error {
+	// The HF coefficients of X and B and the dequantised Y of the
+	// varblocks, one after another.
+	off := 0
+	for i := range vbs {
+		cv := &vbs[i]
+		bw, bh := cv.v.Type.Blocks()
+		size := 64 * bw * bh
+		steps, err := e.stepsOf(cv.v.Type)
+		if err != nil {
+			return err
+		}
+		// The quantised Y is 0 at the lowest frequencies, which are left
+		// to the LF image, and so is the dequantised Y.
+		yRec := e.fit[1][off : off+size]
+		for k, q := range cv.q[1] {
+			yRec[k] = e.dq.bias(1, q) * steps[1][k]
+		}
+		for _, c := range [...]int{0, 2} {
+			forwardDCT(&e.xyb[c], 8*cv.v.X, 8*cv.v.Y, 8*bh, 8*bw, e.fit[c][off:off+size], e.fitScratch)
+		}
+		off += size
+	}
+	tile := ty/colorTileBlocks*e.tiles.tilesX + tx/colorTileBlocks
+	factors := [3]*int32{&e.tiles.x[tile], nil, &e.tiles.b[tile]}
+	bases := [3]float32{e.cfl.baseX, 0, e.cfl.baseB}
+	for _, c := range [...]int{0, 2} {
+		r0 := float64(bases[c])
+		r := r0
+		for range colorFitIterations {
+			var cy, yy float64
+			off := 0
+			for i := range vbs {
+				size := len(vbs[i].q[c])
+				steps, err := e.stepsOf(vbs[i].v.Type)
+				if err != nil {
+					return err
+				}
+				st, coeffs, yRec := steps[c], e.fit[c][off:off+size], e.fit[1][off:off+size]
+				for k, y := range yRec {
+					if y == 0 {
+						continue
+					}
+					s, v, y := float64(st[k]), float64(coeffs[k]), float64(y)
+					w := 1 / (s * s)
+					if d := math.Abs(v-r*y) / s; d > colorHuberSteps {
+						w *= colorHuberSteps / d
+					}
+					cy += w * v * y
+					yy += w * y * y
+				}
+				off += size
+			}
+			r = (cy + colorRidge*r0) / (yy + colorRidge)
+		}
+		*factors[c] = colorFactorOf(r, r0, &e.cfl)
+	}
+	xRatio, bRatio := e.cfl.ratios(e.tiles.x[tile], e.tiles.b[tile])
+	ratios := [3]float32{xRatio, 0, bRatio}
+	off = 0
+	for i := range vbs {
+		cv := &vbs[i]
+		bw, bh := cv.v.Type.Blocks()
+		size := 64 * bw * bh
+		small, large := min(bw, bh), max(bw, bh)
+		w := 8 * large
+		steps, err := e.stepsOf(cv.v.Type)
+		if err != nil {
+			return err
+		}
+		yRec := e.fit[1][off : off+size]
+		for _, c := range [...]int{0, 2} {
+			coeffs, q, st := e.fit[c][off:off+size], cv.q[c], steps[c]
+			// The lowest frequencies, the first large of each of the
+			// first small rows, are left as they are, at 0.
+			for a := range 8 * small {
+				k := a * w
+				if a < small {
+					k += large
+				}
+				if _, err := e.quantize(c, ratios[c], coeffs[k:(a+1)*w], q[k:(a+1)*w], st[k:(a+1)*w], yRec[k:(a+1)*w]); err != nil {
+					return err
+				}
+			}
+		}
+		off += size
+	}
+	return nil
+}
+
+// colorFactorOf returns the factor of a byte, of the colour correlation
+// cfl, of the ratio r of a channel whose base is base: (r − base) ·
+// colorFactor rounded to the nearest integer and clamped to -128 to 127,
+// or 0, the default, if it is not a number.
+func colorFactorOf(r, base float64, cfl *colorCorrelation) int32 {
+	f := math.Round((r - base) * float64(cfl.colorFactor))
+	if math.IsNaN(f) {
+		return 0
+	}
+	return int32(min(max(f, -128), 127))
 }
 
 // encodeLF returns the LfGlobal section, up to its Modular streams, and
@@ -225,7 +386,7 @@ func encodeLF(qf *quantizedFrame, d *FrameDimensions, q quantizer, quant int32) 
 	sections := []*bitWriter{global}
 	for i := range int(d.NumLFGroups()) {
 		w := new(bitWriter)
-		writeLFGroup(w, d, i, &lf, qf.types, quant)
+		writeLFGroup(w, d, i, &lf, qf.types, &qf.tiles, quant)
 		sections = append(sections, w)
 	}
 	return sections, nil
