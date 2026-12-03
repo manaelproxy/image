@@ -30,17 +30,19 @@ import (
 // ReconstructColor read them, with a deliberately restricted set of
 // coding tools, for the reasons PATENTS.md gives: every varblock is a
 // DCT of 8 to 32 pixels a side, of one or two squares, every varblock of
-// a frame has the same quantisation, the quantisation tables and
-// coefficient orders are the defaults, none estimated from the image,
-// the colour correlation of each tile is fitted by robust least squares,
-// and the frame has neither the Gabor-like transform nor the
-// edge-preserving filter. This file writes the headers of an XYB image,
-// the frame header, its table of contents and LfGlobal, fits the colour
+// a frame has the same quantisation, the quantisation tables are the
+// defaults, none estimated from the image, the coefficient orders are
+// sorted by the counts of non-zero coefficients of the frame, the colour
+// correlation of each tile is fitted by robust least squares, and the
+// frame has neither the Gabor-like transform nor the edge-preserving
+// filter. This file writes the headers of an XYB image, the frame
+// header, its table of contents and LfGlobal, fits the colour
 // correlation of each tile, and maps a quality to the quantiser;
 // varblockenc.go chooses the varblocks, idctenc.go transforms them,
 // hfgroupenc.go quantises them and gives the symbols of their HF
-// coefficients, lfgroupenc.go writes the LF groups, hfglobalenc.go
-// HfGlobal and the groups, and the Modular encoder the extra channels.
+// coefficients, lfgroupenc.go writes the LF groups, coefforderenc.go
+// permutes the coefficient orders, hfglobalenc.go HfGlobal and the
+// groups, and the Modular encoder the extra channels.
 
 // writeVarDCTFrame writes the only frame of an XYB image of metadata m and
 // the given size, whose X, Y and B are xyb, of size.Width × size.Height
