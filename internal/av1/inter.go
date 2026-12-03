@@ -30,10 +30,11 @@ package av1
 // predicts from one reference frame may blend its prediction with an
 // intra prediction, or with overlapped block motion compensation blend
 // it with predictions from the motion vectors of the blocks above and to
-// the left. The syntax of warped motion, which a later part of the
-// decoder adds, is read where it is coded, and a block that uses it
-// returns an UnsupportedError; the writing direction codes that it is
-// not used.
+// the left, or predict it by a local warp, an affine model fitted to
+// the motion vectors of the blocks around it that predict from the same
+// reference frame. A block of GLOBALMV or GLOBAL_GLOBALMV is predicted
+// by the warp of the global motion of its reference frame, where that
+// is other than a translation.
 // A reference frame may be of another size than the frame, as
 // frame_size_with_refs() and superres code it, which the inter
 // prediction scales.
@@ -291,13 +292,6 @@ func (t *tileCoder) interBlockModeInfo() {
 	if t.err != nil {
 		return
 	}
-	if t.globalWarp() {
-		// The block warp process of Section 7.11.3.5 may predict it; a
-		// reference frame that is_scaled() is predicted from by the
-		// motion vector that global motion gives the block.
-		t.err = UnsupportedError("warped motion")
-		return
-	}
 	t.interIntra()
 	if t.err != nil {
 		return
@@ -333,26 +327,6 @@ func (t *tileCoder) interBlockModeInfo() {
 		}
 		u.obmc += b2i(b.motionMode == motionOBMC)
 	}
-}
-
-// globalWarp reports whether the block warp process of Section 7.11.3.5
-// may predict a list of the current block from global motion, which
-// the inter prediction process of Section 7.11.3.1 chooses by the
-// condition of useWarp equal to 2 before it knows whether the warp is
-// valid: a block of GLOBALMV or GLOBAL_GLOBALMV of 8 × 8 samples or
-// more, without force_integer_mv, whose reference frame has global
-// motion other than a translation and is not is_scaled().
-func (t *tileCoder) globalWarp() bool {
-	h, b := t.f.hdr, &t.b
-	if b.yMode != globalMV && b.yMode != globalGlobalMV || h.ForceIntegerMV || blockWidth(b.miSize) < 8 || blockHeight(b.miSize) < 8 {
-		return false
-	}
-	for list := range 1 + b2i(t.isCompound()) {
-		if ref := b.refFrame[list]; h.GmType[ref] > Translation && !t.isScaled(ref) {
-			return true
-		}
-	}
-	return false
 }
 
 // readRefFrames codes read_ref_frames(), Section 5.11.25, and sets
@@ -742,16 +716,16 @@ func (t *tileCoder) interIntra() {
 // codes none, and otherwise use_obmc, which selects OBMC or SIMPLE, or,
 // where the find warp samples process of Section 7.10.4 finds samples
 // and the frame allows local warped motion from the reference frame,
-// motion_mode. A block of LOCALWARP returns an UnsupportedError. When
-// writing, motion_mode is that of the block, which must be SIMPLE where
-// the syntax codes none and OBMC or SIMPLE where it codes use_obmc.
+// motion_mode. When writing, motion_mode is that of the block, which
+// must be SIMPLE where the syntax codes none and OBMC or SIMPLE where it
+// codes use_obmc.
 func (t *tileCoder) motionMode() {
-	h, b := t.f.hdr, &t.b
+	b := &t.b
 	want := b.motionMode
 	b.motionMode = motionSimple
 	if t.readsMotionMode() {
 		t.findWarpSamples()
-		if h.ForceIntegerMV || t.warp.n == 0 || !h.AllowWarpedMotion || t.isScaled(b.refFrame[0]) {
+		if !t.allowsLocalWarp() {
 			if t.symbol(t.cdf.useOBMC[b.miSize][:], b2i(want == motionOBMC)) == 1 {
 				b.motionMode = motionOBMC
 			}
@@ -765,9 +739,17 @@ func (t *tileCoder) motionMode() {
 	if t.enc != nil && b.motionMode != want {
 		panic("av1: encoder chose a motion_mode the syntax cannot code")
 	}
-	if b.motionMode == motionLocalWarp {
-		t.err = UnsupportedError("warped motion")
-	}
+}
+
+// allowsLocalWarp reports whether read_motion_mode() of Section 5.11.27
+// codes motion_mode rather than use_obmc for the current block, which
+// readsMotionMode finds codes one of them, once findWarpSamples has
+// found its samples: whether LOCALWARP may be coded, with samples,
+// without force_integer_mv, in a frame that allows warped motion, from
+// a reference frame that is not is_scaled().
+func (t *tileCoder) allowsLocalWarp() bool {
+	h := t.f.hdr
+	return !h.ForceIntegerMV && t.warp.n > 0 && h.AllowWarpedMotion && !t.isScaled(t.b.refFrame[0])
 }
 
 // readsMotionMode reports whether read_motion_mode() of Section 5.11.27
@@ -791,9 +773,9 @@ func (t *tileCoder) readsMotionMode() bool {
 }
 
 // compoundType codes read_compound_type( isCompound ), Section 5.11.29,
-// for a block that does not use LOCALWARP, and sets comp_group_idx,
-// compound_idx and compound_type: COMPOUND_AVERAGE for skip mode; for a
-// compound block, with comp_group_idx 0, COMPOUND_AVERAGE or
+// and sets comp_group_idx, compound_idx and compound_type:
+// COMPOUND_AVERAGE for skip mode; for a compound block, with
+// comp_group_idx 0, COMPOUND_AVERAGE or
 // COMPOUND_DISTANCE by compound_idx, and with comp_group_idx 1
 // COMPOUND_WEDGE, with wedge_index and wedge_sign, or COMPOUND_DIFFWTD,
 // with mask_type; and for another, COMPOUND_WEDGE or COMPOUND_INTRA by
@@ -909,11 +891,11 @@ func (t *tileCoder) interpFilters() {
 		b.interpFilter = [2]InterpolationFilter{h.InterpolationFilter, h.InterpolationFilter}
 		return
 	}
-	// needs_interp_filter(), without LOCALWARP.
+	// needs_interp_filter().
 	large := min(blockWidth(b.miSize), blockHeight(b.miSize)) >= 8
 	needs := true
 	switch {
-	case b.skipMode:
+	case b.skipMode, b.motionMode == motionLocalWarp:
 		needs = false
 	case large && b.yMode == globalMV:
 		needs = h.GmType[b.refFrame[0]] == Translation

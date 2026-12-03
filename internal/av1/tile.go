@@ -412,6 +412,13 @@ type tileCoder struct {
 	// block, and warp that of the find warp samples process.
 	stack refStack
 	warp  warpSamples
+	// localWarp is LocalWarpParams of a block of motion_mode LOCALWARP,
+	// which the warp estimation process sets before its prediction,
+	// localShear the shears that the setup shear process derives from
+	// them, and localValid LocalValid, which both set.
+	localWarp  [6]int32
+	localShear shear
+	localValid bool
 	// aboveRef and leftRef are AboveRefFrame and LeftRefFrame, and
 	// aboveSegPred and leftSegPred AboveSegPredContext and
 	// LeftSegPredContext, which only an inter frame reads, with room for
@@ -1385,7 +1392,11 @@ type intraToolUse struct {
 	// wedgeInterIntra those of them with wedge_interintra. obmc counts
 	// the blocks of motion_mode OBMC, and motionModeOBMC those of them
 	// that code it with motion_mode rather than use_obmc, where the
-	// frame allows local warped motion.
+	// frame allows local warped motion. localWarp counts the blocks of
+	// motion_mode LOCALWARP, localValid those of them whose LocalValid
+	// is 1, which the block warp process predicts, and globalWarp the
+	// blocks that it predicts from the global motion of a reference
+	// frame.
 	compoundModes   [compoundModes]int
 	distance        int
 	unidirectional  int
@@ -1395,6 +1406,9 @@ type intraToolUse struct {
 	wedgeInterIntra int
 	obmc            int
 	motionModeOBMC  int
+	localWarp       int
+	localValid      int
+	globalWarp      int
 }
 
 // add adds the counts of o to u.
@@ -1435,6 +1449,9 @@ func (u *intraToolUse) add(o *intraToolUse) {
 	u.wedgeInterIntra += o.wedgeInterIntra
 	u.obmc += o.obmc
 	u.motionModeOBMC += o.motionModeOBMC
+	u.localWarp += o.localWarp
+	u.localValid += o.localValid
+	u.globalWarp += o.globalWarp
 }
 
 // decodeParams are the parameters of decodeTilesWith that the tests

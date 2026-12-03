@@ -28,16 +28,19 @@ import (
 	"crypto/md5"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"hash"
 	"image"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
+
+	xdraw "golang.org/x/image/draw"
+	"golang.org/x/image/math/f64"
 
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/heif"
@@ -1605,35 +1608,27 @@ func imageSamples(m image.Image) *ycbcr.Planes {
 	return p
 }
 
-// argonUnsupported are the UnsupportedErrors of the inter prediction
-// tools that av1.Decoder does not decode yet, with the issue that will
-// decode each: TestAV1DecodeArgon skips a stream that uses one.
-var argonUnsupported = map[av1.UnsupportedError]string{
-	"warped motion": "#327",
-}
-
 // TestAV1DecodeArgon decodes every stream of the Argon conformance suite
 // that scripts/install-argon-streams.sh installs, the AV1 Main profile
 // streams, with av1.Decoder, and checks the MD5 of what it outputs,
 // written as the suite's reference decoder writes it, against the
-// stream's reference MD5. A stream that uses one of the tools of
-// argonUnsupported is skipped once the decoder reaches it; every other
-// stream must match. It logs how many of the streams that match use
-// compound prediction, COMPOUND_DISTANCE, skip mode, masked compound
-// prediction, inter-intra prediction and OBMC.
+// stream's reference MD5: every stream must match. It logs how many of
+// them use compound prediction, COMPOUND_DISTANCE, skip mode, masked
+// compound prediction, inter-intra prediction, OBMC, LOCALWARP, with
+// LocalValid and without, and global motion that warps.
 func TestAV1DecodeArgon(t *testing.T) {
 	dir := argonDir(t)
 	streams, md5s := argonStreams(t)
 	var (
-		mu                           sync.Mutex
-		matched                      int
-		compound, distance, skipMode int
-		masked, interIntra, obmc     int
-		skipped                      = map[av1.UnsupportedError]int{}
+		mu                                sync.Mutex
+		matched                           int
+		compound, distance, skipMode      int
+		masked, interIntra, obmc          int
+		localWarp, localInvalid, globalWp int
 	)
 	t.Cleanup(func() {
-		t.Logf("%d streams match their MD5, %d of them with compound prediction, %d with COMPOUND_DISTANCE, %d with skip mode, %d with masked compound prediction, %d with inter-intra prediction and %d with OBMC; skipped for %v",
-			matched, compound, distance, skipMode, masked, interIntra, obmc, skipped)
+		t.Logf("%d streams match their MD5, %d of them with compound prediction, %d with COMPOUND_DISTANCE, %d with skip mode, %d with masked compound prediction, %d with inter-intra prediction, %d with OBMC, %d with LOCALWARP, %d with LOCALWARP whose LocalValid is 0, and %d with global motion that warps",
+			matched, compound, distance, skipMode, masked, interIntra, obmc, localWarp, localInvalid, globalWp)
 	})
 	for i, name := range streams {
 		t.Run(name, func(t *testing.T) {
@@ -1658,13 +1653,6 @@ func TestAV1DecodeArgon(t *testing.T) {
 			frames := 0
 			for n, tu := range units {
 				out, err := d.Decode(tu)
-				var ue av1.UnsupportedError
-				if errors.As(err, &ue) && argonUnsupported[ue] != "" {
-					mu.Lock()
-					skipped[ue]++
-					mu.Unlock()
-					t.Skipf("temporal unit %d of %d uses %s, which av1.Decoder does not decode until %s", n, len(units), ue, argonUnsupported[ue])
-				}
 				if err != nil {
 					t.Fatalf("temporal unit %d of %d: %v", n, len(units), err)
 				}
@@ -1694,6 +1682,9 @@ func TestAV1DecodeArgon(t *testing.T) {
 			}
 			interIntra += b2i(ii > 0)
 			obmc += b2i(u.OBMC > 0)
+			localWarp += b2i(u.LocalWarp > 0)
+			localInvalid += b2i(u.LocalWarp > u.LocalValid)
+			globalWp += b2i(u.GlobalWarp > 0)
 			mu.Unlock()
 		})
 	}
@@ -1796,10 +1787,9 @@ func hashRawVideo(w hash.Hash, p *ycbcr.Planes) {
 // av1CompoundOptions keeps, with the frames that lag-in-frames lets
 // libaom code before those it shows, which predict from later frames,
 // and one-sided compound prediction, inter-intra prediction, which
-// av1MaskedOptions keeps, OBMC, which av1OBMCOptions keeps, and the
-// inter prediction tools that av1.Decoder does not decode: warped and
-// global motion. They enable temporal motion vectors, which av1.Decoder
-// decodes.
+// av1MaskedOptions keeps, OBMC, which av1OBMCOptions keeps, and warped
+// and global motion, which av1WarpOptions keeps. They enable temporal
+// motion vectors.
 var av1InterOptions = []string{
 	"-a", "auto-alt-ref=0", "-a", "enable-onesided-comp=0", "-a", "enable-ref-frame-mvs=1",
 	"-a", "enable-obmc=0", "-a", "enable-warped-motion=0", "-a", "enable-global-motion=0",
@@ -1922,10 +1912,10 @@ func TestAV1DecodeInterAvifenc(t *testing.T) {
 }
 
 // av1CompoundOptions are the options of libaom, which avifenc passes it,
-// that leave out of an image sequence the inter prediction tools that
-// av1.Decoder does not decode, warped and global motion, and inter-intra
-// prediction and masked compound prediction, which av1MaskedOptions
-// keeps, and OBMC, which av1OBMCOptions keeps, but keep the frames that lag-in-frames lets
+// that leave out of an image sequence inter-intra prediction and masked
+// compound prediction, which av1MaskedOptions keeps, OBMC, which
+// av1OBMCOptions keeps, and warped and global motion, which
+// av1WarpOptions keeps, but keep the frames that lag-in-frames lets
 // libaom code before those it shows, which predict from later frames,
 // compound prediction from reference frames on both sides of a frame and
 // on one side, its distance weights, and temporal motion vectors.
@@ -2164,6 +2154,131 @@ func TestAV1DecodeOBMCAvifenc(t *testing.T) {
 	}
 }
 
+// av1WarpOptions are av1OBMCOptions with local warped motion and global
+// motion: every inter prediction tool of libaom.
+var av1WarpOptions = []string{
+	"-a", "enable-onesided-comp=1", "-a", "enable-dist-wtd-comp=1", "-a", "enable-masked-comp=1",
+	"-a", "enable-diff-wtd-comp=1", "-a", "enable-interinter-wedge=1",
+	"-a", "enable-interintra-comp=1", "-a", "enable-smooth-interintra=1", "-a", "enable-interintra-wedge=1",
+	"-a", "enable-ref-frame-mvs=1", "-a", "enable-obmc=1", "-a", "enable-warped-motion=1",
+	"-a", "enable-global-motion=1",
+}
+
+// TestAV1DecodeWarpedMotionAvifenc is TestAV1DecodeOBMCAvifenc with
+// av1WarpOptions, on frames panned across the photograph of the corpus
+// and on frames that zoom into the larger photograph and turn, from
+// which libaom finds global motion of rotation and zoom where it finds
+// none in the smaller frames: every frame of the image sequences that
+// avifenc (libaom) encodes with local warped motion and global motion
+// must equal what avifdec --index all (dav1d) decodes, and across the
+// sequences blocks of motion_mode LOCALWARP, blocks of GLOBALMV and
+// GLOBAL_GLOBALMV, and blocks warped by global motion must appear.
+func TestAV1DecodeWarpedMotionAvifenc(t *testing.T) {
+	var photo, castle image.Image
+	for _, c := range imagetest.Corpus() {
+		switch c.Name {
+		case "photo-rgba":
+			photo = c.Image
+		case "photo-nagoya-castle":
+			castle = c.Image
+		}
+	}
+	if photo == nil || castle == nil {
+		t.Fatal("no photo-rgba or photo-nagoya-castle in the corpus")
+	}
+	var mu sync.Mutex
+	var use av1.IntraToolUse
+	t.Cleanup(func() {
+		t.Logf("%d blocks of LOCALWARP, %d of them valid, %d of GLOBALMV, %d of GLOBAL_GLOBALMV, and %d warped by global motion",
+			use.LocalWarp, use.LocalValid, use.InterModes[2], use.CompoundModes[6], use.GlobalWarp)
+		if use.LocalValid == 0 || use.InterModes[2] == 0 || use.CompoundModes[6] == 0 || use.GlobalWarp == 0 {
+			t.Error("want blocks of LOCALWARP that warp, of GLOBALMV and GLOBAL_GLOBALMV, and warped by global motion")
+		}
+	})
+	pan, zoom := panFrames(photo, 12, 3, 2), zoomFrames(castle, 8)
+	for _, c := range []struct {
+		name   string
+		frames []image.Image
+		opts   []string
+	}{
+		{"420", pan, []string{"-y", "420"}},
+		{"420-10-bit", pan, []string{"-y", "420", "-d", "10"}},
+		{"400", pan, []string{"-y", "400"}},
+		{"400-10-bit", pan, []string{"-y", "400", "-d", "10"}},
+		{"tiles", pan, []string{"-y", "420", "--tilerowslog2", "1", "--tilecolslog2", "1"}},
+		{"q20", pan, []string{"-y", "420", "-q", "20"}},
+		{"q90", pan, []string{"-y", "420", "-q", "90"}},
+		{"s0", pan, []string{"-y", "420", "-s", "0"}},
+		{"zoom", zoom, []string{"-y", "420"}},
+		{"zoom-10-bit", zoom, []string{"-y", "420", "-d", "10"}},
+		{"zoom-400", zoom, []string{"-y", "400"}},
+		{"zoom-400-10-bit", zoom, []string{"-y", "400", "-d", "10"}},
+		{"zoom-s6", zoom, []string{"-y", "420", "-s", "6"}},
+		{"zoom-q20", zoom, []string{"-y", "420", "-q", "20"}},
+		{"zoom-tiles", zoom, []string{"-y", "420", "--tilerowslog2", "1", "--tilecolslog2", "1"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			opts := append(append([]string{"-q", "50", "-s", "3"}, c.opts...), av1WarpOptions...)
+			data := avifencEncodeFrames(t, c.frames, opts...)
+			got, u := decodeAV1Sequence(t, av1Samples(t, data))
+			want := avifdecFrames(t, data)
+			if len(got) != len(want) {
+				t.Fatalf("%d frames output, avifdec wrote %d", len(got), len(want))
+			}
+			for i := range got {
+				if diff := compareSamples(got[i], want[i]); diff != "" {
+					t.Errorf("frame %d: %s", i, diff)
+				}
+			}
+			t.Logf("%d inter blocks, %d of LOCALWARP, %d of them valid, %d warped by global motion", u.Inter, u.LocalWarp, u.LocalValid, u.GlobalWarp)
+			mu.Lock()
+			use.LocalWarp += u.LocalWarp
+			use.LocalValid += u.LocalValid
+			use.InterModes[2] += u.InterModes[2]
+			use.CompoundModes[6] += u.CompoundModes[6]
+			use.GlobalWarp += u.GlobalWarp
+			mu.Unlock()
+		})
+	}
+}
+
+// zoomFrames returns n frames of the middle of m, each zoomed in by 2%
+// and turned by half a degree from the one before, scaled bilinearly to
+// three quarters of the size of m in each direction, so that the motion
+// from one frame to the next is a rotation and zoom rather than a
+// translation.
+func zoomFrames(m image.Image, n int) []image.Image {
+	b := m.Bounds()
+	w, h := b.Dx()*3/4, b.Dy()*3/4
+	cx, cy := float64(b.Min.X)+float64(b.Dx())/2, float64(b.Min.Y)+float64(b.Dy())/2
+	frames := make([]image.Image, n)
+	for i := range frames {
+		scale := math.Pow(1.02, float64(-i))
+		angle := float64(i) * math.Pi / 360
+		cos, sin := math.Cos(angle)*scale, math.Sin(angle)*scale
+		// The transform from a sample of the frame to one of m, whose
+		// inverse Transform takes.
+		d2s := f64.Aff3{
+			cos, -sin, cx - cos*float64(w)/2 + sin*float64(h)/2,
+			sin, cos, cy - sin*float64(w)/2 - cos*float64(h)/2,
+		}
+		f := image.NewNRGBA(image.Rect(0, 0, w, h))
+		xdraw.BiLinear.Transform(f, invertAff3(d2s), m, b, xdraw.Src, nil)
+		frames[i] = f
+	}
+	return frames
+}
+
+// invertAff3 returns the inverse of the affine transform a.
+func invertAff3(a f64.Aff3) f64.Aff3 {
+	det := a[0]*a[4] - a[1]*a[3]
+	return f64.Aff3{
+		a[4] / det, -a[1] / det, (a[1]*a[5] - a[4]*a[2]) / det,
+		-a[3] / det, a[0] / det, (a[3]*a[2] - a[0]*a[5]) / det,
+	}
+}
+
 // av1SequenceAVIF returns an AVIF image sequence of one track, as
 // avifdec reads one, whose samples are the temporal units units of a
 // stream of the sequence header seq, of frames of width × height
@@ -2254,9 +2369,10 @@ func av1SequenceAVIF(seq *av1.SequenceHeader, width, height int, units [][]byte)
 // inter blocks, which libaom does not code, blocks with motion vector
 // candidates projected from the motion vectors of the reference frames,
 // compound blocks of every mode, pair of reference frames and
-// compound_type, and of skip mode, and blocks with inter-intra
-// prediction of every interintra_mode, with a wedge and without, which
-// the sequences of other tests reach too.
+// compound_type, and of skip mode, blocks with inter-intra prediction of
+// every interintra_mode, with a wedge and without, and blocks of OBMC,
+// of LOCALWARP and warped by global motion of rotation and zoom and of
+// affine type, which the sequences of other tests reach too.
 func TestAV1DecodeVariedInterAvifdec(t *testing.T) {
 	use, hdrs := decodeVariedInter(t, av1.EncodeVariedInter)
 	t.Logf("%+v; %s", use, hdrs.String())
@@ -2407,6 +2523,9 @@ func decodeVariedInter(t *testing.T, encode func([]image.Image, uint8, int, uint
 						use.WedgeInterIntra += u.WedgeInterIntra
 						use.OBMC += u.OBMC
 						use.MotionModeOBMC += u.MotionModeOBMC
+						use.LocalWarp += u.LocalWarp
+						use.LocalValid += u.LocalValid
+						use.GlobalWarp += u.GlobalWarp
 					})
 				}
 			}
@@ -2430,6 +2549,7 @@ func checkVariedInterUse(t *testing.T, use *av1.IntraToolUse) {
 		{"COMPOUND_DISTANCE", use.Distance}, {"two reference frames on the same side", use.Unidirectional}, {"skip mode", use.SkipMode},
 		{"COMPOUND_WEDGE", use.Wedge}, {"COMPOUND_DIFFWTD", use.DiffWtd}, {"inter-intra prediction with a wedge", use.WedgeInterIntra},
 		{"OBMC", use.OBMC}, {"OBMC coded by motion_mode", use.MotionModeOBMC},
+		{"LOCALWARP that warps", use.LocalValid}, {"a warp of global motion", use.GlobalWarp},
 	} {
 		if u.n == 0 {
 			t.Errorf("no block used %s", u.name)

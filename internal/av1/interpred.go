@@ -23,13 +23,14 @@ package av1
 // The inter prediction of an inter block of an inter frame from its
 // reference frames: compute_prediction() of Section 5.11.33 and the
 // inter prediction process of Section 7.11.3 for a block that predicts
-// by a translation from one reference frame, or from two whose
-// predictions it averages, weights by the distances of the reference
-// frames from the frame or blends with a wedge or by their difference,
-// and for a block that blends its prediction from one reference frame
-// with an intra prediction, or by OBMC with predictions from the motion
-// vectors of its neighbours, from reference frames of the frame's size
-// or of another, which the motion vector scaling process scales. The
+// by a translation, or by the warp of its global motion or of a local
+// model, from one reference frame, or from two whose predictions it
+// averages, weights by the distances of the reference frames from the
+// frame or blends with a wedge or by their difference, and for a block
+// that blends its prediction from one reference frame with an intra
+// prediction, or by OBMC with predictions from the motion vectors of
+// its neighbours, from reference frames of the frame's size or of
+// another, which the motion vector scaling process scales. The
 // block inter prediction process reads only the reference frames, which
 // nothing writes once they are saved, so that the tiles of a frame,
 // decoded at the same time, read the same samples.
@@ -46,8 +47,29 @@ package av1
 // process first, which the inter prediction blends with. A block of
 // motion_mode OBMC, of 8 × 8 luma samples or more too, is predicted
 // whole, and then blended by the overlapped motion compensation process.
+// A block of motion_mode LOCALWARP, which is of 8 × 8 luma samples or
+// more too, takes LocalWarpParams and LocalValid first, as the inter
+// prediction process does for its luma, which it predicts first.
 func (t *tileCoder) predictInterBlock() {
 	f, b := t.f, &t.b
+	if b.motionMode == motionLocalWarp {
+		t.localWarp, t.localValid = t.warpEstimation()
+		if t.localValid {
+			t.localShear, t.localValid = setupShear(&t.localWarp)
+		}
+		if t.uses != nil {
+			t.uses.localWarp++
+			t.uses.localValid += b2i(t.localValid)
+		}
+	}
+	if t.uses != nil && b.motionMode != motionLocalWarp {
+		for list := range 1 + b2i(t.isCompound()) {
+			if _, _, ok := t.warpParams(b.refFrame[list], blockWidth(b.miSize), blockHeight(b.miSize)); ok {
+				t.uses.globalWarp++
+				break
+			}
+		}
+	}
 	for p := range 1 + 2*b2i(b.hasChroma) {
 		subX, subY := f.planeSubsampling(p)
 		planeSz := subsampledSize[b.miSize][subX][subY]
@@ -116,11 +138,13 @@ func (t *tileCoder) predictInterIntra(p int, planeSz blockSize, x, y int) {
 // predictInter is the inter prediction process of Section 7.11.3.1 for
 // the region of plane of w × h samples at x, y of CurrFrame, with the
 // motion vector information at mode info position candRow, candCol, of
-// a block that predicts without warp from one reference frame, or from
-// two whose predictions the current block blends by its compound_type:
-// the rounding variables derivation process of Section 7.11.3.2, the
-// motion vector scaling process of Section 7.11.3.3 and the block inter
-// prediction process of Section 7.11.3.4 for each reference frame, the
+// a block that predicts from one reference frame, or from two whose
+// predictions the current block blends by its compound_type: the
+// rounding variables derivation process of Section 7.11.3.2, and for
+// each reference frame the block warp process of Section 7.11.3.5
+// where predictList finds that it predicts, and otherwise the motion
+// vector scaling process of Section 7.11.3.3 and the block inter
+// prediction process of Section 7.11.3.4, the
 // distance weights process of Section 7.11.3.15 for COMPOUND_DISTANCE,
 // and for the others but COMPOUND_AVERAGE the mask of Sections
 // 7.11.3.11 to 7.11.3.13 and the mask blend process of Section
@@ -152,14 +176,14 @@ func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 	maxV := int32(1)<<f.bitDepth - 1
 	if !isCompound && !b.interintra {
 		// InterPostRound is 0.
-		t.blockInterPrediction(plane, x, y, w, h, cand, 0, round0, round1, nil)
+		t.predictList(plane, x, y, w, h, cand, 0, round0, round1, nil)
 		return
 	}
 	for list := range 1 + b2i(isCompound) {
 		if len(t.predBuf[list]) < w*h {
 			t.predBuf[list] = make([]int32, maxBlockSamples)
 		}
-		t.blockInterPrediction(plane, x, y, w, h, cand, list, round0, round1, t.predBuf[list][:w*h])
+		t.predictList(plane, x, y, w, h, cand, list, round0, round1, t.predBuf[list][:w*h])
 	}
 	p0, p1 := t.predBuf[0][:w*h], t.predBuf[1]
 	typ := b.compoundType
@@ -226,6 +250,52 @@ func (t *tileCoder) predictInter(plane, x, y, w, h, candRow, candCol int) {
 			dst[c] = uint16(min(max(round2(m*p0[i]+(64-m)*p1[i], 6+postRound), 0), maxV))
 		}
 	}
+}
+
+// predictList predicts the list refList of the motion vector
+// information cand over the region of plane of w × h samples at x, y of
+// CurrFrame, as the inter prediction process of Section 7.11.3.1 does
+// for each reference frame, with the rounding variables InterRound0 and
+// InterRound1 round0 and round1: by the block warp process of Section
+// 7.11.3.5 where warpParams finds that useWarp is not 0, and otherwise
+// by the motion vector scaling process and the block inter prediction
+// process, as blockInterPrediction writes pred.
+func (t *tileCoder) predictList(plane, x, y, w, h int, cand *miRef, refList, round0, round1 int, pred []int32) {
+	if p, s, ok := t.warpParams(cand.refFrame[refList], w, h); ok {
+		t.blockWarp(p, s, plane, cand.refFrame[refList], x, y, w, h, round0, round1, pred)
+		return
+	}
+	t.blockInterPrediction(plane, x, y, w, h, cand, refList, round0, round1, pred)
+}
+
+// warpParams is the derivation of useWarp of the inter prediction
+// process of Section 7.11.3.1 for a region of w × h samples of the
+// current block predicted from the reference frame refFrame: it returns
+// the affine model that the block warp process predicts by, with the
+// shears that the setup shear process derives from it, and whether
+// useWarp is not 0. That is LocalWarpParams for a block of motion_mode
+// LOCALWARP whose LocalValid is 1, and gm_params[ refFrame ] for a block
+// of GLOBALMV or GLOBAL_GLOBALMV whose reference frame has global motion
+// other than a translation, is not is_scaled(), and whose warpValid,
+// globalValid, is 1; neither warps a region narrower or shorter than 8
+// samples, or with force_integer_mv. The chroma of a block narrower or
+// shorter than 8 luma samples, predicted with the motion vector
+// information of other blocks, is narrower or shorter than 8 samples.
+func (t *tileCoder) warpParams(refFrame int8, w, h int) (*[6]int32, shear, bool) {
+	hdr, b := t.f.hdr, &t.b
+	if w < 8 || h < 8 || hdr.ForceIntegerMV {
+		return nil, shear{}, false
+	}
+	if b.motionMode == motionLocalWarp && t.localValid {
+		return &t.localWarp, t.localShear, true
+	}
+	if (b.yMode == globalMV || b.yMode == globalGlobalMV) && hdr.GmType[refFrame] > Translation && !t.isScaled(refFrame) {
+		p := &hdr.GmParams[refFrame]
+		if s, ok := setupShear(p); ok {
+			return p, s, true
+		}
+	}
+	return nil, shear{}, false
 }
 
 // maxBlockSamples is the number of samples of the largest block, 128 ×

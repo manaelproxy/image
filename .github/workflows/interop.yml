@@ -100,7 +100,7 @@ jobs:
       matrix:
         include:
           - shard: av1-a
-            run: &av1-a "^TestAV1Decode(Segmentation|Restoration|TxSize)Avifenc$"
+            run: &av1-a "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$|^TestAV1HeadersArgon$"
           - shard: av1-b
             run: "^TestAV1"
             skip: *av1-a
