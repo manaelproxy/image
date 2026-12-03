@@ -23,6 +23,7 @@ package avif
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"io"
@@ -308,18 +309,19 @@ func FuzzEncode(f *testing.F) {
 	})
 }
 
-// maxFuzzPixels is the most pixels of an image that FuzzDecode decodes,
-// as a caller with a budget checks what DecodeConfig reports before it
-// calls Decode, so that a small input cannot make an iteration take
+// maxFuzzPixels is the most pixels of a frame that FuzzDecode decodes,
+// as a caller with a budget checks what DecodeFrameConfig reports before
+// it calls Decode, so that a small input cannot make an iteration take
 // seconds.
 const maxFuzzPixels = 1 << 16
 
 // FuzzDecode decodes arbitrary bytes, starting from the fixtures and the
-// files that Encode writes, and checks that DecodeConfig and Decode
-// return without a panic, only a FormatError, an UnsupportedError or
-// io.ErrUnexpectedEOF, the same error for what DecodeConfig reads, and
-// for an image that both accept, its colour model and size, with bounds
-// at the origin.
+// files that Encode writes, and checks that DecodeConfig,
+// DecodeFrameConfig and Decode return without a panic, only a
+// FormatError, an UnsupportedError or io.ErrUnexpectedEOF, the same
+// error for what DecodeConfig reads, and for an image that all accept,
+// its colour model and size, with bounds at the origin, from a frame of
+// at least as many pixels.
 func FuzzDecode(f *testing.F) {
 	for _, fx := range fixtures {
 		f.Add(readFixture(f, fx.name))
@@ -337,7 +339,14 @@ func FuzzDecode(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		c, cfgErr := DecodeConfig(bytes.NewReader(data))
 		checkDecodeError(t, "DecodeConfig", cfgErr)
-		if cfgErr == nil && c.Width*c.Height > maxFuzzPixels {
+		fc, frameErr := DecodeFrameConfig(bytes.NewReader(data))
+		if fmt.Sprint(frameErr) != fmt.Sprint(cfgErr) {
+			t.Fatalf("DecodeFrameConfig: %v, but DecodeConfig: %v", frameErr, cfgErr)
+		}
+		if cfgErr == nil && (fc.ColorModel != c.ColorModel || fc.Width*fc.Height < c.Width*c.Height) {
+			t.Fatalf("DecodeFrameConfig %d × %d with %v, for an image of %d × %d with %v", fc.Width, fc.Height, fc.ColorModel, c.Width, c.Height, c.ColorModel)
+		}
+		if cfgErr == nil && fc.Width*fc.Height > maxFuzzPixels {
 			return
 		}
 		m, err := Decode(bytes.NewReader(data))

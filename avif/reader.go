@@ -26,6 +26,7 @@ import (
 	"image/color"
 	"io"
 	"reflect"
+	"slices"
 
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/heif"
@@ -68,12 +69,13 @@ func Decode(r io.Reader) (image.Image, error) {
 	if err != nil {
 		return nil, convertError(err)
 	}
-	return m, nil
+	return f.placement.apply(m), nil
 }
 
 // DecodeConfig returns the colour model and dimensions of an AVIF image
-// without decoding it. The colour model is that of the image that
-// Decode returns.
+// without decoding it. The colour model and dimensions are those of the
+// image that Decode returns, after its transformative properties;
+// DecodeFrameConfig returns those of the frame that Decode decodes.
 //
 // DecodeConfig reads r to its end, as Decode does, and parses the
 // container and the headers of the AV1 data, but decodes no tile, so it
@@ -89,15 +91,36 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 	return image.Config{ColorModel: f.model, Width: f.width, Height: f.height}, nil
 }
 
+// DecodeFrameConfig returns the colour model and dimensions of the
+// coded frame of an AVIF image, before its transformative properties,
+// without decoding it. Decode decodes and converts the whole frame
+// before it crops, rotates or mirrors it, so the time and memory that
+// Decode takes follow this size, not the size that DecodeConfig
+// reports, which a clean aperture can make far smaller than the frame.
+// A caller that decodes untrusted input checks this size against its
+// budget, as the example shows.
+//
+// DecodeFrameConfig reads r to its end and returns the errors that
+// DecodeConfig returns, for the same files. The colour model is that of
+// the image that Decode returns.
+func DecodeFrameConfig(r io.Reader) (image.Config, error) {
+	f, err := read(r)
+	if err != nil {
+		return image.Config{}, err
+	}
+	return image.Config{ColorModel: f.model, Width: f.color.Header.UpscaledWidth, Height: f.color.Header.FrameHeight}, nil
+}
+
 // file is what read makes of an AVIF file: the parsed AV1 data of its
 // colour image and of its alpha image, nil when it has none, the colour
 // description that applies, whether the colour is premultiplied by
-// alpha, and the colour model and size of the image that Decode
-// returns.
+// alpha, the placement of the decoded frame in the image that Decode
+// returns, and that image's colour model and size.
 type file struct {
 	color, alpha  *av1.Image
 	description   ycbcr.Description
 	premultiplied bool
+	placement     placement
 	model         color.Model
 	width, height int
 }
@@ -128,6 +151,14 @@ func read(r io.Reader) (*file, error) {
 		if !f.alpha.Sequence.ColorConfig.ColorRange {
 			return nil, FormatError("alpha image in the limited range")
 		}
+		// The alpha image is transformed as the colour image is, so
+		// that each alpha sample stays with its pixel. libavif
+		// associates the colour image's transformative properties with
+		// the alpha image too; an alpha image with others would be
+		// placed differently from its colour image.
+		if t := h.Alpha.Transforms; len(t) > 0 && !slices.Equal(t, h.Primary.Transforms) {
+			return nil, UnsupportedError("alpha image with transformative properties other than the primary item's")
+		}
 	}
 	var colr *ycbcr.Description
 	if n := h.Primary.Color; n != nil {
@@ -144,7 +175,10 @@ func read(r io.Reader) (*file, error) {
 		MatrixCoefficients:      uint16(cc.MatrixCoefficients),
 		FullRange:               cc.ColorRange,
 	}, colr)
-	f.width, f.height = f.color.Header.UpscaledWidth, f.color.Header.FrameHeight
+	if f.placement, err = place(f.color.Header.UpscaledWidth, f.color.Header.FrameHeight, h.Primary.Transforms, h.Uncropped); err != nil {
+		return nil, err
+	}
+	f.width, f.height = f.placement.width, f.placement.height
 	if f.model, err = ycbcr.ColorModel(format(f.color), f.description, format(f.alpha), f.premultiplied); err != nil {
 		return nil, convertError(err)
 	}
@@ -152,13 +186,8 @@ func read(r io.Reader) (*file, error) {
 }
 
 // parseItem parses the AV1 data of the image item m and checks it
-// against the item's properties. The transformative properties, which
-// the package does not apply, return an UnsupportedError rather than an
-// image of the wrong orientation or extent.
+// against the item's properties.
 func parseItem(m *heif.Image) (*av1.Image, error) {
-	if len(m.Transforms) > 0 {
-		return nil, UnsupportedError("transformative property ('clap', 'irot' or 'imir')")
-	}
 	img, err := av1.ParseImage(m.Data)
 	if err != nil {
 		// The item data is complete, as heif.Read has read its extents,

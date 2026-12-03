@@ -788,3 +788,75 @@ func TestReadManyAuxiliaryReferences(t *testing.T) {
 		t.Errorf("Read allocated %d bytes for a %d-byte file", grown, len(b))
 	}
 }
+
+// TestReadUncropped checks that Read reports an un-cropped image of the
+// primary item, as AVIF Section 2.2.3 has a file include one for a
+// clean aperture that is not anchored at the top left: another image
+// item that is not hidden, not an auxiliary image and of the primary
+// item's size, and only when the primary item has a 'clap' property.
+func TestReadUncropped(t *testing.T) {
+	// index returns the 1-based index in 'ipco' of the first property
+	// of type typ.
+	index := func(t *testing.T, tr *testTree, typ string) int {
+		t.Helper()
+		for i, n := range tr.find(t, "meta", "iprp", "ipco").kids {
+			if n.typ == typ {
+				return i + 1
+			}
+		}
+		t.Fatalf("no %q property", typ)
+		return 0
+	}
+	ispe := func(t *testing.T, tr *testTree) []int { return []int{index(t, tr, "ispe")} }
+	for _, tc := range []struct {
+		name  string
+		clap  bool
+		flags uint32
+		props func(t *testing.T, tr *testTree) []int
+		want  bool
+	}{
+		{"image item of the primary item's size", true, 0, ispe, true},
+		{"hidden image item", true, 1, ispe, false},
+		{"without a 'clap' property", false, 0, ispe, false},
+		{"auxiliary image", true, 0, func(t *testing.T, tr *testTree) []int {
+			return []int{index(t, tr, "ispe"), index(t, tr, "auxC")}
+		}, false},
+		{"image item of another size", true, 0, func(t *testing.T, tr *testTree) []int {
+			ipco := tr.find(t, "meta", "iprp", "ipco")
+			ipco.kids = append(ipco.kids, leaf("ispe", fullBox(0, 0), u32(33), u32(16)))
+			return []int{len(ipco.kids)}
+		}, false},
+		{"'ispe' of a later version", true, 0, func(t *testing.T, tr *testTree) []int {
+			ipco := tr.find(t, "meta", "iprp", "ipco")
+			ipco.kids = append(ipco.kids, leaf("ispe", fullBox(1, 0), u32(33), u32(17)))
+			return []int{len(ipco.kids)}
+		}, false},
+		{"item without properties", true, 0, func(*testing.T, *testTree) []int { return nil }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := testFile(true)
+			if tc.clap {
+				f.Primary.Transforms = []Transform{{Kind: CleanApertureTransform, Aperture: CleanAperture{
+					WidthN: 16, WidthD: 1, HeightN: 8, HeightD: 1, HorizOffN: 3, HorizOffD: 2, VertOffN: 2, VertOffD: 1,
+				}}}
+			}
+			tr := newTree(t, f)
+			iinf := tr.find(t, "meta", "iinf")
+			iinf.prefix = cat(fullBox(0, 0), u16(3))
+			iinf.kids = append(iinf.kids, leaf("infe", fullBox(2, tc.flags), u16(3), u16(0), []byte("av01\x00")))
+			props := tc.props(t, tr)
+			ipma := tr.find(t, "meta", "iprp", "ipma")
+			ipma.data = cat(ipma.data[:4], u32(3), ipma.data[8:], u16(3), []byte{byte(len(props))})
+			for _, p := range props {
+				ipma.data = append(ipma.data, byte(p))
+			}
+			full, errFull, head, errHead := readBoth(tr.bytes(t))
+			if errFull != nil || errHead != nil {
+				t.Fatalf("Read: %v, without data: %v", errFull, errHead)
+			}
+			if full.Uncropped != tc.want || head.Uncropped != tc.want {
+				t.Errorf("Uncropped %t, and %t without data; want %t", full.Uncropped, head.Uncropped, tc.want)
+			}
+		})
+	}
+}

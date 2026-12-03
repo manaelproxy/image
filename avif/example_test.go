@@ -74,8 +74,11 @@ func ExampleDecode() {
 }
 
 // A program that decodes untrusted images limits the bytes it reads and
-// checks the size that DecodeConfig reports before Decode allocates the
-// image. DecodeConfig reads the file to its end, so the bytes it reads
+// checks the size of the frame that DecodeFrameConfig reports before
+// Decode allocates it. That size, rather than the size of the image
+// that DecodeConfig reports, bounds what Decode allocates, since Decode
+// decodes the whole frame before it crops it to a clean aperture.
+// DecodeFrameConfig reads the file to its end, so the bytes it reads
 // are kept and read again by Decode, and the input is not read twice.
 func Example_untrustedInput() {
 	const (
@@ -89,15 +92,15 @@ func Example_untrustedInput() {
 
 	r := io.LimitReader(&upload, maxBytes)
 	var head bytes.Buffer
-	c, err := avif.DecodeConfig(io.TeeReader(r, &head))
+	c, err := avif.DecodeFrameConfig(io.TeeReader(r, &head))
 	if err != nil {
 		log.Fatal(err)
 	}
 	if c.Width*c.Height > maxPixels {
-		log.Fatalf("image of %dx%d pixels is over the limit", c.Width, c.Height)
+		log.Fatalf("frame of %dx%d pixels is over the limit", c.Width, c.Height)
 	}
 	// A file larger than maxBytes is cut short by the LimitReader, and
-	// DecodeConfig returns an error for it.
+	// DecodeFrameConfig returns an error for it.
 	m, err := avif.Decode(io.MultiReader(&head, r))
 	if err != nil {
 		log.Fatal(err)

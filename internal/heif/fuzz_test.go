@@ -28,7 +28,7 @@ import (
 
 // FuzzRead checks that Read returns a documented error or a File, and
 // that a File it returns is returned again, without data too, and can be
-// written and read back unchanged.
+// written and read back unchanged but for Uncropped, which Write ignores.
 func FuzzRead(f *testing.F) {
 	for _, alpha := range []bool{false, true} {
 		file := testFile(alpha)
@@ -67,8 +67,12 @@ func FuzzRead(f *testing.F) {
 		if err != nil {
 			t.Fatalf("Read of Write's output: %v", err)
 		}
-		if !reflect.DeepEqual(again, full) {
-			t.Fatalf("Read of Write's output returned\n%+v\nwant\n%+v", again, full)
+		// Write writes the primary item and its alpha image alone, so
+		// the file it writes holds no un-cropped image.
+		want := *full
+		want.Uncropped = false
+		if !reflect.DeepEqual(again, &want) {
+			t.Fatalf("Read of Write's output returned\n%+v\nwant\n%+v", again, &want)
 		}
 	})
 }

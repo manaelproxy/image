@@ -52,6 +52,9 @@ var fixtures = []struct {
 	{"10bit-monochrome.avif", "*image.Gray16", 17, 13, "c8b5d06c3656b446e742269dcfb3844d8c15b65d4d9bae0d0eb034978976fdce"},
 	{"film-grain.avif", "*image.YCbCr", 17, 13, "5e2f755a5d01626992c8e783febc1f200d2a6633dffe595943adb9c7a63dfd96"},
 	{"tiles.avif", "*image.YCbCr", 129, 67, "0cf647ab2dc72f90fc81e4ed0505658a6d800aa438cd669f597b59fff4ff6eeb"},
+	{"crop-420.avif", "*image.YCbCr", 12, 9, "030643ecf6c18ae611ca070a7647882fac036c4ee67c79a07576cbc7a8a33fa4"},
+	{"rotate-mirror-420.avif", "*image.YCbCr", 13, 17, "0b876d6bb1684128e9c0023b52a34edbdd2e204dbd1cbef5d369bdf5fb2f017d"},
+	{"alpha-transforms.avif", "*image.NYCbCrA", 80, 100, "6b0dbd5a6630ef7ffd45df508e006b3c44cc238ae811d76ad90c7999aeeccd65"},
 	{"pq.avif", "", 0, 0, ""},
 }
 

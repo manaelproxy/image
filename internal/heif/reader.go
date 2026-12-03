@@ -679,6 +679,11 @@ func (m *meta) resolve(file []byte, data bool) (*File, error) {
 	if f.Primary, err = m.image(m.primary, false, file, data); err != nil {
 		return nil, err
 	}
+	for _, t := range f.Primary.Transforms {
+		if t.Kind == CleanApertureTransform {
+			f.Uncropped = m.uncropped(&f.Primary)
+		}
+	}
 
 	// AVIF Section 4.1: an alpha image is an auxiliary image, linked to
 	// its master by an 'auxl' reference from the auxiliary image, with
@@ -723,6 +728,39 @@ func (m *meta) resolve(file []byte, data bool) (*File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// uncropped reports an item other than the primary item that is not
+// hidden, has no 'auxC' property and has an 'ispe' property of the size
+// of p, which HEIF requires of every image item, so that the item is an
+// image of the size of the primary item, coded or derived, and not an
+// auxiliary image such as the alpha image. It reads each association
+// once, so the work is linear in the size of the 'meta' box.
+func (m *meta) uncropped(p *Image) bool {
+	for id, info := range m.infos {
+		if id == m.primary || info.hidden {
+			continue
+		}
+		var size, aux bool
+		for _, a := range m.assocs[id] {
+			if a.index == 0 {
+				continue
+			}
+			switch bx := m.props[a.index-1]; bx.typ {
+			case cc("auxC"):
+				aux = true
+			case cc("ispe"):
+				c := cursor{b: bx.payload}
+				v, _ := c.fullBox()
+				w, h := c.u32(), c.u32()
+				size = !c.short && v == 0 && w == p.Width && h == p.Height
+			}
+		}
+		if size && !aux {
+			return true
+		}
+	}
+	return false
 }
 
 // premultiplied reports a 'prem' reference from the primary item to the
