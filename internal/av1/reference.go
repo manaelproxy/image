@@ -286,12 +286,8 @@ func (d *streamDecoder) showExisting(hdr *FrameHeader) *ycbcr.Planes {
 // or nil.
 func (d *streamDecoder) decode(fr *Frame) (*ycbcr.Planes, error) {
 	seq, hdr := d.seq, fr.Header
-	cc := &seq.ColorConfig
-	if cc.BitDepth > 10 || !cc.MonoChrome && (!cc.SubsamplingX || !cc.SubsamplingY) {
-		return nil, UnsupportedError("frame other than 8-bit or 10-bit 4:2:0 or monochrome")
-	}
-	if uint64(hdr.UpscaledWidth)*uint64(hdr.FrameHeight) > d.maxSamples() {
-		return nil, UnsupportedError("frame of more luma samples than the decoder decodes")
+	if err := checkDecodable(seq, hdr, d.maxSamples()); err != nil {
+		return nil, err
 	}
 	in, err := d.inputs(hdr)
 	if err != nil {

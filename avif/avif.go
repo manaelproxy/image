@@ -28,25 +28,47 @@ import (
 	"manael.org/x/image/internal/ycbcr"
 )
 
-// FormatError reports that Encode was given an image that AVIF cannot
-// hold.
+// FormatError reports that the input is not a valid AVIF file, or that
+// Encode was given an image that AVIF cannot hold.
 type FormatError string
 
 func (e FormatError) Error() string { return "avif: invalid format: " + string(e) }
 
-// UnsupportedError reports that Encode was given an image that the
-// package does not encode, such as one too large for its memory to be
-// counted.
+// UnsupportedError reports that the input is a valid AVIF file that
+// uses a feature outside the package's scope, such as an image
+// sequence, or that Encode was given an image that the package does not
+// encode, such as one too large for its memory to be counted.
 type UnsupportedError string
 
 func (e UnsupportedError) Error() string { return "avif: unsupported feature: " + string(e) }
 
+// av1Config returns the 'av1C' property whose fields are those of the
+// sequence header s, as AVIF Section 2.2.1 requires them to be, without
+// the initial presentation delay, which the sequence header does not
+// fix, and without configuration OBUs.
+func av1Config(s *av1.SequenceHeader) heif.AV1Config {
+	cc, op := &s.ColorConfig, &s.OperatingPoints[0]
+	return heif.AV1Config{
+		SeqProfile:           s.Profile,
+		SeqLevelIdx0:         op.SeqLevelIdx,
+		SeqTier0:             op.SeqTier == 1,
+		HighBitdepth:         cc.BitDepth > 8,
+		TwelveBit:            cc.BitDepth == 12,
+		Monochrome:           cc.MonoChrome,
+		ChromaSubsamplingX:   cc.SubsamplingX,
+		ChromaSubsamplingY:   cc.SubsamplingY,
+		ChromaSamplePosition: cc.ChromaSamplePosition,
+	}
+}
+
 // convertError returns err as the package's own error type when it is
 // one of the internal packages' FormatError or UnsupportedError, and as
-// it is otherwise, such as an error from the writer. The size and the
-// colour description are checked before the internal packages see
-// them, so only the size limits of ycbcr.FromImage and av1.CheckSize
-// are expected to reach the caller this way.
+// it is otherwise, such as an error from the reader or the writer. In
+// encoding, the size and the colour description are checked before the
+// internal packages see them, so only the size limits of
+// ycbcr.FromImage and av1.CheckSize are expected to reach the caller
+// this way; in decoding, the errors of the container, the AV1 bitstream
+// and the conversion of its samples all do.
 func convertError(err error) error {
 	var (
 		af av1.FormatError

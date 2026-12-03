@@ -160,22 +160,11 @@ func encode(m image.Image, o *Options) (*encoded, error) {
 // Section 2.2.1 says that a sequence header should not be present in
 // it; the item data holds the only one.
 func item(e *av1.Encoded) heif.Image {
-	s, cc := e.Sequence, &e.Sequence.ColorConfig
-	op := &s.OperatingPoints[0]
+	s := e.Sequence
 	return heif.Image{
 		Width:  uint32(s.MaxFrameWidth),
 		Height: uint32(s.MaxFrameHeight),
-		Config: heif.AV1Config{
-			SeqProfile:           s.Profile,
-			SeqLevelIdx0:         op.SeqLevelIdx,
-			SeqTier0:             op.SeqTier == 1,
-			HighBitdepth:         cc.BitDepth > 8,
-			TwelveBit:            cc.BitDepth == 12,
-			Monochrome:           cc.MonoChrome,
-			ChromaSubsamplingX:   cc.SubsamplingX,
-			ChromaSubsamplingY:   cc.SubsamplingY,
-			ChromaSamplePosition: cc.ChromaSamplePosition,
-		},
-		Data: e.Data,
+		Config: av1Config(s),
+		Data:   e.Data,
 	}
 }

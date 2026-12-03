@@ -6,6 +6,7 @@ Every file in this repository that was not written for it is listed here: code a
 | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- | ---------------------------------------- |
 | `AOM_PATENT_LICENSE`                            | `PATENTS` in [libaom](https://aomedia.googlesource.com/aom/+/refs/heads/main/PATENTS), matching [aomedia.org/license/patent-license](https://aomedia.org/license/patent-license/) | Reproduced as the licence itself requires                     | Unmodified; see [PATENTS.md](PATENTS.md) |
 | `internal/imagetest/testdata/nagoya-castle.png` | Photograph of Nagoya Castle taken by Yamagishi Kazutoshi, the repository owner                                                                                                    | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) | Prepared as described below              |
+| `avif/testdata/*.avif`                          | Encoded with `avifenc` from libavif 1.4.2 from images of the generated corpus                                                                                                     | [MIT](LICENSE), as the generated corpus they encode           | Prepared as described below              |
 | `internal/heif/testdata/*.avif`                 | Encoded with `avifenc` from libavif 1.4.2 from images of the generated corpus                                                                                                     | [MIT](LICENSE), as the generated corpus they encode           | Prepared as described below              |
 | `ultrahdr/testdata/*.jpg`                       | Assembled with `ultrahdr_app` from libultrahdr 2.0.2 from JPEGs of an image of the generated corpus                                                                               | [MIT](LICENSE), as the generated corpus they hold             | Prepared as described below              |
 | `hdrpng/testdata/*.png`                         | Written by `ffmpeg` from FFmpeg 9.1 and by `avifdec` from libavif 1.4.2 from ramps generated for this repository                                                                  | [MIT](LICENSE), as the ramps they hold                        | Prepared as described below              |
@@ -22,6 +23,34 @@ The repository owner dedicated it to the public domain under [CC0 1.0 Universal]
 It was taken as HEIC and exported as a 1500 × 1125 baseline JPEG with 4:2:0 chroma, no ICC profile and no GPS data (SHA-256 `ef15443766d84c7cceabcfd37b2ff5ee83233c3c5768d72206d2e8616cecca4c`).
 
 That JPEG was decoded with `image/jpeg`, each 2 × 2 block of 8-bit RGB values was averaged with rounding, the odd last row was dropped, and the 750 × 562 result was written by `image/png` as 8-bit RGB with no ancillary chunks, so it carries no metadata (SHA-256 `634052ef11c293f59a8c64f52f90f594680a8fad7d897863c82bc3b9b3a90b75`, checked by `TestCorpusFiles`). Halving the size averages away most of the JPEG block artefacts and the chroma subsampling.
+
+## `avif/testdata/*.avif`
+
+Nine small AVIF files written by an encoder independent of this repository, so that `avif.Decode` is tested on files it did not write, in each of the image types that it returns, with film grain and with tiles, and with a colour description that it does not convert.
+
+Their pixels come from these images of the generated corpus of `internal/imagetest`, written with `image/png` exactly as `writeInputPNG` in `internal/interop` writes them:
+
+- `odd-17x13`: SHA-256 `7c6ea2e53418922337280df416e7d0e39a2670f3237b4430fdd2968387c7a057`
+- `odd-129x67`: SHA-256 `63862c5b155ca68f39a4be37df1c64e54a4d0de1a41245d6ce1bd2574c68ff22`
+- `alpha-ramp`: SHA-256 `460ddac3929721b9365bf2079312bb2a8deb5e1f1e59cc493e2bb2fcd4270cfa`
+
+The AVIF files were encoded by the pinned `avifenc` 1.4.2 (aom 3.14.1) that `scripts/install-reference-codecs.sh` installs, and are kept unmodified. `opaque-420.avif` and `alpha-10bit-premultiplied.avif` are the files of the same names under `internal/heif/testdata`, which the same commands write again byte for byte:
+
+| File                             | Command                                                                      | SHA-256                                                            |
+| -------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `opaque-420.avif`                | `avifenc -s 8 -q 60 -y 420 odd-17x13.png`                                    | `a574d1370f8137c530d4487706521478568a087604e264a618d4132bdb557705` |
+| `bt709-limited.avif`             | `avifenc -s 8 -q 60 -y 420 --cicp 1/13/1 -r limited odd-17x13.png`           | `673e71123c346ce651561c4a4c5d436bd9a631dbf860bd057da09637c0262a18` |
+| `monochrome-limited.avif`        | `avifenc -s 8 -q 60 -y 400 --cicp 1/13/1 -r limited odd-17x13.png`           | `ab4e9d3337fdb949781055e885f1467d98a591572c862e011aba661708cc8d07` |
+| `alpha-420.avif`                 | `avifenc -s 8 -q 60 --qalpha 60 -y 420 alpha-ramp.png`                       | `be0511fc35e84df5e06e6c6e16a370e612baa6130e18154e701ccc7fe10a504a` |
+| `alpha-10bit-premultiplied.avif` | `avifenc -s 8 -q 40 -d 10 -y 420 --premultiply alpha-ramp.png`               | `4970be1ad5ad2d199762d819cafbc0503afd7b4d0e71a374d0119e4d02065055` |
+| `10bit-monochrome.avif`          | `avifenc -s 8 -q 60 -d 10 -y 400 odd-17x13.png`                              | `a6444de004c84237ac04ffcb1cebec7c7247bec0802e05bfb6b388c105699faa` |
+| `film-grain.avif`                | `avifenc -s 8 -q 60 -y 420 -a film-grain-test=1 odd-17x13.png`               | `c803fbc32a91479003897908efa79207fc3027feb7eee07dabac1bf3cca777a0` |
+| `tiles.avif`                     | `avifenc -s 8 -q 60 -y 420 --tilecolslog2 1 --tilerowslog2 1 odd-129x67.png` | `249ea8f5d6e5a343e3f248202f8b251389a829a751687690b551914360ca558c` |
+| `pq.avif`                        | `avifenc -s 8 -q 60 -d 10 -y 420 --cicp 9/16/9 odd-17x13.png`                | `a1356a397e5549a0e22b207a16419c68a5188cec01335f37c4f044d7f6cdb879` |
+
+The tests of the `avif` package pin the image that `avif.Decode` returns for each by its type, size and the SHA-256 of its pixels, and `TestAVIFDecodeFixtures` in `internal/interop` checks that it is exactly the image that `ycbcr.ToImage` converts the planes that `avifdec` decodes to.
+
+The licences of libavif and aom apply to their source code, which is not part of the repository; only the files `avifenc` wrote are.
 
 ## `internal/heif/testdata/*.avif`
 

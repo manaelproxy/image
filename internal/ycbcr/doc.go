@@ -36,6 +36,9 @@
 // are where the standard library's colour model reads them by the same
 // equations, and returns an UnsupportedError for samples it would
 // otherwise misread, such as those of an HDR transfer function.
+// ColorModel returns the colour model of the image that ToImage would
+// return, or its error, from the format of the planes alone, which
+// avif.DecodeConfig reports before any sample is decoded.
 //
 // The arithmetic is in integers, and evaluates the equations of H.273
 // exactly before rounding them as H.273 does, so the results are the
