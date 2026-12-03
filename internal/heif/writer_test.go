@@ -23,6 +23,7 @@ package heif
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -116,6 +117,112 @@ func TestWriteRoundTrip(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			checkRoundTrip(t, tt.f())
 		})
+	}
+}
+
+// testMetadata is an ICC profile, Exif and XMP, which Write does not
+// parse.
+var testMetadata = Metadata{
+	ICCProfile: []byte("an ICC profile"),
+	Exif:       []byte("MM\x00*\x00\x00\x00\x08exif"),
+	XMP:        []byte("<x:xmpmeta/>"),
+}
+
+// TestWriteMetadata checks that Read returns the metadata that Write
+// writes, with and without an alpha image, and the File without its
+// metadata unless it is told to read it.
+func TestWriteMetadata(t *testing.T) {
+	for _, alpha := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			md   Metadata
+		}{
+			{"all", testMetadata},
+			{"ICC profile", Metadata{ICCProfile: testMetadata.ICCProfile}},
+			{"Exif", Metadata{Exif: testMetadata.Exif}},
+			{"XMP", Metadata{XMP: testMetadata.XMP}},
+			{"Exif and XMP", Metadata{Exif: testMetadata.Exif, XMP: testMetadata.XMP}},
+			{"Exif of any bytes", Metadata{Exif: []byte("not TIFF")}},
+		} {
+			t.Run(fmt.Sprintf("alpha=%v/%s", alpha, tc.name), func(t *testing.T) {
+				f := testFile(alpha)
+				f.Premultiplied = alpha
+				f.Metadata = tc.md
+				b := mustWrite(t, f)
+				got, err := Read(bytes.NewReader(b), WithMetadata)
+				if err != nil {
+					t.Fatalf("Read: %v", err)
+				}
+				if !reflect.DeepEqual(got, f) {
+					t.Errorf("Read returned\n%+v\nwant\n%+v", got, f)
+				}
+				want := *f
+				want.Metadata = Metadata{}
+				full, errFull, head, errHead := readBoth(b)
+				if errFull != nil || errHead != nil {
+					t.Fatalf("Read: %v, without data: %v", errFull, errHead)
+				}
+				if !reflect.DeepEqual(full, &want) || !reflect.DeepEqual(head, withoutData(&want)) {
+					t.Errorf("Read without metadata returned\n%+v\nand without data\n%+v", full, head)
+				}
+			})
+		}
+	}
+}
+
+// TestWriteMetadataLayout checks the items and properties that hold the
+// metadata: a 'colr' property of colour_type 'prof' of the primary item
+// alone, an 'Exif' item and a 'mime' item of XMP after the image items,
+// each with a 'cdsc' reference to the primary item, and their data after
+// the image data, the Exif behind an exif_tiff_header_offset of 0.
+func TestWriteMetadataLayout(t *testing.T) {
+	f := testFile(true)
+	f.Metadata = testMetadata
+	tree := parseTree(t, mustWrite(t, f))
+
+	var props []string
+	for _, n := range find(t, tree, "meta", "iprp", "ipco").kids {
+		props = append(props, n.typ+":"+string(n.data[:min(4, len(n.data))]))
+	}
+	want := []string{"ispe:\x00\x00\x00\x00", "pixi:\x00\x00\x00\x00", "av1C:\x81\x04\x0c\x00", "colr:nclx", "colr:prof", "pixi:\x00\x00\x00\x00", "av1C:\x81\x04\x1c\x00", "auxC:\x00\x00\x00\x00"}
+	if !reflect.DeepEqual(props, want) {
+		t.Errorf("properties %q, want %q", props, want)
+	}
+	prof := find(t, tree, "meta", "iprp", "ipco").kids[4]
+	if !bytes.Equal(prof.data, cat([]byte("prof"), testMetadata.ICCProfile)) {
+		t.Errorf("'colr' property %q, want the profile", prof.data)
+	}
+	// ipma: entry_count 2, the primary item with five properties, the
+	// fifth the profile, and the alpha image with four, none of them the
+	// profile.
+	ipma := find(t, tree, "meta", "iprp", "ipma").data
+	if wantIpma := cat(u32(0), u32(2), u16(1), []byte{5, 1, 2, 0x83, 4, 5}, u16(2), []byte{4, 1, 6, 0x87, 8}); !bytes.Equal(ipma, wantIpma) {
+		t.Errorf("'ipma' % x, want % x", ipma, wantIpma)
+	}
+
+	var infes [][]byte
+	for _, n := range find(t, tree, "meta", "iinf").kids {
+		infes = append(infes, n.data)
+	}
+	wantInfes := [][]byte{
+		cat(u32(2<<24), u16(1), u16(0), []byte("av01\x00")),
+		cat(u32(2<<24), u16(2), u16(0), []byte("av01\x00")),
+		cat(u32(2<<24), u16(3), u16(0), []byte("Exif\x00")),
+		cat(u32(2<<24), u16(4), u16(0), []byte("mime\x00application/rdf+xml\x00")),
+	}
+	if !reflect.DeepEqual(infes, wantInfes) {
+		t.Errorf("'infe' boxes %q, want %q", infes, wantInfes)
+	}
+	var refs []string
+	for _, n := range find(t, tree, "meta", "iref").kids {
+		refs = append(refs, fmt.Sprintf("%s % x", n.typ, n.data))
+	}
+	if wantRefs := []string{"auxl 00 02 00 01 00 01", "cdsc 00 03 00 01 00 01", "cdsc 00 04 00 01 00 01"}; !reflect.DeepEqual(refs, wantRefs) {
+		t.Errorf("references %q, want %q", refs, wantRefs)
+	}
+	data := cat(f.Primary.Data, f.Alpha.Data, u32(0), testMetadata.Exif, testMetadata.XMP)
+	if !bytes.Equal(find(t, tree, "mdat").data, data) {
+		t.Error("'mdat' does not hold the item data in order")
 	}
 }
 
@@ -272,6 +379,9 @@ func TestWriteErrors(t *testing.T) {
 		{"two rotations", func(f *File) {
 			f.Primary.Transforms = []Transform{{Kind: RotationTransform, Angle: 1}, {Kind: RotationTransform, Angle: 1}}
 		}, "format"},
+		{"ICC profile too large", func(f *File) { f.Metadata.ICCProfile = make([]byte, MaxMetadataSize+1) }, "unsupported"},
+		{"Exif too large", func(f *File) { f.Metadata.Exif = make([]byte, MaxMetadataSize+1) }, "unsupported"},
+		{"XMP too large", func(f *File) { f.Metadata.XMP = make([]byte, MaxMetadataSize+1) }, "unsupported"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -316,8 +426,10 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 // is and that nothing is written after it.
 func TestWriteWriterError(t *testing.T) {
 	f := testFile(true)
+	f.Metadata = testMetadata
 	size := len(mustWrite(t, f))
-	for _, n := range []int{0, 10, size - len(f.Alpha.Data) - 1, size - 1} {
+	md := len(testMetadata.Exif) + 4 + len(testMetadata.XMP)
+	for _, n := range []int{0, 10, size - md - len(f.Alpha.Data) - 1, size - md - 1, size - len(testMetadata.XMP) - 1, size - 1} {
 		w := &failingWriter{n: n}
 		if err := Write(w, f); err != errWrite {
 			t.Errorf("failing after %d bytes: Write returned %v", n, err)

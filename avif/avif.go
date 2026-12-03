@@ -98,8 +98,8 @@ func av1Config(s *av1.SequenceHeader) heif.AV1Config {
 // it is otherwise, such as an error from the reader or the writer. In
 // encoding, the size and the colour description are checked before the
 // internal packages see them, so only the size limits of
-// ycbcr.FromImage and av1.CheckSize are expected to reach the caller
-// this way; in decoding, the errors of the container, the AV1 bitstream
+// ycbcr.FromImage, av1.CheckSize and heif.Metadata.Check are expected to
+// reach the caller this way; in decoding, the errors of the container, the AV1 bitstream
 // and the conversion of its samples all do.
 func convertError(err error) error {
 	var (

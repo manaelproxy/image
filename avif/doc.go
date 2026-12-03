@@ -111,7 +111,8 @@
 // Encode writes an image as an AV1 intra frame of the Main profile: 8-bit
 // Y′CbCr with 4:2:0 chroma subsampling, by the BT.601 matrix in the full
 // range, or a monochrome frame for a greyscale image. The colour values
-// are taken to be sRGB, as the file says in its colour description. An
+// are taken to be sRGB, as the file says in its colour description, or
+// to be in the colour space of the ICC profile that Options gives. An
 // image that is not opaque gets an alpha auxiliary image, coded
 // losslessly, so that its alpha is kept exactly. Options.Quality sets
 // the quantizer of the colour image, from 1 to 100 as in image/jpeg; at
@@ -121,10 +122,22 @@
 // The frame is coded at the maximum parameters level of AV1, which
 // constrains nothing, so the file declares no AVIF profile brand, such
 // as the 'MA1B' of the Baseline profile, which requires level 5.1 or
-// lower. The file holds no ICC profile, Exif or XMP metadata, and none
-// of the transformative properties, such as rotation or cropping. Nor
-// does the package write image sequences ('avis'), samples of more than
-// 8 bits, or HDR images with the PQ or HLG transfer functions.
+// lower.
+//
+// Options.ICCProfile, Options.Exif and Options.XMP are written as they
+// are given, where DecodeAll reads them: the ICC profile in a 'colr'
+// property of type 'prof' of the colour image, beside its 'nclx'
+// property, whose colour primaries and transfer characteristics, like
+// those of the sequence header, are then unspecified, so that the file
+// does not claim sRGB for the profile's colour space; the Exif in an
+// 'Exif' item and the XMP in a 'mime' item that a 'cdsc' reference links
+// to the colour image. They are not parsed: the pixels are not converted
+// to the ICC profile, and an Exif or XMP orientation is not reset.
+//
+// The file holds none of the transformative properties, such as rotation
+// or cropping. Nor does the package write image sequences ('avis'),
+// samples of more than 8 bits, or HDR images with the PQ or HLG transfer
+// functions.
 //
 // # Untrusted input
 //

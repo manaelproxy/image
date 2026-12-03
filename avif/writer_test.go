@@ -92,13 +92,22 @@ func testCorpus() []imagetest.Case {
 }
 
 // checkFile checks that data is the file of e, made from src, as
-// TestEncodeCorpus describes, and returns its frames converted back to
-// RGB.
+// TestEncodeCorpus describes, with the metadata of e, and returns its
+// frames converted back to RGB.
 func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Image {
 	t.Helper()
-	f, err := heif.Read(bytes.NewReader(data), heif.WithData)
+	f, err := heif.Read(bytes.NewReader(data), heif.WithMetadata)
 	if err != nil {
 		t.Fatalf("heif.Read: %v", err)
+	}
+	md := e.file.Metadata
+	for _, m := range []*[]byte{&md.ICCProfile, &md.Exif, &md.XMP} {
+		if len(*m) == 0 {
+			*m = nil
+		}
+	}
+	if !reflect.DeepEqual(f.Metadata, md) {
+		t.Fatalf("metadata %q, want %q", f.Metadata, md)
 	}
 	b := src.Bounds()
 	// The alpha image holds the image's alpha rounded to 8 bits, and is
@@ -116,9 +125,22 @@ func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Ima
 	if (f.Alpha == nil) != opaque || f.Premultiplied {
 		t.Fatalf("alpha image %v, premultiplied %v, for an image opaque %v", f.Alpha != nil, f.Premultiplied, opaque)
 	}
-	checkItem(t, "colour", &f.Primary, b, e.color)
-	if f.Primary.Color == nil || *f.Primary.Color != itemColor {
-		t.Fatalf("colour description %+v, want %+v", f.Primary.Color, itemColor)
+	s := checkItem(t, "colour", &f.Primary, b, e.color)
+	// The colour description says sRGB, or with an ICC profile leaves
+	// the colour space to it, and gives the matrix and range alike in
+	// the 'colr' property and the sequence header.
+	n, d := itemColor, ycbcr.Description{ColourPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: ycbcr.BT601, FullRange: true}
+	if md.ICCProfile != nil {
+		n.ColourPrimaries, n.TransferCharacteristics = 2, 2
+		d.ColourPrimaries, d.TransferCharacteristics = 2, 2
+	}
+	if f.Primary.Color == nil || *f.Primary.Color != n {
+		t.Fatalf("colour description %+v, want %+v", f.Primary.Color, n)
+	}
+	cc := &s.ColorConfig
+	if !cc.ColorDescriptionPresent || cc.ColorPrimaries != uint8(n.ColourPrimaries) || cc.TransferCharacteristics != uint8(n.TransferCharacteristics) ||
+		cc.MatrixCoefficients != uint8(n.MatrixCoefficients) || !cc.ColorRange {
+		t.Fatalf("sequence header colour description %+v, want that of %+v", cc, n)
 	}
 	gray := src.ColorModel() == color.GrayModel || src.ColorModel() == color.Gray16Model
 	if f.Primary.Config.Monochrome != gray {
@@ -135,7 +157,6 @@ func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Ima
 		}
 		alpha = planesOf(e.alpha.Reconstruction)
 	}
-	d := ycbcr.Description{ColourPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: ycbcr.BT601, FullRange: true}
 	got, err := ycbcr.ToImage(planesOf(e.color.Reconstruction), d, alpha, false)
 	if err != nil {
 		t.Fatalf("ycbcr.ToImage: %v", err)
@@ -154,8 +175,8 @@ func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Ima
 // checkItem checks that m is the item of the frame e for an image of
 // bounds b: its size, its data, and its 'av1C' property, whose fields
 // must be those of the sequence header in the data, without
-// configuration OBUs.
-func checkItem(t *testing.T, what string, m *heif.Image, b image.Rectangle, e *av1.Encoded) {
+// configuration OBUs. It returns the sequence header.
+func checkItem(t *testing.T, what string, m *heif.Image, b image.Rectangle, e *av1.Encoded) *av1.SequenceHeader {
 	t.Helper()
 	if int(m.Width) != b.Dx() || int(m.Height) != b.Dy() {
 		t.Fatalf("%s item of %dx%d, want %dx%d", what, m.Width, m.Height, b.Dx(), b.Dy())
@@ -183,6 +204,7 @@ func checkItem(t *testing.T, what string, m *heif.Image, b image.Rectangle, e *a
 	if s.MaxFrameWidth != b.Dx() || s.MaxFrameHeight != b.Dy() {
 		t.Fatalf("%s sequence header of %dx%d, want %dx%d", what, s.MaxFrameWidth, s.MaxFrameHeight, b.Dx(), b.Dy())
 	}
+	return s
 }
 
 // planesOf returns the samples of an 8-bit frame's reconstruction, an
@@ -257,6 +279,117 @@ func samePixels(a, b *ycbcr.Planes) bool {
 	}
 	cw, ch := (a.Width+1)/2, (a.Height+1)/2
 	return same(a.Cb, b.Cb, a.CStride, b.CStride, cw, ch) && same(a.Cr, b.Cr, a.CStride, b.CStride, cw, ch)
+}
+
+// testICCProfile, testExif and testXMP are metadata that Encode writes
+// without parsing them.
+var (
+	testICCProfile = []byte("an ICC profile, which is not parsed")
+	testExif       = []byte("MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00")
+	testXMP        = []byte(`<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"/><?xpacket end="w"?>`)
+)
+
+// TestEncodeMetadata encodes an opaque image, a greyscale one and one
+// with alpha with each combination of metadata, and checks the file as TestEncodeCorpus does,
+// with its metadata and the colour description that goes with an ICC
+// profile, and that DecodeAll returns the metadata byte for byte, nil
+// for what was not given, with the image that Decode returns. The frames
+// do not depend on the metadata but for the colour description of the
+// sequence header, which an ICC profile changes.
+func TestEncodeMetadata(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		if c.Name != "odd-ycbcr420-15x9" && c.Name != "gradient-gray-vertical" && c.Name != "alpha-binary" {
+			continue
+		}
+		for _, tc := range []struct {
+			name           string
+			icc, exif, xmp []byte
+		}{
+			{"none", nil, nil, nil},
+			{"empty", []byte{}, []byte{}, []byte{}},
+			{"all", testICCProfile, testExif, testXMP},
+			{"ICC profile", testICCProfile, nil, nil},
+			{"Exif", nil, testExif, nil},
+			{"little-endian Exif", nil, []byte("II*\x00\x08\x00\x00\x00"), nil},
+			{"XMP", nil, nil, testXMP},
+		} {
+			t.Run(c.Name+"/"+tc.name, func(t *testing.T) {
+				o := &Options{Quality: 60, ICCProfile: tc.icc, Exif: tc.exif, XMP: tc.xmp}
+				e, err := encode(c.Image, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data := encodeBytes(t, c.Image, o)
+				var buf bytes.Buffer
+				if err := heif.Write(&buf, e.file); err != nil || !bytes.Equal(buf.Bytes(), data) {
+					t.Fatalf("Encode wrote another file than encode lays out: %v", err)
+				}
+				checkFile(t, data, c.Image, e)
+				a, err := DecodeAll(bytes.NewReader(data))
+				if err != nil {
+					t.Fatalf("DecodeAll: %v", err)
+				}
+				nilIfEmpty := func(b []byte) []byte {
+					if len(b) == 0 {
+						return nil
+					}
+					return b
+				}
+				if !reflect.DeepEqual(a.ICCProfile, nilIfEmpty(tc.icc)) || !reflect.DeepEqual(a.Exif, nilIfEmpty(tc.exif)) || !reflect.DeepEqual(a.XMP, nilIfEmpty(tc.xmp)) {
+					t.Errorf("DecodeAll returned the ICC profile %q, Exif %q and XMP %q, want %q, %q and %q",
+						a.ICCProfile, a.Exif, a.XMP, tc.icc, tc.exif, tc.xmp)
+				}
+				m, err := Decode(bytes.NewReader(data))
+				if err != nil {
+					t.Fatalf("Decode: %v", err)
+				}
+				if len(a.Frames) != 1 {
+					t.Fatalf("DecodeAll returned %d frames, want 1", len(a.Frames))
+				}
+				if err := sameImage(a.Frames[0].Image, m); err != nil {
+					t.Errorf("DecodeAll against Decode: %v", err)
+				}
+				if len(tc.icc) == 0 {
+					plain, err := encode(c.Image, &Options{Quality: 60})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(e.color.Data, plain.color.Data) {
+						t.Error("the colour frame differs from the one encoded without metadata")
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestEncodeMetadataErrors checks that Encode returns a FormatError for
+// Exif without a byte-order mark, such as Exif with JPEG's identifier,
+// and an UnsupportedError for an item of more than 16 MiB, before
+// writing anything.
+func TestEncodeMetadataErrors(t *testing.T) {
+	m := imagetest.Corpus()[1].Image
+	large := make([]byte, 1<<24+1)
+	for _, tc := range []struct {
+		name string
+		o    *Options
+		want error
+	}{
+		{"Exif with JPEG's identifier", &Options{Exif: append([]byte("Exif\x00\x00"), testExif...)}, FormatError("")},
+		{"Exif of a byte", &Options{Exif: []byte("M")}, FormatError("")},
+		{"Exif with a byte-order mark of TIFF but not 42", &Options{Exif: []byte("MM\x00+")}, FormatError("")},
+		{"large ICC profile", &Options{ICCProfile: large}, UnsupportedError("")},
+		{"large Exif", &Options{Exif: append([]byte("II*\x00"), large...)}, UnsupportedError("")},
+		{"large XMP", &Options{XMP: large}, UnsupportedError("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			err := Encode(&buf, m, tc.o)
+			if reflect.TypeOf(err) != reflect.TypeOf(tc.want) || buf.Len() != 0 {
+				t.Errorf("Encode: %v (%T), %d bytes written; want a %T and none", err, err, buf.Len(), tc.want)
+			}
+		})
+	}
 }
 
 // TestEncodeQuality checks that nil options mean DefaultQuality and that

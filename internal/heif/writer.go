@@ -27,33 +27,89 @@ import (
 	"math"
 )
 
-// The item IDs Write gives the primary item and the alpha image.
-const (
-	primaryID = 1
-	alphaID   = 2
-)
+// primaryID is the item ID Write gives the primary item. The alpha image
+// and the metadata items, those of the File's that it has, take the IDs
+// after it in that order.
+const primaryID = 1
+
+// item is an item that Write writes: its ID, the fields of its
+// ItemInfoEntry after item_type, and its data, the concatenation of
+// data, which is written as one extent.
+type item struct {
+	id   uint16
+	typ  string
+	info []byte
+	data [][]byte
+}
+
+// size returns the number of bytes of the item's data.
+func (m *item) size() uint64 {
+	var n uint64
+	for _, d := range m.data {
+		n += uint64(len(d))
+	}
+	return n
+}
+
+// items is the layout of the items of a File: the items in the order of
+// their data, the primary item's first, and the IDs of the alpha image
+// and the metadata items, 0 for those the File does not have.
+type items struct {
+	list             []item
+	alpha, exif, xmp uint16
+}
+
+// layout returns the items of f. An image item is named "" (ISO/IEC
+// 23008-12, ItemInfoEntry). The metadata items are those of ISO/IEC
+// 23008-12, Annex A, which AVIF Section 2.3 refers to: an 'Exif' item
+// whose data is an ExifDataBlock, the Exif behind an
+// exif_tiff_header_offset of 0, since Metadata.Exif starts at its TIFF
+// header, and a 'mime' item of content_type XMPContentType without a
+// content_encoding, whose data is the XMP as it is.
+func layout(f *File) *items {
+	l := &items{list: []item{{id: primaryID, typ: "av01", info: []byte{0}, data: [][]byte{f.Primary.Data}}}}
+	add := func(typ string, info []byte, data ...[]byte) uint16 {
+		id := uint16(len(l.list) + 1)
+		l.list = append(l.list, item{id: id, typ: typ, info: info, data: data})
+		return id
+	}
+	if f.Alpha != nil {
+		l.alpha = add("av01", []byte{0}, f.Alpha.Data)
+	}
+	if md := &f.Metadata; len(md.Exif) != 0 {
+		l.exif = add("Exif", []byte{0}, []byte{0, 0, 0, 0}, md.Exif)
+	}
+	if md := &f.Metadata; len(md.XMP) != 0 {
+		l.xmp = add("mime", []byte("\x00"+XMPContentType+"\x00"), md.XMP)
+	}
+	return l
+}
 
 // Write writes f to w as a still AVIF file: an 'ftyp' box, a 'meta' box
 // with the boxes AVIF Section 9.1.1 requires for each item, and an 'mdat'
 // box with the item data, the primary item's first, each in one extent.
-// It checks f before writing anything, and returns a FormatError or
-// UnsupportedError for a File that Read would not return, or whose items
-// have no data. An error from w is returned as is, and no further writes
-// are made after it.
+// The metadata of f is written as Read returns it: the ICC profile in a
+// 'colr' property of colour_type 'prof' of the primary item, beside its
+// 'nclx' property, and the Exif and XMP in metadata items that a 'cdsc'
+// reference links to the primary item, after the image items. It checks
+// f before writing anything, and returns a FormatError or
+// UnsupportedError for a File that Read would not return, or whose image
+// items have no data. An error from w is returned as is, and no further
+// writes are made after it.
 func Write(w io.Writer, f *File) error {
 	if err := checkFile(f); err != nil {
 		return err
 	}
-	items := []*Image{&f.Primary}
-	if f.Alpha != nil {
-		items = append(items, f.Alpha)
+	if err := f.Metadata.Check(); err != nil {
+		return err
 	}
+	if len(f.Primary.Data) == 0 || f.Alpha != nil && len(f.Alpha.Data) == 0 {
+		return FormatError("item without data")
+	}
+	l := layout(f)
 	var dataSize uint64
-	for _, m := range items {
-		if len(m.Data) == 0 {
-			return FormatError("item without data")
-		}
-		dataSize += uint64(len(m.Data))
+	for i := range l.list {
+		dataSize += l.list[i].size()
 	}
 
 	head := appendFileType(nil, &f.Primary)
@@ -68,10 +124,10 @@ func Write(w io.Writer, f *File) error {
 	}
 	var meta []byte
 	for _, fieldSize := range []int{4, 8} {
-		meta = appendMeta(nil, f, props, assocs, fieldSize, 0)
+		meta = appendMeta(nil, f, l, props, assocs, fieldSize, 0)
 		start := uint64(len(head)) + uint64(len(meta)) + mdatHeader
 		if fieldSize == 8 || start+dataSize <= math.MaxUint32 {
-			meta = appendMeta(nil, f, props, assocs, fieldSize, start)
+			meta = appendMeta(nil, f, l, props, assocs, fieldSize, start)
 			break
 		}
 	}
@@ -87,9 +143,11 @@ func Write(w io.Writer, f *File) error {
 	if _, err := w.Write(head); err != nil {
 		return err
 	}
-	for _, m := range items {
-		if _, err := w.Write(m.Data); err != nil {
-			return err
+	for i := range l.list {
+		for _, d := range l.list[i].data {
+			if _, err := w.Write(d); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -148,9 +206,9 @@ type itemAssociation struct {
 	essential bool
 }
 
-// itemProperties returns the properties of the items of f, each distinct
-// property once, and the associations of each item, the primary item's
-// first. 'av1C' is marked essential, as AVIF Section 2.2.1 recommends,
+// itemProperties returns the properties of the image items of f, each
+// distinct property once, and the associations of each image item, the
+// primary item's first; the metadata items have none. 'av1C' is marked essential, as AVIF Section 2.2.1 recommends,
 // and so are the transformative properties, which a reader must not
 // ignore.
 func itemProperties(f *File) (props [][]byte, assocs [][]itemAssociation) {
@@ -177,6 +235,11 @@ func itemProperties(f *File) (props [][]byte, assocs [][]itemAssociation) {
 		as = add(as, appendBox(nil, "av1C", appendAV1Config(nil, &m.Config)), true)
 		if m.Color != nil {
 			as = add(as, appendBox(nil, "colr", appendNCLX(nil, m.Color)), false)
+		}
+		// The alpha image has no ICC profile: AVIF Section 4.1 says its
+		// 'colr' property should be omitted.
+		if icc := f.Metadata.ICCProfile; !alpha && len(icc) != 0 {
+			as = add(as, appendBox(nil, "colr", []byte("prof"), icc), false)
 		}
 		if alpha {
 			auxC := append(fullBox(0, 0), AlphaAuxType+"\x00"...)
@@ -242,17 +305,10 @@ func appendTransform(dst []byte, t *Transform) []byte {
 	}
 }
 
-// appendMeta appends the 'meta' box, whose 'iloc' box places the item
-// data from offset start on, with offset and length fields of fieldSize
-// bytes.
-func appendMeta(dst []byte, f *File, props [][]byte, assocs [][]itemAssociation, fieldSize int, start uint64) []byte {
-	ids := []uint16{primaryID}
-	items := []*Image{&f.Primary}
-	if f.Alpha != nil {
-		ids = append(ids, alphaID)
-		items = append(items, f.Alpha)
-	}
-
+// appendMeta appends the 'meta' box of f, whose items l lays out, and
+// whose 'iloc' box places the item data from offset start on, with offset
+// and length fields of fieldSize bytes.
+func appendMeta(dst []byte, f *File, l *items, props [][]byte, assocs [][]itemAssociation, fieldSize int, start uint64) []byte {
 	// HandlerBox with handler_type 'pict' and an empty name.
 	hdlr := append(fullBox(0, 0), 0, 0, 0, 0, 'p', 'i', 'c', 't')
 	hdlr = append(hdlr, make([]byte, 13)...)
@@ -261,12 +317,13 @@ func appendMeta(dst []byte, f *File, props [][]byte, assocs [][]itemAssociation,
 
 	// ItemLocationBox, version 0, without base offsets.
 	iloc := append(fullBox(0, 0), byte(fieldSize<<4|fieldSize), 0)
-	iloc = binary.BigEndian.AppendUint16(iloc, uint16(len(items)))
+	iloc = binary.BigEndian.AppendUint16(iloc, uint16(len(l.list)))
 	off := start
-	for i, m := range items {
-		iloc = binary.BigEndian.AppendUint16(iloc, ids[i])
+	for i := range l.list {
+		m := &l.list[i]
+		iloc = binary.BigEndian.AppendUint16(iloc, m.id)
 		iloc = append(iloc, 0, 0, 0, 1) // data_reference_index 0, extent_count 1
-		n := uint64(len(m.Data))
+		n := m.size()
 		if fieldSize == 8 {
 			iloc = binary.BigEndian.AppendUint64(iloc, off)
 			iloc = binary.BigEndian.AppendUint64(iloc, n)
@@ -277,12 +334,14 @@ func appendMeta(dst []byte, f *File, props [][]byte, assocs [][]itemAssociation,
 		off += n
 	}
 
-	// ItemInfoBox with an ItemInfoEntry of version 2 for each item,
-	// named "".
-	iinf := binary.BigEndian.AppendUint16(fullBox(0, 0), uint16(len(items)))
-	for _, id := range ids {
-		infe := binary.BigEndian.AppendUint16(fullBox(2, 0), id)
-		infe = append(infe, 0, 0, 'a', 'v', '0', '1', 0)
+	// ItemInfoBox with an ItemInfoEntry of version 2 for each item.
+	iinf := binary.BigEndian.AppendUint16(fullBox(0, 0), uint16(len(l.list)))
+	for i := range l.list {
+		m := &l.list[i]
+		infe := binary.BigEndian.AppendUint16(fullBox(2, 0), m.id)
+		infe = append(infe, 0, 0) // item_protection_index
+		infe = append(infe, m.typ...)
+		infe = append(infe, m.info...)
 		iinf = appendBox(iinf, "infe", infe)
 	}
 
@@ -294,7 +353,8 @@ func appendMeta(dst []byte, f *File, props [][]byte, assocs [][]itemAssociation,
 	if len(props) > 0x7f {
 		flags = 1
 	}
-	ipma := binary.BigEndian.AppendUint32(fullBox(0, flags), uint32(len(items)))
+	ids := []uint16{primaryID, l.alpha}
+	ipma := binary.BigEndian.AppendUint32(fullBox(0, flags), uint32(len(assocs)))
 	for i, as := range assocs {
 		ipma = binary.BigEndian.AppendUint16(ipma, ids[i])
 		ipma = append(ipma, uint8(len(as)))
@@ -315,6 +375,28 @@ func appendMeta(dst []byte, f *File, props [][]byte, assocs [][]itemAssociation,
 	}
 	iprp := appendBox(appendBox(nil, "ipco", ipco), "ipma", ipma)
 
+	// SingleItemTypeReferenceBoxes, each from one item to one other.
+	var iref []byte
+	ref := func(typ string, from, to uint16) {
+		iref = appendBox(iref, typ, []byte{byte(from >> 8), byte(from), 0, 1, byte(to >> 8), byte(to)})
+	}
+	if l.alpha != 0 {
+		// The alpha image refers to the primary item it is auxiliary
+		// to, and the primary item to the alpha image it has been
+		// premultiplied by (AVIF Sections 4.1 and 9.1.2).
+		ref("auxl", l.alpha, primaryID)
+		if f.Premultiplied {
+			ref("prem", primaryID, l.alpha)
+		}
+	}
+	// A metadata item describes the primary item (ISO/IEC 23008-12,
+	// Annex A).
+	for _, id := range []uint16{l.exif, l.xmp} {
+		if id != 0 {
+			ref("cdsc", id, primaryID)
+		}
+	}
+
 	parts := [][]byte{
 		fullBox(0, 0),
 		appendBox(nil, "hdlr", hdlr),
@@ -322,16 +404,8 @@ func appendMeta(dst []byte, f *File, props [][]byte, assocs [][]itemAssociation,
 		appendBox(nil, "iloc", iloc),
 		appendBox(nil, "iinf", iinf),
 	}
-	if f.Alpha != nil {
-		// The alpha image refers to the primary item it is auxiliary
-		// to, and the primary item to the alpha image it has been
-		// premultiplied by (AVIF Sections 4.1 and 9.1.2).
-		iref := fullBox(0, 0)
-		iref = appendBox(iref, "auxl", []byte{0, alphaID, 0, 1, 0, primaryID})
-		if f.Premultiplied {
-			iref = appendBox(iref, "prem", []byte{0, primaryID, 0, 1, 0, alphaID})
-		}
-		parts = append(parts, appendBox(nil, "iref", iref))
+	if iref != nil {
+		parts = append(parts, appendBox(nil, "iref", fullBox(0, 0), iref))
 	}
 	parts = append(parts, appendBox(nil, "iprp", iprp))
 	return appendBox(dst, "meta", parts...)
