@@ -21,8 +21,14 @@
 package av1
 
 import (
+	"fmt"
+	"image"
+	"math/rand/v2"
 	"reflect"
+	"runtime"
 	"testing"
+
+	"manael.org/x/image/internal/imagetest"
 )
 
 // TestParseImage checks that ParseImage and Image.Decode return the
@@ -137,5 +143,112 @@ func TestCheckDecodable(t *testing.T) {
 	mono := &SequenceHeader{ColorConfig: ColorConfig{BitDepth: 8, MonoChrome: true, SubsamplingX: true, SubsamplingY: true}}
 	if err := checkDecodable(mono, &FrameHeader{UpscaledWidth: 1, FrameHeight: 1}, maxFrameSamples); err != nil {
 		t.Errorf("monochrome frame: %v", err)
+	}
+}
+
+// maxDecodeBytes is the most that Image.Decode allocates in one
+// goroutine for each luma sample of a frame whose sides are rounded up
+// to multiples of 128, and maxDecodeFixed what it allocates besides,
+// for tables and buffers of a row or a column of superblocks that small
+// frames do not amortise, as its documentation states.
+const (
+	maxDecodeBytes = 24
+	maxDecodeFixed = 512 << 10
+)
+
+// TestDecodeMemory checks maxDecodeBytes and maxDecodeFixed on the
+// frames that allocate
+// the most: frames of 128 × 128 superblocks, at 10 bits, with the loop
+// filter, CDEF, loop restoration in every plane and film grain, each of
+// which keeps a copy of the frame, and with superres at the smallest
+// denominator, which codes the widest frame to upscale, or without it.
+// Large frames of whole superblocks show the cost per sample; frames of
+// one to four superblocks, where the tables and the buffers of a row or a
+// column of superblocks weigh the most, show the fixed cost; and frames
+// of one superblock and a sample more, of 64 × 64 and of 16 × 16 samples
+// show the rounding. Every frame is one tile, which decodes in the
+// calling goroutine. The race detector moves more of the decoder's
+// values to the heap, so the test runs without it.
+func TestDecodeMemory(t *testing.T) {
+	if raceEnabled {
+		t.Skip("measures allocations, which the race detector adds to")
+	}
+	var photo image.Image
+	for _, c := range imagetest.Corpus() {
+		if c.Name == "photo-nagoya-castle" {
+			photo = c.Image
+		}
+	}
+	if photo == nil {
+		t.Fatal("no photograph in the corpus")
+	}
+	sizes := []image.Point{{640, 512}, {750, 562}, {128, 128}, {256, 128}, {128, 256}, {256, 256}, {129, 129}, {64, 64}, {16, 16}}
+	types := [3]RestorationType{RestoreSwitchable, RestoreWiener, RestoreSgrproj}
+	for _, size := range sizes {
+		sub := photo.(interface {
+			SubImage(image.Rectangle) image.Image
+		}).SubImage(image.Rectangle{Max: size})
+		for _, c := range []struct{ mono, superres bool }{{false, true}, {false, false}, {true, true}, {true, false}} {
+			mono := c.mono
+			name := fmt.Sprintf("%d × %d", size.X, size.Y)
+			var img image.Image = toYCbCr420(sub)
+			g := testFilmGrain()
+			if mono {
+				// A monochrome frame codes the luma fields of
+				// film_grain_params() only.
+				name += " monochrome"
+				img = toGray(sub)
+				g = FilmGrainParams{
+					ApplyGrain: g.ApplyGrain, GrainSeed: g.GrainSeed, UpdateGrain: g.UpdateGrain,
+					NumYPoints: g.NumYPoints, PointYValue: g.PointYValue, PointYScaling: g.PointYScaling,
+					ScalingShift: g.ScalingShift, ARCoeffLag: g.ARCoeffLag, ARCoeffsY: g.ARCoeffsY,
+					ARCoeffShift: g.ARCoeffShift, GrainScaleShift: g.GrainScaleShift,
+					OverlapFlag: g.OverlapFlag, ClipToRestrictedRange: g.ClipToRestrictedRange,
+				}
+			}
+			denom := 0
+			if c.superres {
+				name += " superres"
+				denom = 9
+			}
+			t.Run(name, func(t *testing.T) {
+				e, err := encode(img, encodeParams{
+					baseQIdx: testBaseQIdx, bitDepth: 10, sb128: true, superresDenom: denom, cdef: true, filmGrain: &g,
+					header: func(h *FrameHeader) {
+						h.LoopFilter.Level = [4]uint8{20, 20, 10, 10}
+						c := &h.CDEF
+						c.Damping, c.YPriStrength[0], c.YSecStrength[0], c.UVPriStrength[0], c.UVSecStrength[0] = 4, 7, 2, 5, 1
+						restorationHeader(types, 1, 1)(h)
+						if mono {
+							monochromeHeader(h)
+						}
+					},
+					restoration: randomUnits(7),
+					choose:      func(*source) blockChooser { return &randomChooser{r: rand.New(rand.NewPCG(1, 1))} },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m, err := ParseImage(e.Data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if h := m.Header; !h.LoopRestoration.UsesLr || h.TileInfo.NumTiles() != 1 {
+					t.Fatalf("frame with UsesLr %v and %d tiles", h.LoopRestoration.UsesLr, h.TileInfo.NumTiles())
+				}
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				_, err = m.Decode()
+				runtime.ReadMemStats(&after)
+				if err != nil {
+					t.Fatal(err)
+				}
+				samples := uint64((size.X+127)&^127) * uint64((size.Y+127)&^127)
+				n := after.TotalAlloc - before.TotalAlloc
+				if n > maxDecodeBytes*samples+maxDecodeFixed {
+					t.Errorf("Decode allocated %d bytes for %d samples of the frame rounded up to superblocks, want at most %d per sample and %d more", n, samples, maxDecodeBytes, maxDecodeFixed)
+				}
+			})
+		}
 	}
 }

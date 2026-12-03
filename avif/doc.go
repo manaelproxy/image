@@ -116,40 +116,67 @@
 // does the package write image sequences ('avis'), samples of more than
 // 8 bits, or HDR images with the PQ or HLG transfer functions.
 //
-// # Resources
+// # Untrusted input
 //
-// Decode, DecodeConfig and DecodeFrameConfig read the file to its end and
-// keep it in memory; no allocation is sized from a field of the file
-// before the bytes it describes have been read. DecodeConfig and
-// DecodeFrameConfig parse the container and the headers of the AV1 data
-// but decode no tile, so they allocate in proportion to the file,
-// whatever the size of the image. Decode checks the size of each frame
-// against the 'ispe' property before it allocates the frame, and returns
-// an UnsupportedError for a frame of more than 2²⁶ luma samples, such as
-// 8192x8192, more than the levels of AV1 allow but its unconstrained
-// level 31.
+// Decode, DecodeConfig and DecodeFrameConfig are written to be fed
+// arbitrary bytes: malformed input returns an error rather than a panic,
+// and no allocation is sized from a field of the file before the bytes
+// it describes have been read. All three read the file to its end and
+// keep it in memory. DecodeConfig and DecodeFrameConfig parse the
+// container and the headers of the AV1 data but decode no tile, so they
+// allocate in proportion to the file, whatever the size of the image.
 //
-// A file of a few hundred bytes can declare a frame that large, so a
-// caller decoding untrusted input limits the bytes it reads and checks
-// the size of the frame that DecodeFrameConfig reports against its budget
-// before calling Decode, giving Decode the bytes that DecodeFrameConfig
-// read, as the example shows. Decode decodes the whole frame before it
-// applies the transformative properties, so the size that DecodeConfig
-// reports, which a clean aperture can make far smaller than the frame,
-// does not bound what it allocates. Decoding the photograph of 750x562
-// pixels that avifenc writes at quality 75 allocates, besides the file,
-// about 9 bytes per pixel of the frame for an 8-bit opaque image, 13 with
-// alpha, 6 for a monochrome one, and 15 and 18 for the same at 10 bits,
-// which the conversion to *image.NRGBA64 takes 8 of. A rotation or a
-// mirror allocates the pixels of the image once more; a crop alone
-// allocates nothing more, but for a 4:2:0 image cropped at an odd origin,
-// which is returned as 4:4:4. The tiles of a frame are decoded in up to
-// GOMAXPROCS goroutines, and in no more than the frame has tiles, each of
-// which holds about 90 KiB of scratch space more; the image is the same
-// whatever their number.
+// The three return an UnsupportedError for a frame of more than 2²⁶ luma
+// samples, such as 8192x8192 or 65536x1024, more than the levels of AV1
+// allow but its unconstrained level 31, so DecodeFrameConfig never
+// reports a larger frame. The alpha auxiliary image is a second frame,
+// for which they return an UnsupportedError unless it is of the size of
+// the colour frame, so that size bounds it too. Decode checks the size of
+// each frame against the 'ispe' property before it allocates the frame.
+//
+// Decode decodes and converts the whole frame before it applies the
+// transformative properties, so what it allocates follows the size of
+// the frame that DecodeFrameConfig reports, not the size of the image
+// that DecodeConfig reports, which a clean aperture can make as small as
+// one pixel. Decode allocates, besides the file, at most 64 bytes for
+// each pixel of the frame with its sides rounded up to multiples of 128,
+// the largest AV1 superblock, and 1 MiB more, whatever coding tools the
+// file uses: of each pixel's 64 bytes, up to 24 for the colour frame, 24
+// for the alpha frame, 8 for the conversion to an *image.NRGBA64 or
+// *image.RGBA64 at most, and 8 for the copy that a rotation, a mirror or
+// a crop at an odd origin of 4:2:0 samples makes, and 512 KiB for each
+// frame's tables and buffers of a row or a column of superblocks. Decoding the photograph of 750x562 pixels that avifenc writes
+// at quality 75 takes about 9 bytes per pixel for an 8-bit opaque image
+// and 18 for a 10-bit one with alpha. The tiles of a frame are decoded
+// in up to GOMAXPROCS goroutines, and in no more than the frame has
+// tiles; each goroutine beyond the first holds about 90 KiB of scratch
+// space more, and the image is the same whatever their number.
+//
+// A file of a few hundred bytes can declare a frame of 2²⁶ luma
+// samples, which Decode would take up to 4.5 GiB to decode. A program
+// that decodes images from untrusted sources therefore bounds the work
+// itself, as the package example shows:
+//
+//   - It limits the bytes it reads, for example with io.LimitReader or
+//     http.MaxBytesReader, since Decode keeps the whole file in memory.
+//   - It calls DecodeFrameConfig first and rejects a file whose frame,
+//     with its sides rounded up, exceeds its memory budget at 64 bytes per
+//     pixel and 1 MiB before calling Decode. DecodeFrameConfig reads the file to
+//     its end, so the program keeps the bytes it reads and gives them to
+//     Decode, rather than reading the input twice.
+//   - It bounds how many decodes run at once. Like image/jpeg and
+//     image/png, Decode takes no context: a reader that returns an error,
+//     such as one that checks a context, stops Decode only while it is
+//     reading the file, before it decodes anything, and not once it is
+//     decoding.
+//
+// The package keeps no mutable state, so Decode, DecodeConfig,
+// DecodeFrameConfig and Encode may be called from any number of
+// goroutines at once, each with its own reader or writer.
 //
 // Encode takes time and memory in proportion to the number of pixels of
-// the image. On one goroutine it allocates about 13 bytes per pixel in
+// the image, which the caller controls, and like Decode runs to its end
+// once called. On one goroutine it allocates about 13 bytes per pixel in
 // all for an opaque image and 18 for one with alpha, and the AV1
 // encoder's search runs in up to GOMAXPROCS goroutines besides the
 // caller's, each of which allocates about 2 MiB of scratch space more.
@@ -160,12 +187,4 @@
 // UnsupportedError, an image whose frame, rounded up to whole superblocks
 // of 128x128 samples, holds 2³⁰ samples or more, since its memory could
 // not be counted.
-//
-// The package keeps no mutable state, so Decode, DecodeConfig,
-// DecodeFrameConfig and Encode may be called from any number of
-// goroutines at once, each with its own reader or writer. Like
-// image/jpeg, they take no context and run to their end once called; an
-// error from the reader stops Decode only while it reads the file, before
-// it decodes anything. A server that decodes or encodes many images
-// bounds how many run at once.
 package avif

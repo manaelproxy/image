@@ -75,6 +75,12 @@ func ParseImage(data []byte) (*Image, error) {
 // Section 7.18 outputs them, with film grain added if the frame applies
 // it. The tiles are decoded in up to GOMAXPROCS goroutines, and the
 // samples are the same whatever their number.
+//
+// Decode allocates at most 24 bytes for each luma sample of the frame
+// with its sides rounded up to multiples of 128, the largest
+// superblock, and 512 KiB more, for tables and the buffers of a row or a
+// column of superblocks, whatever coding tools the frame uses, besides
+// the scratch space of each goroutine more than one that decodes tiles.
 func (m *Image) Decode() (*ycbcr.Planes, error) {
 	d := streamDecoder{seq: m.Sequence}
 	return d.decode(&m.frame)
