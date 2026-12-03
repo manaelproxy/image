@@ -26,7 +26,7 @@ That JPEG was decoded with `image/jpeg`, each 2 × 2 block of 8-bit RGB values w
 
 ## `avif/testdata/*.avif`
 
-Thirteen small AVIF files written by an encoder independent of this repository, so that `avif.Decode` is tested on files it did not write, in each of the image types that it returns, with film grain and with tiles, with the transformative properties `clap`, `irot` and `imir`, and with a colour description that it does not convert, and `avif.DecodeAll` on the ICC profile, Exif and XMP that `avifenc` stores.
+Small AVIF files written by an encoder independent of this repository, so that `avif.Decode` is tested on files it did not write, in each of the image types that it returns, with film grain and with tiles, with the transformative properties `clap`, `irot` and `imir`, and with a colour description that it does not convert, and `avif.DecodeAll` on the ICC profile, Exif and XMP that `avifenc` stores.
 
 Their pixels come from these images of the generated corpus of `internal/imagetest`, written with `image/png` exactly as `writeInputPNG` in `internal/interop` writes them:
 
@@ -60,7 +60,7 @@ The licences of libavif and aom apply to their source code, which is not part of
 
 ## `internal/heif/testdata/*.avif`
 
-Four small AVIF files written by an encoder independent of this repository, so that the container reader, and the AV1 header parser of `internal/av1`, are tested on files they did not write.
+Small AVIF files written by an encoder independent of this repository, so that the container reader, and the AV1 header parser of `internal/av1`, are tested on files they did not write.
 
 Their pixels come from these images of the generated corpus of `internal/imagetest`, written with `image/png` exactly as `writeInputPNG` in `internal/interop` writes them:
 
@@ -80,7 +80,7 @@ The licences of libavif and aom apply to their source code, which is not part of
 
 ## `ultrahdr/testdata/*.jpg`
 
-Two small Ultra HDR JPEG files written by an implementation independent of this repository, so that `DecodeAll` is tested by `go test` on files it did not write: ISO 21496-1 metadata only, which libultrahdr writes by default, located by an MPF segment, with the sRGB ICC profile that libultrahdr gives the primary image.
+Small Ultra HDR JPEG files written by an implementation independent of this repository, so that `DecodeAll` is tested by `go test` on files it did not write: ISO 21496-1 metadata only, which libultrahdr writes by default, located by an MPF segment, with the sRGB ICC profile that libultrahdr gives the primary image.
 
 Their images come from the corpus image `odd-17x13` of `internal/imagetest`, encoded by `image/jpeg` at quality 90 into these JPEGs:
 
@@ -99,7 +99,7 @@ The licences of libultrahdr and libjpeg-turbo apply to their source code, which 
 
 ## `hdrpng/testdata/*.png`
 
-Five small PNG files with HDR colour chunks written by implementations independent of this repository, so that `hdrpng.Decode` is tested by `go test` on files it did not write.
+Small PNG files with HDR colour chunks written by implementations independent of this repository, so that `hdrpng.Decode` is tested by `go test` on files it did not write.
 
 Their pixels are 16 × 8 ramps generated for the repository: pixel i, in raster order from 0 to 127, has the 16-bit red, green and blue samples 516i, 65535 − 516i and 516 × (37i mod 128), and, where it has alpha, the alpha 4369x for column x; the 8-bit and grey files take the high byte of each sample and the red sample.
 

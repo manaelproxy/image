@@ -1008,6 +1008,11 @@ func TestReadMetadataErrors(t *testing.T) {
 			iloc := tr.find(t, "meta", "iloc")
 			iloc.data = cat(iloc.data[:6], u16(binary.BigEndian.Uint16(iloc.data[6:])-1), iloc.data[8:len(iloc.data)-14])
 		}, "format"},
+		{"Exif item past the end of the file", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", "x"), 1)
+			iloc := tr.find(t, "meta", "iloc")
+			binary.BigEndian.PutUint32(iloc.data[len(iloc.data)-4:], 100)
+		}, "eof"},
 		{"Exif item larger than 16 MiB", func(t *testing.T, tr *testTree) {
 			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", "x"), 1)
 			iloc := tr.find(t, "meta", "iloc")

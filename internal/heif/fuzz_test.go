@@ -66,9 +66,11 @@ func FuzzRead(f *testing.F) {
 			t.Fatalf("Read without data returned %+v, %v; with data %+v", head, errHead, full)
 		}
 		// WithMetadata returns what WithData returns, and the metadata
-		// besides, or an error for the metadata alone.
+		// besides, or an error for the metadata alone, which is
+		// io.ErrUnexpectedEOF for a metadata item that extends past the
+		// end of the file.
 		md, errMeta := Read(bytes.NewReader(b), WithMetadata)
-		if k := errorKind(errMeta); k != "nil" && k != "format" && k != "unsupported" {
+		if k := errorKind(errMeta); k != "nil" && k != "format" && k != "unsupported" && k != "eof" {
 			t.Fatalf("Read WithMetadata returned %v", errMeta)
 		}
 		if errMeta == nil {
