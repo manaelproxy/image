@@ -27,18 +27,40 @@ import (
 	"image/color"
 	"io"
 	"testing"
+
+	"manael.org/x/image/internal/ycbcr"
 )
+
+// fuzzKinds is the number of kinds of image that fuzzImage makes.
+const fuzzKinds = 14
 
 // fuzzImage returns an image of the kind that kind selects, w pixels wide
 // and with bounds starting at (x0, y0), whose pixels come from pix, or nil
-// if pix is too short for one row. RGBA is made valid premultiplied
-// colour, and YCbCr and Paletted take their samples and palette from pix
-// as they are.
+// if pix is too short for one row. The kinds are every image type of the
+// image package, so that each path of the conversion to Y′CbCr is taken,
+// and, as kind 13, an image of none of them, which has only the
+// image.Image methods of the image of the kind that the first byte of pix
+// selects. RGBA and RGBA64 are made valid premultiplied colour, and the
+// others take their samples and palette from pix as they are; the YCbCr
+// and NYCbCrA of kinds 9 and 10 take their subsampling ratio from the
+// first byte of pix.
 func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 	rect := func(h int) image.Rectangle { return image.Rect(x0, y0, x0+w, y0+h) }
-	switch kind % 6 {
+	// rows is the number of rows of bpp bytes per pixel that pix
+	// fills, up to 64.
+	rows := func(bpp int) int { return min(len(pix)/(bpp*w), 64) }
+	// ratio takes a subsampling ratio from the first byte of pix.
+	ratio := func() image.YCbCrSubsampleRatio {
+		r := []image.YCbCrSubsampleRatio{
+			image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422,
+			image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410,
+		}[pix[0]%6]
+		pix = pix[1:]
+		return r
+	}
+	switch kind % fuzzKinds {
 	case 0:
-		h := min(len(pix)/(4*w), 64)
+		h := rows(4)
 		if h == 0 {
 			return nil
 		}
@@ -46,7 +68,7 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 		copy(m.Pix, pix)
 		return m
 	case 1:
-		h := min(len(pix)/(4*w), 64)
+		h := rows(4)
 		if h == 0 {
 			return nil
 		}
@@ -58,7 +80,7 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 		}
 		return m
 	case 2:
-		h := min(len(pix)/w, 64)
+		h := rows(1)
 		if h == 0 {
 			return nil
 		}
@@ -81,14 +103,14 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 		copy(m.Cr, pix[n:])
 		return m
 	case 4:
-		h := min(len(pix)/(8*w), 64)
+		h := rows(8)
 		if h == 0 {
 			return nil
 		}
 		m := image.NewNRGBA64(rect(h))
 		copy(m.Pix, pix)
 		return m
-	default:
+	case 5:
 		if len(pix) < 4 {
 			return nil
 		}
@@ -110,8 +132,101 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 			m.Pix[i] = indices[i] % uint8(len(p))
 		}
 		return m
+	case 6:
+		h := rows(2)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewGray16(rect(h))
+		copy(m.Pix, pix)
+		return m
+	case 7:
+		h := rows(8)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewRGBA64(rect(h))
+		copy(m.Pix, pix)
+		for i := 0; i < len(m.Pix); i += 8 {
+			s := m.Pix[i : i+8 : i+8]
+			a := uint16(s[6])<<8 | uint16(s[7])
+			for c := 0; c < 6; c += 2 {
+				if v := uint16(s[c])<<8 | uint16(s[c+1]); v > a {
+					s[c], s[c+1] = s[6], s[7]
+				}
+			}
+		}
+		return m
+	case 8:
+		h := rows(4)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewCMYK(rect(h))
+		copy(m.Pix, pix)
+		return m
+	case 9, 10:
+		if len(pix) == 0 {
+			return nil
+		}
+		r := ratio()
+		// Three bytes per pixel cover the luma and chroma samples of any
+		// ratio, and the alpha samples of any but 4:4:4, which pix may
+		// then fill only in part.
+		h := rows(3)
+		if h == 0 {
+			return nil
+		}
+		x0, y0 = max(x0, 0), max(y0, 0)
+		fill := func(m *image.YCbCr) []byte {
+			n := copy(m.Y, pix)
+			n += copy(m.Cb, pix[n:])
+			n += copy(m.Cr, pix[n:])
+			return pix[n:]
+		}
+		if kind%fuzzKinds == 9 {
+			m := image.NewYCbCr(rect(h), r)
+			fill(m)
+			return m
+		}
+		m := image.NewNYCbCrA(rect(h), r)
+		copy(m.A, fill(&m.YCbCr))
+		return m
+	case 11:
+		h := rows(1)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewAlpha(rect(h))
+		copy(m.Pix, pix)
+		return m
+	case 12:
+		h := rows(2)
+		if h == 0 {
+			return nil
+		}
+		m := image.NewAlpha16(rect(h))
+		copy(m.Pix, pix)
+		return m
+	default:
+		if len(pix) < 2 {
+			return nil
+		}
+		m := fuzzImage(pix[0]%(fuzzKinds-1), w, x0, y0, pix[1:])
+		if m == nil {
+			return nil
+		}
+		return atOnly{m}
 	}
 }
+
+// atOnly hides every method of an image but those of image.Image, so
+// that Encode reads its pixels with At, as it reads an image of a type it
+// does not know.
+type atOnly struct{ image.Image }
+
+// fuzzNilOptions is the quality at which FuzzEncode passes nil options.
+const fuzzNilOptions = 0xff
 
 // FuzzEncode encodes images of each type, content, origin and quality
 // with Encode, and checks the properties that Encode documents: it
@@ -120,7 +235,13 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 // whose alpha is exact and whose colour image is monochrome exactly
 // for a greyscale image. Decode must return the reconstruction that
 // av1.Encode returns for its frames, converted as checkFile converts it;
-// internal/interop checks Decode against a decoder of its own.
+// internal/interop checks Decode against a decoder of its own. The
+// quality is Options.Quality, clamped from 0 and from 101 up, and the
+// options are nil at fuzzNilOptions. At a quality of 100, which is
+// lossless, the Y′CbCr samples of the image that Decode returns must be
+// those that ycbcr.FromImage converts the image to, which are the
+// image's own for an *image.Gray, and for an *image.YCbCr and an
+// *image.NYCbCrA of 4:2:0 at even coordinates.
 func FuzzEncode(f *testing.F) {
 	gradient := func(w, h int, a uint8) []byte {
 		m := image.NewNRGBA(image.Rect(0, 0, w, h))
@@ -137,12 +258,24 @@ func FuzzEncode(f *testing.F) {
 	f.Add(uint8(3), uint8(4), int8(0), int8(-1), uint8(50), bytes.Repeat([]byte{0x10, 0x80, 0xf0}, 32))
 	f.Add(uint8(4), uint8(5), int8(2), int8(0), uint8(20), gradient(10, 6, 0xff))
 	f.Add(uint8(5), uint8(7), int8(2), int8(0), uint8(90), bytes.Repeat([]byte{0x03, 0xff, 0x00, 0x7f, 0x80}, 40))
+	f.Add(uint8(6), uint8(10), int8(-1), int8(3), uint8(100), gradient(10, 8, 0x30))
+	f.Add(uint8(7), uint8(5), int8(1), int8(-2), uint8(fuzzNilOptions), gradient(10, 6, 0x90))
+	f.Add(uint8(8), uint8(6), int8(0), int8(0), uint8(60), gradient(6, 7, 0x20))
+	f.Add(uint8(9), uint8(11), int8(2), int8(4), uint8(100), append([]byte{1}, gradient(11, 5, 0x70)...))
+	f.Add(uint8(10), uint8(12), int8(0), int8(2), uint8(100), append([]byte{0}, gradient(12, 6, 0x50)...))
+	f.Add(uint8(10), uint8(9), int8(3), int8(1), uint8(40), append([]byte{5}, gradient(9, 6, 0xc0)...))
+	f.Add(uint8(11), uint8(8), int8(0), int8(-4), uint8(30), gradient(8, 2, 0x10))
+	f.Add(uint8(12), uint8(7), int8(-2), int8(0), uint8(200), gradient(7, 3, 0x60))
+	f.Add(uint8(13), uint8(6), int8(1), int8(1), uint8(100), append([]byte{2}, gradient(6, 5, 0xa0)...))
 	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, quality uint8, pix []byte) {
 		src := fuzzImage(kind, int(width)%64+1, int(x0), int(y0), pix)
 		if src == nil {
 			return
 		}
-		o := &Options{Quality: int(quality)}
+		o, q := &Options{Quality: int(quality)}, min(max(int(quality), 1), 100)
+		if quality == fuzzNilOptions {
+			o, q = nil, DefaultQuality
+		}
 		var buf bytes.Buffer
 		if err := Encode(&buf, src, o); err != nil {
 			t.Fatalf("Encode of %T %v: %v", src, src.Bounds(), err)
@@ -158,6 +291,19 @@ func FuzzEncode(f *testing.F) {
 		}
 		if err := sameImage(got, want); err != nil {
 			t.Fatalf("Decode against the reconstruction: %v", err)
+		}
+		if q < 100 {
+			return
+		}
+		converted, _, err := ycbcr.FromImage(src, ycbcr.Format{MatrixCoefficients: ycbcr.BT601, FullRange: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, ok := got.(*image.NYCbCrA); ok {
+			got = &n.YCbCr
+		}
+		if !samePixels(planesOf(got), planesOf(converted)) {
+			t.Fatalf("lossless Decode of %T %v: samples differ from those of ycbcr.FromImage", src, src.Bounds())
 		}
 	})
 }
