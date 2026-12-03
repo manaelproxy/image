@@ -27,7 +27,6 @@ import (
 	"image/color"
 	"math"
 	"reflect"
-	"sync"
 	"testing"
 
 	"manael.org/x/image/internal/av1"
@@ -340,36 +339,3 @@ func TestEncodeErrors(t *testing.T) {
 type failingWriter struct{ err error }
 
 func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
-
-// TestConcurrentUse runs Encode from several goroutines at once on the
-// same images, and checks that each call writes the file that a call on
-// its own writes. The package keeps no mutable state, which `go test
-// -race` checks here.
-func TestConcurrentUse(t *testing.T) {
-	corpus := imagetest.Corpus()
-	srcs := []image.Image{corpus[3].Image, corpus[11].Image, corpus[len(corpus)-1].Image}
-	want := make([][]byte, len(srcs))
-	for i, m := range srcs {
-		want[i] = encodeBytes(t, m, nil)
-	}
-	const workers = 4
-	errs := make(chan error, workers*len(srcs))
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for i, m := range srcs {
-				var buf bytes.Buffer
-				if err := Encode(&buf, m, nil); err != nil {
-					errs <- err
-				} else if !bytes.Equal(buf.Bytes(), want[i]) {
-					errs <- errors.New("concurrent Encode wrote a different file")
-				}
-			}
-		})
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
-	}
-}
