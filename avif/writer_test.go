@@ -23,8 +23,10 @@ package avif
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"math"
 	"reflect"
 	"testing"
@@ -44,15 +46,15 @@ import (
 // reach about 40 dB.
 const minPSNR = 22
 
-// TestEncodeCorpus encodes every image of the corpus at DefaultQuality
-// and checks the file: heif.Read must return its items, with the size of
-// the image, the colour description that Encode documents, an alpha
-// image exactly when the image is not opaque, and 'av1C' properties that
-// match the sequence headers of the item data; and the frames that it
-// holds, converted back to RGB, must be close to the image, with its
-// alpha exact.
+// TestEncodeCorpus encodes every image of the corpus and its 16-bit
+// versions at DefaultQuality and checks the file: heif.Read must return
+// its items, with the size of the image, the bit depth and colour
+// description that Encode documents, an alpha image exactly when the
+// image is not opaque, and 'av1C' properties that match the sequence
+// headers of the item data; and the frames that it holds, converted back
+// to RGB, must be close to the image, with its alpha exact.
 func TestEncodeCorpus(t *testing.T) {
-	for _, c := range testCorpus() {
+	for _, c := range testCases() {
 		t.Run(c.Name, func(t *testing.T) {
 			e, err := encode(c.Image, nil)
 			if err != nil {
@@ -91,6 +93,28 @@ func testCorpus() []imagetest.Case {
 	return cs
 }
 
+// testCases returns the images of testCorpus and the 16-bit versions of
+// those of them smaller than the photograph of 750 × 562 pixels, as
+// imagetest.Deep makes them, named "deep/" and the name of the image,
+// which Encode codes at 10 bits. Under the race detector it leaves out
+// the 16-bit versions of the images larger than 128 × 128 pixels, which
+// would add a minute to the package's tests there; those left are grey,
+// with straight and premultiplied alpha, and of odd sizes and bounds.
+func testCases() []imagetest.Case {
+	limit := 256 * 256
+	if raceEnabled {
+		limit = 128*128 + 1
+	}
+	cs := testCorpus()
+	for _, c := range cs {
+		if b := c.Image.Bounds(); b.Dx()*b.Dy() < limit {
+			c.Name, c.Image = "deep/"+c.Name, imagetest.Deep(c.Image)
+			cs = append(cs, c)
+		}
+	}
+	return cs
+}
+
 // checkFile checks that data is the file of e, made from src, as
 // TestEncodeCorpus describes, with the metadata of e, and returns its
 // frames converted back to RGB.
@@ -110,22 +134,28 @@ func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Ima
 		t.Fatalf("metadata %q, want %q", f.Metadata, md)
 	}
 	b := src.Bounds()
-	// The alpha image holds the image's alpha rounded to 8 bits, and is
-	// left out when that is 255 everywhere.
-	alpha8 := func(x, y int) uint8 {
+	// The alpha image holds the image's alpha rounded to the bit depth
+	// of the frames, and is left out when that is the maximum
+	// everywhere.
+	depth := bitDepth(src)
+	maxSample := uint32(1)<<depth - 1
+	alphaSample := func(x, y int) uint32 {
 		_, _, _, a := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
-		return uint8((a*0xff + 0x7fff) / 0xffff)
+		return (a*maxSample + 0x7fff) / 0xffff
 	}
 	opaque := true
 	for y := range b.Dy() {
 		for x := range b.Dx() {
-			opaque = opaque && alpha8(x, y) == 0xff
+			opaque = opaque && alphaSample(x, y) == maxSample
 		}
 	}
 	if (f.Alpha == nil) != opaque || f.Premultiplied {
 		t.Fatalf("alpha image %v, premultiplied %v, for an image opaque %v", f.Alpha != nil, f.Premultiplied, opaque)
 	}
 	s := checkItem(t, "colour", &f.Primary, b, e.color)
+	if d := f.Primary.Config.BitDepth(); d != depth {
+		t.Fatalf("%d-bit colour image for %T, want %d bits", d, src, depth)
+	}
 	// The colour description says sRGB, or with an ICC profile leaves
 	// the colour space to it, and gives the matrix and range alike in
 	// the 'colr' property and the sequence header.
@@ -155,17 +185,18 @@ func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Ima
 		if !e.alpha.Sequence.ColorConfig.ColorRange {
 			t.Fatal("alpha image in the limited range")
 		}
-		alpha = planesOf(e.alpha.Reconstruction)
+		alpha = framePlanes(e.alpha)
 	}
-	got, err := ycbcr.ToImage(planesOf(e.color.Reconstruction), d, alpha, false)
+	got, err := ycbcr.ToImage(framePlanes(e.color), d, alpha, false)
 	if err != nil {
 		t.Fatalf("ycbcr.ToImage: %v", err)
 	}
 	for y := range b.Dy() {
 		for x := range b.Dx() {
-			g, want := color.AlphaModel.Convert(got.At(x, y)).(color.Alpha).A, alpha8(x, y)
+			// The alpha sample scaled to 16 bits, as ToImage scales it.
+			g, want := uint32(color.Alpha16Model.Convert(got.At(x, y)).(color.Alpha16).A), (alphaSample(x, y)*0xffff+maxSample/2)/maxSample
 			if g != want {
-				t.Fatalf("alpha at (%d, %d) is %d, want %d", x, y, g, want)
+				t.Fatalf("alpha at (%d, %d) is %#04x, want %#04x", x, y, g, want)
 			}
 		}
 	}
@@ -207,6 +238,16 @@ func checkItem(t *testing.T, what string, m *heif.Image, b image.Rectangle, e *a
 	return s
 }
 
+// framePlanes returns the samples that the decoding process outputs for
+// the frame e: its Samples, for a 10-bit frame, or the samples of its
+// Reconstruction, for an 8-bit one.
+func framePlanes(e *av1.Encoded) *ycbcr.Planes {
+	if e.Samples != nil {
+		return e.Samples
+	}
+	return planesOf(e.Reconstruction)
+}
+
 // planesOf returns the samples of an 8-bit frame's reconstruction, an
 // *image.YCbCr with 4:2:0 subsampling or an *image.Gray, as the planes
 // that ycbcr.ToImage converts.
@@ -232,35 +273,206 @@ func planesOf(m image.Image) *ycbcr.Planes {
 }
 
 // TestEncodeLossless checks that at quality 100 the frames hold exactly
-// the samples that ycbcr.FromImage converts the image to.
+// the samples that the image is converted to: those of ycbcr.FromImage
+// for an 8-bit image, and of ycbcr.ToPlanes at 10 bits for a 16-bit one.
 func TestEncodeLossless(t *testing.T) {
-	for _, c := range testCorpus() {
+	for _, c := range testCases() {
 		t.Run(c.Name, func(t *testing.T) {
 			e, err := encode(c.Image, &Options{Quality: 100})
 			if err != nil {
 				t.Fatal(err)
 			}
-			planes, alpha, err := ycbcr.FromImage(c.Image, ycbcr.Format{MatrixCoefficients: ycbcr.BT601, FullRange: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !samePixels(planesOf(e.color.Reconstruction), planesOf(planes)) {
-				t.Error("colour samples differ from those of ycbcr.FromImage")
+			planes, alpha := convertedPlanes(t, c.Image)
+			if !samePixels(framePlanes(e.color), planes) {
+				t.Error("colour samples differ from those that the image is converted to")
 			}
 			if (alpha == nil) != (e.alpha == nil) {
-				t.Fatalf("alpha image %v, ycbcr.FromImage's %v", e.alpha != nil, alpha != nil)
+				t.Fatalf("alpha image %v, the conversion's %v", e.alpha != nil, alpha != nil)
 			}
-			if alpha != nil && !samePixels(planesOf(e.alpha.Reconstruction), planesOf(alpha)) {
-				t.Error("alpha samples differ from those of ycbcr.FromImage")
+			if alpha != nil && !samePixels(framePlanes(e.alpha), alpha) {
+				t.Error("alpha samples differ from those that the image is converted to")
 			}
 		})
 	}
 }
 
+// TestEncode16Bit checks that Encode codes the 16-bit image types at
+// 10 bits and the others at 8, and that Decode returns a 16-bit image of
+// the type that README.md specifies for 10-bit samples at every quality:
+// an *image.Gray16 for an *image.Gray16, and an *image.NRGBA64 for an
+// *image.NRGBA64 or *image.RGBA64, opaque or not, since the file holds
+// straight colour.
+func TestEncode16Bit(t *testing.T) {
+	r := image.Rect(1, 2, 9, 9)
+	gray, gray16 := image.NewGray(r), image.NewGray16(r)
+	nrgba64, translucent, rgba64 := image.NewNRGBA64(r), image.NewNRGBA64(r), image.NewRGBA64(r)
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			v := uint16(x*0x1f3d + y*0x0b71)
+			gray.SetGray(x, y, color.Gray{Y: uint8(v >> 8)})
+			gray16.SetGray16(x, y, color.Gray16{Y: v})
+			nrgba64.SetNRGBA64(x, y, color.NRGBA64{R: v, G: ^v, B: v / 3, A: 0xffff})
+			translucent.SetNRGBA64(x, y, color.NRGBA64{R: v, G: ^v, B: v / 3, A: v | 0x1000})
+			a := v | 0x1000
+			rgba64.SetRGBA64(x, y, color.RGBA64{R: min(v, a), G: min(^v, a), B: v / 3 % a, A: a})
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		m     image.Image
+		depth int
+		want  string
+		alpha bool
+	}{
+		{"Gray", gray, 8, "*image.Gray", false},
+		{"Gray16", gray16, 10, "*image.Gray16", false},
+		{"opaque NRGBA64", nrgba64, 10, "*image.NRGBA64", false},
+		{"translucent NRGBA64", translucent, 10, "*image.NRGBA64", true},
+		{"RGBA64", rgba64, 10, "*image.NRGBA64", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for q := av1.MinQuality; q <= av1.MaxQuality; q++ {
+				o := &Options{Quality: q}
+				e, err := encode(tc.m, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if d := e.file.Primary.Config.BitDepth(); d != tc.depth {
+					t.Fatalf("quality %d: %d-bit colour image, want %d bits", q, d, tc.depth)
+				}
+				if (e.alpha != nil) != tc.alpha {
+					t.Fatalf("quality %d: alpha image %v, want %v", q, e.alpha != nil, tc.alpha)
+				}
+				data := encodeBytes(t, tc.m, o)
+				want := checkFile(t, data, tc.m, e)
+				got := checkDecode(t, data)
+				if g := fmt.Sprintf("%T", got); g != tc.want {
+					t.Fatalf("quality %d: Decode returned %s, want %s", q, g, tc.want)
+				}
+				if err := sameImage(got, want); err != nil {
+					t.Fatalf("quality %d: %v", q, err)
+				}
+			}
+		})
+	}
+}
+
+// TestEncode16BitLossless checks that at quality 100 Decode returns a
+// 16-bit image within the rounding to 10 bits of the image that Encode
+// was given: the 16-bit versions of images of the corpus, greyscale,
+// opaque, with straight alpha and with premultiplied alpha, scaled up so
+// that the two by two pixels that a chroma sample covers are the same
+// and 4:2:0 subsampling loses nothing. Each luma sample and colour
+// difference is then within half a step of 10 bits of the image's, which
+// puts E′R within (0.5 + 2 × (1 − KR) × 0.5) steps, E′G within (0.5 + (KR
+// × (1 − KR) + KB × (1 − KB)) / KG) steps and E′B within (0.5 + 2 × (1 −
+// KB) × 0.5) steps, at most 1.386 steps by the BT.601 constants, which
+// the conversion to 16 bits rounds by half a step of 16 bits more. A
+// grey value and alpha are within half a step of 10 bits and half a step
+// of 16 bits, and alpha is the image's rounded to 10 bits exactly. An
+// 8-bit frame would miss these bounds by four times, which is what the
+// test checks that Encode does not code.
+func TestEncode16BitLossless(t *testing.T) {
+	const (
+		step      = 65535.0 / 1023
+		colourTol = 1.386*step + 0.5
+		greyTol   = 0.5*step + 0.5
+		maxSize   = 48
+	)
+	names := map[string]bool{"photo-gray": true, "odd-17x13": true, "alpha-ramp": true, "alpha-premultiplied": true, "alpha-binary": true}
+	for _, c := range imagetest.Corpus() {
+		if !names[c.Name] {
+			continue
+		}
+		t.Run(c.Name, func(t *testing.T) {
+			src := doubled(imagetest.Deep(c.Image), maxSize)
+			data := encodeBytes(t, src, &Options{Quality: 100})
+			got, err := Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := src.Bounds()
+			if got.Bounds().Size() != b.Size() {
+				t.Fatalf("size %v, want %v", got.Bounds().Size(), b.Size())
+			}
+			_, grey := src.(*image.Gray16)
+			for y := range b.Dy() {
+				for x := range b.Dx() {
+					// color.NRGBA64Model divides premultiplied colour by
+					// alpha as Encode does.
+					w := color.NRGBA64Model.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA64)
+					g := color.NRGBA64Model.Convert(got.At(x, y)).(color.NRGBA64)
+					wa := math.Round(math.Round(float64(w.A)/step) * step)
+					if float64(g.A) != wa {
+						t.Fatalf("alpha at (%d, %d) is %#04x, want %#04x, %#04x rounded to 10 bits", x, y, g.A, uint16(wa), w.A)
+					}
+					tol := colourTol
+					if grey {
+						tol = greyTol
+					}
+					d := max(math.Abs(float64(g.R)-float64(w.R)), math.Abs(float64(g.G)-float64(w.G)), math.Abs(float64(g.B)-float64(w.B)))
+					if d > tol {
+						t.Fatalf("colour at (%d, %d) is %v, want %v within %.1f", x, y, g, w, tol)
+					}
+				}
+			}
+		})
+	}
+}
+
+// doubled returns the top left n × n pixels of m, or fewer if m is
+// smaller, each made two by two pixels of the same colour, in an image
+// of m's type with bounds at the origin. m must be an *image.Gray16, an
+// *image.NRGBA64 or an *image.RGBA64.
+func doubled(m image.Image, n int) image.Image {
+	b := m.Bounds()
+	r := image.Rect(0, 0, 2*min(b.Dx(), n), 2*min(b.Dy(), n))
+	var out draw.Image
+	switch m.(type) {
+	case *image.Gray16:
+		out = image.NewGray16(r)
+	case *image.NRGBA64:
+		out = image.NewNRGBA64(r)
+	case *image.RGBA64:
+		out = image.NewRGBA64(r)
+	default:
+		panic(fmt.Sprintf("doubled of %T", m))
+	}
+	for y := range r.Dy() {
+		for x := range r.Dx() {
+			out.Set(x, y, m.At(b.Min.X+x/2, b.Min.Y+y/2))
+		}
+	}
+	return out
+}
+
+// convertedPlanes returns the samples that Encode converts m to, and
+// those of its alpha image, nil for none: those of ycbcr.FromImage for
+// an 8-bit image, and of ycbcr.ToPlanes at 10 bits for a 16-bit one.
+func convertedPlanes(t *testing.T, m image.Image) (planes, alpha *ycbcr.Planes) {
+	t.Helper()
+	if bitDepth(m) == 10 {
+		planes, alpha, err := ycbcr.ToPlanes(m, sampleFormat, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return planes, alpha
+	}
+	p, a, err := ycbcr.FromImage(m, sampleFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planes = planesOf(p)
+	if a != nil {
+		alpha = planesOf(a)
+	}
+	return planes, alpha
+}
+
 // samePixels reports whether a and b, whose strides and origins may
 // differ, hold the same samples.
 func samePixels(a, b *ycbcr.Planes) bool {
-	if a.Width != b.Width || a.Height != b.Height || a.Monochrome != b.Monochrome {
+	if a.Width != b.Width || a.Height != b.Height || a.BitDepth != b.BitDepth || a.Monochrome != b.Monochrome {
 		return false
 	}
 	same := func(p, q []uint16, ps, qs, w, h int) bool {

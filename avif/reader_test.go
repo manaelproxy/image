@@ -39,14 +39,15 @@ import (
 	"manael.org/x/image/internal/imagetest"
 )
 
-// TestDecodeEncoded encodes every image of the corpus at DefaultQuality
-// and checks that Decode returns its frames as checkFile converts them
-// from the encoder's reconstruction: of the same type, an *image.YCbCr,
-// an *image.NYCbCrA or an *image.Gray, with the same pixels, since the
-// decoding process outputs exactly the reconstruction. DecodeConfig must
-// report its colour model and size.
+// TestDecodeEncoded encodes every image of the corpus and its 16-bit
+// versions at DefaultQuality and checks that Decode returns its frames as
+// checkFile converts them from the encoder's reconstruction: of the same
+// type, an *image.YCbCr, an *image.NYCbCrA or an *image.Gray, or an
+// *image.NRGBA64 or an *image.Gray16 at 10 bits, with the same pixels,
+// since the decoding process outputs exactly the reconstruction.
+// DecodeConfig must report its colour model and size.
 func TestDecodeEncoded(t *testing.T) {
-	for _, c := range testCorpus() {
+	for _, c := range testCases() {
 		t.Run(c.Name, func(t *testing.T) {
 			e, err := encode(c.Image, nil)
 			if err != nil {

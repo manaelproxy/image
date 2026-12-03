@@ -28,10 +28,12 @@ import (
 	"image"
 	"image/color"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"manael.org/x/image/avif"
+	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/ycbcr"
 )
@@ -100,6 +102,88 @@ func TestAVIFEncodeAvifdec(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestAVIFEncode10BitAvifdec writes the 16-bit version of every corpus
+// image, as imagetest.Deep makes it, with avif.Encode at several
+// qualities, which codes it at 10 bits, and decodes the files with the
+// pinned avifdec. avifdec must write 10-bit planes, and those of the
+// colour image and the alpha image, converted by ycbcr.ToImage with the
+// colour description of the file, must be exactly the image that
+// avif.Decode returns, of the same type: an *image.Gray16 or an
+// *image.NRGBA64, since the AV1 specification defines the decoded
+// samples bit for bit. At quality 100 the frames are lossless, so the
+// planes must be those that ycbcr.ToPlanes converts the image to at 10
+// bits.
+func TestAVIFEncode10BitAvifdec(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		src := imagetest.Deep(c.Image)
+		for _, q := range []int{1, 50, 75, 100} {
+			t.Run(fmt.Sprintf("%s/q%d", c.Name, q), func(t *testing.T) {
+				var buf bytes.Buffer
+				if err := avif.Encode(&buf, src, &avif.Options{Quality: q}); err != nil {
+					t.Fatal(err)
+				}
+				data := buf.Bytes()
+				f, d := readAVIFDescription(t, data)
+				if depth := f.Primary.Config.BitDepth(); depth != 10 {
+					t.Fatalf("%d-bit colour image, want 10 bits", depth)
+				}
+				want, err := planesToImage(t, data, d, f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := avif.Decode(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sameImage(got, want); err != nil {
+					t.Fatalf("avif.Decode against the planes of avifdec: %v", err)
+				}
+				if q < 100 {
+					return
+				}
+				planes, alpha, err := ycbcr.ToPlanes(src, ycbcr.Format{MatrixCoefficients: ycbcr.BT601, FullRange: true}, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !samePlanes(avifdecPlanes(t, data), planes) {
+					t.Error("avifdec planes differ from those of ycbcr.ToPlanes")
+				}
+				if (alpha != nil) != (f.Alpha != nil) {
+					t.Fatalf("alpha image %t, want %t", f.Alpha != nil, alpha != nil)
+				}
+				if alpha != nil {
+					var a bytes.Buffer
+					if err := heif.Write(&a, &heif.File{Primary: *f.Alpha}); err != nil {
+						t.Fatal(err)
+					}
+					if !samePlanes(avifdecPlanes(t, a.Bytes()), alpha) {
+						t.Error("avifdec alpha planes differ from those of ycbcr.ToPlanes")
+					}
+				}
+			})
+		}
+	}
+}
+
+// samePlanes reports whether a and b, whose strides may differ, hold the
+// same samples of the same bit depth.
+func samePlanes(a, b *ycbcr.Planes) bool {
+	if a.Width != b.Width || a.Height != b.Height || a.BitDepth != b.BitDepth || a.Monochrome != b.Monochrome {
+		return false
+	}
+	same := func(p, q []uint16, ps, qs, w, h int) bool {
+		for y := range h {
+			if !slices.Equal(p[y*ps:y*ps+w], q[y*qs:y*qs+w]) {
+				return false
+			}
+		}
+		return true
+	}
+	cw, ch := (a.Width+1)/2, (a.Height+1)/2
+	return same(a.Y, b.Y, a.YStride, b.YStride, a.Width, a.Height) &&
+		(a.Monochrome || same(a.Cb, b.Cb, a.CStride, b.CStride, cw, ch) && same(a.Cr, b.Cr, a.CStride, b.CStride, cw, ch))
 }
 
 // TestAVIFEncodeMetadata writes an opaque corpus image and one with

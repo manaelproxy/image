@@ -146,25 +146,28 @@ func (o *Options) metadata() (heif.Metadata, error) {
 // memory the encoder needs to be counted in an int returns an
 // UnsupportedError, which happens only where an int is 32 bits.
 //
-// The image is converted to 8-bit Y′CbCr with 4:2:0 chroma subsampling,
-// by the BT.601 matrix in the full range, and coded as an AV1 intra
-// frame; an image whose colour model is color.GrayModel or
-// color.Gray16Model is coded as a monochrome frame of its luma. Its
-// colour values are taken to be sRGB, which the file says in both the
-// sequence header and a 'colr' property, or to be in the colour space
-// of the ICC profile of o, which the file then holds. An *image.YCbCr
-// with 4:2:0 subsampling whose bounds start at even coordinates is coded
-// as it is, since image/color defines its samples by the same equations,
-// and so is an *image.Gray.
+// The image is converted to Y′CbCr with 4:2:0 chroma subsampling, by the
+// BT.601 matrix in the full range, and coded as an AV1 intra frame; an
+// image whose colour model is color.GrayModel or color.Gray16Model is
+// coded as a monochrome frame of its luma. An *image.Gray16,
+// *image.NRGBA64 or *image.RGBA64 is converted to 10-bit samples, each
+// rounded once from its 16-bit values, and any other image to 8-bit
+// samples. Its colour values are taken to be sRGB, which the file says
+// in both the sequence header and a 'colr' property, or to be in the
+// colour space of the ICC profile of o, which the file then holds, at
+// either bit depth. An *image.YCbCr with 4:2:0 subsampling whose bounds
+// start at even coordinates is coded as it is, since image/color defines
+// its samples by the same equations, and so is an *image.Gray.
 //
 // The metadata of o is checked before anything is written, too: Exif
 // that does not start with a byte-order mark returns a FormatError, and
 // an ICC profile, Exif or XMP of more than 16 MiB an UnsupportedError.
 //
-// Alpha is kept exactly, rounded to 8 bits: an image that is not opaque
-// gets an alpha auxiliary image (AVIF Section 4.1), coded losslessly
-// whatever the quality, and an image whose alpha rounds to 255
-// everywhere is written without one. The colour is coded straight; the colour of a
+// Alpha is kept exactly, rounded to the bit depth of the samples: an
+// image that is not opaque gets an alpha auxiliary image (AVIF Section
+// 4.1) of that bit depth, coded losslessly whatever the quality, and an
+// image whose alpha rounds to the maximum, 255 or 1023, everywhere is
+// written without one. The colour is coded straight; the colour of a
 // premultiplied image, such as *image.RGBA, is divided by its alpha
 // first, as color.NRGBA64Model does, and that of a fully transparent
 // pixel becomes black.
@@ -217,30 +220,81 @@ func encode(m image.Image, o *Options) (*encoded, error) {
 		c, n = profileSequenceColor, profileItemColor
 	}
 
-	planes, alpha, err := ycbcr.FromImage(m, ycbcr.Format{MatrixCoefficients: ycbcr.BT601, FullRange: true})
-	if err != nil {
-		return nil, convertError(err)
+	// The alpha image is monochrome, of the bit depth of the colour
+	// image and in the full range, which AVIF Section 4.1 requires and
+	// the AV1 encoder codes when it is given no colour description. It
+	// has no 'colr' property, which Section 4.1 says should be omitted.
+	co := &av1.Options{Quality: quality, Color: &c, MaxGoroutines: goroutines}
+	ao := &av1.Options{Quality: av1.MaxQuality, MaxGoroutines: goroutines}
+	var ce, ae *av1.Encoded
+	if bitDepth(m) == 10 {
+		ce, ae, err = encode10(m, co, ao)
+	} else {
+		ce, ae, err = encode8(m, co, ao)
 	}
-	ce, err := av1.Encode(planes, &av1.Options{Quality: quality, Color: &c, MaxGoroutines: goroutines})
 	if err != nil {
 		return nil, convertError(err)
 	}
 	e := &encoded{file: &heif.File{Primary: item(ce), Metadata: md}, color: ce}
 	e.file.Primary.Color = &n
-	if alpha != nil {
-		// The alpha image is monochrome, of the bit depth of the colour
-		// image and in the full range, which AVIF Section 4.1 requires
-		// and av1.Encode codes when it is given no colour description.
-		// It has no 'colr' property, which Section 4.1 says should be
-		// omitted.
-		ae, err := av1.Encode(alpha, &av1.Options{Quality: av1.MaxQuality, MaxGoroutines: goroutines})
-		if err != nil {
-			return nil, convertError(err)
-		}
+	if ae != nil {
 		a := item(ae)
 		e.file.Alpha, e.alpha = &a, ae
 	}
 	return e, nil
+}
+
+// bitDepth returns the bit depth at which Encode codes m: 10 for the
+// image types whose samples are 16 bits, *image.Gray16, *image.NRGBA64
+// and *image.RGBA64, as image/png writes them at 16 bits, so that the
+// precision that they carry beyond 8 bits is kept, and 8 for every other
+// type.
+func bitDepth(m image.Image) int {
+	switch m.(type) {
+	case *image.Gray16, *image.NRGBA64, *image.RGBA64:
+		return 10
+	}
+	return 8
+}
+
+// sampleFormat is the format of the samples that Encode codes: the BT.601
+// matrix in the full range, which the colour description declares.
+var sampleFormat = ycbcr.Format{MatrixCoefficients: ycbcr.BT601, FullRange: true}
+
+// encode8 converts m to 8-bit samples and codes its colour image with
+// the options co and its alpha image, if it has one, with ao.
+func encode8(m image.Image, co, ao *av1.Options) (ce, ae *av1.Encoded, err error) {
+	planes, alpha, err := ycbcr.FromImage(m, sampleFormat)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ce, err = av1.Encode(planes, co); err != nil {
+		return nil, nil, err
+	}
+	if alpha != nil {
+		if ae, err = av1.Encode(alpha, ao); err != nil {
+			return nil, nil, err
+		}
+	}
+	return ce, ae, nil
+}
+
+// encode10 converts m to 10-bit samples, each rounded once from the
+// 16-bit colour values, and codes them as encode8 does.
+func encode10(m image.Image, co, ao *av1.Options) (ce, ae *av1.Encoded, err error) {
+	planes, alpha, err := ycbcr.ToPlanes(m, sampleFormat, 10)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ce, err = av1.EncodePlanes(planes, co); err != nil {
+		return nil, nil, err
+	}
+	if alpha != nil {
+		if ae, err = av1.EncodePlanes(alpha, ao); err != nil {
+			return nil, nil, err
+		}
+	}
+	return ce, ae, nil
 }
 
 // item returns the AV1 image item of an encoded frame: its size, which
