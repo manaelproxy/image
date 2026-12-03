@@ -20,7 +20,6 @@ func TestInterUnsupported(t *testing.T) {
 		seq   func(*SequenceHeader)
 		frame func(*FrameHeader)
 	}{
-		{want: "overlapped block motion compensation", frame: func(h *FrameHeader) { h.IsMotionModeSwitchable = true }},
 		{name: "local warped motion", want: "warped motion", seq: func(s *SequenceHeader) { s.EnableWarpedMotion = true }, frame: func(h *FrameHeader) {
 			h.IsMotionModeSwitchable, h.AllowWarpedMotion = true, true
 		}},
@@ -29,19 +28,6 @@ func TestInterUnsupported(t *testing.T) {
 				h.GmType[ref], h.GmParams[ref] = RotZoom, [6]int32{3 << 10, -7 << 10, one + 2*20, 2 * 5, -2 * 5, one + 2*20}
 			}
 		}},
-		{
-			// Every reference frame is of another size, which is_scaled(),
-			// so that the syntax reads use_obmc rather than motion_mode
-			// and never reaches warped motion.
-			name: "overlapped block motion compensation from references of another size", want: "overlapped block motion compensation",
-			seq: func(s *SequenceHeader) { s.EnableWarpedMotion = true },
-			frame: func(h *FrameHeader) {
-				h.IsMotionModeSwitchable, h.AllowWarpedMotion = true, true
-				h.FrameSizeOverride = true
-				h.UpscaledWidth, h.FrameHeight, h.RenderWidth, h.RenderHeight = 56, 40, 56, 40
-				h.TileInfo = TileInfo{UniformSpacing: true}
-			},
-		},
 	} {
 		name := tc.name
 		if name == "" {

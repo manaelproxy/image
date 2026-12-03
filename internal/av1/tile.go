@@ -294,6 +294,10 @@ type block struct {
 	// compound_type of a compound block is the one the chooser set.
 	compoundType                    compoundType
 	wedgeIndex, wedgeSign, maskType int
+	// motionMode is motion_mode, which read_motion_mode() sets for an
+	// inter block of an inter frame, and is SIMPLE for the others. When
+	// writing, it is the one the chooser set.
+	motionMode motionMode
 	// refMvIdx is RefMvIdx, interpFilter is interp_filter by dir, and
 	// segIDPredicted is seg_id_predicted, which the writing direction
 	// codes where the syntax codes it.
@@ -405,8 +409,9 @@ type tileCoder struct {
 	maskStride int
 	maskBuf    []uint8
 	// stack is the state of the find MV stack process for the current
-	// block.
+	// block, and warp that of the find warp samples process.
 	stack refStack
+	warp  warpSamples
 	// aboveRef and leftRef are AboveRefFrame and LeftRefFrame, and
 	// aboveSegPred and leftSegPred AboveSegPredContext and
 	// LeftSegPredContext, which only an inter frame reads, with room for
@@ -1377,7 +1382,10 @@ type intraToolUse struct {
 	// diffWtd count the compound blocks that predict with
 	// COMPOUND_WEDGE and COMPOUND_DIFFWTD, interIntraModes the blocks
 	// with inter-intra prediction by interintra_mode, and
-	// wedgeInterIntra those of them with wedge_interintra.
+	// wedgeInterIntra those of them with wedge_interintra. obmc counts
+	// the blocks of motion_mode OBMC, and motionModeOBMC those of them
+	// that code it with motion_mode rather than use_obmc, where the
+	// frame allows local warped motion.
 	compoundModes   [compoundModes]int
 	distance        int
 	unidirectional  int
@@ -1385,6 +1393,8 @@ type intraToolUse struct {
 	wedge, diffWtd  int
 	interIntraModes [interIntraModes]int
 	wedgeInterIntra int
+	obmc            int
+	motionModeOBMC  int
 }
 
 // add adds the counts of o to u.
@@ -1423,6 +1433,8 @@ func (u *intraToolUse) add(o *intraToolUse) {
 		u.interIntraModes[i] += o.interIntraModes[i]
 	}
 	u.wedgeInterIntra += o.wedgeInterIntra
+	u.obmc += o.obmc
+	u.motionModeOBMC += o.motionModeOBMC
 }
 
 // decodeParams are the parameters of decodeTilesWith that the tests

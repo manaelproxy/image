@@ -27,11 +27,12 @@ package av1
 // predictions it averages, weights by the distances of the reference
 // frames from the frame or blends with a wedge or by their difference,
 // and for a block that blends its prediction from one reference frame
-// with an intra prediction, without OBMC, from reference frames of the
-// frame's size or of another, which the motion vector scaling process
-// scales. The block inter prediction process reads only the reference
-// frames, which nothing writes once they are saved, so that the tiles
-// of a frame, decoded at the same time, read the same samples.
+// with an intra prediction, or by OBMC with predictions from the motion
+// vectors of its neighbours, from reference frames of the frame's size
+// or of another, which the motion vector scaling process scales. The
+// block inter prediction process reads only the reference frames, which
+// nothing writes once they are saved, so that the tiles of a frame,
+// decoded at the same time, read the same samples.
 
 // predictInterBlock is the inter prediction of compute_prediction(),
 // Section 5.11.33, for the current block, an inter block of an inter
@@ -42,7 +43,9 @@ package av1
 // and the filters of the block whose luma it covers, unless one of
 // those blocks is intra. A block with inter-intra prediction, of 8 × 8
 // luma samples or more, is predicted whole by the intra prediction
-// process first, which the inter prediction blends with.
+// process first, which the inter prediction blends with. A block of
+// motion_mode OBMC, of 8 × 8 luma samples or more too, is predicted
+// whole, and then blended by the overlapped motion compensation process.
 func (t *tileCoder) predictInterBlock() {
 	f, b := t.f, &t.b
 	for p := range 1 + 2*b2i(b.hasChroma) {
@@ -73,6 +76,9 @@ func (t *tileCoder) predictInterBlock() {
 		for r, y := 0, 0; y < num4x4H*4; r, y = r+1, y+predH {
 			for c, x := 0, 0; x < num4x4W*4; c, x = c+1, x+predW {
 				t.predictInter(p, baseX+x, baseY+y, predW, predH, candRow+r, candCol+c)
+				if b.motionMode == motionOBMC {
+					t.overlappedMotionCompensation(p, predW, predH)
+				}
 			}
 		}
 	}

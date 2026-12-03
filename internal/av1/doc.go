@@ -288,7 +288,8 @@
 // The tile syntax decodes the blocks of an inter frame that are intra,
 // as in an intra frame but for the CDF of y_mode, or predicted by a
 // translation from one reference frame, perhaps blended with an intra
-// prediction, or, with compound prediction, from two: it reads
+// prediction or with predictions from the motion vectors of its
+// neighbours, or, with compound prediction, from two: it reads
 // inter_frame_mode_info() and the syntax below it (Sections 5.11.18 to
 // 5.11.32), with the segment ids that inter_segment_id() predicts from
 // the previous frame, the segmentation features that set the reference
@@ -339,6 +340,23 @@
 // 7.11.3.14, the chroma of a wedge or a difference weight mask by the
 // mask of the luma, subsampled.
 //
+// A block that predicts from one reference frame without inter-intra
+// prediction may use overlapped block motion compensation, which
+// read_motion_mode() (Section 5.11.27) codes with use_obmc, or with
+// motion_mode where the frame allows local warped motion from the
+// reference frame and the find warp samples process of Section 7.10.4
+// finds blocks around it that predict from the same reference frame
+// alone; neither is read without an inter block above or to the left,
+// which the has overlappable candidates process of Section 7.10.3 looks
+// for. Such a block of motion_mode OBMC is predicted whole first, and
+// the overlapped motion compensation process of Section 7.11.3.9 then
+// predicts the top half of it from the motion vector, reference frame
+// and filters of each of up to four inter blocks above it, and its left
+// half from those of up to four to its left, and blends each prediction
+// in by the overlap blending process of Section 7.11.3.10, with weights
+// that give the neighbour's prediction less the further a sample is
+// from the edge.
+//
 // A reference frame may be of another size than the frame, as
 // frame_size_with_refs() and superres let a stream code it (Section
 // 5.9.7): the reference frames are saved at UpscaledWidth, and a frame
@@ -365,13 +383,11 @@
 // at each position, and scales it to the reference frame of the block
 // when the temporal sample process of Section 7.10.2.6 reads it.
 //
-// The tools that the decoder does not decode yet return an
-// UnsupportedError that names each where the syntax reads it: a block
-// that codes overlapped block motion compensation, and one that would be
-// predicted by warped motion, local or global, or whose syntax depends
-// on the warp samples of Section 7.10.4. The writing direction codes
-// inter frames too, which only the tests write: it codes neither of
-// these tools.
+// The tool that the decoder does not decode yet, warped motion, returns
+// an UnsupportedError where the syntax reads it: a block of motion_mode
+// LOCALWARP, and one that the block warp process would predict from
+// global motion. The writing direction codes inter frames too, which
+// only the tests write: it codes neither.
 //
 // # Encoding
 //

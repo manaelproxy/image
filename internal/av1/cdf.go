@@ -166,6 +166,9 @@ func (c *cdfs) each(fn func([]uint16)) {
 	for i := range c.interpFilter {
 		fn(c.interpFilter[i][:])
 	}
+	for i := range c.motionMode {
+		fn(c.motionMode[i][:])
+	}
 	for i := range c.useOBMC {
 		fn(c.useOBMC[i][:])
 	}
