@@ -48,10 +48,11 @@ func checkEncodedHF(t *testing.T, cs []byte, h *Headers, fr *Frame, xyb *[3]Plan
 		t.Fatal(err)
 	}
 	var tables [numQuantTables]quantEncoding
-	want, err := quantizeHF(xyb, &fr.Dimensions, frameDequantizer(&fr.Header, q, &tables), quant)
+	qf, err := quantizeHF(xyb, &fr.Dimensions, frameDequantizer(&fr.Header, q, &tables), q.lfSteps(&defaultLFFactors), quant)
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := qf.groups
 	if len(hf.Groups) != len(want) {
 		t.Fatalf("%d groups, want %d", len(hf.Groups), len(want))
 	}
@@ -103,9 +104,10 @@ var hfQuantizers = []struct {
 
 // checkHFRoundTrip converts the linear RGB rgb to XYB, encodes it with
 // writeVarDCTFrame and the quantiser q, quantisation quant, and checks it
-// with checkEncodedHF and, if tolerance is not 0, that each sample is
-// reconstructed within it.
-func checkHFRoundTrip(t *testing.T, rgb *[3]Plane, q quantizer, quant int32, tolerance float64) {
+// with checkEncodedHF and checkEncodedLF and, if tolerance is not 0, that
+// each sample is reconstructed within it. It returns the number of
+// varblocks of each transform type.
+func checkHFRoundTrip(t *testing.T, rgb *[3]Plane, q quantizer, quant int32, tolerance float64) map[TransformType]int {
 	t.Helper()
 	var xyb [3]Plane
 	for c := range xyb {
@@ -116,6 +118,7 @@ func checkHFRoundTrip(t *testing.T, rgb *[3]Plane, q quantizer, quant int32, tol
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkEncodedLF(t, cs, h, fr, &xyb, q, quant)
 	got := checkEncodedHF(t, cs, h, fr, &xyb, q, quant)
 	var largest float64
 	for c := range got {
@@ -127,7 +130,18 @@ func checkHFRoundTrip(t *testing.T, rgb *[3]Plane, q quantizer, quant int32, tol
 			largest = max(largest, d)
 		}
 	}
-	t.Logf("%d bytes, largest difference %.3g", len(cs), largest)
+	types := make(map[TransformType]int)
+	lf, err := DecodeLF(cs, h, fr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range lf.Groups {
+		for _, v := range g.Varblocks {
+			types[v.Type]++
+		}
+	}
+	t.Logf("%d bytes, largest difference %.3g, varblocks %v", len(cs), largest, types)
+	return types
 }
 
 // TestEncodeHF encodes frames of one group and of several, of odd sizes,
@@ -171,44 +185,52 @@ func linearCorpusImage(m image.Image) [3]Plane {
 }
 
 // TestEncodeHFCorpus encodes the corpus images with the fine quantisers
-// of hfQuantizers and decodes them back.
+// of hfQuantizers and decodes them back, and checks that the encoder
+// writes varblocks of every type that it chooses from.
 func TestEncodeHFCorpus(t *testing.T) {
+	types := make(map[TransformType]int)
 	for _, c := range imagetest.Corpus() {
 		t.Run(c.Name, func(t *testing.T) {
 			rgb := linearCorpusImage(c.Image)
 			for _, qc := range hfQuantizers {
 				if qc.tolerance != 0 {
-					checkHFRoundTrip(t, &rgb, qc.q, qc.quant, qc.tolerance)
+					for tt, n := range checkHFRoundTrip(t, &rgb, qc.q, qc.quant, qc.tolerance) {
+						types[tt] += n
+					}
 				}
 			}
 		})
 	}
+	for _, tt := range encoderTypes {
+		if types[tt] == 0 {
+			t.Errorf("no varblock of type %d", tt)
+		}
+	}
 }
 
-// TestEncodeHFErrors checks that encodeHF rejects quantisations that
-// cannot be coded and HF coefficients that the quantiser takes beyond
-// maxHFCoefficient or that are not finite.
+// TestEncodeHFErrors checks that writeVarDCTFrame rejects quantisations
+// that cannot be coded and HF coefficients that the quantiser takes
+// beyond maxHFCoefficient or that are not finite.
 func TestEncodeHFErrors(t *testing.T) {
 	xyb := randomXYB(16, 8, 1)
-	f := vardctFrameHeader(&ImageMetadata{}, Dimensions{16, 8})
-	d := f.dimensions()
 	q := quantizer{globalScale: 65536, quantLF: 64}
 	for _, quant := range []int32{0, -1, maxQuant + 1} {
-		if _, err := encodeHF(&xyb, &f, &d, q, quant); err == nil {
+		if _, _, _, err := encodeVarDCTFrame(t, &xyb, q, quant); err == nil {
 			t.Errorf("quantisation %d: no error", quant)
 		}
 	}
-	if _, err := encodeHF(&xyb, &f, &d, quantizer{}, 1); !errors.Is(err, errQuantizer) {
+	if _, _, _, err := encodeVarDCTFrame(t, &xyb, quantizer{}, 1); !errors.Is(err, errQuantizer) {
 		t.Errorf("zero global scale: error %v, want %v", err, errQuantizer)
 	}
 	// Samples that alternate keep the mean of their block, and so the LF
-	// image, in range, but not the HF coefficients.
+	// image, in range, but not the HF coefficients; a sample that is not
+	// finite makes them not finite.
 	for _, v := range []float32{float32(math.NaN()), float32(math.Inf(1)), 1e30} {
 		bad := randomXYB(16, 8, 1)
 		for i := range 8 {
 			bad[0].Pix[i] = v * float32(1-2*(i&1))
 		}
-		if _, err := encodeHF(&bad, &f, &d, q, 256); !errors.Is(err, errHFRange) {
+		if _, _, _, err := encodeVarDCTFrame(t, &bad, q, 256); !errors.Is(err, errHFRange) {
 			t.Errorf("X samples ±%g: error %v, want %v", v, err, errHFRange)
 		}
 	}

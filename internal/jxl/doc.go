@@ -760,50 +760,65 @@
 //
 // The VarDCT encoder writes XYB VarDCT frames with a deliberately
 // restricted set of coding tools, for the reasons PATENTS.md gives:
-// every varblock is a DCT8 with the one quantisation of the frame, the
-// quantisation tables, coefficient orders and colour correlation are the
-// defaults, and the frame header turns off the Gabor-like transform and
-// the edge-preserving filter, leaving the adaptive smoothing of the LF
-// image on. It leaves out the other transforms, AFV and those larger than
-// 8 × 8, an adaptive quantisation field, quantisation tables, orders and
-// a colour correlation estimated from the image, both filters, and
-// patches, splines, noise, LF frames and progressive passes: any of them
-// is added only after the claims that PATENTS.md lists for it are read
-// again. Without them its files are larger than those of cjxl at the same
-// SSIM, most of all for smooth gradients, which larger transforms code in
-// fewer coefficients.
+// every varblock is a DCT8, DCT16, DCT32, DCT16x8, DCT8x16, DCT32x16 or
+// DCT16x32 with the one quantisation of the frame, the quantisation
+// tables, coefficient orders and colour correlation are the defaults,
+// and the frame header turns off the Gabor-like transform and the
+// edge-preserving filter, leaving the adaptive smoothing of the LF image
+// on. It leaves out the other transforms, AFV, those smaller than 8 × 8,
+// the DCT32x8 and DCT8x32 and those larger than 32 × 32, an adaptive
+// quantisation field, quantisation tables, orders and a colour
+// correlation estimated from the image, both filters, and patches,
+// splines, noise, LF frames and progressive passes: any of them is added
+// only after the claims that PATENTS.md lists for it are read again.
+// Without them most of its files are larger than those of cjxl at its
+// default effort at the same SSIM.
 //
 // linearToXYB converts linear RGB to XYB as the inverse of xybToLinear
 // with the default inverse XYB transform (Sneyers et al. 2025, Section
-// 4.2.1). encodeLF writes LfGlobal, with the default LF dequantisation
-// factors, block context map and colour correlation and the quantiser it
-// is given, and the section of each LF group: the mean of each 8 × 8
-// block of X, Y and B, quantised to the nearest step, B less the
-// dequantised Y that the default colour correlation adds back, as a
-// Modular stream of Y, X and B with the fixed tree that makes it
-// smallest and no transforms, and the HF metadata, the same for every
-// block. It allocates the LF image twice, as means and quantised, 16
-// bytes for each block, and the streams of one LF group at a time with
-// each fixed tree.
+// 4.2.1).
 //
-// encodeHF writes HfGlobal and the section of each group. It takes the
-// DCT of each 8 × 8 block of X, Y and B, the inverse of the decoder's,
-// whose first coefficient, the mean of the block, the LF image gives
-// (Section 6.1). It divides each other coefficient by its step, from
-// the default DCT8 quantisation table, the global scale divided by the
-// quantisation and the X and B scales of the frame header, and rounds it
-// to the nearest integer, or to 0 if it is less than 0.7 of a step, a
-// dead zone that saves the bits of tokens worth less than their error, B
-// less the dequantised Y that the default colour correlation adds back.
-// HfGlobal holds the default quantisation tables and coefficient orders,
-// one set of histograms and one entropy code that every group shares,
-// whose contexts the entropy encoder clusters in fixed ranges of their
+// quantizeHF chooses the varblocks of each area of 32 × 32 pixels, 4 × 4
+// blocks, among fixed partitions of it into those types: each quadrant
+// as one DCT16, two DCT16x8, two DCT8x16 or four DCT8, or the area as
+// one DCT32, two DCT32x16 or two DCT16x32, the one of least squared
+// error plus a constant multiple of the bits of its tokens, counted in
+// a fixed model, as varblockenc.go describes. forwardDCT takes the DCT of
+// each varblock tried, of X, Y and B, the inverse of the decoder's
+// (Section 6.1), and lowestFrequenciesToLF the LF samples of its blocks
+// from its lowest frequencies, the inverse of the way the decoder
+// derives them from the LF image (Section 6.2): for a DCT8, the mean of
+// the block. It divides each other coefficient by its step, from the
+// default quantisation table of the type, the global scale divided by
+// the quantisation and the X and B scales of the frame header, and
+// rounds it to the nearest integer, or to 0 if it is less than 0.7 of a
+// step, a dead zone that saves the bits of tokens worth less than their
+// error, B less the dequantised Y that the default colour correlation
+// adds back. It allocates the quantised coefficients of the frame, 12
+// bytes for each pixel rounded up to whole blocks, the LF image, 12
+// bytes for each block, and the varblocks tried in a row of areas of a
+// group, 84 KB for each area of the row, at most 0.7 MB.
+//
+// encodeLF writes LfGlobal, with the default LF dequantisation factors,
+// block context map and colour correlation and the quantiser it is
+// given, and the section of each LF group: the LF samples, quantised to
+// the nearest step, B less the dequantised Y that the default colour
+// correlation adds back, as a Modular stream of Y, X and B with the
+// fixed tree that makes it smallest and no transforms, and the HF
+// metadata, the type of each varblock in the raster order of its first
+// block and the one quantisation. It allocates the quantised LF image,
+// 12 bytes for each block, and the streams of one LF group at a time
+// with each fixed tree.
+//
+// encodeHF writes HfGlobal and the section of each group. HfGlobal holds
+// the default quantisation tables and coefficient orders, one set of
+// histograms and one entropy code that every group shares, whose
+// contexts the entropy encoder clusters in fixed ranges of their
 // indices. Each group codes each varblock, Y, X and B in turn, as the
 // number of its non-zero coefficients and then its coefficients in the
-// natural order up to the last non-zero one, in the contexts that the
-// format defines (Section 6.4.4). It allocates the quantised coefficients
-// of the frame, 12 bytes for each pixel rounded up to whole blocks, and
-// the symbols of one group at a time.
+// natural order of its type up to the last non-zero one, in the contexts
+// that the format defines (Section 6.4.4). It allocates the symbols of
+// one group at a time.
 //
 // writeVarDCTFrame writes the frame header, the table of contents and
 // the sections of encodeLF and encodeHF, a complete XYB VarDCT frame,

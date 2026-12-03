@@ -500,9 +500,10 @@ func BenchmarkAVIFSize(b *testing.B) {
 // BenchmarkWebPSize takes them, over the curves that sizeQualities
 // samples, every file decoded by djxl; "SSIM-min" and "SSIM-max", and
 // "SSIM-min-e3" and "SSIM-max-e3", are the ranges of SSIM over which each
-// is the mean. cjxl chooses its own coding tools, larger transforms,
-// adaptive quantisation and the restoration filters among them, which
-// the encoder leaves out, as the package documentation says.
+// is the mean. cjxl chooses its own coding tools, AFV and transforms
+// larger than 32 × 32, adaptive quantisation and the restoration filters
+// among them, which the encoder leaves out, as the package documentation
+// says.
 //
 // BenchmarkJXLEncode reports the time and allocations of encoding. As for
 // BenchmarkWebPSize, one iteration is enough:

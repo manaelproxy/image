@@ -29,35 +29,47 @@ import (
 // The VarDCT encoder writes XYB VarDCT frames as DecodeLF, DecodeHF and
 // ReconstructColor read them, with a deliberately restricted set of
 // coding tools, for the reasons PATENTS.md gives: every varblock is a
-// DCT8, every varblock of a frame has the same quantisation, the
-// quantisation tables, coefficient orders and colour correlation are
-// the defaults, none estimated from the image, and the frame has neither
-// the Gabor-like transform nor the edge-preserving filter. This file
-// writes the headers of an XYB image, the frame header, its table of
-// contents and LfGlobal, and maps a quality to the quantiser;
-// lfgroupenc.go writes the LF groups, hfglobalenc.go HfGlobal and
-// hfgroupenc.go the HF coefficients of the groups, and the Modular
+// DCT of 8 to 32 pixels a side, of one or two squares, every varblock of
+// a frame has the same quantisation, the quantisation tables,
+// coefficient orders and colour correlation are the defaults, none
+// estimated from the image, and the frame has neither the Gabor-like
+// transform nor the edge-preserving filter. This file writes the headers
+// of an XYB image, the frame header, its table of contents and LfGlobal,
+// and maps a quality to the quantiser; varblockenc.go chooses the
+// varblocks, idctenc.go transforms them, hfgroupenc.go quantises them
+// and gives the symbols of their HF coefficients, lfgroupenc.go writes
+// the LF groups, hfglobalenc.go HfGlobal and the groups, and the Modular
 // encoder the extra channels.
 
 // writeVarDCTFrame writes the only frame of an XYB image of metadata m and
 // the given size, whose X, Y and B are xyb, of size.Width × size.Height
 // samples each, and whose extra channels, of the size of the image, are
 // extra: the header of vardctFrameHeader, its table of contents and the
-// sections of encodeLF and encodeHF, quantised with q and with
-// quantisation quant for every varblock, with the Modular streams of
-// encodeExtraChannels written where each section codes them. A frame of
-// one section holds them one after another, and each section of a frame
-// of several is padded to a byte boundary. It returns the errors of
-// encodeLF and encodeHF, and an error for a section too large for the
-// table of contents, having written nothing.
+// sections of encodeLF and encodeHF, of the varblocks that quantizeHF
+// chooses and quantises, quantised with q and with quantisation quant
+// for every varblock, with the Modular streams of encodeExtraChannels
+// written where each section codes them. A frame of one section holds
+// them one after another, and each section of a frame of several is
+// padded to a byte boundary. It returns an error for a quantisation that
+// checkQuantization rejects, the errors of quantizeHF, encodeLF and
+// encodeHF, and an error for a section too large for the table of
+// contents, having written nothing.
 func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]Plane, extra []Channel, q quantizer, quant int32) error {
+	if err := checkQuantization(q, quant); err != nil {
+		return err
+	}
 	f := vardctFrameHeader(m, size)
 	d := f.dimensions()
-	lf, err := encodeLF(xyb, &d, q, quant)
+	var tables [numQuantTables]quantEncoding // the defaults
+	qf, err := quantizeHF(xyb, &d, frameDequantizer(&f, q, &tables), q.lfSteps(&defaultLFFactors), quant)
 	if err != nil {
 		return err
 	}
-	hf, err := encodeHF(xyb, &f, &d, q, quant)
+	lf, err := encodeLF(qf, &d, q, quant)
+	if err != nil {
+		return err
+	}
+	hf, err := encodeHF(qf.groups, &d)
 	if err != nil {
 		return err
 	}
@@ -198,21 +210,13 @@ func writeVarDCTLFGlobal(w *bitWriter, q quantizer) {
 
 // encodeLF returns the LfGlobal section, up to its Modular streams, and
 // the section of each LF group, in that order, of an XYB VarDCT frame of
-// layout d, whose X, Y and B are xyb, of d.Width × d.Height samples
-// each, quantised with q, and whose varblocks are each a DCT8 of
-// quantisation quant: what DecodeLF reads. The sections are not padded,
-// so that a frame of one section can code them one after another. It returns an error for a quantisation that
-// checkQuantization rejects, and errLFRange for an LF sample that it
+// layout d, quantised with q, whose LF image and varblocks, each of
+// quantisation quant, quantizeHF gives as qf: what DecodeLF reads. The
+// sections are not padded, so that a frame of one section can code them
+// one after another. It returns errLFRange for an LF sample that it
 // quantises beyond maxLFSample or that is not finite.
-func encodeLF(xyb *[3]Plane, d *FrameDimensions, q quantizer, quant int32) ([]*bitWriter, error) {
-	if err := checkQuantization(q, quant); err != nil {
-		return nil, err
-	}
-	var means [3]Plane
-	for c := range means {
-		means[c] = lfMeans(&xyb[c], d)
-	}
-	lf, err := quantizeLF(&means, &q)
+func encodeLF(qf *quantizedFrame, d *FrameDimensions, q quantizer, quant int32) ([]*bitWriter, error) {
+	lf, err := quantizeLF(&qf.lf, &q)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +225,7 @@ func encodeLF(xyb *[3]Plane, d *FrameDimensions, q quantizer, quant int32) ([]*b
 	sections := []*bitWriter{global}
 	for i := range int(d.NumLFGroups()) {
 		w := new(bitWriter)
-		writeLFGroup(w, d, i, &lf, quant)
+		writeLFGroup(w, d, i, &lf, qf.types, quant)
 		sections = append(sections, w)
 	}
 	return sections, nil

@@ -36,32 +36,8 @@ const maxLFSample = 1<<15 - 1
 // beyond maxLFSample, or that is not finite.
 var errLFRange = errors.New("jxl: LF sample beyond the range of the quantiser")
 
-// lfMeans returns the LF image of p, a channel of the colour of a frame
-// of layout d, of d.Width × d.Height samples: the mean of each 8 × 8
-// block, BlocksX × BlocksY of them, whose samples beyond the edge of the
-// frame repeat its last column and row (Sneyers et al. 2025, Section
-// 6.2). The lowest frequency of the DCT of a block of 8 × 8, as idct2D
-// inverts it, is this mean.
-func lfMeans(p *Plane, d *FrameDimensions) Plane {
-	bw, bh := int(d.BlocksX), int(d.BlocksY)
-	out := Plane{Width: bw, Height: bh, Pix: make([]float32, bw*bh)}
-	for by := range bh {
-		for bx := range bw {
-			var sum float64
-			for y := 8 * by; y < 8*by+8; y++ {
-				row := p.Pix[min(y, p.Height-1)*p.Width:]
-				for x := 8 * bx; x < 8*bx+8; x++ {
-					sum += float64(row[min(x, p.Width-1)])
-				}
-			}
-			out.Pix[by*bw+bx] = float32(sum / 64)
-		}
-	}
-	return out
-}
-
-// quantizeLF returns the quantised LF image of X, Y and B from the means
-// of their blocks, with the steps that the quantiser q gives the default
+// quantizeLF returns the quantised LF image of X, Y and B from the LF
+// samples of their blocks, lf, with the steps that the quantiser q gives the default
 // LF dequantisation factors (DequantDC in libjxl's
 // lib/jxl/compressed_dc.cc dequantises them), each rounded to the nearest
 // integer, without extra precision. X is quantised as it is, and B less
@@ -103,8 +79,9 @@ func quantizeLF(means *[3]Plane, q *quantizer) ([3]Channel, error) {
 
 // writeLFGroup writes the section of LF group i of an XYB VarDCT frame of
 // layout d, whose quantised LF image of X, Y and B is lf, one sample for
-// each block of the frame, and whose varblocks are each a DCT8 of
-// quantisation quant, as decodeGroup reads it (ModularFrameDecoder::
+// each block of the frame, and whose varblocks, all of quantisation
+// quant, start at the blocks whose types, row by row, are not
+// noVarblock, as decodeGroup reads it (ModularFrameDecoder::
 // DecodeVarDCTDC and DecodeAcMetadata in libjxl's lib/jxl/dec_modular.cc
 // read the streams): no extra precision; the region of the LF image as
 // a Modular stream of Y, X and B; the Modular channels of the frame
@@ -114,12 +91,12 @@ func quantizeLF(means *[3]Plane, q *quantizer) ([3]Channel, error) {
 // tries take samples that are not negative, which those of the LF image
 // may be.
 //
-// The HF metadata codes the number of varblocks, one for each block, less
-// 1, and four channels: colour correlation factors of 0 for X and for B
-// in every tile, the transform type, DCT8, and the quantisation less 1 of
-// each varblock, and the sharpness of each block, 0, which no filter
-// uses.
-func writeLFGroup(w *bitWriter, d *FrameDimensions, i int, lf *[3]Channel, quant int32) {
+// The HF metadata codes the number of varblocks that start in the LF
+// group less 1, and four channels: colour correlation factors of 0 for X
+// and for B in every tile, the transform type and the quantisation less
+// 1 of each varblock, in the raster order of their first blocks, and the
+// sharpness of each block, 0, which no filter uses.
+func writeLFGroup(w *bitWriter, d *FrameDimensions, i int, lf *[3]Channel, types []TransformType, quant int32) {
 	gd := int(d.GroupDim)
 	gx, gy := i%int(d.LFGroupsX), i/int(d.LFGroupsX)
 	x0, y0 := gx*gd, gy*gd
@@ -147,12 +124,22 @@ func writeLFGroup(w *bitWriter, d *FrameDimensions, i int, lf *[3]Channel, quant
 	w.append(lfStream.writeBest())
 
 	blocks := width * height
-	w.u(uint(bits.Len(uint(blocks-1))), uint64(blocks-1))
+	var starts []int32
+	for y := range height {
+		for _, t := range types[(y0+y)*int(d.BlocksX)+x0:][:width] {
+			if t != noVarblock {
+				starts = append(starts, int32(t))
+			}
+		}
+	}
+	count := len(starts)
+	w.u(uint(bits.Len(uint(blocks-1))), uint64(count-1))
 	tilesX := (width + colorTileBlocks - 1) / colorTileBlocks
 	tilesY := (height + colorTileBlocks - 1) / colorTileBlocks
-	varblocks := Channel{Width: blocks, Height: 2, Pix: make([]int32, 2*blocks)}
-	for j := range blocks {
-		varblocks.Pix[blocks+j] = quant - 1 // after the DCT8 types, 0
+	varblocks := Channel{Width: count, Height: 2, Pix: make([]int32, 2*count)}
+	copy(varblocks.Pix, starts)
+	for j := range count {
+		varblocks.Pix[count+j] = quant - 1
 	}
 	chans := []Channel{
 		{Width: tilesX, Height: tilesY, HShift: 3, VShift: 3, Pix: make([]int32, tilesX*tilesY)},

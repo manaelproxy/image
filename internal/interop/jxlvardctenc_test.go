@@ -106,8 +106,8 @@ func TestJXLVarDCTEncodeDjxl(t *testing.T) {
 // each, those of the unit tests of jxl.EncodeLossyImage: 1 to 2 dB below
 // the least that the encoder reaches on the corpus, set by the sharp
 // edges of the illustrations and of the binary alpha mask, which ring
-// with no filter and every varblock a DCT8 of the same quantisation, the
-// more so with the dead zone of the HF quantisation.
+// with no filter and every varblock of the same quantisation, the more
+// so with the dead zone of the HF quantisation.
 var jxlLossyPSNR = []struct {
 	quality int
 	psnr    float64

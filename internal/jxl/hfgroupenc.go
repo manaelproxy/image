@@ -21,8 +21,11 @@
 package jxl
 
 import (
+	"cmp"
 	"errors"
 	"math"
+	"math/bits"
+	"slices"
 )
 
 // maxHFCoefficient bounds the magnitude of a quantised HF coefficient, so
@@ -47,182 +50,135 @@ const hfZeroThreshold = 0.7
 // beyond maxHFCoefficient, or that is not finite.
 var errHFRange = errors.New("jxl: HF coefficient beyond the range of the quantiser")
 
-// dct8Cosines holds, at f·8 + i, the factor of sample i in frequency f of
-// the DCT of 8 samples whose first coefficient is their mean, the inverse
-// of idct1D: 1/8 for f = 0, and (√2 / 8) cos((2i + 1)fπ / 16) for f > 0.
-var dct8Cosines = func() [64]float64 {
-	var t [64]float64
-	for f := range 8 {
-		for i := range 8 {
-			v := 1.0 / 8
-			if f > 0 {
-				v = math.Sqrt2 / 8 * math.Cos(float64((2*i+1)*f)*math.Pi/16)
-			}
-			t[f*8+i] = v
-		}
-	}
-	return t
-}()
-
-// dct8 writes to out the DCT of the 8 × 8 block of p whose top left pixel
-// is at x0, y0, the inverse of idct2D of 8 rows and columns: out[fx·8 +
-// fy] is the frequency fx across the columns and fy down the rows, and
-// out[0] the mean of the block, which the LF image gives (Sneyers et al.
-// 2025, Section 6.1). Pixels beyond the edge of p repeat its last column
-// and row, as lfMeans repeats them.
-func dct8(p *Plane, x0, y0 int, out []float32) {
-	// rows[y·8 + fx] is the DCT of row y, and then out the DCT of each
-	// of its columns.
-	var rows [64]float64
-	for y := range 8 {
-		row := p.Pix[min(y0+y, p.Height-1)*p.Width:]
-		var px [8]float64
-		for x := range px {
-			px[x] = float64(row[min(x0+x, p.Width-1)])
-		}
-		for f := range 8 {
-			var s float64
-			for x, v := range px {
-				s += v * dct8Cosines[f*8+x]
-			}
-			rows[y*8+f] = s
-		}
-	}
-	for fx := range 8 {
-		for fy := range 8 {
-			var s float64
-			for y := range 8 {
-				s += rows[y*8+fx] * dct8Cosines[fy*8+y]
-			}
-			out[fx*8+fy] = float32(s)
-		}
-	}
+// A quantizedFrame is what the encoder quantises of an XYB VarDCT frame:
+// its groups, with their varblocks and the quantised HF coefficients of
+// each, as DecodeHF returns them; its LF image, before it is quantised,
+// one sample for each block of each of X, Y and B; and the transform
+// type of each block, row by row, that of the varblock whose first block
+// it is, or noVarblock for a block that a varblock before it covers.
+type quantizedFrame struct {
+	groups []HFGroup
+	lf     [3]Plane
+	types  []TransformType
 }
 
-// quantizeHF returns the groups of an XYB VarDCT frame of layout d, whose
-// X, Y and B are xyb, of d.Width × d.Height samples each, and whose
-// varblocks are each a DCT8 of quantisation quant, with the quantised HF
-// coefficients of each, as DecodeHF returns them. dq gives the steps:
-// each coefficient but the lowest frequency, which the LF image gives, is
-// divided by the weight of the DCT8 quantisation table at its position
-// and channel, by the global scale divided by quant and, for X and B, by
-// their scales, and rounded to the nearest integer, or to 0 below
-// hfZeroThreshold. X and B are quantised less the dequantised Y, as
-// dequantize computes it, times the ratios of the default colour
-// correlation, 0 for X and 1 for B, which the decoder adds back (Sneyers
-// et al. 2025, Sections 6.3 and 6.4.1). It returns errHFRange for a
-// coefficient beyond maxHFCoefficient or that is not finite.
-func quantizeHF(xyb *[3]Plane, d *FrameDimensions, dq *dequantizer, quant int32) ([]HFGroup, error) {
-	m, err := dq.matrix(DCT8)
+// noVarblock marks, in quantizedFrame.types, a block that is not the
+// first of its varblock.
+const noVarblock = numTransformTypes
+
+// quantizeHF returns what the encoder quantises of an XYB VarDCT frame of
+// layout d, whose X, Y and B are xyb, of d.Width × d.Height samples each,
+// and whose varblocks all have quantisation quant: in each group, the
+// varblocks of each area of 4 × 4 blocks that an hfEncoder chooses with
+// the steps of dq and the steps lfSteps of the LF image, quantised as it quantises them, and the LF samples of
+// their blocks. It returns errHFRange for a coefficient beyond
+// maxHFCoefficient or that is not finite.
+//
+// The areas are chosen a row of a group at a time, whose varblocks are
+// then put in the raster order of their first blocks, so that the
+// encoder holds the candidates of one row of areas at once.
+func quantizeHF(xyb *[3]Plane, d *FrameDimensions, dq *dequantizer, lfSteps [3]float32, quant int32) (*quantizedFrame, error) {
+	e, err := newHFEncoder(xyb, d, dq, lfSteps, quant)
 	if err != nil {
 		return nil, err
 	}
-	scale := dq.invGlobalScale / float32(quant)
-	muls := [3]float32{scale * dq.xMul, scale, scale * dq.bMul}
-	var steps [3][64]float32
-	for c := range steps {
-		for k := range steps[c] {
-			steps[c][k] = m[c*64+k] * muls[c]
-		}
+	bx, by := int(d.BlocksX), int(d.BlocksY)
+	qf := &quantizedFrame{groups: make([]HFGroup, d.NumGroups()), types: make([]TransformType, bx*by)}
+	for c := range qf.lf {
+		qf.lf[c] = Plane{Width: bx, Height: by, Pix: make([]float32, bx*by)}
 	}
-	cfl := colorCorrelation{colorFactor: defaultColorFactor, baseB: 1}
-	xRatio, bRatio := cfl.ratios(0, 0)
-	ratios := [3]float32{xRatio, 0, bRatio}
-
+	for i := range qf.types {
+		qf.types[i] = noVarblock
+	}
 	gb := int(d.GroupDim) / 8
-	groups := make([]HFGroup, d.NumGroups())
-	var coeffs [3][64]float32
-	var y [64]float32
-	for i := range groups {
-		g := &groups[i]
+	var row []codedVarblock
+	for i := range qf.groups {
+		g := &qf.groups[i]
 		g.X0, g.Y0 = i%int(d.GroupsX)*gb, i/int(d.GroupsX)*gb
-		g.Width = min(gb, int(d.BlocksX)-g.X0)
-		g.Height = min(gb, int(d.BlocksY)-g.Y0)
-		n := g.Width * g.Height
-		g.Varblocks = make([]Varblock, 0, n)
+		g.Width = min(gb, bx-g.X0)
+		g.Height = min(gb, by-g.Y0)
 		for c := range g.Coeffs {
-			g.Coeffs[c] = make([]int32, 64*n)
+			g.Coeffs[c] = make([]int32, 0, 64*g.Width*g.Height)
 		}
-		for by := g.Y0; by < g.Y0+g.Height; by++ {
-			for bx := g.X0; bx < g.X0+g.Width; bx++ {
-				j := len(g.Varblocks)
-				g.Varblocks = append(g.Varblocks, Varblock{X: bx, Y: by, Type: DCT8, Quant: quant})
-				for c := range coeffs {
-					dct8(&xyb[c], 8*bx, 8*by, coeffs[c][:])
+		for y0 := g.Y0; y0 < g.Y0+g.Height; y0 += areaBlocks {
+			e.reset()
+			row = row[:0]
+			for x0 := g.X0; x0 < g.X0+g.Width; x0 += areaBlocks {
+				if row, err = e.chooseArea(x0, y0, row); err != nil {
+					return nil, err
 				}
-				// Y first, whose dequantised coefficients predict X
-				// and B.
-				for _, c := range hfChannels {
-					q := g.Coeffs[c][64*j : 64*j+64]
-					for k := 1; k < 64; k++ {
-						v := coeffs[c][k]
-						if c != 1 {
-							v -= ratios[c] * y[k]
-						}
-						x := float64(v / steps[c][k])
-						var r float64
-						if !(math.Abs(x) < hfZeroThreshold) {
-							r = math.Round(x)
-						}
-						if !(math.Abs(r) <= maxHFCoefficient) {
-							return nil, errHFRange
-						}
-						q[k] = int32(r)
-						if c == 1 {
-							y[k] = dq.bias(1, q[k]) * steps[1][k]
-						}
+			}
+			slices.SortFunc(row, func(a, b codedVarblock) int {
+				return cmp.Or(cmp.Compare(a.v.Y, b.v.Y), cmp.Compare(a.v.X, b.v.X))
+			})
+			for _, cv := range row {
+				v := cv.v
+				g.Varblocks = append(g.Varblocks, v)
+				qf.types[v.Y*bx+v.X] = v.Type
+				w, h := v.Type.Blocks()
+				for c := range g.Coeffs {
+					g.Coeffs[c] = append(g.Coeffs[c], cv.q[c]...)
+					for j := range h {
+						copy(qf.lf[c].Pix[(v.Y+j)*bx+v.X:], cv.lf[c][j*w:(j+1)*w])
 					}
 				}
 			}
 		}
 	}
-	return groups, nil
+	return qf, nil
 }
 
 // hfSymbols returns the symbols of the HF coefficients of group g, whose
-// varblocks are DCT8s, in the contexts of the one set of histograms of a
-// frame of the block context map bc whose LF samples give every block
-// the LF context 0, as decodeGroup reads them (Sneyers et al. 2025,
-// Section 6.4.4): for each varblock in raster order, Y, X and B in turn,
-// the number of its non-zero coefficients in a context of its
-// prediction from the blocks to the left and above, and then each of its
-// coefficients in the natural order, after the lowest frequency, up to
-// the last non-zero one, in a context of its position, of the non-zero
-// coefficients left and of whether the coefficient before was 0.
+// varblocks are of the types that the encoder writes, in the contexts of
+// the one set of histograms of a frame of the block context map bc whose
+// LF samples give every block the LF context 0, as decodeGroup reads them
+// (Sneyers et al. 2025, Section 6.4.4): for each varblock in raster
+// order, Y, X and B in turn, the number of its non-zero coefficients in
+// a context of its order and of its prediction from the blocks to the
+// left and above, and then each of its coefficients in the natural
+// order, after its lowest frequencies, up to the last non-zero one, in a
+// context of its position, of the non-zero coefficients left and of
+// whether the coefficient before was 0, both counted for one block of
+// the varblock.
 func hfSymbols(g *HFGroup, bc *blockContextMap) []entropySymbol {
-	order := naturalOrder(DCT8)
 	numCtx := bc.numContexts
 	var counts [3][]int32
 	for c := range counts {
 		counts[c] = make([]int32, g.Width*g.Height)
 	}
 	var syms []entropySymbol
-	for j, v := range g.Varblocks {
+	offset := 0
+	for _, v := range g.Varblocks {
+		bw, bh := v.Type.Blocks()
+		covered := bw * bh
+		logCovered := uint(bits.TrailingZeros(uint(covered)))
+		size := 64 * covered
+		order := encoderOrder(v.Type)
 		for _, c := range hfChannels {
-			coeffs := g.Coeffs[c][64*j : 64*j+64]
+			coeffs := g.Coeffs[c][offset : offset+size]
 			nonZeros := 0
-			for _, at := range order[1:] {
+			for _, at := range order[covered:] {
 				if coeffs[at] != 0 {
 					nonZeros++
 				}
 			}
-			nz := blockNonZeros{counts: counts[c], stride: g.Width, x: v.X - g.X0, y: v.Y - g.Y0, w: 1, h: 1}
-			blockCtx := bc.context(c, int(transformOrder[DCT8]), v.Quant, 0)
+			nz := blockNonZeros{counts: counts[c], stride: g.Width, x: v.X - g.X0, y: v.Y - g.Y0, w: bw, h: bh}
+			blockCtx := bc.context(c, int(transformOrder[v.Type]), v.Quant, 0)
 			syms = append(syms, entropySymbol{
 				ctx:   uint32(nonZeroContext(nz.predict())*numCtx + blockCtx),
 				value: uint32(nonZeros),
 			})
-			nz.set(int32(nonZeros))
+			nz.set(int32((nonZeros + covered - 1) >> logCovered))
 
 			histo := numCtx*numNonZeroContexts + numCoeffContexts*blockCtx
 			prev := 1
-			if nonZeros > 64/16 {
+			if nonZeros > size/16 {
 				prev = 0
 			}
-			for k := 1; k < 64 && nonZeros > 0; k++ {
+			for k := covered; k < size && nonZeros > 0; k++ {
 				q := coeffs[order[k]]
 				syms = append(syms, entropySymbol{
-					ctx:   uint32(histo + coeffContext(nonZeros, k, 1, 0, prev)),
+					ctx:   uint32(histo + coeffContext(nonZeros, k, covered, logCovered, prev)),
 					value: packSigned(q),
 				})
 				prev = 0
@@ -232,6 +188,7 @@ func hfSymbols(g *HFGroup, bc *blockContextMap) []entropySymbol {
 				}
 			}
 		}
+		offset += size
 	}
 	return syms
 }
