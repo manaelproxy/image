@@ -22,7 +22,7 @@ jobs:
   # are compiled on, so a change to either builds them again. The Argon
   # streams are cached on their own, under a key of their install script
   # and list alone, so that a new runner image does not download their
-  # 714 MB again.
+  # 1.4 GB again.
   reference-codecs:
     # The pinned libavif release has prebuilt binaries for x86-64 only.
     runs-on: ubuntu-26.04
@@ -79,15 +79,22 @@ jobs:
         run: scripts/install-argon-streams.sh
 
   # The tests run in disjoint shards. Each shard selects top-level tests
-  # with -run and -skip, so that the four shards partition the package by
-  # construction: av1-b takes every AV1 test that av1-a does not name, jxl
-  # every JPEG XL test, and other everything else, so a new test always
-  # lands in one of them. The coverage job checks the partition against go
-  # test -list after the shards have run.
+  # with -run and -skip, so that the shards partition the package by
+  # construction: av1-b takes every AV1 test that av1-a and the stress
+  # shards do not name, jxl every JPEG XL test, and other everything else,
+  # so a new test always lands in one of them. The coverage job checks the
+  # partition against go test -list after the shards have run.
   #
   # av1-a names the slowest AV1 tests, chosen by their durations in the
   # shard logs so that the two AV1 shards take about as long; move a test
-  # between them when one grows much longer than the other.
+  # between them when one grows much longer than the other. av1-b skips
+  # the tests that av1-a names and TestAV1DecodeArgonStress, and lists
+  # them again because YAML cannot join an alias to another string.
+  #
+  # TestAV1DecodeArgonStress, which decodes the Argon stress streams in
+  # hours of processor time, alone runs in four shards, each decoding the
+  # streams that ARGON_STRESS_SHARD selects; the coverage job counts it
+  # once.
   test:
     name: test (${{ matrix.shard }})
     needs: reference-codecs
@@ -100,10 +107,27 @@ jobs:
       matrix:
         include:
           - shard: av1-a
-            run: &av1-a "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$|^TestAV1HeadersArgon$"
+            run: "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$|^TestAV1HeadersArgon$"
+            argon: true
           - shard: av1-b
             run: "^TestAV1"
-            skip: *av1-a
+            skip: "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$|^TestAV1HeadersArgon$|^TestAV1DecodeArgonStress$"
+            argon: true
+          - shard: stress-1
+            run: &stress "^TestAV1DecodeArgonStress$"
+            stress: 1/4
+            argon: true
+          - shard: stress-2
+            run: *stress
+            stress: 2/4
+            argon: true
+          - shard: stress-3
+            run: *stress
+            stress: 3/4
+            argon: true
+          - shard: stress-4
+            run: *stress
+            stress: 4/4
             argon: true
           - shard: jxl
             run: "^TestJXL"
@@ -128,7 +152,7 @@ jobs:
             !.tools/share/argon
           key: ${{ needs.reference-codecs.outputs.cache-key }}
           fail-on-cache-miss: true
-      # Only the shard that runs the Argon tests restores the streams.
+      # Only the shards that run the Argon tests restore the streams.
       - name: Restore Argon streams
         if: matrix.argon
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -149,6 +173,7 @@ jobs:
           RUN: ${{ matrix.run }}
           SKIP: ${{ matrix.skip }}
           SHARD: ${{ matrix.shard }}
+          ARGON_STRESS_SHARD: ${{ matrix.stress }}
         run: |
           mkdir -p "$RUNNER_TEMP/shard"
           status=0
@@ -203,7 +228,11 @@ jobs:
         run: |
           go test -tags interop -list . ./internal/interop/ |
             grep -E '^(Test|Fuzz|Example)' | sort > "$RUNNER_TEMP/all.txt"
-          cat "$RUNNER_TEMP"/shards/*.txt | sort > "$RUNNER_TEMP/ran.txt"
+          # The stress shards share one test, which counts once.
+          {
+            find "$RUNNER_TEMP/shards" -name '*.txt' ! -name 'stress-*' -exec cat {} +
+            cat "$RUNNER_TEMP"/shards/stress-*.txt | sort -u
+          } | sort > "$RUNNER_TEMP/ran.txt"
           echo "$(wc -l < "$RUNNER_TEMP/all.txt") tests in the package, $(wc -l < "$RUNNER_TEMP/ran.txt") run:"
           wc -l "$RUNNER_TEMP"/shards/*.txt
           status=0

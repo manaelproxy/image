@@ -81,7 +81,9 @@ The encoders also run in one goroutine, as `cwebp` runs on one thread without `-
 
 ### AVIF
 
-The decoder is an AV1 Main profile decoder, because the AOMedia Patent License covers only a decoder that conforms to every non-optional part of the AV1 specification; see [PATENTS.md](PATENTS.md). `Decode` is not exposed until it conforms, so until then the package exports `Encode` alone and registers no format with `image.RegisterFormat`.
+The decoder is an AV1 Main profile decoder, because the AOMedia Patent License covers only a decoder that conforms to every non-optional part of the AV1 specification; see [PATENTS.md](PATENTS.md). `Decode` is not exposed yet, so the package exports `Encode` alone and registers no format with `image.RegisterFormat`.
+
+The decoder is judged conformant on the AV1 Main profile streams of the [Argon conformance suite](https://aomedia.org/av1-video-decoder-verification-tool/), version 2.1.1: it decodes all 977 streams of its `profile0_core`, `profile0_core_special`, `profile0_not_annexb`, `profile0_not_annexb_special` and `profile0_stress` sets to the reference MD5 of each. It does not implement large scale tile decoding, which the specification makes optional, so the suite's `profile0_large_scale_tile` sets are not run; PATENTS.md records this evidence and the sets left out.
 
 | Feature                                                  | Decode       | Encode                     |
 | -------------------------------------------------------- | ------------ | -------------------------- |
