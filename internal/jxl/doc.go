@@ -762,16 +762,17 @@
 // restricted set of coding tools, for the reasons PATENTS.md gives:
 // every varblock is a DCT8, DCT16, DCT32, DCT16x8, DCT8x16, DCT32x16 or
 // DCT16x32 with the one quantisation of the frame, the quantisation
-// tables and coefficient orders are the defaults, the colour correlation
+// tables are the defaults, the coefficient orders are sorted by the
+// counts of non-zero coefficients of the frame, the colour correlation
 // of each tile is fitted by robust least squares, and the frame header
 // turns off the Gabor-like transform and the edge-preserving filter,
 // leaving the adaptive smoothing of the LF image on. It leaves out the
 // other transforms, AFV, those smaller than 8 × 8, the DCT32x8 and
 // DCT8x32 and those larger than 32 × 32, an adaptive quantisation field,
-// quantisation tables and orders estimated from the image, both filters,
-// and patches, splines, noise, LF frames and progressive passes: any of
-// them is added only after the claims that PATENTS.md lists for it are
-// read again. Without them most of its files are larger than those of
+// quantisation tables estimated from the image, both filters, and
+// patches, splines, noise, LF frames and progressive passes: any of them
+// is added only after the claims that PATENTS.md lists for it are read
+// again. Without them most of its files are larger than those of
 // cjxl at its default effort at the same SSIM.
 //
 // linearToXYB converts linear RGB to XYB as the inverse of xybToLinear
@@ -820,14 +821,28 @@
 // tree.
 //
 // encodeHF writes HfGlobal and the section of each group. HfGlobal holds
-// the default quantisation tables and coefficient orders, one set of
+// the default quantisation tables, the coefficient orders, one set of
 // histograms and one entropy code that every group shares, whose
 // contexts the entropy encoder clusters in fixed ranges of their
 // indices. Each group codes each varblock, Y, X and B in turn, as the
 // number of its non-zero coefficients and then its coefficients in the
-// natural order of its type up to the last non-zero one, in the contexts
-// that the format defines (Section 6.4.4). It allocates the symbols of
-// one group at a time.
+// coefficient order of its type and channel up to the last non-zero one,
+// in the contexts that the format defines (Section 6.4.4). It allocates
+// the symbols of one group at a time.
+//
+// The coefficient orders are counted from the quantised coefficients of
+// the frame, once every varblock is chosen (Section 6.4.2): for each
+// channel of each order that a varblock uses, the positions after the
+// lowest frequencies are sorted by the number of varblocks in which the
+// coefficient at that position is not 0, most often first, and those of
+// the same number keep the natural order. A permutation is kept only if
+// the zero coefficients that it saves before the last non-zero one of
+// each varblock, at the bits that the model of the varblocks counts for
+// each, come to more than twice an estimate of the bits of its Lehmer
+// code; otherwise the channel keeps the natural order. HfGlobal codes the
+// permutations kept, in one stream of Lehmer codes. Varblocks are chosen
+// with a model of the bits of the natural order, before the orders are
+// known.
 //
 // writeVarDCTFrame writes the frame header, the table of contents and
 // the sections of encodeLF and encodeHF, a complete XYB VarDCT frame,

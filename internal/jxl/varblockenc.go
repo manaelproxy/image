@@ -387,16 +387,15 @@ func (e *hfEncoder) quantize(c int, ratio float32, coeffs []float32, q []int32, 
 // each kind, and of the raw bits after them, that the DCT8 varblocks of
 // the benchmark corpus took at qualities from 20 to 90, each token in
 // its context at the frequencies of the tokens of its frame, fitted by
-// functions of the logarithm of their values: a count of 0 costs zeroCountBits, and a
-// count n > 0 countBits + countSlope log2(n); a coefficient of 0
-// zeroBits, one of magnitude 1 oneBits, and one of magnitude m > 1
-// nonZeroBits + nonZeroSlope log2(m).
+// functions of the logarithm of their values: a count of 0 costs
+// zeroCountBits, and a count n > 0 countBits + countSlope log2(n); a
+// coefficient of 0 zeroCoefficientBits, one of magnitude 1 oneBits, and
+// one of magnitude m > 1 nonZeroBits + nonZeroSlope log2(m).
 func hfTokenBits(q []int32, t TransformType) float64 {
 	const (
 		zeroCountBits = 0.3
 		countBits     = 2
 		countSlope    = 0.8
-		zeroBits      = 0.75
 		oneBits       = 2.85
 		nonZeroBits   = 1.75
 		nonZeroSlope  = 1.35
@@ -416,7 +415,7 @@ func hfTokenBits(q []int32, t TransformType) float64 {
 	for k := bw * bh; nonZeros > 0; k++ {
 		switch v := q[order[k]]; v {
 		case 0:
-			b += zeroBits
+			b += zeroCoefficientBits
 			continue
 		case 1, -1:
 			b += oneBits
@@ -427,6 +426,10 @@ func hfTokenBits(q []int32, t TransformType) float64 {
 	}
 	return b
 }
+
+// zeroCoefficientBits is the bits that hfTokenBits counts for a
+// coefficient of 0 coded before the last non-zero one.
+const zeroCoefficientBits = 0.75
 
 // log2 returns the base-2 logarithm of v, which is at least 1, as a
 // piecewise linear function between the powers of 2.

@@ -153,12 +153,12 @@ func quantizeHF(xyb *[3]Plane, d *FrameDimensions, dq *dequantizer, lfSteps [3]f
 // (Sneyers et al. 2025, Section 6.4.4): for each varblock in raster
 // order, Y, X and B in turn, the number of its non-zero coefficients in
 // a context of its order and of its prediction from the blocks to the
-// left and above, and then each of its coefficients in the natural
-// order, after its lowest frequencies, up to the last non-zero one, in a
-// context of its position, of the non-zero coefficients left and of
-// whether the coefficient before was 0, both counted for one block of
-// the varblock.
-func hfSymbols(g *HFGroup, bc *blockContextMap) []entropySymbol {
+// left and above, and then each of its coefficients in the coefficient
+// order of its type and channel in orders, after its lowest frequencies,
+// up to the last non-zero one, in a context of its position, of the
+// non-zero coefficients left and of whether the coefficient before was
+// 0, both counted for one block of the varblock.
+func hfSymbols(g *HFGroup, bc *blockContextMap, orders *coeffOrders) []entropySymbol {
 	numCtx := bc.numContexts
 	var counts [3][]int32
 	for c := range counts {
@@ -171,8 +171,8 @@ func hfSymbols(g *HFGroup, bc *blockContextMap) []entropySymbol {
 		covered := bw * bh
 		logCovered := uint(bits.TrailingZeros(uint(covered)))
 		size := 64 * covered
-		order := encoderOrder(v.Type)
 		for _, c := range hfChannels {
+			order := orders[transformOrder[v.Type]][c]
 			coeffs := g.Coeffs[c][offset : offset+size]
 			nonZeros := 0
 			for _, at := range order[covered:] {

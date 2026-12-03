@@ -50,21 +50,31 @@ func writePermutation(w *bitWriter, perm []uint32) error {
 		}
 		seen[p] = true
 	}
-	code := encodeLehmer(perm)
-	end := len(code)
-	for end > 0 && code[end-1] == 0 {
-		end--
-	}
-	syms := make([]entropySymbol, 0, end+1)
-	syms = append(syms, entropySymbol{ctx: uint32(permutationContext(uint64(n))), value: uint32(end)})
-	last := uint32(0)
-	for _, v := range code[:end] {
-		syms = append(syms, entropySymbol{ctx: uint32(permutationContext(uint64(last))), value: v})
-		last = v
-	}
+	syms := lehmerSymbols(nil, perm, 0)
 	// The contexts are those of a permutation: this cannot fail.
 	_ = writeEntropyStream(w, permutationContexts, syms, entropyOptions{lz77: true})
 	return nil
+}
+
+// lehmerSymbols appends to syms the symbols of perm, a permutation of
+// its indices whose first skip elements stay in place, as readLehmer
+// reads them: the number of the numbers of its Lehmer code that are
+// coded, after the first skip, which are 0, up to the last that is not
+// 0, in the context of the number of elements, and then each of them in
+// the context of the one before.
+func lehmerSymbols(syms []entropySymbol, perm []uint32, skip int) []entropySymbol {
+	code := encodeLehmer(perm)
+	end := len(code)
+	for end > skip && code[end-1] == 0 {
+		end--
+	}
+	syms = append(syms, entropySymbol{ctx: uint32(permutationContext(uint64(len(perm)))), value: uint32(end - skip)})
+	last := uint32(0)
+	for _, v := range code[skip:end] {
+		syms = append(syms, entropySymbol{ctx: uint32(permutationContext(uint64(last))), value: v})
+		last = v
+	}
+	return syms
 }
 
 // encodeLehmer returns the Lehmer code of perm, the inverse of
