@@ -43,6 +43,30 @@ func cc(s string) fourCC { return fourCC([]byte(s)) }
 // 4.1.
 const AlphaAuxType = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
 
+// MaxMetadataSize is the largest ICC profile, Exif or XMP that Read
+// returns, 16 MiB, the bound that the public codecs apply to each item of
+// metadata.
+const MaxMetadataSize = 1 << 24
+
+// XMPContentType is the content_type of the 'mime' item that holds XMP
+// (AVIF Section 2.3, which refers to HEIF Annex A for metadata items).
+const XMPContentType = "application/rdf+xml"
+
+// Detail is how much of a file Read reads.
+type Detail uint8
+
+const (
+	// HeadersOnly reads the boxes up to and including the 'meta' box,
+	// and returns Images whose Data is nil and no Metadata.
+	HeadersOnly Detail = iota
+	// WithData reads the file to its end and returns the item data of
+	// the Images, but no Metadata.
+	WithData
+	// WithMetadata reads what WithData reads and returns the Metadata of
+	// the primary item too.
+	WithMetadata
+)
+
 // File is a still AVIF image: its primary item and, if it has one, the
 // alpha auxiliary image of that item.
 type File struct {
@@ -61,6 +85,31 @@ type File struct {
 	// image, which it does not decode. Write writes no such item and
 	// ignores the field.
 	Uncropped bool
+	// Metadata is the metadata of the primary item, which Read returns
+	// only WithMetadata. Write ignores it.
+	Metadata Metadata
+}
+
+// Metadata is the ICC profile, Exif and XMP of the primary item, each nil
+// when the file holds none or holds it empty. They are returned as the
+// file codes them, and not parsed.
+type Metadata struct {
+	// ICCProfile is the ICC profile of the item's 'colr' property of
+	// colour_type 'prof' or 'rICC' (ISO/IEC 14496-12,
+	// ColourInformationBox).
+	ICCProfile []byte
+	// Exif is the data of the first 'Exif' item, in the order of the
+	// 'iinf' box, that describes the primary item by a 'cdsc' reference,
+	// from its exif_tiff_header_offset on, where the TIFF header starts
+	// (ISO/IEC 23008-12, Annex A, ExifDataBlock). It is returned whatever
+	// the bytes there are. MaxMetadataSize bounds the item data after the
+	// 4-byte exif_tiff_header_offset field, the bytes before the TIFF
+	// header included.
+	Exif []byte
+	// XMP is the data of the first 'mime' item of content_type
+	// XMPContentType that describes the primary item by a 'cdsc'
+	// reference (ISO/IEC 23008-12, Annex A).
+	XMP []byte
 }
 
 // Image is an AV1 image item (AVIF Section 2.1) and the properties

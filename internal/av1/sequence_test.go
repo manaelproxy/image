@@ -206,7 +206,7 @@ func fixtureImages(t *testing.T) []fixtureImage {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f, err := heif.Read(bytes.NewReader(data), true)
+		f, err := heif.Read(bytes.NewReader(data), heif.WithData)
 		if err != nil {
 			t.Fatalf("%s: %v", p, err)
 		}

@@ -35,7 +35,7 @@ func addFixtureItems(f *testing.F) {
 		if err != nil {
 			f.Fatal(err)
 		}
-		file, err := heif.Read(bytes.NewReader(data), true)
+		file, err := heif.Read(bytes.NewReader(data), heif.WithData)
 		if err != nil {
 			f.Fatal(err)
 		}

@@ -89,7 +89,7 @@ func TestAV1HeadersAvifenc(t *testing.T) {
 			for _, ac := range av1Cases {
 				t.Run(ac.name, func(t *testing.T) {
 					data := avifencEncode(t, c.Image, append([]string{"-s", "8"}, ac.opts...)...)
-					f, err := heif.Read(bytes.NewReader(data), true)
+					f, err := heif.Read(bytes.NewReader(data), heif.WithData)
 					if err != nil {
 						t.Fatalf("heif.Read: %v", err)
 					}

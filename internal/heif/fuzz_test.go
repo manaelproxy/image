@@ -39,6 +39,12 @@ func FuzzRead(f *testing.F) {
 		}
 		f.Add(buf.Bytes())
 	}
+	// A file with each kind of metadata.
+	tr := newTree(f, testFile(true))
+	tr.addProperty(f, 1, false, leaf("colr", []byte("prof"), []byte("profile")))
+	tr.addMetadataItem(f, 3, "Exif", []byte{0}, exifItem("Exif\x00\x00", "MM\x00*exif"), 1)
+	tr.addMetadataItem(f, 4, "mime", xmpInfe, []byte("<x:xmpmeta/>"), 1)
+	f.Add(tr.bytes(f))
 	for _, fx := range fixtures {
 		b, err := readFixture(fx.name)
 		if err != nil {
@@ -59,11 +65,31 @@ func FuzzRead(f *testing.F) {
 		if errHead != nil || !reflect.DeepEqual(head, withoutData(full)) {
 			t.Fatalf("Read without data returned %+v, %v; with data %+v", head, errHead, full)
 		}
+		// WithMetadata returns what WithData returns, and the metadata
+		// besides, or an error for the metadata alone, which is
+		// io.ErrUnexpectedEOF for a metadata item that extends past the
+		// end of the file.
+		md, errMeta := Read(bytes.NewReader(b), WithMetadata)
+		if k := errorKind(errMeta); k != "nil" && k != "format" && k != "unsupported" && k != "eof" {
+			t.Fatalf("Read WithMetadata returned %v", errMeta)
+		}
+		if errMeta == nil {
+			want := *full
+			want.Metadata = md.Metadata
+			if !reflect.DeepEqual(md, &want) {
+				t.Fatalf("Read WithMetadata returned %+v; WithData %+v", md, full)
+			}
+			for _, m := range [][]byte{md.Metadata.ICCProfile, md.Metadata.Exif, md.Metadata.XMP} {
+				if m != nil && (len(m) == 0 || len(m) > MaxMetadataSize) {
+					t.Fatalf("metadata of %d bytes", len(m))
+				}
+			}
+		}
 		var buf bytes.Buffer
 		if err := Write(&buf, full); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
-		again, err := Read(&buf, true)
+		again, err := Read(&buf, WithData)
 		if err != nil {
 			t.Fatalf("Read of Write's output: %v", err)
 		}
@@ -106,7 +132,7 @@ func FuzzWrite(f *testing.F) {
 			}
 			return
 		}
-		got, err := Read(&buf, true)
+		got, err := Read(&buf, WithData)
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}

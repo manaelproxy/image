@@ -55,7 +55,7 @@ var containers = map[string]func(p []byte) int{
 	},
 }
 
-func parseTree(t *testing.T, b []byte) []*node {
+func parseTree(t testing.TB, b []byte) []*node {
 	t.Helper()
 	var ns []*node
 	for len(b) > 0 {
@@ -100,7 +100,7 @@ func treeBytes(ns []*node) []byte {
 }
 
 // find returns the first box with the path of types under ns.
-func find(t *testing.T, ns []*node, path ...string) *node {
+func find(t testing.TB, ns []*node, path ...string) *node {
 	t.Helper()
 	for _, n := range ns {
 		if n.typ != path[0] {
@@ -154,7 +154,7 @@ func testFile(alpha bool) *File {
 	return f
 }
 
-func mustWrite(t *testing.T, f *File) []byte {
+func mustWrite(t testing.TB, f *File) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	if err := Write(&buf, f); err != nil {
@@ -166,8 +166,8 @@ func mustWrite(t *testing.T, f *File) []byte {
 // readBoth reads b with and without the item data. Without data the
 // Images must be the same but for their data.
 func readBoth(b []byte) (*File, error, *File, error) {
-	full, errFull := Read(bytes.NewReader(b), true)
-	head, errHead := Read(bytes.NewReader(b), false)
+	full, errFull := Read(bytes.NewReader(b), WithData)
+	head, errHead := Read(bytes.NewReader(b), HeadersOnly)
 	return full, errFull, head, errHead
 }
 

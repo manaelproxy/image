@@ -56,6 +56,18 @@ var fixtures = []struct {
 	{"rotate-mirror-420.avif", "*image.YCbCr", 13, 17, "0b876d6bb1684128e9c0023b52a34edbdd2e204dbd1cbef5d369bdf5fb2f017d"},
 	{"alpha-transforms.avif", "*image.NYCbCrA", 80, 100, "6b0dbd5a6630ef7ffd45df508e006b3c44cc238ae811d76ad90c7999aeeccd65"},
 	{"pq.avif", "", 0, 0, ""},
+	{"metadata.avif", "*image.YCbCr", 17, 13, "fe6d37dde07085cd4f5adcd22a96f2dc09247b065b70b482d3c49dfa2d35535e"},
+}
+
+// fixtureMetadata is the metadata that avifenc wrote in the fixtures that
+// hold any, as THIRD_PARTY.md records it: the Exif with the "Exif\x00\x00"
+// that avifenc keeps before the TIFF header, which DecodeAll leaves out.
+var fixtureMetadata = map[string]Animation{
+	"metadata.avif": {
+		ICCProfile: []byte("an ICC profile, which is not parsed"),
+		Exif:       []byte("MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00"),
+		XMP:        []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`),
+	},
 }
 
 // pixelHash returns the SHA-256 of the 16-bit RGBA of the pixels of m,

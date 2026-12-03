@@ -22,6 +22,7 @@ package avif
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -141,7 +142,7 @@ func TestDecodeRegistered(t *testing.T) {
 // write it again with heif.Write.
 func encodedFile(t *testing.T, m image.Image) *heif.File {
 	t.Helper()
-	f, err := heif.Read(bytes.NewReader(encodeBytes(t, m, &Options{Quality: 50})), true)
+	f, err := heif.Read(bytes.NewReader(encodeBytes(t, m, &Options{Quality: 50})), heif.WithData)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -739,6 +740,77 @@ func TestDecodeMemory(t *testing.T) {
 			n := after.TotalAlloc - before.TotalAlloc
 			if n > maxDecodeBytes*pixels+maxDecodeFixed+2*uint64(len(data)) {
 				t.Errorf("Decode allocated %d bytes for a %d-byte file and %d pixels of the frame rounded up to superblocks, want at most %d per pixel and %d more", n, len(data), pixels, maxDecodeBytes, maxDecodeFixed)
+			}
+		})
+	}
+}
+
+// TestDecodeAll checks that DecodeAll returns each fixture as one frame,
+// the image that Decode returns, with the configuration that DecodeConfig
+// returns and the metadata that avifenc wrote.
+func TestDecodeAll(t *testing.T) {
+	for _, fx := range fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			data := readFixture(t, fx.name)
+			a, err := DecodeAll(bytes.NewReader(data))
+			if fx.typ == "" {
+				var ue UnsupportedError
+				if !errors.As(err, &ue) {
+					t.Errorf("DecodeAll: %v, want an UnsupportedError", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DecodeAll: %v", err)
+			}
+			m := checkDecode(t, data)
+			c, _ := DecodeConfig(bytes.NewReader(data))
+			if a.Config != c || len(a.Frames) != 1 {
+				t.Fatalf("DecodeAll returned %+v with %d frames, want %+v and one frame", a.Config, len(a.Frames), c)
+			}
+			if err := sameImage(a.Frames[0].Image, m); err != nil {
+				t.Error(err)
+			}
+			want := fixtureMetadata[fx.name]
+			if !bytes.Equal(a.ICCProfile, want.ICCProfile) || !bytes.Equal(a.Exif, want.Exif) || !bytes.Equal(a.XMP, want.XMP) {
+				t.Errorf("DecodeAll returned the ICC profile %q, Exif %q and XMP %q, want %q, %q and %q",
+					a.ICCProfile, a.Exif, a.XMP, want.ICCProfile, want.Exif, want.XMP)
+			}
+		})
+	}
+}
+
+// TestDecodeAllMetadataErrors checks that DecodeAll returns the errors of
+// the metadata items as the package's own error types, for a file whose
+// image Decode reads.
+func TestDecodeAllMetadataErrors(t *testing.T) {
+	data := readFixture(t, "metadata.avif")
+	// The 'iloc' entry of the Exif item, item 2: one extent of 24 bytes.
+	entry := []byte{0, 2, 0, 0, 0, 1}
+	i := bytes.Index(data, entry)
+	if i < 0 || bytes.Count(data, entry) != 1 {
+		t.Fatal("no unique 'iloc' entry for the Exif item")
+	}
+	for _, tc := range []struct {
+		name   string
+		length uint32
+		offset uint32
+		want   error
+	}{
+		{"Exif larger than 16 MiB", 1<<24 + 5, 6, UnsupportedError("")},
+		{"exif_tiff_header_offset past the end", 24, 21, FormatError("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := bytes.Clone(data)
+			binary.BigEndian.PutUint32(b[i+10:], tc.length)
+			off := binary.BigEndian.Uint32(b[i+6:])
+			binary.BigEndian.PutUint32(b[off:], tc.offset)
+			if _, err := Decode(bytes.NewReader(b)); err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			_, err := DecodeAll(bytes.NewReader(b))
+			if fmt.Sprintf("%T", err) != fmt.Sprintf("%T", tc.want) {
+				t.Errorf("DecodeAll: %v (%T), want a %T", err, err, tc.want)
 			}
 		})
 	}

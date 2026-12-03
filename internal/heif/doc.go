@@ -62,8 +62,21 @@
 //
 // Read does not apply the transformative properties, does not check the
 // AV1 configuration against the sequence header in the item data, and
-// does not decode ICC profiles, which it checks for duplicates only;
-// those are left to the AV1 decoder and its caller.
+// does not parse ICC profiles; those are left to the AV1 decoder and its
+// caller.
+//
+// Told to read the metadata, Read returns the ICC profile of the primary
+// item's 'colr' property of colour_type 'prof' or 'rICC', and the data of
+// the Exif and XMP metadata items of ISO/IEC 23008-12, Annex A, that a
+// 'cdsc' reference links to the primary item: an 'Exif' item, from the
+// TIFF header that its exif_tiff_header_offset locates, and a 'mime' item
+// of content_type application/rdf+xml, the first of each kind in the
+// order of the 'iinf' box. Each is checked against MaxMetadataSize before
+// anything is allocated for it, the Exif item without its 4-byte
+// exif_tiff_header_offset. A protected metadata item and XMP with a
+// content_encoding return an UnsupportedError. Otherwise the metadata
+// items are not read, so that a file whose metadata Read rejects still
+// returns its image.
 //
 // For a primary item with a 'clap' property, Read reports whether the
 // file holds another image item, not hidden, that may be its un-cropped

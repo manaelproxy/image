@@ -41,14 +41,14 @@ type testTree struct {
 	relocate func(dataStart int)
 }
 
-func newTree(t *testing.T, f *File) *testTree {
+func newTree(t testing.TB, f *File) *testTree {
 	t.Helper()
 	b := mustWrite(t, f)
 	return &testTree{nodes: parseTree(t, b), dataStart: mdatStart(t, b)}
 }
 
 // mdatStart returns the offset of the payload of the 'mdat' box in b.
-func mdatStart(t *testing.T, b []byte) int {
+func mdatStart(t testing.TB, b []byte) int {
 	t.Helper()
 	off := 0
 	for rest := b; len(rest) > 0; {
@@ -68,13 +68,13 @@ func mdatStart(t *testing.T, b []byte) int {
 	return -1
 }
 
-func (tr *testTree) find(t *testing.T, path ...string) *node {
+func (tr *testTree) find(t testing.TB, path ...string) *node {
 	t.Helper()
 	return find(t, tr.nodes, path...)
 }
 
 // bytes writes the tree, moving the item offsets with the 'mdat' box.
-func (tr *testTree) bytes(t *testing.T) []byte {
+func (tr *testTree) bytes(t testing.TB) []byte {
 	t.Helper()
 	b := treeBytes(tr.nodes)
 	if tr.relocate != nil {
@@ -130,7 +130,7 @@ func leaf(typ string, parts ...[]byte) *node { return &node{typ: typ, data: cat(
 
 // addProperty appends a property to 'ipco' and associates it with the
 // item with ID id, marked essential if essential is set.
-func (tr *testTree) addProperty(t *testing.T, id uint16, essential bool, prop *node) {
+func (tr *testTree) addProperty(t testing.TB, id uint16, essential bool, prop *node) {
 	t.Helper()
 	ipco := tr.find(t, "meta", "iprp", "ipco")
 	ipco.kids = append(ipco.kids, prop)
@@ -138,7 +138,7 @@ func (tr *testTree) addProperty(t *testing.T, id uint16, essential bool, prop *n
 }
 
 // associate adds an association to the 'ipma' box Write wrote.
-func (tr *testTree) associate(t *testing.T, id uint16, index int, essential bool) {
+func (tr *testTree) associate(t testing.TB, id uint16, index int, essential bool) {
 	t.Helper()
 	ipma := tr.find(t, "meta", "iprp", "ipma")
 	p := ipma.data
@@ -717,7 +717,7 @@ func (r *errReader) Read(p []byte) (int, error) {
 func TestReadReaderError(t *testing.T) {
 	b := mustWrite(t, testFile(true))
 	for _, n := range []int{0, 3, 8, 30, mdatStart(t, b) - 4, mdatStart(t, b) + 20} {
-		if _, err := Read(&errReader{data: b[:n], err: errWrite}, true); err != errWrite {
+		if _, err := Read(&errReader{data: b[:n], err: errWrite}, WithData); err != errWrite {
 			t.Errorf("error after %d bytes: Read returned %v", n, err)
 		}
 	}
@@ -728,7 +728,7 @@ func TestReadReaderError(t *testing.T) {
 func TestReadDoesNotReadPastMeta(t *testing.T) {
 	b := mustWrite(t, testFile(true))
 	r := bytes.NewReader(b)
-	if _, err := Read(r, false); err != nil {
+	if _, err := Read(r, HeadersOnly); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := len(b)-r.Len(), mdatStart(t, b)-8; got != want {
@@ -747,7 +747,7 @@ func TestReadLargeDeclaredSize(t *testing.T) {
 	in := cat(tree[0].bytes(), meta)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	if _, err := Read(bytes.NewReader(in), false); err != io.ErrUnexpectedEOF {
+	if _, err := Read(bytes.NewReader(in), HeadersOnly); err != io.ErrUnexpectedEOF {
 		t.Errorf("Read returned %v", err)
 	}
 	runtime.ReadMemStats(&after)
@@ -904,7 +904,7 @@ func TestReadManyAuxiliaryReferences(t *testing.T) {
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	f, err := Read(bytes.NewReader(b), false)
+	f, err := Read(bytes.NewReader(b), HeadersOnly)
 	runtime.ReadMemStats(&after)
 	if err != nil || f.Alpha == nil {
 		t.Fatalf("Read returned %+v, %v", f, err)
@@ -983,5 +983,204 @@ func TestReadUncropped(t *testing.T) {
 				t.Errorf("Uncropped %t, and %t without data; want %t", full.Uncropped, head.Uncropped, tc.want)
 			}
 		})
+	}
+}
+
+// addMetadataItem adds to tr an item with ID id, of the 'infe' fields
+// after item_type given in rest, whose data is appended to the 'mdat'
+// box, and a 'cdsc' reference from it to each item of describes.
+func (tr *testTree) addMetadataItem(t testing.TB, id uint16, typ string, rest []byte, data []byte, describes ...uint16) {
+	t.Helper()
+	iinf := tr.find(t, "meta", "iinf")
+	iinf.kids = append(iinf.kids, leaf("infe", fullBox(2, 0), u16(id), u16(0), []byte(typ), rest))
+	iinf.prefix = cat(fullBox(0, 0), u16(uint16(len(iinf.kids))))
+	mdat := tr.find(t, "mdat")
+	iloc := tr.find(t, "meta", "iloc")
+	n := binary.BigEndian.Uint16(iloc.data[6:])
+	iloc.data = cat(iloc.data[:6], u16(n+1), iloc.data[8:], u16(id), u16(0), u16(1), u32(uint32(tr.dataStart+len(mdat.data))), u32(uint32(len(data))))
+	mdat.data = cat(mdat.data, data)
+	if len(describes) == 0 {
+		return
+	}
+	iref := findOptional(tr.nodes, "meta", "iref")
+	if iref == nil {
+		iref = &node{typ: "iref", prefix: fullBox(0, 0)}
+		m := tr.find(t, "meta")
+		m.kids = append(m.kids, iref)
+	}
+	ref := cat(u16(id), u16(uint16(len(describes))))
+	for _, d := range describes {
+		ref = cat(ref, u16(d))
+	}
+	iref.kids = append(iref.kids, leaf("cdsc", ref))
+}
+
+// xmpInfe is the 'infe' fields after item_type of a 'mime' item of XMP.
+var xmpInfe = []byte("XMP\x00application/rdf+xml\x00")
+
+// exifItem returns the data of an 'Exif' item holding exif after prefix.
+func exifItem(prefix, exif string) []byte {
+	return cat(u32(uint32(len(prefix))), []byte(prefix), []byte(exif))
+}
+
+func TestReadMetadata(t *testing.T) {
+	const exif, xmp = "II*\x00\x08\x00\x00\x00exif", "<x:xmpmeta/>"
+	icc := func(colourType string, profile []byte) func(t *testing.T, tr *testTree) {
+		return func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("colr", []byte(colourType), profile))
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(t *testing.T, tr *testTree)
+		want Metadata
+	}{
+		{"none", func(*testing.T, *testTree) {}, Metadata{}},
+		{"'prof' ICC profile", icc("prof", []byte("profile")), Metadata{ICCProfile: []byte("profile")}},
+		{"'rICC' ICC profile", icc("rICC", []byte("restricted")), Metadata{ICCProfile: []byte("restricted")}},
+		{"empty ICC profile", icc("prof", nil), Metadata{}},
+		{"Exif and XMP", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", exif), 1)
+			tr.addMetadataItem(t, 4, "mime", xmpInfe, []byte(xmp), 1)
+		}, Metadata{Exif: []byte(exif), XMP: []byte(xmp)}},
+		{"Exif after exif_tiff_header_offset", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("Exif\x00\x00", exif), 1)
+		}, Metadata{Exif: []byte(exif)}},
+		{"Exif without a byte-order mark", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", "not TIFF"), 1)
+		}, Metadata{Exif: []byte("not TIFF")}},
+		{"empty Exif", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("ab", ""), 1)
+		}, Metadata{}},
+		{"XMP with an empty content_encoding", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 4, "mime", cat(xmpInfe, []byte{0}), []byte(xmp), 1)
+		}, Metadata{XMP: []byte(xmp)}},
+		{"first items in 'iinf' order", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 6, "Exif", []byte{0}, exifItem("", "first"), 1)
+			tr.addMetadataItem(t, 5, "mime", xmpInfe, []byte("first"), 1)
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", "second"), 1)
+			tr.addMetadataItem(t, 4, "mime", xmpInfe, []byte("second"), 1)
+		}, Metadata{Exif: []byte("first"), XMP: []byte("first")}},
+		{"items that do not describe the primary item", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", exif))
+			tr.addMetadataItem(t, 4, "mime", xmpInfe, []byte(xmp), 2)
+		}, Metadata{}},
+		{"items that describe several items", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", exif), 2, 1)
+		}, Metadata{Exif: []byte(exif)}},
+		{"'mime' item of another content type", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "mime", []byte("\x00text/plain\x00"), []byte("text"), 1)
+			tr.addMetadataItem(t, 4, "mime", xmpInfe, []byte(xmp), 1)
+		}, Metadata{XMP: []byte(xmp)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newTree(t, testFile(true))
+			tc.edit(t, tr)
+			b := tr.bytes(t)
+			f, err := Read(bytes.NewReader(b), WithMetadata)
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if !reflect.DeepEqual(f.Metadata, tc.want) {
+				t.Errorf("Metadata %+q, want %+q", f.Metadata, tc.want)
+			}
+			full, err := Read(bytes.NewReader(b), WithData)
+			if err != nil || !reflect.DeepEqual(full.Metadata, Metadata{}) {
+				t.Errorf("Read WithData returned %+v, %v; want no Metadata", full, err)
+			}
+			want := *full
+			want.Metadata = f.Metadata
+			if !reflect.DeepEqual(f, &want) {
+				t.Errorf("Read WithMetadata returned %+v, WithData %+v", f, full)
+			}
+		})
+	}
+}
+
+// TestReadMetadataErrors checks the errors of Read WithMetadata, and that
+// Read WithData, which does not read the metadata, returns none for them.
+func TestReadMetadataErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(t *testing.T, tr *testTree)
+		kind string
+	}{
+		{"Exif item without exif_tiff_header_offset", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, []byte{0, 0, 0}, 1)
+		}, "format"},
+		{"exif_tiff_header_offset past the end", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, cat(u32(5), []byte("abcd")), 1)
+		}, "format"},
+		{"exif_tiff_header_offset of 2^32-1", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, cat(u32(math.MaxUint32), []byte("abcd")), 1)
+		}, "format"},
+		{"XMP with a content_encoding", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "mime", cat(xmpInfe, []byte("deflate\x00")), []byte("x"), 1)
+		}, "unsupported"},
+		{"content_encoding not terminated", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "mime", cat(xmpInfe, []byte("deflate")), []byte("x"), 1)
+		}, "format"},
+		{"content_type not terminated", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "mime", []byte("XMP\x00application/rdf+xml"), []byte("x"), 1)
+		}, "format"},
+		{"protected Exif item", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", "x"), 1)
+			tr.setInfe(t, 3, 2, 0, 1, "Exif")
+		}, "unsupported"},
+		{"Exif item without an 'iloc' entry", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", "x"), 1)
+			iloc := tr.find(t, "meta", "iloc")
+			iloc.data = cat(iloc.data[:6], u16(binary.BigEndian.Uint16(iloc.data[6:])-1), iloc.data[8:len(iloc.data)-14])
+		}, "format"},
+		{"Exif item past the end of the file", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", "x"), 1)
+			iloc := tr.find(t, "meta", "iloc")
+			binary.BigEndian.PutUint32(iloc.data[len(iloc.data)-4:], 100)
+		}, "eof"},
+		{"Exif item larger than 16 MiB", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "Exif", []byte{0}, exifItem("", "x"), 1)
+			iloc := tr.find(t, "meta", "iloc")
+			binary.BigEndian.PutUint32(iloc.data[len(iloc.data)-4:], MaxMetadataSize+5)
+		}, "unsupported"},
+		{"XMP item larger than 16 MiB", func(t *testing.T, tr *testTree) {
+			tr.addMetadataItem(t, 3, "mime", xmpInfe, []byte("x"), 1)
+			iloc := tr.find(t, "meta", "iloc")
+			binary.BigEndian.PutUint32(iloc.data[len(iloc.data)-4:], MaxMetadataSize+1)
+		}, "unsupported"},
+		{"ICC profile larger than 16 MiB", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("colr", []byte("prof"), make([]byte, MaxMetadataSize+1)))
+		}, "unsupported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newTree(t, testFile(false))
+			tc.edit(t, tr)
+			b := tr.bytes(t)
+			if _, err := Read(bytes.NewReader(b), WithMetadata); errorKind(err) != tc.kind {
+				t.Errorf("Read returned %v, want an error of kind %s", err, tc.kind)
+			}
+			if _, err := Read(bytes.NewReader(b), WithData); err != nil {
+				t.Errorf("Read WithData returned %v", err)
+			}
+		})
+	}
+}
+
+// TestReadMetadataLimits checks that metadata of exactly MaxMetadataSize
+// bytes is returned, which for Exif is the item data after its
+// exif_tiff_header_offset field.
+func TestReadMetadataLimits(t *testing.T) {
+	big := testData(MaxMetadataSize, 3)
+	tr := newTree(t, testFile(false))
+	tr.addProperty(t, 1, false, leaf("colr", []byte("prof"), big))
+	tr.addMetadataItem(t, 3, "Exif", []byte{0}, cat(u32(0), big), 1)
+	tr.addMetadataItem(t, 4, "mime", xmpInfe, big, 1)
+	f, err := Read(bytes.NewReader(tr.bytes(t)), WithMetadata)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	for _, b := range [][]byte{f.Metadata.ICCProfile, f.Metadata.Exif, f.Metadata.XMP} {
+		if !bytes.Equal(b, big) {
+			t.Errorf("metadata of %d bytes, want the %d bytes of the file", len(b), len(big))
+		}
 	}
 }

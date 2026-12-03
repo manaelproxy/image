@@ -63,7 +63,7 @@ func TestHEIFAvifenc(t *testing.T) {
 			for _, hc := range heifCases {
 				t.Run(hc.name, func(t *testing.T) {
 					data := avifencEncode(t, c.Image, append([]string{"-s", "8"}, hc.opts...)...)
-					f, err := heif.Read(bytes.NewReader(data), true)
+					f, err := heif.Read(bytes.NewReader(data), heif.WithData)
 					if err != nil {
 						t.Fatalf("Read: %v", err)
 					}
@@ -130,11 +130,11 @@ func TestHEIFAvifencUnsupported(t *testing.T) {
 
 func checkUnsupported(t *testing.T, data []byte) {
 	t.Helper()
-	for _, withData := range []bool{true, false} {
-		_, err := heif.Read(bytes.NewReader(data), withData)
+	for _, d := range []heif.Detail{heif.HeadersOnly, heif.WithData, heif.WithMetadata} {
+		_, err := heif.Read(bytes.NewReader(data), d)
 		var ue heif.UnsupportedError
 		if !errors.As(err, &ue) {
-			t.Errorf("Read(data %v) returned %v, want an UnsupportedError", withData, err)
+			t.Errorf("Read(detail %d) returned %v, want an UnsupportedError", d, err)
 		}
 	}
 }
