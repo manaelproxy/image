@@ -77,6 +77,44 @@ func toGray(m image.Image) *image.Gray {
 	return out
 }
 
+// toPlanes10 converts m to 10-bit 4:2:0 planes, or monochrome ones if
+// mono is set, by the BT.601 matrix in the full range from the 16-bit
+// colour of each pixel, each chroma sample the mean of the two by two
+// pixels it covers, so that the samples use all ten bits rather than
+// being 8-bit ones shifted.
+func toPlanes10(m image.Image, mono bool) *ycbcr.Planes {
+	b := m.Bounds()
+	w, h := b.Dx(), b.Dy()
+	cw, ch := (w+1)/2, (h+1)/2
+	p := &ycbcr.Planes{Width: w, Height: h, BitDepth: 10, Monochrome: mono, SubsamplingX: true, SubsamplingY: true,
+		Y: make([]uint16, w*h), YStride: w}
+	var cb, cr []float64
+	var n []int
+	if !mono {
+		p.Cb, p.Cr, p.CStride = make([]uint16, cw*ch), make([]uint16, cw*ch), cw
+		cb, cr, n = make([]float64, cw*ch), make([]float64, cw*ch), make([]int, cw*ch)
+	}
+	for y := range h {
+		for x := range w {
+			r, g, bl, _ := m.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			rf, gf, bf := float64(r)/0xffff, float64(g)/0xffff, float64(bl)/0xffff
+			yf := 0.299*rf + 0.587*gf + 0.114*bf
+			p.Y[y*w+x] = uint16(math.Round(yf * 1023))
+			if !mono {
+				i := y/2*cw + x/2
+				cb[i] += (bf-yf)/1.772 + 0.5
+				cr[i] += (rf-yf)/1.402 + 0.5
+				n[i]++
+			}
+		}
+	}
+	for i := range n {
+		p.Cb[i] = uint16(min(max(math.Round(cb[i]/float64(n[i])*1023), 0), 1023))
+		p.Cr[i] = uint16(min(max(math.Round(cr[i]/float64(n[i])*1023), 0), 1023))
+	}
+	return p
+}
+
 // decodeEncoded parses e.Data and decodes its frame with the reading
 // direction of the tile syntax, checking that the headers are the ones
 // that were written, and filters it as decodeFrame does. A frame of
@@ -131,10 +169,32 @@ func decodeEncodedLevels(t *testing.T, e *Encoded, trace *[]int) (*frameState, [
 // the encoder chose it, and reconstructs the same frame.
 func checkRoundTrip(t *testing.T, img image.Image, p encodeParams) *Encoded {
 	t.Helper()
+	src, err := newSource(img)
+	if err != nil {
+		t.Fatalf("newSource: %v", err)
+	}
+	return checkSourceRoundTrip(t, src, p)
+}
+
+// checkPlanesRoundTrip is checkRoundTrip for planes that EncodePlanes
+// encodes.
+func checkPlanesRoundTrip(t *testing.T, planes *ycbcr.Planes, p encodeParams) *Encoded {
+	t.Helper()
+	src, err := newPlanesSource(planes)
+	if err != nil {
+		t.Fatalf("newPlanesSource: %v", err)
+	}
+	return checkSourceRoundTrip(t, src, p)
+}
+
+// checkSourceRoundTrip is checkRoundTrip for a source.
+func checkSourceRoundTrip(t *testing.T, src *source, p encodeParams) *Encoded {
+	t.Helper()
 	var wrote, read []int
 	var wroteLevels []int32
 	p.trace, p.levels = &wrote, &wroteLevels
-	e, err := encode(img, p)
+	width, height := src.width, src.height
+	e, err := encodeSource(src, p)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -145,20 +205,19 @@ func checkRoundTrip(t *testing.T, img image.Image, p encodeParams) *Encoded {
 	if !slices.Equal(readLevels, wroteLevels) {
 		t.Fatalf("read %d levels that differ from the %d written", len(readLevels), len(wroteLevels))
 	}
-	b := img.Bounds()
 	if f.bitDepth == 8 {
-		if e.samples != nil {
-			t.Fatal("8-bit frame with samples")
+		if e.Samples != nil {
+			t.Fatal("8-bit frame with Samples")
 		}
-		if got := f.image(b.Dx(), b.Dy()); !reflect.DeepEqual(got, e.Reconstruction) {
+		if got := f.image(width, height); !reflect.DeepEqual(got, e.Reconstruction) {
 			t.Fatal("decoded frame differs from the encoder's reconstruction")
 		}
 		return e
 	}
-	if e.Reconstruction != nil || e.samples == nil {
-		t.Fatalf("%d-bit frame with Reconstruction %T and samples %v", f.bitDepth, e.Reconstruction, e.samples != nil)
+	if e.Reconstruction != nil || e.Samples == nil {
+		t.Fatalf("%d-bit frame with Reconstruction %T and Samples %v", f.bitDepth, e.Reconstruction, e.Samples != nil)
 	}
-	if d := diffPlanes(f.planes(b.Dx(), b.Dy()), e.samples); d != "" {
+	if d := diffPlanes(f.planes(width, height), e.Samples); d != "" {
 		t.Fatalf("decoded frame differs from the encoder's reconstruction: %s", d)
 	}
 	return e
@@ -241,6 +300,178 @@ func TestEncodeCorpus(t *testing.T) {
 			t.Run(name, func(t *testing.T) { checkRoundTrip(t, img, encodeParams{baseQIdx: testBaseQIdx}) })
 		}
 	}
+}
+
+// TestEncodePlanesCorpus checks the round trip of the encoder's own
+// choices for 10-bit planes, 4:2:0 and monochrome, over the corpus, or
+// under the race detector over its images of fewer than 128 × 128
+// pixels, which TestEncodeCorpus searches in the same goroutines at 8
+// bits.
+func TestEncodePlanesCorpus(t *testing.T) {
+	for _, c := range encoderCorpus() {
+		if b := c.Image.Bounds(); raceEnabled && b.Dx()*b.Dy() >= 128*128 {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			name := c.Name + "/420p10"
+			if mono {
+				name = c.Name + "/400p10"
+			}
+			planes := toPlanes10(c.Image, mono)
+			t.Run(name, func(t *testing.T) {
+				e := checkPlanesRoundTrip(t, planes, encodeParams{baseQIdx: testBaseQIdx})
+				if cc := e.Sequence.ColorConfig; e.Sequence.Profile != 0 || cc.BitDepth != 10 || cc.MonoChrome != mono {
+					t.Errorf("profile %d, %d bits, monochrome %v; want profile 0, 10 bits, monochrome %v", e.Sequence.Profile, cc.BitDepth, cc.MonoChrome, mono)
+				}
+			})
+		}
+	}
+}
+
+// TestEncodePlanes8 checks that EncodePlanes encodes 8-bit planes as
+// Encode encodes the image of the same samples, on a photograph, a
+// gradient and images of odd sizes, or under the race detector, where
+// the photograph alone takes most of a minute, on the others.
+func TestEncodePlanes8(t *testing.T) {
+	names := []string{"gradient-radial", "odd-129x67", "odd-3x5"}
+	if !raceEnabled {
+		names = append(names, "photo-rgba")
+	}
+	for _, c := range corpusImages(t, names...) {
+		for _, mono := range []bool{false, true} {
+			var img image.Image = toYCbCr420(c.Image)
+			if mono {
+				img = toGray(c.Image)
+			}
+			planes := samplesOf(img)
+			for _, q := range []int{MaxQuality, DefaultQuality, 20} {
+				t.Run(fmt.Sprintf("%s/mono=%v/q%d", c.Name, mono, q), func(t *testing.T) {
+					want, err := Encode(img, &Options{Quality: q})
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := EncodePlanes(planes, &Options{Quality: q})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(got.Data, want.Data) || !reflect.DeepEqual(got.Reconstruction, want.Reconstruction) || got.Samples != nil {
+						t.Error("EncodePlanes differs from Encode")
+					}
+				})
+			}
+		}
+	}
+}
+
+// corpusImages returns the images of the corpus named names.
+func corpusImages(t *testing.T, names ...string) []imagetest.Case {
+	t.Helper()
+	var cs []imagetest.Case
+	for _, n := range names {
+		i := slices.IndexFunc(imagetest.Corpus(), func(c imagetest.Case) bool { return c.Name == n })
+		if i < 0 {
+			t.Fatalf("no corpus image %q", n)
+		}
+		cs = append(cs, imagetest.Corpus()[i])
+	}
+	return cs
+}
+
+// samplesOf returns the samples of an *image.YCbCr with 4:2:0
+// subsampling or an *image.Gray as 8-bit planes.
+func samplesOf(m image.Image) *ycbcr.Planes {
+	widen := func(pix []uint8, stride, w, h int) []uint16 {
+		out := make([]uint16, w*h)
+		for y := range h {
+			for x := range w {
+				out[y*w+x] = uint16(pix[y*stride+x])
+			}
+		}
+		return out
+	}
+	b := m.Bounds()
+	w, h := b.Dx(), b.Dy()
+	p := &ycbcr.Planes{Width: w, Height: h, BitDepth: 8, SubsamplingX: true, SubsamplingY: true, YStride: w}
+	switch m := m.(type) {
+	case *image.Gray:
+		p.Monochrome, p.Y = true, widen(m.Pix, m.Stride, w, h)
+	case *image.YCbCr:
+		cw, ch := (w+1)/2, (h+1)/2
+		p.Y = widen(m.Y, m.YStride, w, h)
+		p.Cb, p.Cr, p.CStride = widen(m.Cb, m.CStride, cw, ch), widen(m.Cr, m.CStride, cw, ch), cw
+	}
+	return p
+}
+
+// TestEncodePlanesQuality checks that a 10-bit frame coded losslessly
+// reproduces its planes, and that a coarser quantizer never gives a
+// higher PSNR.
+func TestEncodePlanesQuality(t *testing.T) {
+	skipUnderRace(t)
+	for _, c := range imagetest.Corpus() {
+		if b := c.Image.Bounds(); b.Dx()*b.Dy() >= largeImage || c.Kind == imagetest.Alpha {
+			continue
+		}
+		for _, mono := range []bool{false, true} {
+			name := c.Name + "/420p10"
+			if mono {
+				name = c.Name + "/400p10"
+			}
+			planes := toPlanes10(c.Image, mono)
+			t.Run(name, func(t *testing.T) {
+				e, err := EncodePlanes(planes, &Options{Quality: MaxQuality})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if d := diffPlanes(e.Samples, planes); d != "" {
+					t.Errorf("lossless frame differs from the planes: %s", d)
+				}
+				prev := math.Inf(1)
+				for _, q := range []uint8{20, 80, 160, 255} {
+					src, err := newPlanesSource(planes)
+					if err != nil {
+						t.Fatal(err)
+					}
+					e, err := encodeSource(src, encodeParams{baseQIdx: q})
+					if err != nil {
+						t.Fatal(err)
+					}
+					psnr := samplesPSNR(planes, e.Samples)
+					t.Logf("base_q_idx %d: %d bytes, %.2f dB", q, len(e.Data), psnr)
+					if psnr > prev {
+						t.Errorf("base_q_idx %d gives %.2f dB, more than the finer quantizer before it", q, psnr)
+					}
+					prev = psnr
+				}
+			})
+		}
+	}
+}
+
+// samplesPSNR returns the PSNR of got against want, planes of the same
+// format, over their samples, relative to the range of their bit depth.
+func samplesPSNR(want, got *ycbcr.Planes) float64 {
+	var sse, n float64
+	add := func(w, g []uint16, ws, gs, width, height int) {
+		for y := range height {
+			for x := range width {
+				d := float64(w[y*ws+x]) - float64(g[y*gs+x])
+				sse += d * d
+			}
+		}
+		n += float64(width * height)
+	}
+	add(want.Y, got.Y, want.YStride, got.YStride, want.Width, want.Height)
+	if !want.Monochrome {
+		cw, ch := (want.Width+1)/2, (want.Height+1)/2
+		add(want.Cb, got.Cb, want.CStride, got.CStride, cw, ch)
+		add(want.Cr, got.Cr, want.CStride, got.CStride, cw, ch)
+	}
+	if sse == 0 {
+		return math.Inf(1)
+	}
+	peak := float64(int(1)<<want.BitDepth - 1)
+	return 10 * math.Log10(peak*peak*n/sse)
 }
 
 // randomChooser chooses every partition, mode, transform type and level
@@ -680,6 +911,43 @@ func TestEncodeErrors(t *testing.T) {
 			var ue UnsupportedError
 			if !errors.As(err, &ue) {
 				t.Errorf("error %v, want an UnsupportedError", err)
+			}
+		})
+	}
+}
+
+// TestEncodePlanesErrors checks the errors of EncodePlanes for planes
+// it does not encode.
+func TestEncodePlanesErrors(t *testing.T) {
+	img := corpusImages(t, "odd-17x13")[0].Image
+	valid := func() *ycbcr.Planes { return toPlanes10(img, false) }
+	for _, tc := range []struct {
+		name        string
+		change      func(p *ycbcr.Planes)
+		unsupported bool
+	}{
+		{"12 bits", func(p *ycbcr.Planes) { p.BitDepth = 12 }, true},
+		{"9 bits", func(p *ycbcr.Planes) { p.BitDepth = 9 }, false},
+		{"444", func(p *ycbcr.Planes) { p.SubsamplingX, p.SubsamplingY = false, false }, true},
+		{"422", func(p *ycbcr.Planes) { p.SubsamplingY = false }, true},
+		{"monochrome without subsampling", func(p *ycbcr.Planes) { p.Monochrome, p.SubsamplingX = true, false }, false},
+		{"empty", func(p *ycbcr.Planes) { p.Width = 0 }, true},
+		{"too wide", func(p *ycbcr.Planes) { p.Width = maxEncodeSize + 1 }, true},
+		{"luma sample of 1024", func(p *ycbcr.Planes) { p.Y[len(p.Y)-1] = 1024 }, false},
+		{"chroma sample of 1024", func(p *ycbcr.Planes) { p.Cr[0] = 1024 }, false},
+		{"8-bit sample of 256", func(p *ycbcr.Planes) { p.BitDepth = 8 }, false},
+		{"short luma plane", func(p *ycbcr.Planes) { p.Y = p.Y[:len(p.Y)-1] }, false},
+		{"short chroma plane", func(p *ycbcr.Planes) { p.Cb = p.Cb[:len(p.Cb)-1] }, false},
+		{"stride narrower than the plane", func(p *ycbcr.Planes) { p.YStride-- }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := valid()
+			tc.change(p)
+			_, err := EncodePlanes(p, nil)
+			var ue UnsupportedError
+			var fe FormatError
+			if tc.unsupported && !errors.As(err, &ue) || !tc.unsupported && !errors.As(err, &fe) {
+				t.Errorf("error %v, want unsupported %v", err, tc.unsupported)
 			}
 		})
 	}

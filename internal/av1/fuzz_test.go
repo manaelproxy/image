@@ -349,32 +349,66 @@ func fuzzImage(w, h int, mono bool, data []byte) image.Image {
 // FuzzEncode checks that the encoder's output, with its own choices or
 // with random ones, parses, reads back to the symbols and the levels it
 // wrote, and decodes to its reconstruction, for images of any small
-// size, tiles and any base_q_idx, lossless at 0, and with the random
+// size, tiles and any base_q_idx, lossless at 0, from 8-bit images or
+// from 10-bit planes, as bit 2 of flags chooses, and with the random
 // choices, with or without filter intra and the intra edge filter, with
-// or without TX_MODE_SELECT, as the low bit of seed chooses, and at 8
-// or 10 bits, as the next bit chooses.
+// or without TX_MODE_SELECT, as the low bit of seed chooses, and an
+// 8-bit image at 8 or 10 bits, as the next bit chooses.
 func FuzzEncode(f *testing.F) {
 	f.Add(uint8(1), uint8(1), uint8(0), uint8(testBaseQIdx), uint64(0), []byte{0})
 	f.Add(uint8(17), uint8(13), uint8(1), uint8(0), uint64(1), []byte{1, 2, 3, 200})
 	f.Add(uint8(130), uint8(70), uint8(2), uint8(30), uint64(2), []byte{9, 80, 160, 240})
 	f.Add(uint8(70), uint8(40), uint8(0x0b), uint8(255), uint64(3), []byte{0, 255, 7})
 	f.Add(uint8(45), uint8(33), uint8(0x82), uint8(90), uint64(4), []byte{30, 140, 220})
+	f.Add(uint8(66), uint8(35), uint8(0x0c), uint8(testBaseQIdx), uint64(5), []byte{0, 3, 255, 128, 77})
+	f.Add(uint8(9), uint8(6), uint8(0x05), uint8(0), uint64(6), []byte{1, 254})
+	f.Add(uint8(40), uint8(24), uint8(0x86), uint8(60), uint64(7), []byte{9, 99, 199})
 	f.Fuzz(func(t *testing.T, w, h, flags, q uint8, seed uint64, data []byte) {
 		if w == 0 || h == 0 {
 			return
 		}
-		mono, random := flags&1 != 0, flags&2 != 0
+		mono, random, highBitDepth := flags&1 != 0, flags&2 != 0, flags&4 != 0
 		p := encodeParams{baseQIdx: q, tileColsLog2: int(flags >> 3 & 3), tileRowsLog2: int(flags >> 5 & 3)}
 		if random {
 			p.choose = func(*source) blockChooser { return &randomChooser{r: rand.New(rand.NewPCG(seed, 3))} }
 			p.filterIntra, p.edgeFilter = flags&0x80 != 0, flags&0x80 != 0
 			p.txModeSelect = seed&1 != 0
-			if seed&2 != 0 {
+			if seed&2 != 0 && !highBitDepth {
 				p.bitDepth = 10
 			}
 		}
+		if highBitDepth {
+			checkPlanesRoundTrip(t, fuzzPlanes(int(w), int(h), mono, data), p)
+			return
+		}
 		checkRoundTrip(t, fuzzImage(int(w), int(h), mono, data), p)
 	})
+}
+
+// fuzzPlanes builds w × h 10-bit planes from data, 4:2:0 or, with mono,
+// monochrome, each sample taken from two bytes of data in turn, so that
+// it spans the 10-bit range.
+func fuzzPlanes(w, h int, mono bool, data []byte) *ycbcr.Planes {
+	sample := func(i int) uint16 {
+		if len(data) == 0 {
+			return uint16(i) & 1023
+		}
+		return (uint16(data[2*i%len(data)])<<8 | uint16(data[(2*i+1)%len(data)])) & 1023
+	}
+	p := &ycbcr.Planes{Width: w, Height: h, BitDepth: 10, Monochrome: mono, SubsamplingX: true, SubsamplingY: true,
+		Y: make([]uint16, w*h), YStride: w}
+	for i := range p.Y {
+		p.Y[i] = sample(i)
+	}
+	if !mono {
+		cw, ch := (w+1)/2, (h+1)/2
+		p.Cb, p.Cr, p.CStride = make([]uint16, cw*ch), make([]uint16, cw*ch), cw
+		for i := range p.Cb {
+			p.Cb[i] = sample(3 * i)
+			p.Cr[i] = sample(5 * i)
+		}
+	}
+	return p
 }
 
 // FuzzDecodeTiles checks that the reading direction of the tile syntax

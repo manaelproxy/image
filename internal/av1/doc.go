@@ -154,7 +154,8 @@
 // decoder returns the samples as ycbcr.Planes at the bit depth of the
 // frame, which internal/ycbcr converts to the image types of the AVIF
 // decoder, so that a 10-bit frame keeps its precision. Encode writes
-// 8-bit frames; the tests code 10-bit frames with choices of their own,
+// 8-bit frames and EncodePlanes 8-bit or 10-bit ones, with the same
+// search; the tests also code 10-bit frames with choices of their own,
 // to check the decoder against the reference decoder.
 //
 // The tiles of a frame are decoded in up to GOMAXPROCS goroutines, each
@@ -425,10 +426,13 @@
 //
 // Encode writes an 8-bit 4:2:0 or monochrome image as a still picture:
 // a sequence header and one frame OBU, as an AV1 image item holds them,
-// with the frame's reconstruction. Its quality setting, from 1 to 100,
-// maps onto base_q_idx through a fixed table, fitted once so that a
-// setting gives about the SSIM that libavif's avifenc gives at the same
-// setting; at 100 the frame is lossless and reproduces the image.
+// with the frame's reconstruction. EncodePlanes writes 8-bit or 10-bit
+// 4:2:0 or monochrome planes in the same way, in profile 0 at either
+// depth. The quality setting, from 1 to 100, maps onto base_q_idx
+// through a fixed table, fitted once so that a setting gives about the
+// SSIM that libavif's avifenc gives at the same setting; at 100 the
+// frame is lossless and reproduces the image. The table serves both
+// depths, as avifenc maps its setting onto the same index at either.
 //
 // The encoder chooses the partitions, the luma and chroma modes and
 // their angle deltas, the transform types and the skip flags by a

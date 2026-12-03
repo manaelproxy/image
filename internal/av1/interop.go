@@ -38,6 +38,17 @@ func EncodeBaseQIdx(img image.Image, baseQIdx uint8) (*Encoded, error) {
 	return encode(img, encodeParams{baseQIdx: baseQIdx})
 }
 
+// EncodePlanesBaseQIdx is EncodePlanes at the quantizer index baseQIdx,
+// as EncodeBaseQIdx is Encode. It is built only with the interop build
+// tag.
+func EncodePlanesBaseQIdx(p *ycbcr.Planes, baseQIdx uint8) (*Encoded, error) {
+	src, err := newPlanesSource(p)
+	if err != nil {
+		return nil, err
+	}
+	return encodeSource(src, encodeParams{baseQIdx: baseQIdx})
+}
+
 // EncodeVaried is Encode at baseQIdx with the partitions, the modes, the
 // angle deltas, the skip flags and the transform types chosen at random
 // from seed, rather than by their error, and the residual of each
@@ -317,7 +328,7 @@ func EncodeVariedHighBitDepth(img image.Image, baseQIdx uint8, seed uint64) (*En
 	if err != nil {
 		return nil, nil, err
 	}
-	return e, e.samples, nil
+	return e, e.Samples, nil
 }
 
 // EncodeVariedLoopFilter is EncodeVariedTxSize, with the intra
@@ -399,7 +410,7 @@ func EncodeVariedFilmGrain(img image.Image, baseQIdx uint8, bitDepth int, seed u
 	if err != nil {
 		return nil, nil, err
 	}
-	return e, e.samples, nil
+	return e, e.Samples, nil
 }
 
 // variedFilmGrain returns film_grain_params() chosen by r for a frame
@@ -529,7 +540,7 @@ func encodeVariedFilters(img image.Image, baseQIdx uint8, bitDepth int, seed uin
 	if err != nil {
 		return nil, nil, err
 	}
-	return e, e.samples, nil
+	return e, e.Samples, nil
 }
 
 // variedRestoration sets in the frame header h, of a monochrome frame if

@@ -377,14 +377,37 @@ func (c *rdChooser) rectSSE(t *tileCoder, p, x0, y0, w, h int) uint64 {
 	for y := y0; y < y1; y++ {
 		// Slicing each row to the rectangle once lets the loop run
 		// without a bounds check per sample.
-		s := sp.pix[y*sp.stride+x0 : y*sp.stride+x1]
-		d := cp.pix[y*cp.stride+x0:][:len(s)]
-		var row uint64
-		for x, v := range s {
-			e := int64(d[x]) - int64(v)
-			row += uint64(e * e)
+		d := cp.pix[y*cp.stride+x0:][:x1-x0]
+		if sp.pix16 != nil {
+			sum += rowSSE(sp.pix16[y*sp.stride+x0:y*sp.stride+x1], d)
+		} else {
+			sum += rowSSE(sp.pix[y*sp.stride+x0:y*sp.stride+x1], d)
 		}
-		sum += row
+	}
+	return sum
+}
+
+// rowSSE returns the squared error of the samples d against s, of the
+// same length.
+func rowSSE[T uint8 | uint16](s []T, d []uint16) uint64 {
+	d = d[:len(s)]
+	var sum uint64
+	for x, v := range s {
+		e := int64(d[x]) - int64(v)
+		sum += uint64(e * e)
+	}
+	return sum
+}
+
+// rowResidual sets res to the samples s less the prediction pred, all of
+// the same length, and returns its squared sum.
+func rowResidual[T uint8 | uint16](res []int32, s []T, pred []uint16) uint64 {
+	res, pred = res[:len(s)], pred[:len(s)]
+	var sum uint64
+	for j, v := range s {
+		d := int32(v) - int32(pred[j])
+		res[j] = d
+		sum += uint64(d * d)
 	}
 	return sum
 }
@@ -674,11 +697,17 @@ func (c *rdChooser) quantize(t *tileCoder, p, x, y int, txSz txSize, types []txT
 	res := c.residual[:w*h]
 	clear(res)
 	var predSSE uint64
+	if pw == 0 {
+		// The block lies right of the image, where the source has no
+		// samples.
+		ph = 0
+	}
 	for i := range ph {
-		for j := range pw {
-			d := int32(sp.pix[(y+i)*sp.stride+x+j]) - int32(cp.pix[(y+i)*cp.stride+x+j])
-			res[i*w+j] = d
-			predSSE += uint64(d * d)
+		row, pred := res[i*w:][:pw], cp.pix[(y+i)*cp.stride+x:][:pw]
+		if sp.pix16 != nil {
+			predSSE += rowResidual(row, sp.pix16[(y+i)*sp.stride+x:][:pw], pred)
+		} else {
+			predSSE += rowResidual(row, sp.pix[(y+i)*sp.stride+x:][:pw], pred)
 		}
 	}
 	// A transform block of the luma candidate that won with the first
