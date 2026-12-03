@@ -21,6 +21,7 @@
 package av1
 
 import (
+	"bytes"
 	"fmt"
 	"image"
 	"math/rand/v2"
@@ -125,6 +126,52 @@ func TestParseImageFrames(t *testing.T) {
 				t.Error("ParseImage returned an image with an error")
 			}
 			checkStreamError(t, err, tc.want)
+		})
+	}
+}
+
+// TestParseImageAfterFirstFrame checks that ParseImage reads none of the
+// OBUs after the first frame and its tiles: a stream of frame headers of
+// three bytes each, which would take more than a kilobyte each to parse,
+// allocates nothing more, and an OBU that is malformed, or one that does
+// not fit in the data, is not seen.
+func TestParseImageAfterFirstFrame(t *testing.T) {
+	seq, fr := codedFrames(t, 1, func(*SequenceHeader) {})
+	image := &unitBuilder{t: t}
+	fr[0].frame(seq, frameOpts{typ: KeyFrame, show: true})(image)
+	// A hidden intra-only frame that show_existing_frame may show again
+	// and again.
+	shown := &unitBuilder{t: t, data: bytes.Clone(image.data)}
+	fr[0].frame(seq, frameOpts{typ: IntraOnlyFrame, showable: true, refresh: 0x01})(shown)
+	var w bitWriter
+	w.flag(true) // show_existing_frame
+	w.f(3, 0)    // frame_to_show_map_idx
+	w.trailingBits()
+	for range 100000 {
+		shown.obu(OBUHeader{Type: OBUFrameHeader}, w.buf)
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"frame headers", shown.data},
+		{"obu_forbidden_bit", append(bytes.Clone(image.data), 0x80)},
+		{"obu_size past the end", append(bytes.Clone(image.data), byte(OBUPadding)<<3|0x02, 0x7f)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			m, err := ParseImage(tc.data)
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatalf("ParseImage: %v", err)
+			}
+			if m.Header.FrameType != KeyFrame {
+				t.Errorf("image of frame type %v, want a key frame", m.Header.FrameType)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; !raceEnabled && n > 16<<10 {
+				t.Errorf("ParseImage allocated %d bytes for %d bytes of data", n, len(tc.data))
+			}
 		})
 	}
 }

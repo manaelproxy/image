@@ -79,17 +79,18 @@ func ExampleDecode() {
 // that DecodeConfig reports, bounds what Decode allocates, since Decode
 // decodes the whole frame before it crops it to a clean aperture.
 // Decode takes at most 64 bytes per pixel of the frame with its sides
-// rounded up to multiples of 128 and 1 MiB more, which the program
+// rounded up to multiples of 128 and 5 MiB more, which the program
 // checks by division, so that the product cannot overflow an int of 32
-// bits.
+// bits, besides the file and the copies of its data, which add up to no
+// more than the file, so twice the bytes it reads.
 // DecodeFrameConfig reads the file to its end, so the bytes it reads
 // are kept and read again by Decode, and the input is not read twice.
 func Example_untrustedInput() {
 	const (
 		maxBytes  = 8 << 20   // 8 MiB of compressed data
-		maxMemory = 512 << 20 // 512 MiB for Decode besides the file
+		maxMemory = 512 << 20 // 512 MiB for Decode besides 2 × maxBytes
 		perPixel  = 64        // the most Decode takes per rounded pixel
-		fixed     = 1 << 20   // and what it takes besides
+		fixed     = 5 << 20   // and what it takes besides
 	)
 	var upload bytes.Buffer // stands for a request body or a file
 	if err := avif.Encode(&upload, image.NewGray(image.Rect(0, 0, 40, 30)), nil); err != nil {

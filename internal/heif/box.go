@@ -106,10 +106,12 @@ func (c *cursor) cString() (string, bool) {
 	return "", false
 }
 
-// box is a box whose payload is in memory.
+// box is a box whose payload is in memory, and the offset of its payload
+// in the payload of the 'meta' box, which eachBox counts.
 type box struct {
 	typ     fourCC
 	payload []byte
+	off     int
 }
 
 // boxHeaderSize is the size of a box header with a 32-bit size and no
@@ -148,16 +150,24 @@ func nextBox(b []byte) (box, []byte, error) {
 	return bx, b[size:], nil
 }
 
-// children returns the boxes that make up b, in order.
-func children(b []byte) ([]box, error) {
-	var bs []box
+// eachBox calls f with each box that makes up b, in order, and stops at
+// the first error that f or the boxes return. off is the offset of b in
+// the payload of the 'meta' box, from which the off of each box counts.
+// It keeps none of the boxes, so that what it allocates does not grow
+// with their number.
+func eachBox(b []byte, off int, f func(box) error) error {
 	for len(b) > 0 {
-		var bx box
-		var err error
-		if bx, b, err = nextBox(b); err != nil {
-			return nil, err
+		bx, rest, err := nextBox(b)
+		if err != nil {
+			return err
 		}
-		bs = append(bs, bx)
+		size := len(b) - len(rest)
+		bx.off = off + size - len(bx.payload)
+		if err := f(bx); err != nil {
+			return err
+		}
+		off += size
+		b = rest
 	}
-	return bs, nil
+	return nil
 }

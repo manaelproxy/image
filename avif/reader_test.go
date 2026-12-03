@@ -692,16 +692,17 @@ func TestDecodeConfigLargestImage(t *testing.T) {
 }
 
 // maxDecodeBytes is the most that Decode allocates for each pixel of the
-// frame with its sides rounded up to multiples of 128, besides the file,
-// and maxDecodeFixed what it allocates besides, as the package
-// documentation states: up to 24 bytes per pixel and 512 KiB for each of
-// the colour and the alpha frames, which TestDecodeMemory in
-// internal/av1 checks on the frames that take the most, 8 bytes per
-// pixel for the conversion, and 8 for the copy that a transformative
-// property makes.
+// frame with its sides rounded up to multiples of 128, besides the file
+// and the copies of its data, and maxDecodeFixed what it allocates
+// besides, as the package documentation states: up to 24 bytes per pixel
+// and 512 KiB for each of the colour and the alpha frames, which
+// TestDecodeMemory in internal/av1 checks on the frames that take the
+// most, 8 bytes per pixel for the conversion, 8 for the copy that a
+// transformative property makes, and 4 MiB for the container, which
+// TestReadLargestMeta in internal/heif checks.
 const (
 	maxDecodeBytes = 24 + 24 + 8 + 8
-	maxDecodeFixed = 2 * 512 << 10
+	maxDecodeFixed = 2*512<<10 + 4<<20
 )
 
 // TestDecodeMemory checks maxDecodeBytes and maxDecodeFixed on the files

@@ -21,11 +21,15 @@
 package heif
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math"
+	"slices"
 	"strconv"
 )
 
@@ -38,6 +42,19 @@ const maxInt = int(^uint(0) >> 1)
 // memory than the stream does.
 const readChunk = 1 << 20
 
+// maxEntries bounds what Read keeps of the 'meta' box, so that what it
+// allocates for it is bounded whatever the size of the box: the items
+// that 'iinf' declares, the item references of the kinds that Read reads,
+// and the extents of an item it reads. A file with more returns an
+// UnsupportedError. Read keeps the first maxEntries properties of 'ipco'
+// and returns an UnsupportedError for an 'ipma' entry that points past
+// them. Read also skips the 'iloc', 'ipma' and
+// 'iref' entries of items that 'iinf' does not declare, which no item
+// could use, so that their number does not count either. Files hold a
+// few items and properties, one extent for each item, and a handful of
+// references.
+const maxEntries = 4096
+
 // Read reads an AVIF file from r and returns its primary item and the
 // item's alpha image, reading as much of it as d says. WithData reads r to
 // the end and returns the item data too, and WithMetadata the metadata of
@@ -49,6 +66,16 @@ const readChunk = 1 << 20
 // metadata items and the ICC profile are not checked, so Read may succeed
 // where it would fail with it.
 //
+// The data of the items that Read returns, and the ICC profile, may not
+// overlap, as the extents of one item may not, so that the copies Read
+// makes of them add up to no more than the file: the data of an image
+// in several extents, which it joins into one, and the metadata, which
+// it copies out of the file. Data overlapping returns a FormatError. The
+// data of an image in one extent aliases the file.
+//
+// What Read allocates besides the file is bounded whatever the size of
+// the 'meta' box, as maxEntries describes.
+//
 // An error from r is returned as is, and a file that ends inside a box,
 // before its 'meta' box or before the data of an item returns
 // io.ErrUnexpectedEOF.
@@ -57,6 +84,7 @@ func Read(r io.Reader, d Detail) (*File, error) {
 	s := scanner{r: r, keep: data}
 	var ftyp, meta []byte
 	var metaStart, metaEnd int
+	var metaPos uint64 // The file offset of the payload of 'meta'.
 	seenMeta := false
 	for i := 0; ; i++ {
 		typ, size, toEOF, err := s.header()
@@ -91,6 +119,7 @@ func Read(r io.Reader, d Detail) (*File, error) {
 			}
 			seenMeta = true
 			metaStart = len(s.buf)
+			metaPos = s.pos
 			if meta, err = s.payload(size, toEOF, true); err != nil {
 				return nil, err
 			}
@@ -119,6 +148,7 @@ func Read(r io.Reader, d Detail) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
+	m.metaPos = metaPos
 	f, err := m.resolve(s.buf, data)
 	if err != nil || d < WithMetadata {
 		return f, err
@@ -157,11 +187,12 @@ func checkBrands(b []byte) error {
 }
 
 // scanner reads the boxes at the file level from a stream, keeping the
-// whole file in buf when keep is set.
+// whole file in buf when keep is set. pos is the number of bytes read.
 type scanner struct {
 	r    io.Reader
 	keep bool
 	buf  []byte
+	pos  uint64
 }
 
 // header reads the header of the next box at the file level (ISO/IEC
@@ -206,6 +237,7 @@ func (s *scanner) header() (typ fourCC, size uint64, toEOF bool, err error) {
 // io.ErrUnexpectedEOF otherwise.
 func (s *scanner) readFull(p []byte, eof bool) error {
 	n, err := io.ReadFull(s.r, p)
+	s.pos += uint64(n)
 	if err == io.EOF && !eof {
 		err = io.ErrUnexpectedEOF
 	}
@@ -228,10 +260,13 @@ func (s *scanner) payload(size uint64, toEOF, want bool) ([]byte, error) {
 	if !s.keep && !want {
 		var err error
 		if toEOF {
-			_, err = io.Copy(io.Discard, s.r)
+			var n int64
+			n, err = io.Copy(io.Discard, s.r)
+			s.pos += uint64(n)
 		} else {
 			var n int64
 			n, err = io.CopyN(io.Discard, s.r, int64(min(size, math.MaxInt64)))
+			s.pos += uint64(n)
 			if err == io.EOF || (err == nil && uint64(n) < size) {
 				err = io.ErrUnexpectedEOF
 			}
@@ -253,6 +288,7 @@ func (s *scanner) payload(size uint64, toEOF, want bool) ([]byte, error) {
 		}
 		dst = append(dst, make([]byte, n)...)
 		m, err := io.ReadFull(s.r, dst[len(dst)-n:])
+		s.pos += uint64(m)
 		dst = dst[:len(dst)-n+m]
 		if toEOF && (err == io.EOF || err == io.ErrUnexpectedEOF) {
 			break
@@ -270,21 +306,36 @@ func (s *scanner) payload(size uint64, toEOF, want bool) ([]byte, error) {
 	return dst[start:len(dst):len(dst)], nil
 }
 
-// meta is what the 'meta' box says about the items of the file.
+// meta is what the 'meta' box says about the items of the file, and the
+// item data that Read has taken from the file so far.
 type meta struct {
 	primary uint32
 	infos   map[uint32]itemInfo
 	order   []uint32 // the items of infos in the order of 'iinf'
 
-	locs    map[uint32]location
-	props   []box
-	assocs  map[uint32][]association
-	auxl    []reference
-	prem    []reference
-	cdsc    []reference
-	idat    []byte
-	hasIdat bool
+	locs map[uint32]location
+	// props are the first maxEntries properties of 'ipco', which holds
+	// numProps.
+	props    []box
+	numProps int
+	assocs   map[uint32]associations
+	auxl     []reference
+	prem     []reference
+	cdsc     []reference
+	nrefs    int
+	idat     []byte
+	hasIdat  bool
+	idatOff  int    // The offset of the payload of 'idat' in that of 'meta'.
+	metaPos  uint64 // The offset of the payload of 'meta' in the file.
+
+	// used is the bytes of the file that the items read so far take,
+	// which no other item read may take, so that the copies Read makes
+	// of them add up to no more than the file.
+	used []span
 }
+
+// span is the bytes from start to end of the file.
+type span struct{ start, end uint64 }
 
 // itemInfo is an ItemInfoEntry (ISO/IEC 14496-12, Section 8.11.6), with
 // the fields after item_type, which depend on it, left unparsed until the
@@ -315,16 +366,63 @@ type association struct {
 	essential bool
 }
 
-// reference is a SingleItemTypeReferenceBox (ISO/IEC 14496-12, Section
-// 8.11.12).
-type reference struct {
-	from uint32
-	to   []uint32
+// associations are the associations of one item, as the
+// ItemPropertyAssociationBox codes them, in 2 bytes each if wide is set
+// and in 1 otherwise, which all yields in order.
+type associations struct {
+	raw  []byte
+	wide bool
 }
 
+func (as associations) all() iter.Seq[association] {
+	return func(yield func(association) bool) {
+		for b := as.raw; len(b) > 0; {
+			var a association
+			if as.wide {
+				x := binary.BigEndian.Uint16(b)
+				a, b = association{index: x & 0x7fff, essential: x&0x8000 != 0}, b[2:]
+			} else {
+				a, b = association{index: uint16(b[0] & 0x7f), essential: b[0]&0x80 != 0}, b[1:]
+			}
+			if !yield(a) {
+				return
+			}
+		}
+	}
+}
+
+// reference is a SingleItemTypeReferenceBox (ISO/IEC 14496-12, Section
+// 8.11.12), with its to_item_IDs as the box codes them, in 4 bytes each
+// if wide is set and in 2 otherwise.
+type reference struct {
+	from uint32
+	to   []byte
+	wide bool
+}
+
+// refersTo reports whether r refers to the item id.
+func (r *reference) refersTo(id uint32) bool {
+	for b := r.to; len(b) > 0; {
+		var x uint32
+		if r.wide {
+			x, b = binary.BigEndian.Uint32(b), b[4:]
+		} else {
+			x, b = uint32(binary.BigEndian.Uint16(b)), b[2:]
+		}
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
+// metaBoxes are the boxes of 'meta' that parseMeta reads, of which AVIF
+// Section 9.1.1 requires the first five, in the order it parses them:
+// 'iinf' before the boxes that refer to the items it declares.
+var metaBoxes = [...]fourCC{cc("hdlr"), cc("pitm"), cc("iinf"), cc("iloc"), cc("iprp"), cc("iref"), cc("idat")}
+
 // parseMeta parses the payload of the file-level 'meta' box (ISO/IEC
-// 14496-12, MetaBox), keeping what the items need. AVIF Section 9.1.1
-// requires 'hdlr', 'pitm', 'iloc', 'iinf' and 'iprp' in it.
+// 14496-12, MetaBox), keeping what the items need.
 func parseMeta(b []byte) (*meta, error) {
 	c := cursor{b: b}
 	if v, _ := c.fullBox(); c.short {
@@ -332,26 +430,39 @@ func parseMeta(b []byte) (*meta, error) {
 	} else if v != 0 {
 		return nil, UnsupportedError("'meta' box version")
 	}
-	boxes, err := children(c.b)
+	var (
+		found [len(metaBoxes)]box
+		seen  [len(metaBoxes)]bool
+	)
+	err := eachBox(c.b, len(b)-len(c.b), func(bx box) error {
+		i := slices.Index(metaBoxes[:], bx.typ)
+		if i < 0 {
+			return nil
+		}
+		if seen[i] {
+			return FormatError("more than one " + bx.typ.String() + " box in 'meta'")
+		}
+		found[i], seen[i] = bx, true
+		return nil
+	})
 	if err != nil {
 		return nil, err
+	}
+	for i, t := range metaBoxes[:5] {
+		if !seen[i] {
+			return nil, FormatError("no " + t.String() + " box in 'meta'")
+		}
 	}
 	m := &meta{
 		infos:  make(map[uint32]itemInfo),
 		locs:   make(map[uint32]location),
-		assocs: make(map[uint32][]association),
+		assocs: make(map[uint32]associations),
 	}
-	seen := make(map[fourCC]bool)
-	for _, bx := range boxes {
-		switch bx.typ {
-		case cc("hdlr"), cc("pitm"), cc("iloc"), cc("iinf"), cc("iref"), cc("iprp"), cc("idat"):
-		default:
+	for i := range found {
+		bx := &found[i]
+		if !seen[i] {
 			continue
 		}
-		if seen[bx.typ] {
-			return nil, FormatError("more than one " + bx.typ.String() + " box in 'meta'")
-		}
-		seen[bx.typ] = true
 		var err error
 		switch bx.typ {
 		case cc("hdlr"):
@@ -365,17 +476,12 @@ func parseMeta(b []byte) (*meta, error) {
 		case cc("iref"):
 			err = m.parseReferences(bx.payload)
 		case cc("iprp"):
-			err = m.parseProperties(bx.payload)
+			err = m.parseProperties(bx.payload, bx.off)
 		case cc("idat"):
-			m.idat, m.hasIdat = bx.payload, true
+			m.idat, m.hasIdat, m.idatOff = bx.payload, true, bx.off
 		}
 		if err != nil {
 			return nil, err
-		}
-	}
-	for _, t := range []string{"hdlr", "pitm", "iloc", "iinf", "iprp"} {
-		if !seen[cc(t)] {
-			return nil, FormatError("no '" + t + "' box in 'meta'")
 		}
 	}
 	return m, nil
@@ -444,22 +550,18 @@ func (m *meta) parseInfos(b []byte) error {
 	if c.short {
 		return FormatError("'iinf' box too short")
 	}
-	boxes, err := children(c.b)
-	if err != nil {
-		return err
-	}
 	// AVIF Section 9.1.2: readers ignore 'free' and 'skip' boxes, at
 	// any level, so they are not entries.
-	entries := boxes[:0]
-	for _, bx := range boxes {
-		if bx.typ != cc("free") && bx.typ != cc("skip") {
-			entries = append(entries, bx)
+	n := uint32(0)
+	err := eachBox(c.b, 0, func(bx box) error {
+		if bx.typ == cc("free") || bx.typ == cc("skip") {
+			return nil
 		}
-	}
-	if uint64(len(entries)) != uint64(count) {
-		return FormatError("'iinf' entry_count differs from its number of entries")
-	}
-	for _, bx := range entries {
+		if n++; n > count {
+			return FormatError("'iinf' entry_count differs from its number of entries")
+		} else if n > maxEntries {
+			return UnsupportedError(fmt.Sprintf("more than %d items", maxEntries))
+		}
 		if bx.typ != cc("infe") {
 			return FormatError("'iinf' holds a " + bx.typ.String() + " box")
 		}
@@ -485,6 +587,13 @@ func (m *meta) parseInfos(b []byte) error {
 		}
 		m.infos[id] = info
 		m.order = append(m.order, id)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if n != count {
+		return FormatError("'iinf' entry_count differs from its number of entries")
 	}
 	return nil
 }
@@ -494,8 +603,9 @@ func (m *meta) parseInfos(b []byte) error {
 func validFieldSize(n int) bool { return n == 0 || n == 4 || n == 8 }
 
 // parseLocations parses an ItemLocationBox (ISO/IEC 14496-12, Section
-// 8.11.3). The loop over the items is bounded by the box, since each item
-// takes at least 6 bytes.
+// 8.11.3), keeping the entries of the items that 'iinf' declares. The
+// loop over the items is bounded by the box, since each item takes at
+// least 6 bytes.
 func (m *meta) parseLocations(b []byte) error {
 	c := cursor{b: b}
 	v, _ := c.fullBox()
@@ -539,6 +649,9 @@ func (m *meta) parseLocations(b []byte) error {
 		if c.short {
 			break
 		}
+		if _, ok := m.infos[id]; !ok {
+			continue
+		}
 		if _, dup := m.locs[id]; dup {
 			return FormatError("more than one 'iloc' entry for an item")
 		}
@@ -565,11 +678,7 @@ func (m *meta) parseReferences(b []byte) error {
 	if v == 1 {
 		idSize = 4
 	}
-	boxes, err := children(c.b)
-	if err != nil {
-		return err
-	}
-	for _, bx := range boxes {
+	return eachBox(c.b, 0, func(bx box) error {
 		var list *[]reference
 		switch bx.typ {
 		case cc("auxl"):
@@ -579,69 +688,69 @@ func (m *meta) parseReferences(b []byte) error {
 		case cc("cdsc"):
 			list = &m.cdsc
 		default:
-			continue
+			return nil
 		}
 		c := cursor{b: bx.payload}
-		r := reference{from: uint32(c.uint(idSize))}
-		ids := c.take(int(c.u16()) * idSize)
+		r := reference{from: uint32(c.uint(idSize)), wide: idSize == 4}
+		r.to = c.take(int(c.u16()) * idSize)
 		if c.short {
 			return FormatError(bx.typ.String() + " reference box too short")
 		}
-		r.to = make([]uint32, 0, len(ids)/idSize)
-		for len(ids) > 0 {
-			if idSize == 2 {
-				r.to = append(r.to, uint32(binary.BigEndian.Uint16(ids)))
-			} else {
-				r.to = append(r.to, binary.BigEndian.Uint32(ids))
-			}
-			ids = ids[idSize:]
+		if m.nrefs++; m.nrefs > maxEntries {
+			return UnsupportedError(fmt.Sprintf("more than %d item references", maxEntries))
 		}
 		*list = append(*list, r)
-	}
-	return nil
+		return nil
+	})
 }
 
 // parseProperties parses an ItemPropertiesBox: one
 // ItemPropertyContainerBox, whose boxes are the properties, and the
-// ItemPropertyAssociationBoxes (ISO/IEC 14496-12, Section 8.11.14).
-func (m *meta) parseProperties(b []byte) error {
-	boxes, err := children(b)
-	if err != nil {
-		return err
-	}
+// ItemPropertyAssociationBoxes (ISO/IEC 14496-12, Section 8.11.14). off
+// is the offset of b in the payload of 'meta'.
+func (m *meta) parseProperties(b []byte, off int) error {
 	hasContainer := false
-	for _, bx := range boxes {
+	err := eachBox(b, off, func(bx box) error {
 		switch bx.typ {
 		case cc("ipco"):
 			if hasContainer {
 				return FormatError("more than one 'ipco' box")
 			}
 			hasContainer = true
-			if m.props, err = children(bx.payload); err != nil {
-				return err
-			}
+			return eachBox(bx.payload, bx.off, func(p box) error {
+				if m.numProps++; len(m.props) < maxEntries {
+					m.props = append(m.props, p)
+				}
+				return nil
+			})
 		case cc("ipma"):
-			if err := m.parseAssociations(bx.payload); err != nil {
-				return err
-			}
+			return m.parseAssociations(bx.payload)
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if !hasContainer {
 		return FormatError("no 'ipco' box in 'iprp'")
 	}
 	for _, as := range m.assocs {
-		for _, a := range as {
-			if int(a.index) > len(m.props) {
+		for a := range as.all() {
+			switch {
+			case int(a.index) > m.numProps:
 				return FormatError("'ipma' property_index past the end of 'ipco'")
+			case int(a.index) > len(m.props):
+				return UnsupportedError(fmt.Sprintf("'ipma' property_index past %d", maxEntries))
 			}
 		}
 	}
 	return nil
 }
 
-// parseAssociations parses an ItemPropertyAssociationBox. Each item may
-// appear in only one of them. The loop over the entries is bounded by
-// the box, since each entry takes at least 3 bytes.
+// parseAssociations parses an ItemPropertyAssociationBox, keeping the
+// entries of the items that 'iinf' declares. Each item may appear in only
+// one of them. The loop over the entries is bounded by the box, since
+// each entry takes at least 3 bytes.
 func (m *meta) parseAssociations(b []byte) error {
 	c := cursor{b: b}
 	v, flags := c.fullBox()
@@ -669,19 +778,13 @@ func (m *meta) parseAssociations(b []byte) error {
 		if c.short {
 			break
 		}
+		if _, ok := m.infos[id]; !ok {
+			continue
+		}
 		if _, dup := m.assocs[id]; dup {
 			return FormatError("more than one 'ipma' entry for an item")
 		}
-		as := make([]association, n)
-		for j := range as {
-			if flags&1 != 0 {
-				x := binary.BigEndian.Uint16(raw[2*j:])
-				as[j] = association{index: x & 0x7fff, essential: x&0x8000 != 0}
-			} else {
-				as[j] = association{index: uint16(raw[j] & 0x7f), essential: raw[j]&0x80 != 0}
-			}
-		}
-		m.assocs[id] = as
+		m.assocs[id] = associations{raw: raw, wide: flags&1 != 0}
 	}
 	if c.short {
 		return FormatError("'ipma' box too short")
@@ -720,10 +823,15 @@ func (m *meta) resolve(file []byte, data bool) (*File, error) {
 	inspected := make(map[uint32]bool)
 	auxTypes := make(map[uint16]string)
 	for _, r := range m.auxl {
-		if inspected[r.from] || !contains(r.to, m.primary) {
+		if inspected[r.from] || !r.refersTo(m.primary) {
 			continue
 		}
 		inspected[r.from] = true
+		// The associations of an item that 'iinf' does not declare are
+		// not kept, so its aux_type is not known.
+		if _, ok := m.infos[r.from]; !ok {
+			return nil, FormatError("auxiliary image of the primary item has no 'infe' box")
+		}
 		t, err := m.auxType(r.from, auxTypes)
 		if err != nil {
 			return nil, err
@@ -766,7 +874,7 @@ func (m *meta) uncropped(p *Image) bool {
 			continue
 		}
 		var size, aux bool
-		for _, a := range m.assocs[id] {
+		for a := range m.assocs[id].all() {
 			if a.index == 0 {
 				continue
 			}
@@ -792,16 +900,7 @@ func (m *meta) uncropped(p *Image) bool {
 // alpha (AVIF Section 9.1.2).
 func (m *meta) premultiplied(alpha uint32) bool {
 	for _, r := range m.prem {
-		if r.from == m.primary && contains(r.to, alpha) {
-			return true
-		}
-	}
-	return false
-}
-
-func contains(ids []uint32, id uint32) bool {
-	for _, x := range ids {
-		if x == id {
+		if r.from == m.primary && r.refersTo(alpha) {
 			return true
 		}
 	}
@@ -829,7 +928,7 @@ func (m *meta) checkItem(id uint32, what string) error {
 // if it has none. cache holds the aux_type of the properties read so
 // far, by their index.
 func (m *meta) auxType(id uint32, cache map[uint16]string) (string, error) {
-	for _, a := range m.assocs[id] {
+	for a := range m.assocs[id].all() {
 		if a.index == 0 || m.props[a.index-1].typ != cc("auxC") {
 			continue
 		}
@@ -863,7 +962,7 @@ type properties struct {
 func (m *meta) image(id uint32, alpha bool, file []byte, data bool) (Image, error) {
 	var img Image
 	var p properties
-	for _, a := range m.assocs[id] {
+	for a := range m.assocs[id].all() {
 		if a.index == 0 {
 			continue
 		}
@@ -900,7 +999,7 @@ func (m *meta) image(id uint32, alpha bool, file []byte, data bool) (Image, erro
 		return Image{}, err
 	}
 	var err error
-	img.Data, err = m.itemData(id, file, data, math.MaxUint64)
+	img.Data, err = m.itemData(id, file, data, math.MaxUint64, false)
 	return img, err
 }
 
@@ -1085,14 +1184,23 @@ var errItemTooLarge = errors.New("heif: item data larger than its limit")
 // 14496-12, Section 8.11.3), or, without data, only checks them. Offsets
 // are file offsets for construction_method 0 and offsets into the 'idat'
 // box for 1. Extents that add up to more than limit bytes return
-// errItemTooLarge before anything is allocated for them.
-func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64) ([]byte, error) {
+// errItemTooLarge before anything is allocated for them. The data of an
+// item in one extent aliases file unless fresh is set; that of an item in
+// several is a copy.
+//
+// The extents may not overlap each other, or the bytes of an item read
+// before, which itemData claims for the item, so that the copies that
+// Read makes of the items it reads add up to no more than the file.
+// Without data, extents in the file are not checked, against it or each
+// other.
+func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64, fresh bool) ([]byte, error) {
 	loc, ok := m.locs[id]
 	if !ok {
 		return nil, FormatError("item without an 'iloc' entry")
 	}
 	var src []byte
 	check := true
+	pos := uint64(0) // The offset of src in the file.
 	switch loc.method {
 	case 0:
 		src, check = file, data
@@ -1100,7 +1208,7 @@ func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64) ([]byte
 		if !m.hasIdat {
 			return nil, FormatError("item data in 'idat' without an 'idat' box")
 		}
-		src = m.idat
+		src, pos = m.idat, m.metaPos+uint64(m.idatOff)
 	case 2:
 		return nil, UnsupportedError("item data at an item offset (construction_method 2)")
 	default:
@@ -1112,10 +1220,12 @@ func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64) ([]byte
 	if loc.count == 0 {
 		return nil, FormatError("item without extents")
 	}
+	if loc.count > maxEntries {
+		return nil, UnsupportedError(fmt.Sprintf("item of more than %d extents", maxEntries))
+	}
 	if loc.lenSize == 0 {
 		return nil, UnsupportedError("extent of length 0, which extends to the end of the data")
 	}
-	type span struct{ start, end uint64 }
 	spans := make([]span, 0, loc.count)
 	var total uint64
 	c := cursor{b: loc.extents}
@@ -1137,23 +1247,29 @@ func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64) ([]byte
 		if total > limit {
 			return nil, errItemTooLarge
 		}
-		if check {
-			if end > uint64(len(src)) {
-				if loc.method == 0 {
-					return nil, io.ErrUnexpectedEOF
-				}
-				return nil, FormatError("extent past the end of 'idat'")
+		if check && end > uint64(len(src)) {
+			if loc.method == 0 {
+				return nil, io.ErrUnexpectedEOF
 			}
-			if total > uint64(len(src)) {
-				return nil, UnsupportedError("item extents longer than the data they address")
-			}
+			return nil, FormatError("extent past the end of 'idat'")
 		}
 		spans = append(spans, span{start, end})
+	}
+	if check {
+		// An extent within src, which lies within the file, cannot
+		// overflow once moved to file offsets.
+		inFile := make([]span, len(spans))
+		for i, s := range spans {
+			inFile[i] = span{pos + s.start, pos + s.end}
+		}
+		if err := m.claim(inFile); err != nil {
+			return nil, err
+		}
 	}
 	if !data {
 		return nil, nil
 	}
-	if len(spans) == 1 {
+	if len(spans) == 1 && !fresh {
 		s := spans[0]
 		return src[s.start:s.end:s.end], nil
 	}
@@ -1164,24 +1280,42 @@ func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64) ([]byte
 	return out, nil
 }
 
+// claim takes the bytes spans of the file for an item, and returns a
+// FormatError if they overlap each other or bytes taken before.
+func (m *meta) claim(spans []span) error {
+	used := slices.Concat(m.used, spans)
+	slices.SortFunc(used, func(a, b span) int { return cmp.Compare(a.start, b.start) })
+	for i := 1; i < len(used); i++ {
+		if used[i].start < used[i-1].end {
+			return FormatError("item data that overlaps other item data")
+		}
+	}
+	m.used = used
+	return nil
+}
+
 // metadata returns the metadata of the primary item, from the whole file:
 // its ICC profile and the Exif and XMP metadata items of ISO/IEC 23008-12,
 // Annex A. The metadata items are the items that a 'cdsc' reference
 // links to the primary item, and of each kind the first in the order of
 // the 'iinf' box is read; the others are not. Each item is checked against
-// MaxMetadataSize before anything is allocated for it.
+// MaxMetadataSize before anything is allocated for it, and returned as a
+// copy, so that the caller need not keep the file.
 func (m *meta) metadata(file []byte) (Metadata, error) {
 	var md Metadata
-	icc := m.iccProfile(m.primary)
+	icc, err := m.iccProfile(m.primary)
+	if err != nil {
+		return Metadata{}, err
+	}
 	if len(icc) > MaxMetadataSize {
 		return Metadata{}, UnsupportedError(fmt.Sprintf("ICC profile of %d bytes, more than %d", len(icc), MaxMetadataSize))
 	}
 	if len(icc) > 0 {
-		md.ICCProfile = icc
+		md.ICCProfile = bytes.Clone(icc)
 	}
 	describes := make(map[uint32]bool)
 	for _, r := range m.cdsc {
-		if contains(r.to, m.primary) {
+		if r.refersTo(m.primary) {
 			describes[r.from] = true
 		}
 	}
@@ -1238,7 +1372,7 @@ func (m *meta) metadata(file []byte) (Metadata, error) {
 		if what == "Exif" {
 			limit += 4
 		}
-		b, err := m.itemData(id, file, true, limit)
+		b, err := m.itemData(id, file, true, limit, true)
 		if err == errItemTooLarge {
 			return Metadata{}, UnsupportedError(fmt.Sprintf("%s item of more than %d bytes", what, MaxMetadataSize))
 		}
@@ -1269,17 +1403,28 @@ func (m *meta) metadata(file []byte) (Metadata, error) {
 
 // iccProfile returns the ICC profile of the 'colr' property of colour_type
 // 'prof' or 'rICC' of an item (ISO/IEC 14496-12, ColourInformationBox),
-// or nil if it has none. image has checked that it has at most one.
-func (m *meta) iccProfile(id uint32) []byte {
-	for _, a := range m.assocs[id] {
+// or nil if it has none, and claims its bytes as itemData claims those
+// of an item. image has checked that it has at most one.
+func (m *meta) iccProfile(id uint32) ([]byte, error) {
+	for a := range m.assocs[id].all() {
 		if a.index == 0 || m.props[a.index-1].typ != cc("colr") {
 			continue
 		}
-		c := cursor{b: m.props[a.index-1].payload}
+		bx := m.props[a.index-1]
+		c := cursor{b: bx.payload}
 		switch c.fourCC() {
 		case cc("prof"), cc("rICC"):
-			return c.b
+			if len(c.b) == 0 {
+				return nil, nil
+			}
+			// The profile is taken from the file as an item's data is,
+			// so that no item read takes its bytes too.
+			start := m.metaPos + uint64(bx.off) + 4
+			if err := m.claim([]span{{start, start + uint64(len(c.b))}}); err != nil {
+				return nil, err
+			}
+			return c.b, nil
 		}
 	}
-	return nil
+	return nil, nil
 }

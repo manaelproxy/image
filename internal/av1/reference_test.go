@@ -672,7 +672,7 @@ func interStream(tb testing.TB) (seq *SequenceHeader, units [][]byte, gm [6]int3
 	} {
 		u := &unitBuilder{t: tb}
 		unit(u)
-		tu, err := parseTemporalUnit(u.data, seq, &refs)
+		tu, err := parseTemporalUnit(u.data, seq, &refs, false)
 		if err != nil {
 			tb.Fatalf("unit %d: %v", i, err)
 		}
@@ -696,7 +696,7 @@ func TestRefStateSave(t *testing.T) {
 	var refs refState
 	var headers []*FrameHeader
 	for i, data := range units {
-		tu, err := parseTemporalUnit(data, seq, &refs)
+		tu, err := parseTemporalUnit(data, seq, &refs, false)
 		if err != nil {
 			t.Fatalf("unit %d: %v", i, err)
 		}
