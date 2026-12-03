@@ -23,22 +23,30 @@
 package interop
 
 import (
+	"errors"
 	"testing"
 
+	"manael.org/x/image/avif"
 	"manael.org/x/image/internal/imagetest"
 )
 
-// avifDecoders are the Go AVIF decoders checked against avifdec. There is
-// no independent pure Go AVIF decoder to act as a control, so the list is
-// empty until manael.org/x/image/avif.Decode exists. Its lossy output is
-// then compared with avifdec's as decoded planes, which the AV1
-// specification defines exactly, as TestWebPDecodeReference does for VP8.
-var avifDecoders []decoder
+// avifDecoders are the Go AVIF decoders checked against avifdec, and
+// compared by the benchmarks. There is no independent pure Go AVIF
+// decoder to act as a control, so avif.Decode is the only one. The AV1
+// specification defines the decoded planes exactly, so its output is
+// compared with avifdec's planes converted by ycbcr.ToImage, as
+// TestWebPDecodeReference compares the VP8 decoder's with dwebp's.
+var avifDecoders = []decoder{
+	{name: "avif", decode: avif.Decode},
+}
 
 // TestAVIFReference round-trips the corpus through avifenc and avifdec, and
 // decodes avifenc's output with each Go decoder. Lossless output must
 // reproduce the source, except for colour under alpha 0, and lossy output
-// must pass checkLossyQuality.
+// must pass checkLossyQuality. avifenc codes lossless output in 4:4:4,
+// which only the AV1 High profile codes, so each Go decoder must return
+// an UnsupportedError for it; lossy output is coded in 4:2:0, which each
+// must decode to avifdec's planes converted by ycbcr.ToImage.
 func TestAVIFReference(t *testing.T) {
 	for _, c := range imagetest.Corpus() {
 		t.Run(c.Name, func(t *testing.T) {
@@ -49,20 +57,22 @@ func TestAVIFReference(t *testing.T) {
 					t.Fatalf("avifdec output against the source: %v %v", d, err)
 				}
 				for _, dec := range avifDecoders {
-					got, err := decodeSafely(dec, data)
-					if err != nil {
-						t.Errorf("%s: %v", dec.name, err)
-					} else if d, err := imagetest.Compare(got, ref, imagetest.CompareOptions{}); err != nil || d.Mismatched != 0 {
-						t.Errorf("%s against avifdec: %v %v", dec.name, d, err)
+					var ue avif.UnsupportedError
+					if _, err := decodeSafely(dec, data); !errors.As(err, &ue) {
+						t.Errorf("%s: %v, want an UnsupportedError for 4:4:4", dec.name, err)
 					}
 				}
 			})
 			t.Run("lossy", func(t *testing.T) {
-				data := avifencEncode(t, c.Image, "-q", "75", "-s", "8")
+				data := avifencEncode(t, c.Image, "-q", "75", "-s", "8", "-y", "420")
 				checkLossyQuality(t, c.Image, avifdecDecode(t, data))
+				want := avifdecToImage(t, data)
 				for _, dec := range avifDecoders {
-					if _, err := decodeSafely(dec, data); err != nil {
+					got, err := decodeSafely(dec, data)
+					if err != nil {
 						t.Errorf("%s: %v", dec.name, err)
+					} else if err := sameImage(got, want); err != nil {
+						t.Errorf("%s against avifdec: %v", dec.name, err)
 					}
 				}
 			})

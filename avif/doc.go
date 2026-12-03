@@ -18,26 +18,66 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Package avif implements an AVIF image encoder.
+// Package avif implements an AVIF image decoder and encoder.
 //
 // AVIF stores AV1 intra frames in a HEIF (ISO/IEC 23008-12) container and
 // is specified by the AV1 Image File Format; the coded image is specified
 // by the AV1 Bitstream & Decoding Process Specification. The package
-// covers still images. The encoder is written from the specifications,
-// for the container, the AV1 bitstream and the colour conversion alike,
-// and the package imports nothing outside the standard library.
+// covers still images. The decoder and the encoder are written from the
+// specifications, for the container, the AV1 bitstream and the colour
+// conversion alike, and the package imports nothing outside the
+// standard library.
 //
-// The package exports Encode only, which follows image/jpeg and
-// image/png. Decode and DecodeConfig, and the registration of the "avif"
-// format with image.RegisterFormat, are added once the AV1 decoder
-// conforms to the Main profile, as the AOMedia Patent License requires
-// of a decoder it covers; until then, importing the package registers
-// nothing. See the repository README for the scope, limitations and API
-// conventions, and PATENTS.md for the patent terms.
+// Decode, DecodeConfig and Encode follow image/jpeg and image/png, and
+// importing the package registers the "avif" format with
+// image.RegisterFormat, for a file whose 'ftyp' box has the major brand
+// 'avif'. The AV1 decoder conforms to the Main profile, which the
+// AOMedia Patent License requires of a decoder it covers: it decodes
+// every Main profile stream of the Argon conformance suite to its
+// reference output. See the repository README for the scope, limitations
+// and API conventions, and PATENTS.md for the patent terms.
 //
 // A binary that includes the package carries the AOMedia Patent License
 // 1.0, in the repository's AOM_PATENT_LICENSE file, in its documentation
 // or legal notices, as Section 1.2.1 of that licence requires.
+//
+// # Decoding
+//
+// Decode returns the primary image of a still AVIF file, with its alpha
+// auxiliary image applied, as the standard library type that matches
+// the coded samples, converting them only when none does:
+//
+//   - 8-bit 4:2:0 samples by the BT.601 matrix, or an unspecified one, in
+//     the full range: an *image.YCbCr, or an *image.NYCbCrA with alpha,
+//     holding the samples as they are.
+//   - 8-bit monochrome samples: an *image.Gray, converted from the
+//     limited range if they are coded in it.
+//   - 10-bit monochrome samples: an *image.Gray16.
+//   - Other 8-bit samples, by the BT.709 or BT.2020 matrix or in the
+//     limited range, or monochrome with alpha: an *image.NRGBA; other
+//     10-bit samples: an *image.NRGBA64.
+//   - Colour premultiplied by alpha, which a 'prem' reference signals:
+//     an *image.RGBA, or an *image.RGBA64 for 10-bit samples.
+//
+// The colour description that applies is that of the item's 'colr'
+// property of type 'nclx', and that of the AV1 sequence header when it
+// has none. The colour primaries and transfer characteristics are not
+// converted, so the values are those that the file codes, and an ICC
+// profile is not applied.
+//
+// Decode and DecodeConfig return an UnsupportedError rather than an
+// image they would misread or misplace: an image sequence (the 'avis'
+// brand), a grid or other derived image, a layered image, the
+// transformative properties 'clap', 'irot' and 'imir', 12-bit, 4:4:4
+// and 4:2:2 samples, the PQ and HLG transfer characteristics, and
+// matrices other than BT.709, BT.601 and BT.2020 non-constant
+// luminance. A file that breaks a requirement of AVIF that they check,
+// such as an 'av1C' or 'ispe' property that does not match the AV1
+// data, or an alpha image in the limited range, returns a FormatError.
+//
+// The AV1 data of an image item is a temporal unit whose first frame is
+// a shown key frame, and the image is that frame, with film grain added
+// if it applies it.
 //
 // # Encoding
 //
@@ -61,6 +101,29 @@
 //
 // # Resources
 //
+// Decode and DecodeConfig read the file to its end and keep it in
+// memory; no allocation is sized from a field of the file before the
+// bytes it describes have been read. DecodeConfig parses the container
+// and the headers of the AV1 data but decodes no tile, so it allocates
+// in proportion to the file, whatever the size of the image. Decode
+// checks the size of each frame against the 'ispe' property before it
+// allocates the frame, and returns an UnsupportedError for a frame of
+// more than 2²⁶ luma samples, such as 8192x8192, more than the levels of
+// AV1 allow but its unconstrained level 31.
+//
+// A file of a few hundred bytes can declare an image that large, so a
+// caller decoding untrusted input limits the bytes it reads and checks
+// the size that DecodeConfig reports against its budget before calling
+// Decode, giving Decode the bytes that DecodeConfig read, as the example
+// shows. Decoding the photograph of 750x562 pixels that avifenc writes
+// at quality 75 allocates, besides the file, about 9 bytes per pixel for
+// an 8-bit opaque image, 13 with alpha, 6 for a monochrome one, and 15
+// and 18 for the same at 10 bits, which the conversion to
+// *image.NRGBA64 takes 8 of. The tiles of a frame are decoded in up to
+// GOMAXPROCS goroutines, and in no more than the frame has tiles, each
+// of which holds about 90 KiB of scratch space more; the image is the
+// same whatever their number.
+//
 // Encode takes time and memory in proportion to the number of pixels of
 // the image. On one goroutine it allocates about 13 bytes per pixel in
 // all for an opaque image and 18 for one with alpha, and the AV1
@@ -74,8 +137,10 @@
 // of 128x128 samples, holds 2³⁰ samples or more, since its memory could
 // not be counted.
 //
-// The package keeps no mutable state, so Encode may be called from any
-// number of goroutines at once, each with its own writer. Like
-// image/jpeg, it takes no context and runs to its end once called, so a
-// server that encodes many images bounds how many encodes run at once.
+// The package keeps no mutable state, so Decode, DecodeConfig and Encode
+// may be called from any number of goroutines at once, each with its
+// own reader or writer. Like image/jpeg, they take no context and run to
+// their end once called; an error from the reader stops Decode only
+// while it reads the file, before it decodes anything. A server that
+// decodes or encodes many images bounds how many run at once.
 package avif

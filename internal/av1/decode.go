@@ -1,0 +1,95 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package av1
+
+import "manael.org/x/image/internal/ycbcr"
+
+// Image is the AV1 image item data of an AVIF image (AVIF, Section 2.1)
+// as ParseImage parses it: its sequence header and the header of the
+// frame that is the item's image.
+type Image struct {
+	Sequence *SequenceHeader
+	Header   *FrameHeader
+	frame    Frame
+}
+
+// ParseImage parses the AV1 image item data, data, which AVIF Section
+// 2.1 requires to be identical to an AV1 sample marked as 'sync': a
+// temporal unit with a sequence header before the first frame header,
+// whose first frame is a key frame with show_frame set (AV1-ISOBMFF,
+// Section 2.4). That frame is the item's image. A sync sample may hold
+// more frames after it, which never change a frame decoded before them,
+// so their headers are parsed, against the reference frames that the
+// first frame leaves, but their tiles are not decoded.
+//
+// It splits data as ParseTemporalUnit does, and returns a FormatError
+// for data without a sequence header or a frame, or whose first frame
+// is not a shown key frame. It also returns the UnsupportedError that
+// Image.Decode would return for a frame other than 8-bit or 10-bit
+// 4:2:0 or monochrome, or of more than maxFrameSamples luma samples, so
+// that a caller learns of it before anything is allocated for the
+// frame. The tiles alias data.
+func ParseImage(data []byte) (*Image, error) {
+	var refs refState
+	tu, err := parseTemporalUnit(data, nil, &refs)
+	if err != nil {
+		return nil, err
+	}
+	if tu.Sequence == nil {
+		return nil, FormatError("AV1 image item data without a sequence header")
+	}
+	if len(tu.Frames) == 0 {
+		return nil, FormatError("AV1 image item data without a frame")
+	}
+	fr := tu.Frames[0]
+	if h := fr.Header; h.ShowExistingFrame || h.FrameType != KeyFrame || !h.ShowFrame {
+		return nil, FormatError("AV1 image item data that does not start with a shown key frame")
+	}
+	if err := checkDecodable(tu.Sequence, fr.Header, maxFrameSamples); err != nil {
+		return nil, err
+	}
+	return &Image{Sequence: tu.Sequence, Header: fr.Header, frame: fr}, nil
+}
+
+// Decode decodes the frame of m with the decoding process of Section 7,
+// and returns its samples at the bit depth of the frame, of
+// UpscaledWidth × FrameHeight luma samples, as the output process of
+// Section 7.18 outputs them, with film grain added if the frame applies
+// it. The tiles are decoded in up to GOMAXPROCS goroutines, and the
+// samples are the same whatever their number.
+func (m *Image) Decode() (*ycbcr.Planes, error) {
+	d := streamDecoder{seq: m.Sequence}
+	return d.decode(&m.frame)
+}
+
+// checkDecodable returns the UnsupportedError of a frame hdr of the
+// sequence seq that streamDecoder does not decode: one other than 8-bit
+// or 10-bit 4:2:0 or monochrome, or of more than samples luma samples.
+func checkDecodable(seq *SequenceHeader, hdr *FrameHeader, samples uint64) error {
+	cc := &seq.ColorConfig
+	if cc.BitDepth > 10 || !cc.MonoChrome && (!cc.SubsamplingX || !cc.SubsamplingY) {
+		return UnsupportedError("frame other than 8-bit or 10-bit 4:2:0 or monochrome")
+	}
+	if uint64(hdr.UpscaledWidth)*uint64(hdr.FrameHeight) > samples {
+		return UnsupportedError("frame of more luma samples than the decoder decodes")
+	}
+	return nil
+}

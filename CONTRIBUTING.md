@@ -73,6 +73,8 @@ FFmpeg computes OVER onto a translucent pixel with a rounded alpha, which the te
 
 ### AVIF and AV1 checks
 
+AVIF decoding is checked on the files that `avifenc` writes from every corpus image at 8 and 10 bits, in 4:2:0 and monochrome, by each matrix that `ycbcr.ToImage` converts with in both ranges, with straight and premultiplied alpha, with film grain and with four tiles, and on the files under `avif/testdata`. `avif.Decode` must return exactly the image that `ycbcr.ToImage` converts the planes that `avifdec` writes as Y4M to, of the same type and with the same pixels, since the AV1 specification defines the decoded samples bit for bit, and `avif.DecodeConfig` its colour model and size. For the lossless files that `avifenc` writes in 4:4:4, which only the AV1 High profile codes, `avif.Decode` must return an `UnsupportedError`.
+
 AVIF encoding is checked on the files that `avif.Encode` writes from every corpus image at qualities 1, 50, 75 and 100: `avifdec` must read each with the image's alpha, rounded to 8 bits, exactly, and from quality 50 with its colour above a PSNR floor, and at quality 100, where the frames are lossless, must return the Y′CbCr planes that `internal/ycbcr` converts the image to.
 
 The AV1 Main profile streams of the [Argon conformance suite](https://aomedia.org/av1-video-decoder-verification-tool/), AOMedia's conformance streams for AV1, those of its `profile0_core`, `profile0_core_special`, `profile0_not_annexb`, `profile0_not_annexb_special` and `profile0_stress` sets, must each split into OBUs, in the length delimited format of Annex B or the low overhead format of Section 5 as its set says, with sequence headers that `internal/av1` reads as `seq_profile` 0, and come with their reference MD5.

@@ -225,6 +225,22 @@ func sequenceHeader(tb testing.TB, data []byte) *av1.SequenceHeader {
 // that they do not come from the RGB they are compared with.
 func decodeWithToImage(tb testing.TB, data []byte, d ycbcr.Description, f *heif.File) (got, want image.Image) {
 	tb.Helper()
+	got, err := planesToImage(tb, data, d, f)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	dir := tb.TempDir()
+	writeFile(tb, dir, "in.avif", data)
+	avifdec.run(tb, dir, "-d", "16", "-u", "nearest", "in.avif", "out.png")
+	return got, readPNG(tb, filepath.Join(dir, "out.png"))
+}
+
+// planesToImage converts the planes that avifdec writes for data as Y4M
+// by ycbcr.ToImage with the description d, with the samples of the
+// alpha image of f that avifdec writes as Y4M for a file whose primary
+// item is the alpha image, and returns the error of ToImage.
+func planesToImage(tb testing.TB, data []byte, d ycbcr.Description, f *heif.File) (image.Image, error) {
+	tb.Helper()
 	depth := f.Primary.Config.BitDepth()
 	p := avifdecPlanes(tb, data)
 	if p.BitDepth != depth {
@@ -238,15 +254,7 @@ func decodeWithToImage(tb testing.TB, data []byte, d ycbcr.Description, f *heif.
 		}
 		alpha = avifdecPlanes(tb, buf.Bytes())
 	}
-	dir := tb.TempDir()
-	writeFile(tb, dir, "in.avif", data)
-	avifdec.run(tb, dir, "-d", "16", "-u", "nearest", "in.avif", "out.png")
-	want = readPNG(tb, filepath.Join(dir, "out.png"))
-	got, err := ycbcr.ToImage(p, d, alpha, f.Premultiplied)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	return got, want
+	return ycbcr.ToImage(p, d, alpha, f.Premultiplied)
 }
 
 // avifdecPlanes returns the planes that avifdec writes for data as Y4M.

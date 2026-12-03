@@ -23,6 +23,7 @@ package ycbcr
 import (
 	"errors"
 	"image"
+	"image/color"
 	"math"
 )
 
@@ -96,9 +97,9 @@ type Planes struct {
 	YStride, CStride           int
 }
 
-// check reports planes that are smaller than their dimensions say, or
-// whose layout ToImage does not convert.
-func (p *Planes) check(what string) error {
+// checkFormat reports planes whose dimensions or layout ToImage does
+// not convert, without reading their samples.
+func (p *Planes) checkFormat(what string) error {
 	if p.Width <= 0 || p.Height <= 0 || p.Width > MaxSize || p.Height > MaxSize {
 		return UnsupportedError(what + " size")
 	}
@@ -115,6 +116,12 @@ func (p *Planes) check(what string) error {
 		}
 		return UnsupportedError("4:4:4 or 4:2:2 chroma subsampling")
 	}
+	return nil
+}
+
+// checkSamples reports planes that are smaller than their dimensions
+// say.
+func (p *Planes) checkSamples() error {
 	if !planeFits(p.Y, p.YStride, p.Width, p.Height) {
 		return errBadPlanes
 	}
@@ -194,66 +201,137 @@ func planeFits(s []uint16, stride, w, h int) bool {
 // another size or bit depth, and an image larger than an int can count
 // the bytes of.
 func ToImage(p *Planes, d Description, alpha *Planes, premultiplied bool) (image.Image, error) {
-	if err := p.check("image"); err != nil {
+	k, c, err := plan(p, d, alpha, premultiplied)
+	if err != nil {
 		return nil, err
+	}
+	if err := p.checkSamples(); err != nil {
+		return nil, err
+	}
+	if alpha != nil {
+		if err := alpha.checkSamples(); err != nil {
+			return nil, err
+		}
+	}
+	w, h := p.Width, p.Height
+	switch k {
+	case kindGray:
+		return c.gray(p), nil
+	case kindGray16:
+		return c.gray16(p), nil
+	case kindYCbCr:
+		return toYCbCr(p), nil
+	case kindNYCbCrA:
+		a := &image.NYCbCrA{YCbCr: *toYCbCr(p), A: make([]uint8, w*h), AStride: w}
+		for y := range h {
+			for x, v := range alpha.Y[y*alpha.YStride : y*alpha.YStride+w] {
+				a.A[y*w+x] = uint8(min(v, 0xff))
+			}
+		}
+		return a, nil
+	}
+	return c.rgb(p, alpha, k == kindRGBA || k == kindRGBA64), nil
+}
+
+// ColorModel returns the colour model of the image that ToImage returns
+// for planes of the format of p, with the colour description d, alpha
+// planes of the format of alpha, or none if it is nil, and
+// premultiplied, and the error that ToImage returns for what it does
+// not convert. It reads only the fields of p and alpha other than their
+// samples, which may be nil, so that a caller learns the type of the
+// image, or that it cannot be converted, before decoding the samples.
+func ColorModel(p *Planes, d Description, alpha *Planes, premultiplied bool) (color.Model, error) {
+	k, _, err := plan(p, d, alpha, premultiplied)
+	if err != nil {
+		return nil, err
+	}
+	return k.model(), nil
+}
+
+// kind is the type of image that ToImage returns.
+type kind int
+
+const (
+	kindGray kind = iota
+	kindGray16
+	kindYCbCr
+	kindNYCbCrA
+	kindNRGBA
+	kindNRGBA64
+	kindRGBA
+	kindRGBA64
+)
+
+// model returns the colour model of the images of kind k.
+func (k kind) model() color.Model {
+	return [...]color.Model{
+		kindGray: color.GrayModel, kindGray16: color.Gray16Model,
+		kindYCbCr: color.YCbCrModel, kindNYCbCrA: color.NYCbCrAModel,
+		kindNRGBA: color.NRGBAModel, kindNRGBA64: color.NRGBA64Model,
+		kindRGBA: color.RGBAModel, kindRGBA64: color.RGBA64Model,
+	}[k]
+}
+
+// plan checks the format of p and alpha and the colour description d as
+// ToImage does, without reading the samples, and returns the kind of
+// image that ToImage converts them to with the inverse that it
+// converts with.
+func plan(p *Planes, d Description, alpha *Planes, premultiplied bool) (kind, *inverse, error) {
+	if err := p.checkFormat("image"); err != nil {
+		return 0, nil, err
 	}
 	switch d.TransferCharacteristics {
 	case PQ:
-		return nil, UnsupportedError("PQ transfer characteristics")
+		return 0, nil, UnsupportedError("PQ transfer characteristics")
 	case HLG:
-		return nil, UnsupportedError("HLG transfer characteristics")
+		return 0, nil, UnsupportedError("HLG transfer characteristics")
 	}
 	mc := d.MatrixCoefficients
 	if mc == Unspecified {
 		mc = BT601
 	}
 	if mc > math.MaxUint8 {
-		return nil, UnsupportedError("matrix coefficients")
+		return 0, nil, UnsupportedError("matrix coefficients")
 	}
 	kr, kb, ok := coefficients(uint8(mc))
 	if !ok {
-		return nil, UnsupportedError("matrix coefficients")
+		return 0, nil, UnsupportedError("matrix coefficients")
 	}
 	if alpha != nil {
-		if err := alpha.check("alpha image"); err != nil {
-			return nil, err
+		if err := alpha.checkFormat("alpha image"); err != nil {
+			return 0, nil, err
 		}
 		if alpha.Width != p.Width || alpha.Height != p.Height {
-			return nil, UnsupportedError("alpha image of another size")
+			return 0, nil, UnsupportedError("alpha image of another size")
 		}
 		if alpha.BitDepth != p.BitDepth {
-			return nil, UnsupportedError("alpha image of another bit depth")
+			return 0, nil, UnsupportedError("alpha image of another bit depth")
 		}
 	}
 	premultiplied = premultiplied && alpha != nil
-	w, h := p.Width, p.Height
-	if uint64(w)*uint64(h) > math.MaxInt/8 {
-		return nil, UnsupportedError("image size")
+	if uint64(p.Width)*uint64(p.Height) > math.MaxInt/8 {
+		return 0, nil, UnsupportedError("image size")
 	}
 	c := newInverse(p.BitDepth, kr, kb, d.FullRange)
 	jfif := d.FullRange && mc != BT709 && mc != BT2020NCL
-	if p.BitDepth == 8 && !premultiplied {
-		switch {
-		case p.Monochrome && alpha == nil:
-			return c.gray(p), nil
-		case !p.Monochrome && jfif:
-			m := toYCbCr(p)
-			if alpha == nil {
-				return m, nil
-			}
-			a := &image.NYCbCrA{YCbCr: *m, A: make([]uint8, w*h), AStride: w}
-			for y := range h {
-				for x, v := range alpha.Y[y*alpha.YStride : y*alpha.YStride+w] {
-					a.A[y*w+x] = uint8(min(v, 0xff))
-				}
-			}
-			return a, nil
-		}
+	wide := p.BitDepth > 8
+	switch {
+	case p.Monochrome && alpha == nil && wide:
+		return kindGray16, c, nil
+	case p.Monochrome && alpha == nil:
+		return kindGray, c, nil
+	case !wide && !premultiplied && !p.Monochrome && jfif && alpha == nil:
+		return kindYCbCr, c, nil
+	case !wide && !premultiplied && !p.Monochrome && jfif:
+		return kindNYCbCrA, c, nil
+	case wide && premultiplied:
+		return kindRGBA64, c, nil
+	case wide:
+		return kindNRGBA64, c, nil
+	case premultiplied:
+		return kindRGBA, c, nil
 	}
-	if p.Monochrome && alpha == nil {
-		return c.gray16(p), nil
-	}
-	return c.rgb(p, alpha, premultiplied), nil
+	return kindNRGBA, c, nil
 }
 
 // toYCbCr copies 8-bit 4:2:0 planes to an *image.YCbCr.

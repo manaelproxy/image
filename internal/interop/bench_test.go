@@ -661,9 +661,12 @@ func BenchmarkWebPDecode(b *testing.B) {
 	}
 }
 
+// BenchmarkAVIFDecode measures avifdec, writing an 8-bit PNG, and each
+// Go AVIF decoder on the files that avifenc writes from the benchmark
+// corpus at quality 75 in 4:2:0, which the AV1 Main profile codes.
 func BenchmarkAVIFDecode(b *testing.B) {
 	for _, c := range benchCorpus() {
-		data := avifencEncode(b, c.Image, "-q", "75", "-s", "6")
+		data := avifencEncode(b, c.Image, "-q", "75", "-s", "6", "-y", "420")
 		b.Run("avifdec/q75/"+c.Name, func(b *testing.B) {
 			dir := b.TempDir()
 			writeFile(b, dir, "in.avif", data)

@@ -217,7 +217,8 @@ func TestToImageValues(t *testing.T) {
 }
 
 // TestToImageTypes checks the type that ToImage returns for each bit
-// depth, layout, matrix, range and alpha.
+// depth, layout, matrix, range and alpha, and that ColorModel returns
+// its colour model from planes without samples.
 func TestToImageTypes(t *testing.T) {
 	jfif := Description{MatrixCoefficients: BT601, FullRange: true}
 	unspec := Description{MatrixCoefficients: Unspecified, FullRange: true}
@@ -267,6 +268,18 @@ func TestToImageTypes(t *testing.T) {
 			}
 			if m.Bounds() != image.Rect(0, 0, 3, 3) {
 				t.Errorf("bounds %v, want (0,0)-(3,3)", m.Bounds())
+			}
+			p := newPlanes(3, 3, tc.depth, tc.mono)
+			p.Y, p.Cb, p.Cr = nil, nil, nil
+			if a != nil {
+				a.Y = nil
+			}
+			cm, err := ColorModel(p, tc.d, a, tc.alpha == prem)
+			if err != nil {
+				t.Fatalf("ColorModel: %v", err)
+			}
+			if cm != m.ColorModel() {
+				t.Errorf("ColorModel %v, want that of %T", cm, m)
 			}
 		})
 	}
@@ -457,7 +470,9 @@ func TestToImageRoundTrip(t *testing.T) {
 	}
 }
 
-// TestToImageErrors checks what ToImage rejects.
+// TestToImageErrors checks what ToImage rejects, and that ColorModel
+// returns the same error for all but the planes whose samples are
+// missing, which it does not read.
 func TestToImageErrors(t *testing.T) {
 	good := func() *Planes { return newPlanes(4, 4, 8, false) }
 	d := Description{MatrixCoefficients: BT709, FullRange: true}
@@ -503,6 +518,14 @@ func TestToImageErrors(t *testing.T) {
 			var ue UnsupportedError
 			if got := errors.As(err, &ue); got != tc.unsupported {
 				t.Errorf("error %v: UnsupportedError %t, want %t", err, got, tc.unsupported)
+			}
+			cm, cmErr := ColorModel(tc.p, tc.d, tc.alpha, false)
+			switch {
+			case errors.Is(err, errBadPlanes) && tc.p.checkFormat("image") == nil:
+				// Only the samples are missing, which ColorModel does
+				// not read.
+			case cmErr != err:
+				t.Errorf("ColorModel: %v, %v; want the error %v", cm, cmErr, err)
 			}
 		})
 	}

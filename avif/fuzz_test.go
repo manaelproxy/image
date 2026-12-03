@@ -22,8 +22,10 @@ package avif
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"image/color"
+	"io"
 	"testing"
 )
 
@@ -116,10 +118,9 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 // succeeds for every image of a valid size, and writes a file that
 // internal/heif reads, whose items match the frames that encode returns,
 // whose alpha is exact and whose colour image is monochrome exactly
-// for a greyscale image. It cannot check the AV1 frames against a
-// decoder outside internal/interop, so it checks them against the
-// reconstruction that av1.Encode returns, which internal/av1 checks
-// against its own decoding.
+// for a greyscale image. Decode must return the reconstruction that
+// av1.Encode returns for its frames, converted as checkFile converts it;
+// internal/interop checks Decode against a decoder of its own.
 func FuzzEncode(f *testing.F) {
 	gradient := func(w, h int, a uint8) []byte {
 		m := image.NewNRGBA(image.Rect(0, 0, w, h))
@@ -150,6 +151,76 @@ func FuzzEncode(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		checkFile(t, buf.Bytes(), src, e)
+		want := checkFile(t, buf.Bytes(), src, e)
+		got, err := Decode(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		if err := sameImage(got, want); err != nil {
+			t.Fatalf("Decode against the reconstruction: %v", err)
+		}
 	})
+}
+
+// maxFuzzPixels is the most pixels of an image that FuzzDecode decodes,
+// as a caller with a budget checks what DecodeConfig reports before it
+// calls Decode, so that a small input cannot make an iteration take
+// seconds.
+const maxFuzzPixels = 1 << 16
+
+// FuzzDecode decodes arbitrary bytes, starting from the fixtures and the
+// files that Encode writes, and checks that DecodeConfig and Decode
+// return without a panic, only a FormatError, an UnsupportedError or
+// io.ErrUnexpectedEOF, the same error for what DecodeConfig reads, and
+// for an image that both accept, its colour model and size, with bounds
+// at the origin.
+func FuzzDecode(f *testing.F) {
+	for _, fx := range fixtures {
+		f.Add(readFixture(f, fx.name))
+	}
+	for _, m := range []image.Image{
+		fuzzImage(0, 9, 0, 0, bytes.Repeat([]byte{0x10, 0x80, 0xf0, 0x40}, 9*5)),
+		fuzzImage(2, 7, 0, 0, bytes.Repeat([]byte{0x33, 0xcc}, 21)),
+	} {
+		var buf bytes.Buffer
+		if err := Encode(&buf, m, &Options{Quality: 60}); err != nil {
+			f.Fatal(err)
+		}
+		f.Add(buf.Bytes())
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		c, cfgErr := DecodeConfig(bytes.NewReader(data))
+		checkDecodeError(t, "DecodeConfig", cfgErr)
+		if cfgErr == nil && c.Width*c.Height > maxFuzzPixels {
+			return
+		}
+		m, err := Decode(bytes.NewReader(data))
+		checkDecodeError(t, "Decode", err)
+		if cfgErr != nil {
+			// Decode reads what DecodeConfig reads, and checks it the
+			// same way, before it decodes a tile.
+			if err == nil || err.Error() != cfgErr.Error() {
+				t.Fatalf("Decode: %v, but DecodeConfig: %v", err, cfgErr)
+			}
+			return
+		}
+		if err != nil {
+			return
+		}
+		if b := m.Bounds(); b.Min != (image.Point{}) || b.Dx() != c.Width || b.Dy() != c.Height || m.ColorModel() != c.ColorModel {
+			t.Fatalf("%T of bounds %v, but DecodeConfig %d × %d with %v", m, b, c.Width, c.Height, c.ColorModel)
+		}
+	})
+}
+
+// checkDecodeError fails t when err is not nil and not one of the errors
+// that Decode and DecodeConfig document for a malformed, truncated or
+// unsupported file.
+func checkDecodeError(t *testing.T, what string, err error) {
+	t.Helper()
+	var fe FormatError
+	var ue UnsupportedError
+	if err != nil && err != io.ErrUnexpectedEOF && !errors.As(err, &fe) && !errors.As(err, &ue) {
+		t.Fatalf("%s: unexpected error %v (%T)", what, err, err)
+	}
 }

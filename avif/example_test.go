@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"io"
 	"log"
 
 	"manael.org/x/image/avif"
@@ -49,4 +50,74 @@ func ExampleEncode() {
 	b := buf.Bytes()
 	fmt.Printf("%s %s\n", b[4:8], b[8:12])
 	// Output: ftyp avif
+}
+
+// Decode returns the 8-bit samples that Encode writes as they are: an
+// *image.YCbCr for an opaque image, as image/jpeg does, and here an
+// *image.NYCbCrA for an image with alpha, whose alpha is exact.
+func ExampleDecode() {
+	m := image.NewNRGBA(image.Rect(0, 0, 16, 8))
+	for i := range m.Pix {
+		m.Pix[i] = 0x80
+	}
+
+	var buf bytes.Buffer
+	if err := avif.Encode(&buf, m, nil); err != nil {
+		log.Fatal(err)
+	}
+	got, err := avif.Decode(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%T %v alpha %d\n", got, got.Bounds(), color.NRGBAModel.Convert(got.At(3, 3)).(color.NRGBA).A)
+	// Output: *image.NYCbCrA (0,0)-(16,8) alpha 128
+}
+
+// A program that decodes untrusted images limits the bytes it reads and
+// checks the size that DecodeConfig reports before Decode allocates the
+// image. DecodeConfig reads the file to its end, so the bytes it reads
+// are kept and read again by Decode, and the input is not read twice.
+func Example_untrustedInput() {
+	const (
+		maxBytes  = 8 << 20     // 8 MiB of compressed data
+		maxPixels = 4096 * 4096 // 128 MiB as NRGBA64
+	)
+	var upload bytes.Buffer // stands for a request body or a file
+	if err := avif.Encode(&upload, image.NewGray(image.Rect(0, 0, 40, 30)), nil); err != nil {
+		log.Fatal(err)
+	}
+
+	r := io.LimitReader(&upload, maxBytes)
+	var head bytes.Buffer
+	c, err := avif.DecodeConfig(io.TeeReader(r, &head))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if c.Width*c.Height > maxPixels {
+		log.Fatalf("image of %dx%d pixels is over the limit", c.Width, c.Height)
+	}
+	// A file larger than maxBytes is cut short by the LimitReader, and
+	// DecodeConfig returns an error for it.
+	m, err := avif.Decode(io.MultiReader(&head, r))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%T %v\n", m, m.Bounds())
+	// Output: *image.Gray (0,0)-(40,30)
+}
+
+// Importing the package registers the "avif" format, so image.Decode
+// reads the AVIF files whose major brand is 'avif'.
+func Example_imageDecode() {
+	var buf bytes.Buffer
+	if err := avif.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 4, 3)), nil); err != nil {
+		log.Fatal(err)
+	}
+
+	m, format, err := image.Decode(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(format, m.Bounds())
+	// Output: avif (0,0)-(4,3)
 }

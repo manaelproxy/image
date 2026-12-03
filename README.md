@@ -5,7 +5,7 @@
 
 Pure Go image codecs for WebP, AVIF, animated PNG, HDR PNG and Ultra HDR JPEG, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, and the `ultrahdr` package decodes and encodes Ultra HDR JPEG images. The `avif` package encodes still AVIF images and does not decode them yet, and nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, the `ultrahdr` package decodes and encodes Ultra HDR JPEG images, and the `avif` package decodes and encodes still AVIF images. Nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
@@ -81,22 +81,28 @@ The encoders also run in one goroutine, as `cwebp` runs on one thread without `-
 
 ### AVIF
 
-The decoder is an AV1 Main profile decoder, because the AOMedia Patent License covers only a decoder that conforms to every non-optional part of the AV1 specification; see [PATENTS.md](PATENTS.md). `Decode` is not exposed yet, so the package exports `Encode` alone and registers no format with `image.RegisterFormat`.
+The decoder is an AV1 Main profile decoder, because the AOMedia Patent License covers only a decoder that conforms to every non-optional part of the AV1 specification; see [PATENTS.md](PATENTS.md). The package exposes `Decode` and `DecodeConfig` on that basis, and registers `"avif"` with `image.RegisterFormat`.
 
 The decoder is judged conformant on the AV1 Main profile streams of the [Argon conformance suite](https://aomedia.org/av1-video-decoder-verification-tool/), version 2.1.1: it decodes all 977 streams of its `profile0_core`, `profile0_core_special`, `profile0_not_annexb`, `profile0_not_annexb_special` and `profile0_stress` sets to the reference MD5 of each. It does not implement large scale tile decoding, which the specification makes optional, so the suite's `profile0_large_scale_tile` sets are not run; PATENTS.md records this evidence and the sets left out.
 
-| Feature                                                  | Decode       | Encode                     |
-| -------------------------------------------------------- | ------------ | -------------------------- |
-| AV1 Main profile: 8-bit and 10-bit, 4:2:0 and monochrome | Planned      | 8-bit 4:2:0 and monochrome |
-| Film grain synthesis                                     | Planned      | Not in scope               |
-| Alpha auxiliary image                                    | Planned      | Supported, lossless        |
-| Colour description (`colr` of type `nclx`)               | Planned      | sRGB, BT.601, full range   |
-| HDR transfer functions (PQ, HLG) and 10-bit encoding     | Later        | Later                      |
-| AV1 High profile (4:4:4), Professional profile (12-bit)  | Later        | Not in scope               |
-| Grid (`grid`) derived images                             | Later        | Not in scope               |
-| Transformative properties (`clap`, `irot`, `imir`)       | Planned      | Not written                |
-| Image sequences (`avis`)                                 | Not in scope | Not in scope               |
-| Metadata (ICC, Exif, XMP)                                | Skipped      | Not written                |
+| Feature                                                  | Decode                    | Encode                     |
+| -------------------------------------------------------- | ------------------------- | -------------------------- |
+| AV1 Main profile: 8-bit and 10-bit, 4:2:0 and monochrome | Supported                 | 8-bit 4:2:0 and monochrome |
+| Film grain synthesis                                     | Supported                 | Not in scope               |
+| Alpha auxiliary image                                    | Straight or premultiplied | Supported, lossless        |
+| Colour description (`colr` of type `nclx`)               | BT.709, BT.601, BT.2020   | sRGB, BT.601, full range   |
+| HDR transfer functions (PQ, HLG) and 10-bit encoding     | Later                     | Later                      |
+| AV1 High profile (4:4:4), Professional profile (12-bit)  | Later                     | Not in scope               |
+| Grid (`grid`) derived images                             | Later                     | Not in scope               |
+| Transformative properties (`clap`, `irot`, `imir`)       | Later                     | Not written                |
+| Image sequences (`avis`)                                 | Not in scope              | Not in scope               |
+| Metadata (ICC, Exif, XMP)                                | Skipped                   | Not written                |
+
+`avif.Decode` reads the container with `internal/heif`, decodes the AV1 frames of the primary item and its alpha image with the decoder in `internal/av1`, and converts their samples with `internal/ycbcr` to the image types described under [Image types](#image-types), all three written from the specifications. The image of an item is the first frame of its AV1 data, the shown key frame that AVIF Section 2.1 and AV1-ISOBMFF Section 2.4 require it to start with, with film grain added if the frame applies it.
+
+`avif.Decode` and `avif.DecodeConfig` return an `UnsupportedError` for what is outside that scope, rather than an image they would misread or misplace: image sequences, grid and other derived images, layered images, 12-bit, 4:4:4 and 4:2:2 samples, the colour descriptions listed under [Image types](#image-types), and the transformative properties `clap`, `irot` and `imir`, which they do not apply yet (#367). A file that breaks a requirement of AVIF that the image depends on returns a `FormatError`: an `av1C` property that does not match the sequence header (Section 2.2.1), an `ispe` property other than the size of the frame (Section 2.2.2), or an alpha image in the limited range (Section 4.1).
+
+`avif.Decode` returns exactly the image that `ycbcr.ToImage` converts the planes that `avifdec` decodes to, for the files that `avifenc` writes from the corpus at 8 and 10 bits, in 4:2:0 and monochrome, with each matrix, range and alpha, with film grain and with tiles, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
 `avif.Encode` converts the image to 8-bit Y′CbCr with 4:2:0 chroma subsampling, by the BT.601 matrix in the full range, with the colour handling of `internal/ycbcr`, or to a monochrome frame when its colour model is greyscale; codes it as an AV1 intra frame with the encoder in `internal/av1`; and writes the container with `internal/heif`, all three written from the specifications.
 
@@ -226,7 +232,7 @@ func Encode(w io.Writer, m image.Image, o *Options) error
 
 ### Registration
 
-Importing `webp` registers its format with `image.RegisterFormat`, so a blank import makes `image.Decode` understand it. The `avif` package will register `"avif"` with its `ftyp` brand in its own `init` once it decodes, and registers nothing until then. The `webp` package registers `"webp"` in its own `init`, so `image.Decode` reads WebP with `webp.Decode`, with the checks and errors below.
+Importing `webp` registers its format with `image.RegisterFormat`, so a blank import makes `image.Decode` understand it. The `avif` package registers `"avif"` in its own `init` with the `ftyp` box of a file whose major brand is `avif`, which is how `avifenc` and `avif.Encode` write a still image; `avif.Decode` also reads a file that lists `avif` only among its compatible brands, which `image.Decode` does not recognise. The `webp` package registers `"webp"` in its own `init`, so `image.Decode` reads WebP with `webp.Decode`, with the checks and errors below.
 
 `golang.org/x/image/webp` registers the same name and magic, and `image.Decode` uses the first registered format whose magic matches. A program that links both therefore gets whichever registration comes first, which by the Go specification's initialization order is that of `golang.org/x/image/webp`. Such a program calls `webp.Decode` directly where the checks matter.
 
@@ -450,7 +456,7 @@ The colour handling that HDR renditions share, whatever format holds them, is in
 
 ### Resource limits
 
-`DecodeConfig` reads only the headers; for WebP it reads past, without keeping, the chunks that precede the bitstream. `Decode` checks the dimensions from the headers before allocating the image, and rejects ones that would overflow or exceed the format's maximum: 16383 × 16383 for WebP, with an `UnsupportedError` for a larger `VP8X` canvas or `VP8L` image. The limit for AVIF is documented with the decoder.
+`DecodeConfig` reads only the headers; for WebP it reads past, without keeping, the chunks that precede the bitstream. `Decode` checks the dimensions from the headers before allocating the image, and rejects ones that would overflow or exceed the format's maximum: 16383 × 16383 for WebP, with an `UnsupportedError` for a larger `VP8X` canvas or `VP8L` image, and for AVIF a frame of 2<sup>26</sup> luma samples, such as 8192 × 8192, with an `UnsupportedError` for a larger one.
 
 Memory use is proportional to the size of the input and of the image, and no allocation is sized from a field of the stream before the data it describes has been read: WebP's `Decode` reads the compressed data into memory as it arrives, and decodes it only once it is complete. Its lossless decoder also bounds the prefix code tables that a stream can ask for, at 4 bytes per pixel plus 16 MiB, and returns an `UnsupportedError` for a stream that needs more; `cwebp` output stays far below that.
 
@@ -488,6 +494,10 @@ A caller decoding untrusted input therefore limits the bytes it reads, counting 
 
 `hdrpng.DecodeConfig` reads up to the header of the first `IDAT` chunk, where every colour chunk has been read, keeps only `IHDR`, `PLTE`, `tRNS` and the colour chunks, and checks them as `Decode` does, so a caller checks the size it returns against its budget and gives the bytes it read to `Decode`, as the package example shows.
 
+`avif.Decode` and `avif.DecodeConfig` read the file to its end and keep it in memory, and `DecodeConfig` parses the container and the headers of the AV1 data without decoding a tile, so it allocates in proportion to the file whatever the size of the image. `Decode` checks the size of each frame against the `ispe` property, and against the limit of 2<sup>26</sup> luma samples, more than any level of AV1 but the unconstrained level 31 allows, before it allocates the frame.
+
+Decoding the photograph of the corpus, 750 × 562 pixels, that `avifenc` writes at quality 75 allocates about 9 bytes per pixel besides the file for an opaque 8-bit image, 13 with alpha and 6 when monochrome, and 15 and 18 at 10 bits, which `*image.NRGBA64` takes 8 of. A file of a few hundred bytes can declare the largest frame, so a caller decoding untrusted input limits the bytes it reads and checks the size from `DecodeConfig` against its budget at those rates before calling `Decode`, giving it the bytes that `DecodeConfig` read, as the package example shows.
+
 `avif.Encode` takes time and memory in proportion to the pixels of the image it is given, which the caller controls. It rejects a nil image, or one outside 1 × 1 to 65536 × 65536, with a `FormatError` before allocating anything. On one goroutine it allocates about 13 bytes per pixel in all for an opaque image, and about 18 for one with alpha, which it codes as a second frame, besides the 2 MiB of scratch space of each goroutine more that the AV1 encoder searches in.
 
 The AV1 encoder lays the frame out in whole superblocks of 16-bit samples, so where an `int` is 32 bits `avif.Encode` returns an `UnsupportedError`, before allocating anything, for an image whose sides, rounded up to multiples of 128, hold 2<sup>30</sup> samples or more; nothing is rejected where an `int` is 64 bits.
@@ -498,13 +508,13 @@ The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `D
 
 The AV1 encoder that `avif.Encode` uses searches in up to `GOMAXPROCS` goroutines besides the one that calls it, and writes the same bytes whatever their number, so no option sets it. It runs in fewer when the image is small, as the AVIF results under Compression describe, and each goroutine holds about 2 MiB of scratch space while the encode runs.
 
-The AV1 decoder that `avif.Decode` will expose decodes the tiles of a frame in up to `GOMAXPROCS` goroutines, and in no more than the frame has tiles, and returns the same image, or the same error, whatever their number. A frame of one tile, which is what the AV1 encoder writes for any image up to 4096 samples wide and 4096 × 2304 samples in area, decodes in the goroutine that calls it. Each goroutine holds about 90 KiB of scratch space, and contexts in proportion to the width and height of the frame, from one tile to the next, so that the memory a decode holds does not grow with the number of tiles.
+The AV1 decoder that `avif.Decode` uses decodes the tiles of a frame in up to `GOMAXPROCS` goroutines, and in no more than the frame has tiles, and returns the same image, or the same error, whatever their number. A frame of one tile, which is what the AV1 encoder writes for any image up to 4096 samples wide and 4096 × 2304 samples in area, decodes in the goroutine that calls it. Each goroutine holds about 90 KiB of scratch space, and contexts in proportion to the width and height of the frame, from one tile to the next, so that the memory a decode holds does not grow with the number of tiles.
 
 Every other encoder and decoder runs in the goroutine that calls it.
 
 A server that encodes many images at once bounds how many encodes run, as it bounds decodes, and the Go scheduler shares the cores among their goroutines; the only way to keep one encode to fewer goroutines is a lower `GOMAXPROCS` for the whole program.
 
-As in `image/jpeg` and `image/png`, they take no context. A reader that returns an error stops `Decode` or `DecodeAll` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation. `ultrahdr.DecodeAll` reads its input to the end before it decodes either image, so such a reader stops it before it decodes anything, and `ultrahdr.Image.HDR` and `ultrahdr.GenerateGainMap` run to their end once called. `ultrahdr.EncodeAll` compresses both images before it writes the file, so an error from its writer does not stop it early.
+As in `image/jpeg` and `image/png`, they take no context. A reader that returns an error stops `Decode` or `DecodeAll` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation. `ultrahdr.DecodeAll` and `avif.Decode` read their input to the end before they decode either image, so such a reader stops them before they decode anything, and `ultrahdr.Image.HDR` and `ultrahdr.GenerateGainMap` run to their end once called. `ultrahdr.EncodeAll` compresses both images before it writes the file, so an error from its writer does not stop it early.
 
 `Canvases` is an iterator, so a caller stops it between frames by leaving its loop. It only reads the `Animation`, so several goroutines may call it on the same `Animation` as long as none of them changes it.
 

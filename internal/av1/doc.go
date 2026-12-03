@@ -283,6 +283,14 @@
 // build tag, is how internal/interop drives it, and HeaderParser parses
 // the headers of a stream as it does without decoding any tile.
 //
+// ParseImage and Image.Decode are what the AVIF decoder drives it with:
+// the AV1 image item data of an AVIF image is a sync sample (AVIF,
+// Section 2.1), a temporal unit that starts with a shown key frame
+// (AV1-ISOBMFF, Section 2.4), and the item's image is that frame, which
+// Image.Decode decodes with a streamDecoder of its own. ParseImage
+// parses the headers first, so that the caller can check the frame's
+// size against the container before any of it is decoded.
+//
 // # Inter frames
 //
 // The tile syntax decodes the blocks of an inter frame that are intra,

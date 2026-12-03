@@ -1,0 +1,199 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package avif
+
+import (
+	"errors"
+	"image"
+	"image/color"
+	"io"
+	"reflect"
+
+	"manael.org/x/image/internal/av1"
+	"manael.org/x/image/internal/heif"
+	"manael.org/x/image/internal/ycbcr"
+)
+
+// The "avif" format is registered with the 'ftyp' box of a file whose
+// major_brand is 'avif' (AVIF Section 6.2), which is how libavif and
+// Encode write a still image. A file that lists the brand only among its
+// compatible_brands is read by Decode, but not recognised by
+// image.Decode.
+func init() {
+	image.RegisterFormat("avif", "????ftypavif", Decode, DecodeConfig)
+}
+
+// Decode reads an AVIF image from r and returns it as an image.Image,
+// whose bounds start at the origin. The type of the image is described
+// in the package documentation.
+//
+// Decode reads r to its end. A file cut short returns
+// io.ErrUnexpectedEOF, a malformed file a FormatError, and a file that
+// uses a feature outside the package's scope, an image sequence among
+// them, an UnsupportedError. An error from r is returned as is.
+func Decode(r io.Reader) (image.Image, error) {
+	f, err := read(r)
+	if err != nil {
+		return nil, err
+	}
+	p, err := f.color.Decode()
+	if err != nil {
+		return nil, convertError(err)
+	}
+	var a *ycbcr.Planes
+	if f.alpha != nil {
+		if a, err = f.alpha.Decode(); err != nil {
+			return nil, convertError(err)
+		}
+	}
+	m, err := ycbcr.ToImage(p, f.description, a, f.premultiplied)
+	if err != nil {
+		return nil, convertError(err)
+	}
+	return m, nil
+}
+
+// DecodeConfig returns the colour model and dimensions of an AVIF image
+// without decoding it. The colour model is that of the image that
+// Decode returns.
+//
+// DecodeConfig reads r to its end, as Decode does, and parses the
+// container and the headers of the AV1 data, but decodes no tile, so it
+// allocates in proportion to the file and not to the image. It returns
+// the errors that Decode returns for them, and those that Decode returns
+// for a colour description or a format that the package does not
+// convert.
+func DecodeConfig(r io.Reader) (image.Config, error) {
+	f, err := read(r)
+	if err != nil {
+		return image.Config{}, err
+	}
+	return image.Config{ColorModel: f.model, Width: f.width, Height: f.height}, nil
+}
+
+// file is what read makes of an AVIF file: the parsed AV1 data of its
+// colour image and of its alpha image, nil when it has none, the colour
+// description that applies, whether the colour is premultiplied by
+// alpha, and the colour model and size of the image that Decode
+// returns.
+type file struct {
+	color, alpha  *av1.Image
+	description   ycbcr.Description
+	premultiplied bool
+	model         color.Model
+	width, height int
+}
+
+// read reads the container from r and parses the headers of the AV1
+// data of its items, checking everything that Decode checks before it
+// decodes a tile.
+func read(r io.Reader) (*file, error) {
+	h, err := heif.Read(r, true)
+	if err != nil {
+		return nil, convertError(err)
+	}
+	f := &file{premultiplied: h.Premultiplied}
+	if f.color, err = parseItem(&h.Primary); err != nil {
+		return nil, err
+	}
+	cc := &f.color.Sequence.ColorConfig
+	if h.Alpha != nil {
+		if f.alpha, err = parseItem(h.Alpha); err != nil {
+			return nil, err
+		}
+		// AVIF Section 4.1 requires the alpha image to be monochrome, in
+		// the full range and of the bit depth of the colour image.
+		// heif.Read checks that its 'av1C' is monochrome and of that bit
+		// depth and that its 'ispe' is the colour image's size, and
+		// parseItem that the sequence header matches 'av1C' and the
+		// frame 'ispe', so only the range is left to check.
+		if !f.alpha.Sequence.ColorConfig.ColorRange {
+			return nil, FormatError("alpha image in the limited range")
+		}
+	}
+	var colr *ycbcr.Description
+	if n := h.Primary.Color; n != nil {
+		colr = &ycbcr.Description{
+			ColourPrimaries:         n.ColourPrimaries,
+			TransferCharacteristics: n.TransferCharacteristics,
+			MatrixCoefficients:      n.MatrixCoefficients,
+			FullRange:               n.FullRange,
+		}
+	}
+	f.description = ycbcr.Describe(ycbcr.Description{
+		ColourPrimaries:         uint16(cc.ColorPrimaries),
+		TransferCharacteristics: uint16(cc.TransferCharacteristics),
+		MatrixCoefficients:      uint16(cc.MatrixCoefficients),
+		FullRange:               cc.ColorRange,
+	}, colr)
+	f.width, f.height = f.color.Header.UpscaledWidth, f.color.Header.FrameHeight
+	if f.model, err = ycbcr.ColorModel(format(f.color), f.description, format(f.alpha), f.premultiplied); err != nil {
+		return nil, convertError(err)
+	}
+	return f, nil
+}
+
+// parseItem parses the AV1 data of the image item m and checks it
+// against the item's properties. The transformative properties, which
+// the package does not apply, return an UnsupportedError rather than an
+// image of the wrong orientation or extent.
+func parseItem(m *heif.Image) (*av1.Image, error) {
+	if len(m.Transforms) > 0 {
+		return nil, UnsupportedError("transformative property ('clap', 'irot' or 'imir')")
+	}
+	img, err := av1.ParseImage(m.Data)
+	if err != nil {
+		// The item data is complete, as heif.Read has read its extents,
+		// so an OBU that does not fit in it is malformed rather than cut
+		// short.
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, FormatError("OBU past the end of the AV1 image item data")
+		}
+		return nil, convertError(err)
+	}
+	// AVIF Section 2.2.1 requires the fields of 'av1C' to match the
+	// sequence header in the item data, and Section 2.2.2 the size in
+	// 'ispe' to be UpscaledWidth × FrameHeight of the frame.
+	want := av1Config(img.Sequence)
+	got := m.Config
+	got.InitialPresentationDelayPresent, got.InitialPresentationDelayMinusOne, got.ConfigOBUs = false, 0, nil
+	if !reflect.DeepEqual(got, want) {
+		return nil, FormatError("'av1C' property that does not match the sequence header")
+	}
+	if uint64(m.Width) != uint64(img.Header.UpscaledWidth) || uint64(m.Height) != uint64(img.Header.FrameHeight) {
+		return nil, FormatError("'ispe' property that does not match the size of the frame")
+	}
+	return img, nil
+}
+
+// format returns planes of the size, bit depth and layout of the frame
+// of m, without samples, as ycbcr.ColorModel reads them, or nil for a
+// nil m.
+func format(m *av1.Image) *ycbcr.Planes {
+	if m == nil {
+		return nil
+	}
+	cc := &m.Sequence.ColorConfig
+	return &ycbcr.Planes{
+		Width: m.Header.UpscaledWidth, Height: m.Header.FrameHeight, BitDepth: cc.BitDepth,
+		Monochrome: cc.MonoChrome, SubsamplingX: cc.SubsamplingX, SubsamplingY: cc.SubsamplingY,
+	}
+}
