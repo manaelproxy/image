@@ -725,6 +725,15 @@
 // samples, for the reason PATENTS.md gives, and compresses less than
 // libjxl's encoder, which does.
 //
+// The residuals of a channel depend only on its samples, on the part of
+// the tree that it reaches and on the channels before it whose
+// properties that part tests (Section 5.2.1), so the encoder predicts
+// them once while it chooses the transforms and the tree of a stream:
+// once for all the fixed trees that give the channel the same part, and
+// once for all the transforms tried that leave the channel and those
+// channels the same, such as RCTs that give the same channel, or a
+// palette of the values of another channel.
+//
 // The encoder writes integer samples of up to 16 bits, and declares that
 // 16-bit buffers are enough for the Modular data when every channel has
 // 12 bits or fewer, which a codestream of level 5 must declare
@@ -736,8 +745,10 @@
 // animations and extensions. The encoder writes a section at a time:
 // besides the streams written, which it keeps until the frame is
 // complete, it allocates the samples of the channels of one section,
-// the residuals of each of them, 8 bytes each, the channels that each
-// transform tried gives, and the stream of each tree, and for a frame of
+// the channels that each transform tried gives, the residuals of each
+// channel so given with each part of the fixed trees that it reaches, 8
+// bytes each, which it keeps until it has chosen the stream of the
+// section, and the stream of each tree, and for a frame of
 // several groups the counts of the residuals of each context of each
 // fixed tree. Its work is a fixed amount for each sample, transform
 // tried and tree besides that of the entropy encoder: at most 15 RCTs, a

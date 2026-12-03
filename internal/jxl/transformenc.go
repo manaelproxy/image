@@ -117,8 +117,8 @@ func (s *streamPlan) release() {
 // plan returns the plan of the stream of p, as decodeModular reads it,
 // with the given tree: a group header of the default parameters of the
 // self-correcting predictor and the transforms of p, the tree, and the
-// residuals of each channel.
-func (p *transformed) plan(tree []maNode) *streamPlan {
+// residuals of each channel, taken from rc or put in it unless it is nil.
+func (p *transformed) plan(tree []maNode, rc *residualCache) *streamPlan {
 	w := p.header()
 	// The width of the widest channel, meta-channels included, is the
 	// row width of the distances of LZ77, as decodeModular takes it.
@@ -126,7 +126,7 @@ func (p *transformed) plan(tree []maNode) *streamPlan {
 	for _, c := range p.chans {
 		widest = max(widest, c.Width)
 	}
-	t, r, bins := planTreeStream(tree, p.chans, p.stream, uint32(widest))
+	t, r, bins := planTreeStream(tree, p.chans, p.stream, uint32(widest), rc)
 	return &streamPlan{head: w, tree: t, residuals: r, n: w.n + t.n + r.n, bins: bins}
 }
 
@@ -144,22 +144,24 @@ func (p *transformed) header() *bitWriter {
 
 // write returns the stream of p with the given tree, as plan describes.
 func (p *transformed) write(tree []maNode) *bitWriter {
-	s := p.plan(tree)
+	s := p.plan(tree, nil)
 	defer s.release()
 	return s.write()
 }
 
 // trialPlan returns the plan of the stream of p with the first of the
-// fixed trees, by whose size the encoder compares RCTs.
-func (p *transformed) trialPlan() *streamPlan {
-	return p.plan(fixedTrees(channelRoles(p.chans, p.index), p.bits)[0])
+// fixed trees, by whose size the encoder compares RCTs, with the
+// residuals taken from rc or put in it.
+func (p *transformed) trialPlan(rc *residualCache) *streamPlan {
+	return p.plan(fixedTrees(channelRoles(p.chans, p.index), p.bits)[0], rc)
 }
 
 // planBest returns the plan of the stream of p with the fixed tree that
 // makes it smallest, and keeps the values of the residuals with each
 // tree in p.treeBins. first, if not nil, is the plan with the first of
-// the trees, which is then not planned again.
-func (p *transformed) planBest(first *streamPlan) *streamPlan {
+// the trees, which is then not planned again. The residuals are taken
+// from rc or put in it, unless it is nil.
+func (p *transformed) planBest(first *streamPlan, rc *residualCache) *streamPlan {
 	best := first
 	trees := fixedTrees(channelRoles(p.chans, p.index), p.bits)
 	p.treeBins = make([][]*valueBins, len(trees))
@@ -168,7 +170,7 @@ func (p *transformed) planBest(first *streamPlan) *streamPlan {
 			p.treeBins[0] = first.bins
 			continue
 		}
-		s := p.plan(tree)
+		s := p.plan(tree, rc)
 		p.treeBins[i] = s.bins
 		if best != nil && s.n >= best.n {
 			s.release()
@@ -185,7 +187,9 @@ func (p *transformed) planBest(first *streamPlan) *streamPlan {
 // writeBest returns the stream of p written with the fixed tree that
 // makes it smallest.
 func (p *transformed) writeBest() *bitWriter {
-	s := p.planBest(nil)
+	var rc residualCache
+	defer rc.release()
+	s := p.planBest(nil, &rc)
 	defer s.release()
 	return s.write()
 }
@@ -193,18 +197,21 @@ func (p *transformed) writeBest() *bitWriter {
 // chooseStream returns the stream of chans, of which the first numColor
 // are the colour channels and whose samples have at most bits bits, with
 // the transforms and the fixed tree that make it smallest of those
-// tried, as described above, and those transforms.
+// tried, as described above, and those transforms. The candidates share
+// the residuals of the channels that they have in common.
 func chooseStream(chans []Channel, numColor int, stream int32, bits uint32) (*bitWriter, *transformed) {
+	var rc residualCache
+	defer rc.release()
 	base := &transformed{stream: stream, bits: bits, chans: chans, index: make([]bool, len(chans))}
 	rct := base
 	var trial *streamPlan
 	if numColor == 3 {
-		rct, trial = base.chooseRCT()
+		rct, trial = base.chooseRCT(&rc)
 	}
-	s := rct.planBest(trial)
-	best, bestS := rct.withChannelPalettes(s, rct, s)
+	s := rct.planBest(trial, &rc)
+	best, bestS := rct.withChannelPalettes(s, rct, s, &rc)
 	if p := base.withColorPalette(); p != nil {
-		best, bestS = p.withChannelPalettes(p.planBest(nil), best, bestS)
+		best, bestS = p.withChannelPalettes(p.planBest(nil, &rc), best, bestS, &rc)
 	}
 	w := bestS.write()
 	bestS.release()
@@ -219,13 +226,13 @@ func chooseStream(chans []Channel, numColor int, stream int32, bits uint32) (*bi
 // An RCT that gives the same channels as one tried before codes them as
 // that one does, in a stream that differs only in its header: its size
 // is counted from that one's, and it is planned only if that makes it
-// the smallest.
-func (p *transformed) chooseRCT() (*transformed, *streamPlan) {
+// the smallest. The residuals are taken from rc or put in it.
+func (p *transformed) chooseRCT(rc *residualCache) (*transformed, *streamPlan) {
 	type tried struct {
 		chans []Channel
 		body  uint64
 	}
-	best, trial := p, p.trialPlan()
+	best, trial := p, p.trialPlan(rc)
 	seen := []tried{{p.chans, trial.n - trial.head.n}}
 	for _, k := range rctTypes {
 		q := p.withRCT(k)
@@ -234,7 +241,7 @@ func (p *transformed) chooseRCT() (*transformed, *streamPlan) {
 				continue
 			}
 		}
-		s := q.trialPlan()
+		s := q.trialPlan(rc)
 		seen = append(seen, tried{q.chans, s.n - s.head.n})
 		if s.n < trial.n {
 			trial.release()
@@ -264,8 +271,9 @@ func (p *transformed) withRCT(rctType uint32) *transformed {
 // p. It returns the smallest of the streams so kept and best, whose plan
 // is bestW, with their transforms. Each is planned with every fixed tree,
 // since a palette that makes the stream smaller with one tree can make it
-// larger with the tree that suits the channels best.
-func (p *transformed) withChannelPalettes(pw *streamPlan, best *transformed, bestW *streamPlan) (*transformed, *streamPlan) {
+// larger with the tree that suits the channels best. The residuals are
+// taken from rc or put in it.
+func (p *transformed) withChannelPalettes(pw *streamPlan, best *transformed, bestW *streamPlan, rc *residualCache) (*transformed, *streamPlan) {
 	// The plans not returned are released, except bestW, which pw may
 	// be.
 	drop := func(s *streamPlan) {
@@ -284,7 +292,7 @@ func (p *transformed) withChannelPalettes(pw *streamPlan, best *transformed, bes
 		if next == nil {
 			continue
 		}
-		if w := next.planBest(nil); w.n < pw.n {
+		if w := next.planBest(nil, rc); w.n < pw.n {
 			drop(pw)
 			cur, pw = next, w
 		} else {

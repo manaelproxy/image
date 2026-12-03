@@ -63,7 +63,7 @@ func checkTransformed(t *testing.T, p *transformed, want []Channel) {
 		w := p.write(tree)
 		// The encoder compares streams by the sizes it counts without
 		// writing them, which must be what it writes.
-		if n := p.plan(tree).n; n != w.n {
+		if n := p.plan(tree, nil).n; n != w.n {
 			t.Errorf("tree %d: stream counted as %d bits, written in %d", k, n, w.n)
 		}
 		got, err := decodeTransformed(w.b, want, int(p.bits), ungrouped)
@@ -211,8 +211,9 @@ func TestChooseStreamChannelPalette(t *testing.T) {
 
 // TestChooseRCTRepeatedChannels checks that the RCT that chooseRCT
 // chooses, and the size of its stream, are those of planning the stream
-// with every RCT, on images whose RCTs give the channels of others: grey
-// in all three channels, and two channels alike.
+// with every RCT, without sharing residuals, on images whose RCTs give
+// the channels of others: grey in all three channels, and two channels
+// alike.
 func TestChooseRCTRepeatedChannels(t *testing.T) {
 	rng := rand.New(rand.NewPCG(15, 16))
 	noise := func() Channel {
@@ -230,14 +231,16 @@ func TestChooseRCTRepeatedChannels(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			base := &transformed{bits: 8, chans: chans, index: make([]bool, 3)}
-			want, wantPlan := base, base.trialPlan()
+			want, wantPlan := base, base.trialPlan(nil)
 			for _, k := range rctTypes {
 				p := base.withRCT(k)
-				if s := p.trialPlan(); s.n < wantPlan.n {
+				if s := p.trialPlan(nil); s.n < wantPlan.n {
 					want, wantPlan = p, s
 				}
 			}
-			got, plan := base.chooseRCT()
+			var rc residualCache
+			defer rc.release()
+			got, plan := base.chooseRCT(&rc)
 			if !reflect.DeepEqual(got.ts, want.ts) || plan.n != wantPlan.n {
 				t.Errorf("transforms %+v of %d bits, want %+v of %d", got.ts, plan.n, want.ts, wantPlan.n)
 			}
