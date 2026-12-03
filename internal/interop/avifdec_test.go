@@ -424,3 +424,64 @@ func rgba64(m image.Image) *image.RGBA64 {
 	}
 	return out
 }
+
+// TestAVIFDecodeAllMetadata checks that avif.DecodeAll reads, byte for
+// byte, the ICC profile, Exif and XMP that avifenc stores in the files it
+// writes from an opaque image and from one with alpha: the ICC profile in
+// a 'colr' property of type 'prof', and the Exif and XMP in items that
+// describe the primary item. avifenc keeps the "Exif\x00\x00" identifier
+// that a JPEG APP1 segment puts before the TIFF header, and points past it
+// with exif_tiff_header_offset, so DecodeAll must return the Exif without
+// it. DecodeAll must return the image that avif.Decode returns as its one
+// frame, and no metadata for a file that avifenc wrote without any.
+func TestAVIFDecodeAllMetadata(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		if c.Name != "odd-17x13" && c.Name != "alpha-ramp" {
+			continue
+		}
+		for _, tc := range []struct {
+			name           string
+			icc, exif, xmp []byte
+			exifFile       []byte
+		}{
+			{"all", webpTestICCProfile, webpTestExif, webpTestXMP, webpTestExif},
+			{"Exif identifier", nil, webpTestExif, nil, append([]byte("Exif\x00\x00"), webpTestExif...)},
+			{"none", nil, nil, nil, nil},
+		} {
+			t.Run(c.Name+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeInputPNG(t, dir, "in.png", c.Image)
+				args := []string{"-s", "8", "-q", "60", "-y", "420"}
+				for _, md := range []struct {
+					flag, name string
+					data       []byte
+				}{{"--icc", "icc.bin", tc.icc}, {"--exif", "exif.bin", tc.exifFile}, {"--xmp", "xmp.xml", tc.xmp}} {
+					if md.data != nil {
+						writeFile(t, dir, md.name, md.data)
+						args = append(args, md.flag, md.name)
+					}
+				}
+				avifenc.run(t, dir, append(args, "in.png", "out.avif")...)
+				data := readFile(t, filepath.Join(dir, "out.avif"))
+				a, err := avif.DecodeAll(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(a.ICCProfile, tc.icc) || !bytes.Equal(a.Exif, tc.exif) || !bytes.Equal(a.XMP, tc.xmp) {
+					t.Errorf("DecodeAll returned the ICC profile %q, Exif %q and XMP %q, want %q, %q and %q",
+						a.ICCProfile, a.Exif, a.XMP, tc.icc, tc.exif, tc.xmp)
+				}
+				m, err := avif.Decode(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(a.Frames) != 1 {
+					t.Fatalf("DecodeAll returned %d frames, want 1", len(a.Frames))
+				}
+				if err := sameImage(a.Frames[0].Image, m); err != nil {
+					t.Errorf("DecodeAll against Decode: %v", err)
+				}
+			})
+		}
+	}
+}

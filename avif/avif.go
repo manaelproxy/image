@@ -22,6 +22,7 @@ package avif
 
 import (
 	"errors"
+	"image"
 
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/heif"
@@ -41,6 +42,37 @@ func (e FormatError) Error() string { return "avif: invalid format: " + string(e
 type UnsupportedError string
 
 func (e UnsupportedError) Error() string { return "avif: unsupported feature: " + string(e) }
+
+// Animation is an AVIF file as DecodeAll returns it. The package reads
+// still files only, which DecodeAll returns as an animation of one frame,
+// as webp.DecodeAll does, so that a caller reads the metadata of an AVIF
+// file as it reads that of an animated one.
+type Animation struct {
+	// Config is the colour model and size of the image, as DecodeConfig
+	// returns them.
+	Config image.Config
+	// Frames are the frames in display order: one, for a still file.
+	Frames []Frame
+
+	// ICCProfile is the ICC profile of the primary item's 'colr'
+	// property of colour_type 'prof' or 'rICC', Exif the Exif metadata of
+	// the 'Exif' item that describes the primary item, from its TIFF
+	// header on, and XMP the XMP packet of the 'mime' item of content
+	// type application/rdf+xml that describes it, each nil when the file
+	// holds none or holds it empty. They are returned as the file holds
+	// them, and are not parsed or applied: the pixels are not converted
+	// from the ICC profile, nor rotated by an Exif or XMP orientation.
+	ICCProfile []byte
+	Exif       []byte
+	XMP        []byte
+}
+
+// Frame is one frame of an Animation.
+type Frame struct {
+	// Image is the frame as Decode returns it, after the transformative
+	// properties of the primary item.
+	Image image.Image
+}
 
 // av1Config returns the 'av1C' property whose fields are those of the
 // sequence header s, as AVIF Section 2.2.1 requires them to be, without

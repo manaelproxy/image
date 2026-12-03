@@ -1074,7 +1074,7 @@ func avifencEncodeFrames(tb testing.TB, frames []image.Image, opts ...string) []
 // file data.
 func av1PrimaryItem(tb testing.TB, data []byte) []byte {
 	tb.Helper()
-	f, err := heif.Read(bytes.NewReader(data), true)
+	f, err := heif.Read(bytes.NewReader(data), heif.WithData)
 	if err != nil {
 		tb.Fatalf("heif.Read: %v", err)
 	}

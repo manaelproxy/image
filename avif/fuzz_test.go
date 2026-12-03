@@ -321,7 +321,9 @@ const maxFuzzPixels = 1 << 16
 // FormatError, an UnsupportedError or io.ErrUnexpectedEOF, the same
 // error for what DecodeConfig reads, and for an image that all accept,
 // its colour model and size, with bounds at the origin, from a frame of
-// at least as many pixels.
+// at least as many pixels. DecodeAll must fail where Decode fails, and
+// otherwise return the same image as one frame, or fail on the metadata
+// alone, with metadata that is nil or of 1 byte to 16 MiB.
 func FuzzDecode(f *testing.F) {
 	for _, fx := range fixtures {
 		f.Add(readFixture(f, fx.name))
@@ -351,6 +353,24 @@ func FuzzDecode(f *testing.F) {
 		}
 		m, err := Decode(bytes.NewReader(data))
 		checkDecodeError(t, "Decode", err)
+		a, allErr := DecodeAll(bytes.NewReader(data))
+		checkDecodeError(t, "DecodeAll", allErr)
+		if err != nil && allErr == nil {
+			t.Fatalf("DecodeAll succeeded, but Decode: %v", err)
+		}
+		if allErr == nil {
+			if a.Config != c || len(a.Frames) != 1 {
+				t.Fatalf("DecodeAll returned %+v with %d frames, but DecodeConfig %+v", a.Config, len(a.Frames), c)
+			}
+			if err := sameImage(a.Frames[0].Image, m); err != nil {
+				t.Fatalf("DecodeAll: %v", err)
+			}
+			for _, md := range [][]byte{a.ICCProfile, a.Exif, a.XMP} {
+				if md != nil && (len(md) == 0 || len(md) > 1<<24) {
+					t.Fatalf("DecodeAll returned metadata of %d bytes", len(md))
+				}
+			}
+		}
 		if cfgErr != nil {
 			// Decode reads what DecodeConfig reads, and checks it the
 			// same way, before it decodes a tile.

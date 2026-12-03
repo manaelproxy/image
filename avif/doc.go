@@ -30,7 +30,9 @@
 //
 // Decode, DecodeConfig and Encode follow image/jpeg and image/png, with
 // DecodeFrameConfig besides, which reports the size of the frame that
-// Decode decodes, and importing the package registers the "avif" format
+// Decode decodes, and DecodeAll, which returns a still file as an
+// Animation of one frame with its ICC profile, Exif and XMP metadata, as
+// webp.DecodeAll does. Importing the package registers the "avif" format
 // with image.RegisterFormat, for a file whose 'ftyp' box has the major
 // brand 'avif'. The AV1 decoder conforms to the Main profile, which the
 // AOMedia Patent License requires of a decoder it covers: it decodes
@@ -78,6 +80,14 @@
 // converted, so the values are those that the file codes, and an ICC
 // profile is not applied.
 //
+// DecodeAll returns the ICC profile of a 'colr' property of type 'prof'
+// or 'rICC' of the primary item, and the Exif and XMP of the metadata
+// items that a 'cdsc' reference links to it, which Decode and
+// DecodeConfig skip. They are returned as the file holds them, but for
+// the bytes before the TIFF header that the Exif item's
+// exif_tiff_header_offset skips, and are not parsed: no Exif or XMP
+// orientation is applied to the pixels.
+//
 // Decode, DecodeConfig and DecodeFrameConfig return an UnsupportedError
 // rather than an image they would misread or misplace: an image sequence
 // (the 'avis' brand), a grid or other derived image, a layered image, a
@@ -118,15 +128,18 @@
 //
 // # Untrusted input
 //
-// Decode, DecodeConfig and DecodeFrameConfig are written to be fed
-// arbitrary bytes: malformed input returns an error rather than a panic,
-// and no allocation is sized from a field of the file before the bytes
-// it describes have been read. All three read the file to its end and
-// keep it in memory. DecodeConfig and DecodeFrameConfig parse the
+// Decode, DecodeConfig, DecodeFrameConfig and DecodeAll are written to
+// be fed arbitrary bytes: malformed input returns an error rather than a
+// panic, and no allocation is sized from a field of the file before the
+// bytes it describes have been read. All four read the file to its end
+// and keep it in memory. DecodeConfig and DecodeFrameConfig parse the
 // container and the headers of the AV1 data but decode no tile, so they
 // allocate in proportion to the file, whatever the size of the image.
+// DecodeAll allocates what Decode does, and copies the metadata, each
+// item of which it checks against a bound of 16 MiB before it allocates
+// anything for it.
 //
-// The three return an UnsupportedError for a frame of more than 2²⁶ luma
+// They return an UnsupportedError for a frame of more than 2²⁶ luma
 // samples, such as 8192x8192 or 65536x1024, more than the levels of AV1
 // allow but its unconstrained level 31, so DecodeFrameConfig never
 // reports a larger frame. The alpha auxiliary image is a second frame,
@@ -171,8 +184,8 @@
 //     decoding.
 //
 // The package keeps no mutable state, so Decode, DecodeConfig,
-// DecodeFrameConfig and Encode may be called from any number of
-// goroutines at once, each with its own reader or writer.
+// DecodeFrameConfig, DecodeAll and Encode may be called from any number
+// of goroutines at once, each with its own reader or writer.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and like Decode runs to its end

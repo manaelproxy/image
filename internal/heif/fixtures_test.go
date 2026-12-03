@@ -137,7 +137,7 @@ func TestReadFixtures(t *testing.T) {
 			if err := Write(&buf, full); err != nil {
 				t.Fatal(err)
 			}
-			again, err := Read(bytes.NewReader(buf.Bytes()), true)
+			again, err := Read(bytes.NewReader(buf.Bytes()), WithData)
 			if err != nil || !reflect.DeepEqual(again, full) {
 				t.Errorf("Read of Write's output returned %+v, %v", again, err)
 			}
@@ -156,7 +156,7 @@ func TestReadFixturesMalformed(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, p := range imagetest.Truncations(b) {
-				if _, err := Read(bytes.NewReader(p), true); errorKind(err) != "eof" {
+				if _, err := Read(bytes.NewReader(p), WithData); errorKind(err) != "eof" {
 					t.Errorf("%d bytes: Read returned %v", len(p), err)
 				}
 			}

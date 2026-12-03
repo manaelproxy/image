@@ -26,7 +26,7 @@ That JPEG was decoded with `image/jpeg`, each 2 × 2 block of 8-bit RGB values w
 
 ## `avif/testdata/*.avif`
 
-Twelve small AVIF files written by an encoder independent of this repository, so that `avif.Decode` is tested on files it did not write, in each of the image types that it returns, with film grain and with tiles, with the transformative properties `clap`, `irot` and `imir`, and with a colour description that it does not convert.
+Thirteen small AVIF files written by an encoder independent of this repository, so that `avif.Decode` is tested on files it did not write, in each of the image types that it returns, with film grain and with tiles, with the transformative properties `clap`, `irot` and `imir`, and with a colour description that it does not convert, and `avif.DecodeAll` on the ICC profile, Exif and XMP that `avifenc` stores.
 
 Their pixels come from these images of the generated corpus of `internal/imagetest`, written with `image/png` exactly as `writeInputPNG` in `internal/interop` writes them:
 
@@ -50,6 +50,9 @@ The AVIF files were encoded by the pinned `avifenc` 1.4.2 (aom 3.14.1) that `scr
 | `crop-420.avif`                  | `avifenc -s 8 -q 60 -y 420 --crop 0,0,12,9 odd-17x13.png`                                  | `c7ef72d7360bfe838dfed77d699a1b2052168a631fad5d8ba54e4987166f0150` |
 | `rotate-mirror-420.avif`         | `avifenc -s 8 -q 60 -y 420 --irot 1 --imir 0 odd-17x13.png`                                | `2ac34d7c3b6bd79e06b243b0326c05d4caa6ac52bed228d74e5095776e7bb017` |
 | `alpha-transforms.avif`          | `avifenc -s 8 -q 60 --qalpha 60 -y 420 --crop 0,0,100,80 --irot 3 --imir 1 alpha-ramp.png` | `f9c992866018d42ed295c1816b1ab14600bffdc22cd642913100892cab66e7ff` |
+| `metadata.avif`                  | `avifenc -s 8 -q 60 -y 420 --icc icc.bin --exif exif.bin --xmp xmp.xml odd-17x13.png`      | `b1e9e5a03589c1317fcd7fba3508ba5bb6b950c92980df0dcf921ef471f700c9` |
+
+The metadata of `metadata.avif` was written for this repository, and is not a valid ICC profile or Exif of any image: `icc.bin` holds the 35 bytes `an ICC profile, which is not parsed`, `exif.bin` the 20 bytes `printf 'Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\0'` writes, a JPEG Exif identifier before an empty big-endian TIFF structure, and `xmp.xml` the 37 bytes `<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`, each without a newline.
 
 The tests of the `avif` package pin the image that `avif.Decode` returns for each by its type, size and the SHA-256 of its pixels, and `TestAVIFDecodeFixtures` in `internal/interop` checks that it is exactly the image that `ycbcr.ToImage` converts the planes that `avifdec` decodes to, transformed for the last three as `avifdec` transforms the PNG files it writes.
 

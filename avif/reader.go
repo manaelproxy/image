@@ -21,6 +21,7 @@
 package avif
 
 import (
+	"bytes"
 	"errors"
 	"image"
 	"image/color"
@@ -51,10 +52,15 @@ func init() {
 // uses a feature outside the package's scope, an image sequence among
 // them, an UnsupportedError. An error from r is returned as is.
 func Decode(r io.Reader) (image.Image, error) {
-	f, err := read(r)
+	f, err := read(r, heif.WithData)
 	if err != nil {
 		return nil, err
 	}
+	return decode(f)
+}
+
+// decode decodes the image of a file that read has read.
+func decode(f *file) (image.Image, error) {
 	p, err := f.color.Decode()
 	if err != nil {
 		return nil, convertError(err)
@@ -84,11 +90,11 @@ func Decode(r io.Reader) (image.Image, error) {
 // for a colour description or a format that the package does not
 // convert.
 func DecodeConfig(r io.Reader) (image.Config, error) {
-	f, err := read(r)
+	f, err := read(r, heif.WithData)
 	if err != nil {
 		return image.Config{}, err
 	}
-	return image.Config{ColorModel: f.model, Width: f.width, Height: f.height}, nil
+	return f.config(), nil
 }
 
 // DecodeFrameConfig returns the colour model and dimensions of the
@@ -104,18 +110,58 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 // DecodeConfig returns, for the same files. The colour model is that of
 // the image that Decode returns.
 func DecodeFrameConfig(r io.Reader) (image.Config, error) {
-	f, err := read(r)
+	f, err := read(r, heif.WithData)
 	if err != nil {
 		return image.Config{}, err
 	}
 	return image.Config{ColorModel: f.model, Width: f.color.Header.UpscaledWidth, Height: f.color.Header.FrameHeight}, nil
 }
 
+// DecodeAll reads an AVIF file from r and returns it as an Animation of
+// one frame, the image that Decode returns, with the ICC profile, Exif
+// and XMP metadata of the primary item, which Decode skips.
+//
+// The ICC profile is that of the 'colr' property of colour_type 'prof' or
+// 'rICC'. The Exif and XMP are the data of the metadata items that a
+// 'cdsc' reference links to the primary item: an 'Exif' item, from the
+// TIFF header that its exif_tiff_header_offset locates, returned whatever
+// the bytes there are, and a 'mime' item of content type
+// application/rdf+xml. Of several items of a kind, the first in the order
+// of the 'iinf' box is returned and the others are not read.
+//
+// DecodeAll returns the errors that Decode returns, and checks the
+// metadata besides, so that it may fail on a file that Decode reads. Each
+// item is checked against a bound of 16 MiB before anything is allocated
+// for it, and one larger returns an UnsupportedError, as do a protected
+// metadata item and XMP with a content encoding, which DecodeAll does not
+// undo. An exif_tiff_header_offset past the end of its item returns a
+// FormatError.
+func DecodeAll(r io.Reader) (*Animation, error) {
+	f, err := read(r, heif.WithMetadata)
+	if err != nil {
+		return nil, err
+	}
+	m, err := decode(f)
+	if err != nil {
+		return nil, err
+	}
+	// The metadata is copied out of the file, which DecodeAll does not
+	// keep, so that it does not hold the whole file in memory.
+	return &Animation{
+		Config:     f.config(),
+		Frames:     []Frame{{Image: m}},
+		ICCProfile: bytes.Clone(f.metadata.ICCProfile),
+		Exif:       bytes.Clone(f.metadata.Exif),
+		XMP:        bytes.Clone(f.metadata.XMP),
+	}, nil
+}
+
 // file is what read makes of an AVIF file: the parsed AV1 data of its
 // colour image and of its alpha image, nil when it has none, the colour
 // description that applies, whether the colour is premultiplied by
 // alpha, the placement of the decoded frame in the image that Decode
-// returns, and that image's colour model and size.
+// returns, that image's colour model and size, and the metadata when read
+// is told to read it.
 type file struct {
 	color, alpha  *av1.Image
 	description   ycbcr.Description
@@ -123,17 +169,24 @@ type file struct {
 	placement     placement
 	model         color.Model
 	width, height int
+	metadata      heif.Metadata
 }
 
-// read reads the container from r and parses the headers of the AV1
-// data of its items, checking everything that Decode checks before it
-// decodes a tile.
-func read(r io.Reader) (*file, error) {
-	h, err := heif.Read(r, true)
+// config returns the colour model and size of the image that Decode
+// returns.
+func (f *file) config() image.Config {
+	return image.Config{ColorModel: f.model, Width: f.width, Height: f.height}
+}
+
+// read reads the container from r, as much of it as d says, and parses
+// the headers of the AV1 data of its items, checking everything that
+// Decode checks before it decodes a tile.
+func read(r io.Reader, d heif.Detail) (*file, error) {
+	h, err := heif.Read(r, d)
 	if err != nil {
 		return nil, convertError(err)
 	}
-	f := &file{premultiplied: h.Premultiplied}
+	f := &file{premultiplied: h.Premultiplied, metadata: h.Metadata}
 	if f.color, err = parseItem(&h.Primary); err != nil {
 		return nil, err
 	}

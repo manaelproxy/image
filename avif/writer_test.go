@@ -97,7 +97,7 @@ func testCorpus() []imagetest.Case {
 // RGB.
 func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Image {
 	t.Helper()
-	f, err := heif.Read(bytes.NewReader(data), true)
+	f, err := heif.Read(bytes.NewReader(data), heif.WithData)
 	if err != nil {
 		t.Fatalf("heif.Read: %v", err)
 	}

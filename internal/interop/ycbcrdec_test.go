@@ -114,7 +114,7 @@ func TestYCbCrDescribeAvifdec(t *testing.T) {
 		{"no-colr", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, err := heif.Read(bytes.NewReader(data), true)
+			f, err := heif.Read(bytes.NewReader(data), heif.WithData)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -173,7 +173,7 @@ const (
 // if there is one, has the full range that AVIF Section 4.1 requires.
 func readAVIFDescription(tb testing.TB, data []byte) (*heif.File, ycbcr.Description) {
 	tb.Helper()
-	f, err := heif.Read(bytes.NewReader(data), true)
+	f, err := heif.Read(bytes.NewReader(data), heif.WithData)
 	if err != nil {
 		tb.Fatal(err)
 	}

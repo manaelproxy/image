@@ -22,8 +22,11 @@ package heif
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"math"
+	"strconv"
 )
 
 // maxInt is the largest int, which bounds the size of the file Read can
@@ -36,17 +39,21 @@ const maxInt = int(^uint(0) >> 1)
 const readChunk = 1 << 20
 
 // Read reads an AVIF file from r and returns its primary item and the
-// item's alpha image. With data, it reads r to the end and returns the
-// item data too; without, it stops after the 'meta' box, does not keep the
-// boxes before it, and returns Images whose Data is nil. Without data, the
-// extents of the items are checked only against an 'idat' box, and a
-// 'moov' box after the 'meta' box is not seen, so Read may succeed where
-// it would fail with data.
+// item's alpha image, reading as much of it as d says. WithData reads r to
+// the end and returns the item data too, and WithMetadata the metadata of
+// the primary item besides; HeadersOnly stops after the 'meta' box, does
+// not keep the boxes before it, and returns Images whose Data is nil. With
+// HeadersOnly, the extents of the items are checked only against an
+// 'idat' box, and a 'moov' box after the 'meta' box is not seen, so Read
+// may succeed where it would fail with data. Without WithMetadata, the
+// metadata items and the ICC profile are not checked, so Read may succeed
+// where it would fail with it.
 //
 // An error from r is returned as is, and a file that ends inside a box,
 // before its 'meta' box or before the data of an item returns
 // io.ErrUnexpectedEOF.
-func Read(r io.Reader, data bool) (*File, error) {
+func Read(r io.Reader, d Detail) (*File, error) {
+	data := d >= WithData
 	s := scanner{r: r, keep: data}
 	var ftyp, meta []byte
 	var metaStart, metaEnd int
@@ -112,7 +119,14 @@ func Read(r io.Reader, data bool) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return m.resolve(s.buf, data)
+	f, err := m.resolve(s.buf, data)
+	if err != nil || d < WithMetadata {
+		return f, err
+	}
+	if f.Metadata, err = m.metadata(s.buf); err != nil {
+		return nil, err
+	}
+	return f, nil
 }
 
 // checkBrands checks the payload of the 'ftyp' box (ISO/IEC 14496-12,
@@ -260,21 +274,27 @@ func (s *scanner) payload(size uint64, toEOF, want bool) ([]byte, error) {
 type meta struct {
 	primary uint32
 	infos   map[uint32]itemInfo
+	order   []uint32 // the items of infos in the order of 'iinf'
+
 	locs    map[uint32]location
 	props   []box
 	assocs  map[uint32][]association
 	auxl    []reference
 	prem    []reference
+	cdsc    []reference
 	idat    []byte
 	hasIdat bool
 }
 
-// itemInfo is an ItemInfoEntry (ISO/IEC 14496-12, Section 8.11.6).
+// itemInfo is an ItemInfoEntry (ISO/IEC 14496-12, Section 8.11.6), with
+// the fields after item_type, which depend on it, left unparsed until the
+// item is used.
 type itemInfo struct {
 	typ       fourCC
 	version   uint8
 	protected bool
 	hidden    bool
+	rest      []byte
 }
 
 // location is an item's entry in the ItemLocationBox, with its extents
@@ -455,6 +475,7 @@ func (m *meta) parseInfos(b []byte) error {
 		info.protected = c.u16() != 0
 		if v == 2 || v == 3 {
 			info.typ = c.fourCC()
+			info.rest = c.b
 		}
 		if c.short {
 			return FormatError("'infe' box too short")
@@ -463,6 +484,7 @@ func (m *meta) parseInfos(b []byte) error {
 			return FormatError("more than one 'infe' box for an item")
 		}
 		m.infos[id] = info
+		m.order = append(m.order, id)
 	}
 	return nil
 }
@@ -529,7 +551,7 @@ func (m *meta) parseLocations(b []byte) error {
 }
 
 // parseReferences parses an ItemReferenceBox (ISO/IEC 14496-12, Section
-// 8.11.12), keeping the 'auxl' and 'prem' references.
+// 8.11.12), keeping the 'auxl', 'prem' and 'cdsc' references.
 func (m *meta) parseReferences(b []byte) error {
 	c := cursor{b: b}
 	v, _ := c.fullBox()
@@ -554,6 +576,8 @@ func (m *meta) parseReferences(b []byte) error {
 			list = &m.auxl
 		case cc("prem"):
 			list = &m.prem
+		case cc("cdsc"):
+			list = &m.cdsc
 		default:
 			continue
 		}
@@ -876,7 +900,7 @@ func (m *meta) image(id uint32, alpha bool, file []byte, data bool) (Image, erro
 		return Image{}, err
 	}
 	var err error
-	img.Data, err = m.itemData(id, file, data)
+	img.Data, err = m.itemData(id, file, data, math.MaxUint64)
 	return img, err
 }
 
@@ -1053,11 +1077,16 @@ func parseAV1Config(b []byte) (AV1Config, bool, error) {
 	return c, true, nil
 }
 
+// errItemTooLarge is the error of itemData for an item whose extents add
+// up to more than its limit.
+var errItemTooLarge = errors.New("heif: item data larger than its limit")
+
 // itemData returns the data of an item from its extents (ISO/IEC
 // 14496-12, Section 8.11.3), or, without data, only checks them. Offsets
 // are file offsets for construction_method 0 and offsets into the 'idat'
-// box for 1.
-func (m *meta) itemData(id uint32, file []byte, data bool) ([]byte, error) {
+// box for 1. Extents that add up to more than limit bytes return
+// errItemTooLarge before anything is allocated for them.
+func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64) ([]byte, error) {
 	loc, ok := m.locs[id]
 	if !ok {
 		return nil, FormatError("item without an 'iloc' entry")
@@ -1105,6 +1134,9 @@ func (m *meta) itemData(id uint32, file []byte, data bool) ([]byte, error) {
 		if total < n {
 			return nil, FormatError("extent lengths overflow")
 		}
+		if total > limit {
+			return nil, errItemTooLarge
+		}
 		if check {
 			if end > uint64(len(src)) {
 				if loc.method == 0 {
@@ -1130,4 +1162,124 @@ func (m *meta) itemData(id uint32, file []byte, data bool) ([]byte, error) {
 		out = append(out, src[s.start:s.end]...)
 	}
 	return out, nil
+}
+
+// metadata returns the metadata of the primary item, from the whole file:
+// its ICC profile and the Exif and XMP metadata items of ISO/IEC 23008-12,
+// Annex A. The metadata items are the items that a 'cdsc' reference
+// links to the primary item, and of each kind the first in the order of
+// the 'iinf' box is read; the others are not. Each item is checked against
+// MaxMetadataSize before anything is allocated for it.
+func (m *meta) metadata(file []byte) (Metadata, error) {
+	var md Metadata
+	icc := m.iccProfile(m.primary)
+	if len(icc) > MaxMetadataSize {
+		return Metadata{}, UnsupportedError(fmt.Sprintf("ICC profile of %d bytes, more than %d", len(icc), MaxMetadataSize))
+	}
+	if len(icc) > 0 {
+		md.ICCProfile = icc
+	}
+	describes := make(map[uint32]bool)
+	for _, r := range m.cdsc {
+		if contains(r.to, m.primary) {
+			describes[r.from] = true
+		}
+	}
+	var exif, xmp bool
+	for _, id := range m.order {
+		if exif && xmp {
+			break
+		}
+		if !describes[id] || id == m.primary {
+			continue
+		}
+		info := m.infos[id]
+		var what string
+		switch info.typ {
+		case cc("Exif"):
+			if exif {
+				continue
+			}
+			exif, what = true, "Exif"
+		case cc("mime"):
+			if xmp {
+				continue
+			}
+			c := cursor{b: info.rest}
+			_, okName := c.cString() // item_name
+			typ, okType := c.cString()
+			if !okName || !okType {
+				return Metadata{}, FormatError("'infe' box of a 'mime' item without a terminated item_name and content_type")
+			}
+			if typ != XMPContentType {
+				continue
+			}
+			xmp, what = true, "XMP"
+			// content_encoding is optional, and empty when the data is
+			// not encoded.
+			if len(c.b) > 0 {
+				enc, ok := c.cString()
+				if !ok {
+					return Metadata{}, FormatError("'infe' content_encoding is not terminated")
+				}
+				if enc != "" {
+					return Metadata{}, UnsupportedError("XMP item of content_encoding " + strconv.Quote(enc))
+				}
+			}
+		default:
+			continue
+		}
+		if info.protected {
+			return Metadata{}, UnsupportedError("protected " + what + " item")
+		}
+		// An Exif item holds a 4-byte exif_tiff_header_offset before
+		// the data that MaxMetadataSize bounds.
+		limit := uint64(MaxMetadataSize)
+		if what == "Exif" {
+			limit += 4
+		}
+		b, err := m.itemData(id, file, true, limit)
+		if err == errItemTooLarge {
+			return Metadata{}, UnsupportedError(fmt.Sprintf("%s item of more than %d bytes", what, MaxMetadataSize))
+		}
+		if err != nil {
+			return Metadata{}, err
+		}
+		if what == "XMP" {
+			if len(b) > 0 {
+				md.XMP = b
+			}
+			continue
+		}
+		// ExifDataBlock: exif_tiff_header_offset is the number of bytes
+		// from the start of the Exif data to its TIFF header.
+		if len(b) < 4 {
+			return Metadata{}, FormatError("Exif item without an exif_tiff_header_offset")
+		}
+		off := binary.BigEndian.Uint32(b)
+		if uint64(off) > uint64(len(b)-4) {
+			return Metadata{}, FormatError("exif_tiff_header_offset past the end of the Exif item")
+		}
+		if b = b[4+off:]; len(b) > 0 {
+			md.Exif = b
+		}
+	}
+	return md, nil
+}
+
+// iccProfile returns the ICC profile of the 'colr' property of colour_type
+// 'prof' or 'rICC' of an item (ISO/IEC 14496-12, ColourInformationBox),
+// or nil if it has none. image has checked that it has at most one.
+func (m *meta) iccProfile(id uint32) []byte {
+	for _, a := range m.assocs[id] {
+		if a.index == 0 || m.props[a.index-1].typ != cc("colr") {
+			continue
+		}
+		c := cursor{b: m.props[a.index-1].payload}
+		switch c.fourCC() {
+		case cc("prof"), cc("rICC"):
+			return c.b
+		}
+	}
+	return nil
 }
