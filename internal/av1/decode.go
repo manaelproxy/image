@@ -88,6 +88,42 @@ func (m *Image) Decode() (*ycbcr.Planes, error) {
 	return d.decode(&m.frame)
 }
 
+// Stream decodes the temporal units of an AV1 bitstream in order, as
+// the decoding process of Section 7 does, such as the samples of an AV1
+// track (AV1-ISOBMFF, Section 2.4): frames of the Main profile that Decode
+// decodes, intra or inter, shown or not, and frames shown again with
+// show_existing_frame, with the reference frames that the reference frame
+// update and loading processes of Sections 7.20 and 7.21 keep between
+// them. Its zero value decodes a stream from its start, which must be a
+// temporal unit with a sequence header and a key frame.
+//
+// It keeps up to eight reference frames, each of the samples of its
+// frame, two bytes for each, and what Section 7.20 saves with them, and
+// decodes each frame as Decode does.
+type Stream struct {
+	d streamDecoder
+}
+
+// Decode decodes the next temporal unit, data, whose OBUs are in the low
+// overhead bitstream format of Section 5.2, and returns the frames that
+// the output process of Section 7.18 outputs for it, in order, with film
+// grain added where their parameters apply it. The frames may share
+// their samples with the reference frames, and with frames that Decode
+// returned before, and must not be changed. A frame of a bit depth, a
+// subsampling or a size that Decode does not decode, or a tile list OBU,
+// returns an UnsupportedError that names it, and a stream that breaks a
+// requirement of the reference frames a FormatError; after an error,
+// what s decodes is unspecified.
+func (s *Stream) Decode(data []byte) ([]*ycbcr.Planes, error) {
+	return s.d.decodeTemporalUnit(data)
+}
+
+// Sequence returns the sequence header in force, that of the last
+// temporal unit that had one, or nil before the first.
+func (s *Stream) Sequence() *SequenceHeader {
+	return s.d.seq
+}
+
 // checkDecodable returns the UnsupportedError of a frame hdr of the
 // sequence seq that streamDecoder does not decode: one other than 8-bit
 // or 10-bit 4:2:0 or monochrome, or of more than samples luma samples.

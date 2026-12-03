@@ -67,7 +67,17 @@ const (
 	// WithMetadata reads what WithData reads and returns the Metadata of
 	// the primary item too.
 	WithMetadata
+	// WithSequence reads what WithMetadata reads, and reads an image
+	// sequence too, which the other levels reject: a file with a 'moov'
+	// box is returned as its Sequence, with the Metadata of the
+	// sequence, and a File without a Primary item.
+	WithSequence
 )
+
+// MaxSamples is the most samples of an image sequence track that Read
+// returns, the most frames that the public codecs decode in an
+// animation. A track of more returns an UnsupportedError.
+const MaxSamples = 1 << 16
 
 // File is a still AVIF image: its primary item and, if it has one, the
 // alpha auxiliary image of that item.
@@ -88,8 +98,67 @@ type File struct {
 	// ignores the field.
 	Uncropped bool
 	// Metadata is the metadata of the primary item, which Read returns
-	// only WithMetadata, and which Write writes.
+	// only WithMetadata, and which Write writes. For a Sequence, the ICC
+	// profile is that of the colour track's sample entry, and the Exif
+	// and XMP those of the primary item, when the file has one.
 	Metadata Metadata
+	// Sequence is the image sequence of a file with a 'moov' box, which
+	// Read returns only WithSequence, and then in place of Primary,
+	// Alpha, Premultiplied and Uncropped, which are left unset. Write
+	// ignores it.
+	Sequence *Sequence
+}
+
+// Sequence is an AV1 image sequence (AVIF Section 3): the track of its
+// colour frames and, if it has one, the track of its alpha frames, an
+// auxiliary image sequence of the alpha type (Section 4.1).
+type Sequence struct {
+	Color Track
+	Alpha *Track
+	// Premultiplied reports a 'prem' track reference from the colour
+	// track to the alpha track: the colour values have been multiplied
+	// by alpha. It is false when there is no alpha track.
+	Premultiplied bool
+	// LoopCount is the number of times the sequence is played, from the
+	// edit list of the colour track, whose one edit spans the whole
+	// media, 0 meaning without end: 1 for a track without an edit list
+	// or whose edit is not repeated, and for a repeated edit the number
+	// of times its segment fits in the track duration, rounded up, or 0
+	// for an indefinite track duration. An edit list of the alpha track,
+	// if it has one, gives the same.
+	LoopCount int
+}
+
+// Track is an AV1 image sequence track, as its 'av01' sample entry
+// (AV1-ISOBMFF, Section 2.2) and sample table describe it.
+type Track struct {
+	// Width and Height are those of the sample entry, which AV1-ISOBMFF
+	// Section 2.2.4 requires to be max_frame_width_minus_1 + 1 and
+	// max_frame_height_minus_1 + 1 of the sequence header.
+	Width, Height uint32
+	Config        AV1Config
+	// Color is the 'nclx' colour information of the sample entry, or nil
+	// if there is none. It is always nil for an alpha track.
+	Color *NCLX
+	// Timescale is the timescale of the track's media, the units of a
+	// second that Sample.Duration counts.
+	Timescale uint32
+	// Samples are the samples in decoding order, each a temporal unit
+	// (AV1-ISOBMFF, Section 2.4). A track has at least one and at most
+	// MaxSamples.
+	Samples []Sample
+}
+
+// Sample is one sample of a Track.
+type Sample struct {
+	// Data is the sample, which aliases the file.
+	Data []byte
+	// Duration is the sample's duration in the timescale of the track
+	// ('stts' sample_delta).
+	Duration uint32
+	// Sync reports a sync sample, which AV1-ISOBMFF Section 2.4 requires
+	// to start with a shown key frame after a sequence header.
+	Sync bool
 }
 
 // Metadata is the ICC profile, Exif and XMP of the primary item, each nil

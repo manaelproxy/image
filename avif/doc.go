@@ -23,18 +23,19 @@
 // AVIF stores AV1 intra frames in a HEIF (ISO/IEC 23008-12) container and
 // is specified by the AV1 Image File Format; the coded image is specified
 // by the AV1 Bitstream & Decoding Process Specification. The package
-// covers still images. The decoder and the encoder are written from the
-// specifications, for the container, the AV1 bitstream and the colour
-// conversion alike, and the package imports nothing outside the
-// standard library.
+// decodes and encodes still images, and decodes image sequences, whose
+// frames are the samples of a track, with DecodeAll. The decoder and the
+// encoder are written from the specifications, for the container, the
+// AV1 bitstream and the colour conversion alike, and the package imports
+// nothing outside the standard library.
 //
 // Decode, DecodeConfig and Encode follow image/jpeg and image/png, with
 // DecodeFrameConfig besides, which reports the size of the frame that
-// Decode decodes, and DecodeAll, which returns a still file as an
-// Animation of one frame with its ICC profile, Exif and XMP metadata, as
-// webp.DecodeAll does. Importing the package registers the "avif" format
-// with image.RegisterFormat, for a file whose 'ftyp' box has the major
-// brand 'avif'. The AV1 decoder conforms to the Main profile, which the
+// Decode decodes, and DecodeAll, which returns the frames of an image
+// sequence, or a still file as an Animation of one frame, with the ICC
+// profile, Exif and XMP metadata, as webp.DecodeAll does. Importing the
+// package registers the "avif" format with image.RegisterFormat, for a
+// file whose 'ftyp' box has the major brand 'avif'. The AV1 decoder conforms to the Main profile, which the
 // AOMedia Patent License requires of a decoder it covers: it decodes
 // every Main profile stream of the Argon conformance suite to its
 // reference output. See the repository README for the scope, limitations
@@ -90,7 +91,9 @@
 //
 // Decode, DecodeConfig and DecodeFrameConfig return an UnsupportedError
 // rather than an image they would misread or misplace: an image sequence
-// (the 'avis' brand), a grid or other derived image, a layered image, a
+// (a file with the 'avis' brand or a 'moov' box), which DecodeAll
+// decodes, so that a caller of Decode can tell it from a still image, a
+// grid or other derived image, a layered image, a
 // 'clap' property whose size or edges are not whole pixels, an alpha
 // image with transformative properties other than the primary item's,
 // 12-bit, 4:4:4 and 4:2:2 samples, the PQ and HLG transfer
@@ -106,6 +109,37 @@
 // a shown key frame, and the image is that frame, with film grain added
 // if it applies it. The OBUs after that frame and its tiles, which
 // cannot change it, are not read.
+//
+// # Image sequences
+//
+// DecodeAll decodes an image sequence (AVIF Section 3) from its colour
+// track, the first track of the handler type 'pict' whose samples are
+// AV1, and the alpha track that refers to it, an auxiliary track of the
+// alpha type (Section 4.1). Each sample is a temporal unit, decoded with
+// the reference frames that the samples before it leave, inter frames
+// among them, and is returned as a frame of the image type that Decode
+// would return for its samples, with the duration of the sample. The
+// loop count comes from the edit list of the colour track: 1 without
+// one or without repetition, 0 for an edit repeated for an indefinite
+// duration, as avifenc writes infinite repetition, and otherwise the
+// number of times the edit fits in the track's duration, rounded up.
+// The ICC profile is that of the sample entry of the colour track, and
+// the Exif and XMP those of the primary item, which AVIF Section 6.3
+// expects a sequence file to hold besides its tracks.
+//
+// DecodeAll returns an UnsupportedError for what it would otherwise
+// misread: more than 65536 samples, as webp.DecodeAll allows frames, a
+// 'clap', 'irot' or 'imir' box in the sample entry or a track matrix
+// other than the identity, which no reference encoder writes, an edit
+// list other than one edit of the whole media at the normal rate, a
+// sample that outputs more than one frame or a frame of another size
+// than its sample entry, and an alpha track whose samples differ from
+// the colour track's in number or in duration, or whose edit list does. It returns a FormatError
+// for a sequence that breaks what AV1-ISOBMFF requires of an AV1 track:
+// a first sample that is not a sync sample, a sync sample without a
+// sequence header and a shown key frame, a sequence header that differs
+// from the first or from the 'av1C' box, a sample that outputs no frame,
+// and composition offsets ('ctts').
 //
 // # Encoding
 //
@@ -149,9 +183,9 @@
 // and keep it in memory. DecodeConfig and DecodeFrameConfig parse the
 // container and the headers of the AV1 data but decode no tile, so they
 // allocate in proportion to the file, whatever the size of the image.
-// DecodeAll allocates what Decode does, and copies the metadata, each
-// item of which it checks against a bound of 16 MiB before it allocates
-// anything for it.
+// DecodeAll allocates what Decode does for a still file, and copies the
+// metadata, each item of which it checks against a bound of 16 MiB
+// before it allocates anything for it.
 //
 // All four copy the data of an image item that the file splits into
 // several extents into one, and DecodeAll copies the metadata out of
@@ -211,6 +245,22 @@
 //     such as one that checks a context, stops Decode only while it is
 //     reading the file, before it decodes anything, and not once it is
 //     decoding.
+//
+// DecodeAll decodes the frames of an image sequence one by one and holds
+// every frame it returns, besides, for the colour track and the alpha
+// track each, what Decode allocates for one frame and up to eight
+// reference frames, which keep the samples of their frame at two bytes
+// each. It reads the sample tables before it decodes a frame, checks
+// every sample against the file, and returns an UnsupportedError for
+// more than 65536 samples, and samples that overlap a FormatError, so
+// that a file cannot make it decode the same bytes more than once. A
+// sample of a few bytes can still show a frame again, so a small file
+// can make DecodeAll return many frames of the size of its sample entry.
+// DecodeConfig and DecodeFrameConfig return an UnsupportedError for an
+// image sequence, so a program that checks DecodeFrameConfig before it
+// calls DecodeAll, as the example does, decodes no sequence; one that
+// decodes image sequences from untrusted sources has, as yet, no way to
+// check the number of their frames before DecodeAll decodes them.
 //
 // The package keeps no mutable state, so Decode, DecodeConfig,
 // DecodeFrameConfig, DecodeAll and Encode may be called from any number

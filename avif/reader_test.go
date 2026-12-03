@@ -29,7 +29,9 @@ import (
 	"image/color"
 	"io"
 	"math/bits"
+	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 
 	"manael.org/x/image/internal/av1"
@@ -747,8 +749,8 @@ func TestDecodeMemory(t *testing.T) {
 }
 
 // TestDecodeAll checks that DecodeAll returns each fixture as one frame,
-// the image that Decode returns, with the configuration that DecodeConfig
-// returns and the metadata that avifenc wrote.
+// the image that Decode returns, played once, with the configuration that
+// DecodeConfig returns and the metadata that avifenc wrote.
 func TestDecodeAll(t *testing.T) {
 	for _, fx := range fixtures {
 		t.Run(fx.name, func(t *testing.T) {
@@ -766,8 +768,9 @@ func TestDecodeAll(t *testing.T) {
 			}
 			m := checkDecode(t, data)
 			c, _ := DecodeConfig(bytes.NewReader(data))
-			if a.Config != c || len(a.Frames) != 1 {
-				t.Fatalf("DecodeAll returned %+v with %d frames, want %+v and one frame", a.Config, len(a.Frames), c)
+			if a.Config != c || len(a.Frames) != 1 || a.LoopCount != 1 || a.Frames[0].Duration != 0 {
+				t.Fatalf("DecodeAll returned %+v with %d frames and loop count %d, want %+v and one frame of duration 0, played once",
+					a.Config, len(a.Frames), a.LoopCount, c)
 			}
 			if err := sameImage(a.Frames[0].Image, m); err != nil {
 				t.Error(err)
@@ -814,5 +817,171 @@ func TestDecodeAllMetadataErrors(t *testing.T) {
 				t.Errorf("DecodeAll: %v (%T), want a %T", err, err, tc.want)
 			}
 		})
+	}
+}
+
+// readSequence returns the image sequence of the fixture name, with
+// samples that a test may change without changing the others.
+func readSequence(t *testing.T, name string) *heif.Sequence {
+	t.Helper()
+	f, err := heif.Read(bytes.NewReader(readFixture(t, name)), heif.WithSequence)
+	if err != nil || f.Sequence == nil {
+		t.Fatalf("heif.Read: %+v, %v", f, err)
+	}
+	s := f.Sequence
+	s.Color.Samples = slices.Clone(s.Color.Samples)
+	if s.Alpha != nil {
+		s.Alpha.Samples = slices.Clone(s.Alpha.Samples)
+	}
+	return s
+}
+
+// TestDecodeAllSequenceWriter checks that DecodeAll returns the frames of
+// the fixtures that writeSequence writes again as it returns those of
+// the fixtures, so that TestDecodeAllSequenceErrors changes nothing but
+// what it means to.
+func TestDecodeAllSequenceWriter(t *testing.T) {
+	for _, fx := range sequenceFixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			want, err := DecodeAll(bytes.NewReader(readFixture(t, fx.name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := DecodeAll(bytes.NewReader(writeSequence(readSequence(t, fx.name))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.LoopCount != want.LoopCount || len(got.Frames) != len(want.Frames) {
+				t.Fatalf("loop count %d and %d frames, want %d and %d", got.LoopCount, len(got.Frames), want.LoopCount, len(want.Frames))
+			}
+			for i := range got.Frames {
+				if err := sameImage(got.Frames[i].Image, want.Frames[i].Image); err != nil || got.Frames[i].Duration != want.Frames[i].Duration {
+					t.Errorf("frame %d of duration %v, want %v: %v", i, got.Frames[i].Duration, want.Frames[i].Duration, err)
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeAllSequenceErrors checks the errors that DecodeAll returns
+// for image sequences whose AV1 samples break what AV1-ISOBMFF and AVIF
+// require of a track, or that it does not decode.
+func TestDecodeAllSequenceErrors(t *testing.T) {
+	other := readSequence(t, "sequence-monochrome.avif").Color.Samples[0]
+	for _, tc := range []struct {
+		name string
+		edit func(s *heif.Sequence)
+		want error
+	}{
+		{"first sample not a sync sample", func(s *heif.Sequence) { s.Color.Samples[0].Sync = false }, FormatError("")},
+		{"sync sample without a sequence header", func(s *heif.Sequence) { s.Color.Samples[1].Sync = true }, FormatError("")},
+		{"sync sample without a key frame", func(s *heif.Sequence) {
+			// The temporal delimiter and the sequence header of the
+			// first sample, before the inter frame of the second.
+			first, second := s.Color.Samples[0].Data, s.Color.Samples[1].Data
+			o, n, err := av1.ReadOBU(first[2:])
+			if err != nil || o.Header.Type != av1.OBUSequenceHeader || !bytes.HasPrefix(second, []byte{0x12, 0}) {
+				panic(fmt.Sprintf("first sample of %+v, %v", o.Header, err))
+			}
+			s.Color.Samples[1] = heif.Sample{Data: slices.Concat(first[:2+n], second[2:]), Duration: s.Color.Samples[1].Duration, Sync: true}
+		}, FormatError("")},
+		{"sequence header that changes", func(s *heif.Sequence) {
+			s.Color.Samples[1].Data, s.Color.Samples[1].Sync = other.Data, true
+		}, FormatError("")},
+		{"'av1C' of another level", func(s *heif.Sequence) { s.Color.Config.SeqLevelIdx0++ }, FormatError("")},
+		{"sample entry larger than the frames", func(s *heif.Sequence) { s.Color.Width++; s.Alpha.Width++ }, FormatError("")},
+		{"sample of no frame", func(s *heif.Sequence) { s.Color.Samples[1].Data = []byte{0x12, 0} }, FormatError("")},
+		{"OBU past the end of a sample", func(s *heif.Sequence) {
+			d := s.Color.Samples[1].Data
+			s.Color.Samples[1].Data = d[:len(d)-1]
+		}, FormatError("")},
+		{"alpha sample of no frame", func(s *heif.Sequence) { s.Alpha.Samples[2].Data = []byte{0x12, 0} }, FormatError("")},
+		{"alpha first sample not a sync sample", func(s *heif.Sequence) { s.Alpha.Samples[0].Sync = false }, FormatError("")},
+		{"sample of two frames", func(s *heif.Sequence) {
+			// The sample of the third, without its temporal delimiter.
+			third := s.Color.Samples[2].Data
+			if !bytes.HasPrefix(third, []byte{0x12, 0}) {
+				panic("sample without a temporal delimiter")
+			}
+			s.Color.Samples[1].Data = slices.Concat(s.Color.Samples[1].Data, third[2:])
+		}, UnsupportedError("")},
+		{"alpha samples of other durations", func(s *heif.Sequence) { s.Alpha.Samples[1].Duration++ }, UnsupportedError("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := readSequence(t, "sequence-alpha.avif")
+			tc.edit(s)
+			_, err := DecodeAll(bytes.NewReader(writeSequence(s)))
+			if reflect.TypeOf(err) != reflect.TypeOf(tc.want) {
+				t.Errorf("DecodeAll: %v (%T), want a %T", err, err, tc.want)
+			}
+		})
+	}
+}
+
+// TestDecodeAllSequenceSmallerFrame checks that DecodeAll returns an
+// UnsupportedError for a frame smaller than the sample entry, which AV1
+// allows, with frame_size_override_flag (Section 5.9.2), below the
+// maximum size of the sequence header, which AV1-ISOBMFF Section 2.2.4
+// requires the sample entry to be, but which would not be of the size of
+// the Animation. The sequence is the first sample of
+// sequence-monochrome.avif, its key frame, with a maximum 16 samples
+// wider than the frame, and without its alpha track.
+func TestDecodeAllSequenceSmallerFrame(t *testing.T) {
+	s := readSequence(t, "sequence-monochrome.avif")
+	s.Alpha = nil
+	sm := s.Color.Samples[0]
+	tu, err := av1.ParseTemporalUnit(sm.Data, nil)
+	if err != nil || len(tu.Frames) != 1 {
+		t.Fatalf("ParseTemporalUnit: %+v, %v", tu, err)
+	}
+	seq := *tu.Sequence
+	seq.MaxFrameWidth += 16
+	for seq.MaxFrameWidth > 1<<seq.FrameWidthBits {
+		seq.FrameWidthBits++
+	}
+	hdr := *tu.Frames[0].Header
+	hdr.FrameSizeOverride = true
+	payload, err := av1.AppendSequenceHeader(nil, &seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := av1.AppendOBU(nil, av1.OBUHeader{Type: av1.OBUSequenceHeader}, payload)
+	frame := av1.OBUHeader{Type: av1.OBUFrame}
+	payload, err = av1.AppendFrameHeader(nil, &seq, frame, &hdr, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tiles [][]byte
+	for _, tl := range tu.Frames[0].Tiles {
+		tiles = append(tiles, tl.Data)
+	}
+	if payload, err = av1.AppendTileGroup(payload, &hdr, 0, tiles, true); err != nil {
+		t.Fatal(err)
+	}
+	s.Color.Samples = []heif.Sample{{Data: av1.AppendOBU(data, frame, payload), Duration: sm.Duration, Sync: true}}
+	s.Color.Width = uint32(seq.MaxFrameWidth)
+	_, err = DecodeAll(bytes.NewReader(writeSequence(s)))
+	var ue UnsupportedError
+	if !errors.As(err, &ue) {
+		t.Errorf("DecodeAll: %v (%T), want an UnsupportedError", err, err)
+	}
+	// The same sample in a sample entry of the size of its frame breaks
+	// what AV1-ISOBMFF requires of the sample entry.
+	s.Color.Width -= 16
+	_, err = DecodeAll(bytes.NewReader(writeSequence(s)))
+	var fe FormatError
+	if !errors.As(err, &fe) {
+		t.Errorf("DecodeAll with a sample entry of the frame's size: %v (%T), want a FormatError", err, err)
+	}
+}
+
+// TestDecodeAllSequenceTruncated checks that DecodeAll returns
+// io.ErrUnexpectedEOF for every prefix of an image sequence.
+func TestDecodeAllSequenceTruncated(t *testing.T) {
+	data := readFixture(t, "sequence-alpha.avif")
+	for n := range len(data) {
+		if _, err := DecodeAll(bytes.NewReader(data[:n])); err != io.ErrUnexpectedEOF {
+			t.Fatalf("DecodeAll of %d bytes of %d: %v", n, len(data), err)
+		}
 	}
 }

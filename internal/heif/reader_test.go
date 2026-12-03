@@ -1376,3 +1376,502 @@ func TestReadMetadataLimits(t *testing.T) {
 		}
 	}
 }
+
+// mustReadSequence reads b as an image sequence and returns its
+// Sequence.
+func mustReadSequence(t *testing.T, b []byte) *Sequence {
+	t.Helper()
+	f, err := Read(bytes.NewReader(b), WithSequence)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if f.Sequence == nil {
+		t.Fatal("Read returned no Sequence")
+	}
+	return f.Sequence
+}
+
+func TestReadSequence(t *testing.T) {
+	c, a := colorTrack(3), alphaTrack(3)
+	c.tref = testBox("prem", u32(2))
+	b := sequenceFile(nil, nil, c, a)
+	s := mustReadSequence(t, b)
+	want := &Sequence{
+		Color: Track{
+			Width: 33, Height: 17, Config: opaque420,
+			Color:     &NCLX{ColourPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: 6},
+			Timescale: 30,
+		},
+		Alpha:         &Track{Width: 33, Height: 17, Config: mono8, Timescale: 30},
+		Premultiplied: true,
+		LoopCount:     1,
+	}
+	for i := range 3 {
+		want.Color.Samples = append(want.Color.Samples, Sample{Data: c.samples[i], Duration: 1, Sync: true})
+		want.Alpha.Samples = append(want.Alpha.Samples, Sample{Data: a.samples[i], Duration: 1, Sync: true})
+	}
+	if !reflect.DeepEqual(s, want) {
+		t.Errorf("Read = %+v, want %+v", s, want)
+	}
+	// The other levels reject the sequence, as Decode does.
+	for _, d := range []Detail{HeadersOnly, WithData, WithMetadata} {
+		if _, err := Read(bytes.NewReader(b), d); errorKind(err) != "unsupported" {
+			t.Errorf("Read(%d) = %v, want an UnsupportedError", d, err)
+		}
+	}
+	// A still file reads as it does WithMetadata.
+	still := mustWrite(t, testFile(true))
+	f, err := Read(bytes.NewReader(still), WithSequence)
+	g, _ := Read(bytes.NewReader(still), WithMetadata)
+	if err != nil || f.Sequence != nil || !reflect.DeepEqual(f, g) {
+		t.Errorf("Read(WithSequence) of a still file = %+v, %v, want %+v", f, err, g)
+	}
+}
+
+func TestReadSequenceVariants(t *testing.T) {
+	elst := func(v uint8, flags uint32, n uint32, entries ...[]byte) func(c *testTrack) {
+		return func(c *testTrack) { c.edts = testBox("elst", fullBox(v, flags), u32(n), cat(entries...)) }
+	}
+	for _, tc := range []struct {
+		name  string
+		build func() []byte
+		check func(t *testing.T, s *Sequence)
+	}{{
+		name: "infinite repetition, version 1",
+		build: func() []byte {
+			c := colorTrack(2)
+			c.tkhdVersion, c.duration, c.edts = 1, math.MaxUint64, repeatEdit(2)
+			return sequenceFile(nil, nil, c)
+		},
+		check: func(t *testing.T, s *Sequence) {
+			if s.LoopCount != 0 || s.Alpha != nil {
+				t.Errorf("LoopCount = %d, Alpha = %v, want 0 and none", s.LoopCount, s.Alpha)
+			}
+		},
+	}, {
+		name: "infinite repetition, version 0",
+		build: func() []byte {
+			c := colorTrack(2)
+			c.duration, c.edts = math.MaxUint32, repeatEdit(2)
+			return sequenceFile(nil, nil, c)
+		},
+		check: func(t *testing.T, s *Sequence) {
+			if s.LoopCount != 0 {
+				t.Errorf("LoopCount = %d, want 0", s.LoopCount)
+			}
+		},
+	}, {
+		name: "alpha tracks repeated as the colour track or without an edit list",
+		build: func() []byte {
+			c, a := colorTrack(2), alphaTrack(2)
+			c.edts, c.duration = repeatEdit(2), 6
+			a.edts, a.duration = repeatEdit(2), 6
+			b := sequenceFile(nil, nil, c, a)
+			if _, err := Read(bytes.NewReader(b), WithSequence); err != nil {
+				t.Fatalf("alpha track repeated as the colour track: %v", err)
+			}
+			a.edts = nil
+			return sequenceFile(nil, nil, c, a)
+		},
+		check: func(t *testing.T, s *Sequence) {
+			if s.LoopCount != 3 || s.Alpha == nil {
+				t.Errorf("LoopCount = %d, Alpha = %v, want 3 and an alpha track", s.LoopCount, s.Alpha)
+			}
+		},
+	}, {
+		name: "edit of the media rounded to the movie timescale",
+		build: func() []byte {
+			// 2 samples of 1/7 s are 8.57 units of the movie timescale
+			// 30: an edit of 8 or 9 units is the whole media.
+			for _, segment := range []uint32{7, 8, 9, 10} {
+				c := colorTrack(2)
+				c.timescale = 7
+				elst(0, 0, 1, u32(segment), u32(0), u32(0x10000))(c)
+				_, err := Read(bytes.NewReader(sequenceFile(nil, nil, c)), WithSequence)
+				if got, want := errorKind(err), map[bool]string{true: "nil", false: "unsupported"}[segment == 8 || segment == 9]; got != want {
+					t.Errorf("edit of %d units: %v (%s), want %s", segment, err, got, want)
+				}
+			}
+			c := colorTrack(2)
+			c.timescale = 7
+			return sequenceFile(nil, nil, c)
+		},
+		check: func(t *testing.T, s *Sequence) {
+			if s.LoopCount != 1 {
+				t.Errorf("LoopCount = %d, want 1", s.LoopCount)
+			}
+		},
+	}, {
+		name: "finite repetition rounded up",
+		build: func() []byte {
+			c := colorTrack(2)
+			c.duration, c.edts = 7, repeatEdit(2)
+			return sequenceFile(nil, nil, c)
+		},
+		check: func(t *testing.T, s *Sequence) {
+			if s.LoopCount != 4 {
+				t.Errorf("LoopCount = %d, want 4", s.LoopCount)
+			}
+		},
+	}, {
+		name: "edit without repetition",
+		build: func() []byte {
+			c := colorTrack(2)
+			c.edts = testBox("elst", fullBox(0, 0), u32(1), u32(2), u32(0), u16(1), u16(0))
+			return sequenceFile(nil, nil, c)
+		},
+		check: func(t *testing.T, s *Sequence) {
+			if s.LoopCount != 1 {
+				t.Errorf("LoopCount = %d, want 1", s.LoopCount)
+			}
+		},
+	}, {
+		name: "durations, sync samples and chunks",
+		build: func() []byte {
+			c := colorTrack(5)
+			c.stts = cat(u32(2), u32(2), u32(3), u32(3), u32(7))
+			c.stss = cat(u32(2), u32(1), u32(4))
+			c.perChunk = 2
+			return sequenceFile([]string{"avis", "msf1"}, nil, c)
+		},
+		check: func(t *testing.T, s *Sequence) {
+			for i, want := range []Sample{{Duration: 3, Sync: true}, {Duration: 3}, {Duration: 7}, {Duration: 7, Sync: true}, {Duration: 7}} {
+				got := s.Color.Samples[i]
+				if got.Duration != want.Duration || got.Sync != want.Sync || len(got.Data) != 20+i {
+					t.Errorf("sample %d = %d bytes, %+v, want %d bytes, %+v", i, len(got.Data), got, 20+i, want)
+				}
+			}
+		},
+	}, {
+		name: "stz2 and co64",
+		build: func() []byte {
+			c := colorTrack(3)
+			c.samples = [][]byte{testData(1, 1), testData(15, 2), testData(3, 3)}
+			c.stbl = func(chunkOffsets []byte) []byte {
+				off := binary.BigEndian.Uint32(chunkOffsets[4:])
+				return cat(
+					testBox("stsd", fullBox(0, 0), u32(1), c.entry),
+					testBox("stts", fullBox(0, 0), u32(1), u32(3), u32(1)),
+					testBox("stsc", fullBox(0, 0), u32(1), u32(1), u32(3), u32(1)),
+					testBox("stz2", fullBox(0, 0), []byte{0, 0, 0, 4}, u32(3), []byte{0x1f, 0x30}),
+					testBox("co64", fullBox(0, 0), u32(1), u64(uint64(off))),
+				)
+			}
+			return sequenceFile(nil, nil, c)
+		},
+		check: func(t *testing.T, s *Sequence) {
+			for i, n := range []int{1, 15, 3} {
+				if len(s.Color.Samples[i].Data) != n || s.Color.Samples[i].Data[0] != testData(1, byte(i+1))[0] {
+					t.Errorf("sample %d = %x", i, s.Color.Samples[i].Data)
+				}
+			}
+		},
+	}, {
+		name: "other tracks first",
+		build: func() []byte {
+			v := colorTrack(1)
+			v.id, v.handler = 3, "vide"
+			p := colorTrack(1)
+			p.id, p.entry = 4, visualEntry("hvc1", 33, 17)
+			other := alphaTrack(1)
+			other.id, other.tref = 5, testBox("auxl", u32(9))
+			return sequenceFile(nil, nil, v, p, other, colorTrack(1), alphaTrack(1))
+		},
+		check: func(t *testing.T, s *Sequence) {
+			if len(s.Color.Samples) != 1 || s.Alpha == nil || s.Alpha.Samples[0].Data[0] != 100 {
+				t.Errorf("Read chose other tracks: %+v", s)
+			}
+		},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := tc.build()
+			tc.check(t, mustReadSequence(t, b))
+		})
+	}
+}
+
+func TestReadSequenceMetadata(t *testing.T) {
+	c := colorTrack(1)
+	c.entry = visualEntry("av01", 33, 17, av1CBox(opaque420), testBox("colr", []byte("prof"), []byte("icc")))
+	f := testFile(false)
+	f.Metadata = Metadata{ICCProfile: []byte("item icc"), Exif: []byte("MM\x00*exif"), XMP: []byte("<x/>")}
+	nodes := parseTree(t, mustWrite(t, f))
+	// The 'meta' box of a still file and its 'mdat' box stand for the
+	// image item of the sequence file, behind an 'ftyp' box of the same
+	// size, so that the offsets of its 'iloc' box stay right.
+	brands := []string{"avis", "avif"}
+	for len(brands) < (len(find(t, nodes, "ftyp").data)-8)/4 {
+		brands = append(brands, "mif1")
+	}
+	meta, mdat := find(t, nodes, "meta"), find(t, nodes, "mdat")
+	b := sequenceFile(brands, cat(meta.bytes(), mdat.bytes()), c)
+	got, err := Read(bytes.NewReader(b), WithSequence)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if string(got.Metadata.ICCProfile) != "icc" {
+		t.Errorf("ICC profile = %q, want that of the sample entry", got.Metadata.ICCProfile)
+	}
+	if string(got.Metadata.Exif) != "MM\x00*exif" || string(got.Metadata.XMP) != "<x/>" {
+		t.Errorf("Exif, XMP = %q, %q", got.Metadata.Exif, got.Metadata.XMP)
+	}
+}
+
+func TestReadSequenceErrors(t *testing.T) {
+	// entry returns the colour sample entry with the boxes kids after
+	// its 'av1C' box.
+	entry := func(kids ...[]byte) []byte {
+		return visualEntry("av01", 33, 17, append([][]byte{av1CBox(opaque420)}, kids...)...)
+	}
+	// tables returns an 'stbl' box of the colour track of one sample
+	// with the boxes given, which replace those of their types.
+	tables := func(c *testTrack, boxes map[string][]byte) func([]byte) []byte {
+		return func(chunkOffsets []byte) []byte {
+			def := map[string][]byte{
+				"stsd": cat(fullBox(0, 0), u32(1), c.entry),
+				"stts": cat(fullBox(0, 0), u32(1), u32(1), u32(1)),
+				"stsc": cat(fullBox(0, 0), u32(1), u32(1), u32(1), u32(1)),
+				"stsz": cat(fullBox(0, 0), u32(0), u32(1), u32(uint32(len(c.samples[0])))),
+				"stco": cat(fullBox(0, 0), chunkOffsets),
+			}
+			var b []byte
+			for _, typ := range []string{"stsd", "stts", "stsc", "stsz", "stz2", "stco", "co64", "stss", "ctts"} {
+				p, ok := boxes[typ]
+				if !ok {
+					p, ok = def[typ]
+				}
+				if ok && p != nil {
+					b = append(b, testBox(typ, p)...)
+				}
+			}
+			return b
+		}
+	}
+	type build func() []byte
+	one := func(edit func(c *testTrack)) build {
+		return func() []byte {
+			c := colorTrack(1)
+			edit(c)
+			return sequenceFile(nil, nil, c)
+		}
+	}
+	withAlpha := func(edit func(c, a *testTrack)) build {
+		return func() []byte {
+			c, a := colorTrack(2), alphaTrack(2)
+			edit(c, a)
+			return sequenceFile(nil, nil, c, a)
+		}
+	}
+	elst := func(v uint8, flags uint32, n uint32, entries ...[]byte) func(c *testTrack) {
+		return func(c *testTrack) { c.edts = testBox("elst", fullBox(v, flags), u32(n), cat(entries...)) }
+	}
+	for _, tc := range []struct {
+		name  string
+		build build
+		want  string
+	}{
+		{"avis brand without 'moov'", func() []byte {
+			return testBox("ftyp", []byte("avis"), u32(0), []byte("avisavif"))
+		}, "eof"},
+		{"no avif or avis brand", func() []byte {
+			return sequenceFile([]string{"mif1", "msf1"}, nil, colorTrack(1))
+		}, "unsupported"},
+		{"two 'moov' boxes", func() []byte {
+			b := sequenceFile(nil, nil, colorTrack(1))
+			return append(b, testBox("moov", testBox("mvhd", fullBox(0, 0), make([]byte, 96)))...)
+		}, "format"},
+		{"no 'mvhd'", func() []byte {
+			b := sequenceFile(nil, nil, colorTrack(1))
+			nodes := parseTree(t, b)
+			moov := find(t, nodes, "moov")
+			moov.data = moov.data[len(testBox("mvhd", fullBox(0, 0), make([]byte, 96))):]
+			return treeBytes(nodes)
+		}, "format"},
+		{"movie fragments", func() []byte {
+			nodes := parseTree(t, sequenceFile(nil, nil, colorTrack(1)))
+			moov := find(t, nodes, "moov")
+			moov.data = cat(moov.data, testBox("mvex", testBox("mehd", fullBox(0, 0), u32(1))))
+			return treeBytes(nodes)
+		}, "unsupported"},
+		{"no 'pict' track", one(func(c *testTrack) { c.handler = "vide" }), "unsupported"},
+		{"no 'av01' sample entry", one(func(c *testTrack) { c.entry = visualEntry("av02", 33, 17, av1CBox(opaque420)) }), "unsupported"},
+		{"duplicate track_ID", withAlpha(func(c, a *testTrack) { a.id = 1 }), "format"},
+		{"track_ID 0", one(func(c *testTrack) { c.id = 0 }), "format"},
+		{"'tkhd' version 2", one(func(c *testTrack) { c.tkhdVersion = 2 }), "unsupported"},
+		{"matrix", one(func(c *testTrack) {
+			c.matrix = []uint32{0, 0x10000, 0, 0xffff0000, 0, 0, 0, 0, 0x40000000}
+		}), "unsupported"},
+		{"timescale 0", one(func(c *testTrack) { c.timescale = 0 }), "format"},
+		{"two sample entries", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsd": cat(fullBox(0, 0), u32(2), c.entry, c.entry)})
+		}), "format"},
+		{"no sample entries", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsd": cat(fullBox(0, 0), u32(0))})
+		}), "format"},
+		{"no 'av1C'", one(func(c *testTrack) { c.entry = visualEntry("av01", 33, 17) }), "format"},
+		{"two 'av1C'", one(func(c *testTrack) { c.entry = entry(av1CBox(opaque420)) }), "format"},
+		{"'irot'", one(func(c *testTrack) { c.entry = entry(testBox("irot", []byte{1})) }), "unsupported"},
+		{"'imir'", one(func(c *testTrack) { c.entry = entry(testBox("imir", []byte{1})) }), "unsupported"},
+		{"'clap'", one(func(c *testTrack) {
+			c.entry = entry(testBox("clap", u32(33), u32(1), u32(17), u32(1), u32(0), u32(1), u32(0), u32(1)))
+		}), "unsupported"},
+		{"'pasp' 2:1", one(func(c *testTrack) { c.entry = entry(testBox("pasp", u32(2), u32(1))) }), "unsupported"},
+		{"zero width", one(func(c *testTrack) { c.entry = visualEntry("av01", 0, 17, av1CBox(opaque420)) }), "format"},
+		{"sample entry too short", one(func(c *testTrack) { c.entry = testBox("av01", make([]byte, 70)) }), "format"},
+		{"data in another file", one(func(c *testTrack) {
+			c.dref = cat(fullBox(0, 0), u32(1), testBox("url ", fullBox(0, 0), []byte("x\x00")))
+		}), "unsupported"},
+		{"data_reference_index past 'dref'", one(func(c *testTrack) {
+			c.dref = cat(fullBox(0, 0), u32(0))
+		}), "format"},
+		{"'ctts'", one(func(c *testTrack) {
+			c.extraStbl = testBox("ctts", fullBox(0, 0), u32(1), u32(1), u32(0))
+		}), "format"},
+		{"no 'stts'", one(func(c *testTrack) { c.stbl = tables(c, map[string][]byte{"stts": nil}) }), "format"},
+		{"'stsz' and 'stz2'", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stz2": cat(fullBox(0, 0), u32(8), u32(1), []byte{20})})
+		}), "format"},
+		{"no chunk offsets", one(func(c *testTrack) { c.stbl = tables(c, map[string][]byte{"stco": nil}) }), "format"},
+		{"no samples", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsz": cat(fullBox(0, 0), u32(0), u32(0)), "stts": cat(fullBox(0, 0), u32(0))})
+		}), "format"},
+		{"more samples than MaxSamples", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsz": cat(fullBox(0, 0), u32(1), u32(MaxSamples+1))})
+		}), "unsupported"},
+		{"'stsz' too short", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsz": cat(fullBox(0, 0), u32(0), u32(2), u32(20))})
+		}), "format"},
+		{"'stz2' field_size", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsz": nil, "stz2": cat(fullBox(0, 0), u32(12), u32(1), u16(20))})
+		}), "format"},
+		{"'stsc' of another sample entry", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsc": cat(fullBox(0, 0), u32(1), u32(1), u32(1), u32(2))})
+		}), "format"},
+		{"'stsc' from chunk 2", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsc": cat(fullBox(0, 0), u32(1), u32(2), u32(1), u32(1))})
+		}), "format"},
+		{"'stsc' too short", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsc": cat(fullBox(0, 0), u32(2), u32(1), u32(1), u32(1))})
+		}), "format"},
+		{"more samples in the chunks", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsc": cat(fullBox(0, 0), u32(1), u32(1), u32(2), u32(1))})
+		}), "format"},
+		{"fewer samples in the chunks", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stsc": cat(fullBox(0, 0), u32(1), u32(1), u32(0), u32(1))})
+		}), "format"},
+		{"chunk past the end of the file", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stco": cat(fullBox(0, 0), u32(1), u32(1<<30))})
+		}), "eof"},
+		{"sample offset overflows", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stco": nil, "co64": cat(fullBox(0, 0), u32(1), u64(math.MaxUint64-4))})
+		}), "format"},
+		{"'stco' too short", one(func(c *testTrack) {
+			c.stbl = tables(c, map[string][]byte{"stco": cat(fullBox(0, 0), u32(2), u32(0))})
+		}), "format"},
+		{"more samples in 'stts'", one(func(c *testTrack) { c.stts = cat(u32(1), u32(2), u32(1)) }), "format"},
+		{"fewer samples in 'stts'", one(func(c *testTrack) { c.stts = cat(u32(1), u32(0), u32(1)) }), "format"},
+		{"'stts' too short", one(func(c *testTrack) { c.stts = cat(u32(2), u32(1), u32(1)) }), "format"},
+		{"'stss' of sample 0", one(func(c *testTrack) { c.stss = cat(u32(1), u32(0)) }), "format"},
+		{"'stss' past the samples", one(func(c *testTrack) { c.stss = cat(u32(1), u32(2)) }), "format"},
+		{"'stss' out of order", withAlpha(func(c, a *testTrack) { c.stss = cat(u32(2), u32(2), u32(1)) }), "format"},
+		{"two edits", one(elst(0, 1, 2, u32(1), u32(0), u32(0x10000), u32(1), u32(0), u32(0x10000))), "unsupported"},
+		{"no edits", one(elst(0, 1, 0)), "unsupported"},
+		{"edit of a later media time", one(elst(0, 1, 1, u32(1), u32(1), u32(0x10000))), "unsupported"},
+		{"empty edit", one(elst(0, 1, 1, u32(1), u32(math.MaxUint32), u32(0x10000))), "unsupported"},
+		{"edit at another rate", one(elst(0, 1, 1, u32(1), u32(0), u32(0x20000))), "unsupported"},
+		{"repeated edit of no duration", one(elst(1, 1, 1, u64(0), u64(0), u32(0x10000))), "unsupported"},
+		{"'elst' version 2", one(elst(2, 1, 1, u64(0), u64(0), u32(0x10000))), "unsupported"},
+		{"'elst' too short", one(elst(1, 1, 1, u64(0))), "format"},
+		// colorTrack(2) holds 2 samples of duration 1 in the media
+		// timescale 30, the movie timescale of sequenceFile.
+		{"edit of part of the media", withAlpha(func(c, a *testTrack) { elst(0, 0, 1, u32(1), u32(0), u32(0x10000))(c) }), "unsupported"},
+		{"repeated edit of part of the media", withAlpha(func(c, a *testTrack) {
+			elst(0, 1, 1, u32(1), u32(0), u32(0x10000))(c)
+			c.duration = 6
+		}), "unsupported"},
+		{"edit longer than the media", withAlpha(func(c, a *testTrack) { elst(0, 0, 1, u32(3), u32(0), u32(0x10000))(c) }), "unsupported"},
+		{"edit in a movie timescale of 0", func() []byte {
+			c := colorTrack(2)
+			elst(0, 0, 1, u32(0), u32(0), u32(0x10000))(c)
+			nodes := parseTree(t, sequenceFile(nil, nil, c))
+			moov := find(t, nodes, "moov")
+			mvhd := testBox("mvhd", fullBox(0, 0), make([]byte, 96))
+			moov.data = cat(mvhd, moov.data[len(mvhd):])
+			return treeBytes(nodes)
+		}, "unsupported"},
+		{"alpha edit of a later media time", withAlpha(func(c, a *testTrack) {
+			elst(0, 0, 1, u32(2), u32(1), u32(0x10000))(a)
+		}), "unsupported"},
+		{"alpha edit of part of the media", withAlpha(func(c, a *testTrack) {
+			elst(0, 0, 1, u32(1), u32(0), u32(0x10000))(a)
+		}), "unsupported"},
+		{"alpha repeated another number of times", withAlpha(func(c, a *testTrack) {
+			c.edts, c.duration = repeatEdit(2), 6
+			a.edts, a.duration = repeatEdit(2), 4
+		}), "unsupported"},
+		{"alpha not repeated", withAlpha(func(c, a *testTrack) {
+			c.edts, c.duration = repeatEdit(2), 6
+			elst(0, 0, 1, u32(2), u32(0), u32(0x10000))(a)
+		}), "unsupported"},
+		{"two alpha tracks", func() []byte {
+			b := alphaTrack(2)
+			b.id = 3
+			for i := range b.samples {
+				b.samples[i] = testData(5, byte(200+i))
+			}
+			return sequenceFile(nil, nil, colorTrack(2), alphaTrack(2), b)
+		}, "format"},
+		{"alpha track of other samples", withAlpha(func(c, a *testTrack) {
+			a.entry = visualEntry("hvc1", 33, 17, testBox("auxi", fullBox(0, 0), []byte(AlphaAuxType), []byte{0}))
+		}), "unsupported"},
+		{"alpha track in colour", withAlpha(func(c, a *testTrack) {
+			a.entry = visualEntry("av01", 33, 17, av1CBox(opaque420), testBox("auxi", fullBox(0, 0), []byte(AlphaAuxType), []byte{0}))
+		}), "format"},
+		{"alpha track of another bit depth", withAlpha(func(c, a *testTrack) {
+			cfg := mono8
+			cfg.HighBitdepth = true
+			a.entry = visualEntry("av01", 33, 17, av1CBox(cfg), testBox("auxi", fullBox(0, 0), []byte(AlphaAuxType), []byte{0}))
+		}), "format"},
+		{"alpha track of another size", withAlpha(func(c, a *testTrack) {
+			a.entry = visualEntry("av01", 32, 17, av1CBox(mono8), testBox("auxi", fullBox(0, 0), []byte(AlphaAuxType), []byte{0}))
+		}), "unsupported"},
+		{"alpha track of fewer samples", withAlpha(func(c, a *testTrack) { a.samples = a.samples[:1] }), "unsupported"},
+		{"alpha track of other durations", withAlpha(func(c, a *testTrack) { a.timescale = 60 }), "unsupported"},
+		{"'auxi' not terminated", withAlpha(func(c, a *testTrack) {
+			a.entry = visualEntry("av01", 33, 17, av1CBox(mono8), testBox("auxi", fullBox(0, 0), []byte(AlphaAuxType)))
+		}), "format"},
+		{"overlapping samples", withAlpha(func(c, a *testTrack) {
+			a.stbl = func(chunkOffsets []byte) []byte {
+				// The alpha samples are given the colour samples'
+				// offset.
+				return cat(
+					testBox("stsd", fullBox(0, 0), u32(1), a.entry),
+					testBox("stts", fullBox(0, 0), u32(1), u32(2), u32(1)),
+					testBox("stsc", fullBox(0, 0), u32(1), u32(1), u32(2), u32(1)),
+					testBox("stsz", fullBox(0, 0), u32(10), u32(2)),
+					testBox("stco", fullBox(0, 0), u32(1), u32(binary.BigEndian.Uint32(chunkOffsets[4:])-41)),
+				)
+			}
+		}), "format"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Read(bytes.NewReader(tc.build()), WithSequence)
+			if got := errorKind(err); got != tc.want {
+				t.Errorf("Read = %v (%s), want %s", err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadSequenceTruncated(t *testing.T) {
+	b := sequenceFile(nil, nil, colorTrack(2), alphaTrack(2))
+	for n := range len(b) {
+		_, err := Read(bytes.NewReader(b[:n]), WithSequence)
+		if err == nil {
+			t.Fatalf("Read of %d bytes of %d succeeded", n, len(b))
+		}
+		if errorKind(err) != "eof" {
+			t.Errorf("Read of %d bytes = %v", n, err)
+		}
+	}
+}

@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // fixtures are the files under testdata, which avifenc wrote as
@@ -63,11 +64,56 @@ var fixtures = []struct {
 // hold any, as THIRD_PARTY.md records it: the Exif with the "Exif\x00\x00"
 // that avifenc keeps before the TIFF header, which DecodeAll leaves out.
 var fixtureMetadata = map[string]Animation{
-	"metadata.avif": {
-		ICCProfile: []byte("an ICC profile, which is not parsed"),
-		Exif:       []byte("MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00"),
-		XMP:        []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`),
-	},
+	"metadata.avif": testMetadata,
+	// The ICC profile of a sequence is that of the sample entry of its
+	// colour track, and the Exif and XMP those of its primary item.
+	"sequence-monochrome.avif": testMetadata,
+}
+
+// testMetadata is the metadata of metadata.avif and
+// sequence-monochrome.avif.
+var testMetadata = Animation{
+	ICCProfile: []byte("an ICC profile, which is not parsed"),
+	Exif:       []byte("MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00"),
+	XMP:        []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`),
+}
+
+// sequenceFixtures are the image sequences under testdata, which avifenc
+// wrote as THIRD_PARTY.md records, with the type and size of the frames
+// that DecodeAll returns for each, its loop count, and the duration and
+// the hash of the pixels of each frame, which TestAVIFDecodeFixtures in
+// internal/interop checks against avifdec.
+var sequenceFixtures = []struct {
+	name          string
+	typ           string
+	width, height int
+	loopCount     int
+	durations     []time.Duration
+	hashes        []string
+}{
+	{"sequence-alpha.avif", "*image.NYCbCrA", 96, 64, 3,
+		[]time.Duration{time.Millisecond, 60 * time.Millisecond, time.Millisecond, 40 * time.Millisecond},
+		[]string{
+			"d6c65d9d0abf02991713991c3942b89b60494e518fa68bcb854255f36651bb92",
+			"08e4cf45bfe83eab6ce4bfa72de1f3705693db27e573ae40ab93636ac04b4ab8",
+			"18849e6975c6a4775074cc945a8b15afeebfcea44e243084c43d19ff593f509a",
+			"73c4783388c74703fafabdce799fecb1392745f30bb6569757c0d15691aadaad",
+		}},
+	{"sequence-10bit-premultiplied.avif", "*image.RGBA64", 128, 96, 0,
+		[]time.Duration{40 * time.Millisecond, 40 * time.Millisecond, 40 * time.Millisecond, 40 * time.Millisecond},
+		[]string{
+			"f6515bc02f5de60a7010ed2f015c61a05b984f672113f9176cf1944ba15f0534",
+			"5283d7b53a53229a8dc1e917963f1a551eba8f9ecaec5d93a2b477c2323b62e0",
+			"c4a1a578464e14b648d49657f071af82ab5c190f589593559772060ccf306f21",
+			"c399c89e499cf8f272e2c5e0851ebe738cfbaaf9833391865a4dff3a26a3e298",
+		}},
+	{"sequence-monochrome.avif", "*image.NRGBA", 80, 60, 1,
+		[]time.Duration{33333333, 33333333, 33333333},
+		[]string{
+			"43fa7223d6484b77911653fc9d4e19643546ec1207a908be2c36990607d8a77c",
+			"bb9e489fcd523c260a5a86ccd3ccd00386df41d986821f68635d95beaa0aa25c",
+			"9c84b5b564f93aed0f4aed96da89874f0f188e431435d3731baf1bde5e23b9f3",
+		}},
 }
 
 // pixelHash returns the SHA-256 of the 16-bit RGBA of the pixels of m,
@@ -122,3 +168,59 @@ func TestDecodeFixtures(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeAllSequences decodes each image sequence under testdata and
+// checks the type, size, duration and pixels of each frame, the loop
+// count and the metadata, and that Decode, DecodeConfig and
+// DecodeFrameConfig return an UnsupportedError for it, as they do for
+// every image sequence.
+func TestDecodeAllSequences(t *testing.T) {
+	for _, fx := range sequenceFixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			data := readFixture(t, fx.name)
+			a, err := DecodeAll(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("DecodeAll: %v", err)
+			}
+			if a.Config.Width != fx.width || a.Config.Height != fx.height || a.LoopCount != fx.loopCount || len(a.Frames) != len(fx.hashes) {
+				t.Fatalf("DecodeAll returned %d × %d, loop count %d and %d frames, want %d × %d, %d and %d",
+					a.Config.Width, a.Config.Height, a.LoopCount, len(a.Frames), fx.width, fx.height, fx.loopCount, len(fx.hashes))
+			}
+			for i, f := range a.Frames {
+				if got := fmt.Sprintf("%T", f.Image); got != fx.typ || f.Image.ColorModel() != a.Config.ColorModel {
+					t.Errorf("frame %d of type %s with %v, want %s with %v", i, got, f.Image.ColorModel(), fx.typ, a.Config.ColorModel)
+				}
+				if b := f.Image.Bounds(); b != image.Rect(0, 0, fx.width, fx.height) {
+					t.Errorf("frame %d of bounds %v", i, b)
+				}
+				if f.Duration != fx.durations[i] {
+					t.Errorf("frame %d of duration %v, want %v", i, f.Duration, fx.durations[i])
+				}
+				if got := pixelHash(f.Image); got != fx.hashes[i] {
+					t.Errorf("frame %d of pixel hash %s, want %s", i, got, fx.hashes[i])
+				}
+			}
+			want := fixtureMetadata[fx.name]
+			if !bytes.Equal(a.ICCProfile, want.ICCProfile) || !bytes.Equal(a.Exif, want.Exif) || !bytes.Equal(a.XMP, want.XMP) {
+				t.Errorf("DecodeAll returned the ICC profile %q, Exif %q and XMP %q, want %q, %q and %q",
+					a.ICCProfile, a.Exif, a.XMP, want.ICCProfile, want.Exif, want.XMP)
+			}
+			var ue UnsupportedError
+			for _, d := range []struct {
+				name string
+				err  error
+			}{
+				{"Decode", second(Decode(bytes.NewReader(data)))},
+				{"DecodeConfig", second(DecodeConfig(bytes.NewReader(data)))},
+				{"DecodeFrameConfig", second(DecodeFrameConfig(bytes.NewReader(data)))},
+			} {
+				if !errors.As(d.err, &ue) {
+					t.Errorf("%s: %v, want an UnsupportedError", d.name, d.err)
+				}
+			}
+		})
+	}
+}
+
+// second returns the error of a call that returns a value and an error.
+func second[T any](_ T, err error) error { return err }

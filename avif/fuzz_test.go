@@ -29,6 +29,7 @@ import (
 	"io"
 	"testing"
 
+	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/ycbcr"
 )
 
@@ -345,10 +346,114 @@ const maxFuzzPixels = 1 << 16
 // FormatError, an UnsupportedError or io.ErrUnexpectedEOF, the same
 // error for what DecodeConfig reads, and for an image that all accept,
 // its colour model and size, with bounds at the origin, from a frame of
-// at least as many pixels. DecodeAll must fail where Decode fails, and
-// otherwise return the same image as one frame, or fail on the metadata
-// alone, with metadata that is nil or of 1 byte to 16 MiB.
+// at least as many pixels. FuzzDecodeAll checks DecodeAll.
 func FuzzDecode(f *testing.F) {
+	addDecodeSeeds(f)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		c, cfgErr := DecodeConfig(bytes.NewReader(data))
+		checkDecodeError(t, "DecodeConfig", cfgErr)
+		fc, frameErr := DecodeFrameConfig(bytes.NewReader(data))
+		if fmt.Sprint(frameErr) != fmt.Sprint(cfgErr) {
+			t.Fatalf("DecodeFrameConfig: %v, but DecodeConfig: %v", frameErr, cfgErr)
+		}
+		if cfgErr == nil && (fc.ColorModel != c.ColorModel || fc.Width*fc.Height < c.Width*c.Height) {
+			t.Fatalf("DecodeFrameConfig %d × %d with %v, for an image of %d × %d with %v", fc.Width, fc.Height, fc.ColorModel, c.Width, c.Height, c.ColorModel)
+		}
+		if cfgErr == nil && fc.Width*fc.Height > maxFuzzPixels {
+			return
+		}
+		m, err := Decode(bytes.NewReader(data))
+		checkDecodeError(t, "Decode", err)
+		if cfgErr != nil {
+			// Decode reads what DecodeConfig reads, and checks it the
+			// same way, before it decodes a tile.
+			if err == nil || err.Error() != cfgErr.Error() {
+				t.Fatalf("Decode: %v, but DecodeConfig: %v", err, cfgErr)
+			}
+			return
+		}
+		if err != nil {
+			return
+		}
+		if b := m.Bounds(); b.Min != (image.Point{}) || b.Dx() != c.Width || b.Dy() != c.Height || m.ColorModel() != c.ColorModel {
+			t.Fatalf("%T of bounds %v, but DecodeConfig %d × %d with %v", m, b, c.Width, c.Height, c.ColorModel)
+		}
+	})
+}
+
+// maxFuzzSequencePixels is the most pixels of all the frames of an image
+// sequence together that FuzzDecodeAll decodes, so that a small input of
+// many samples cannot make an iteration take seconds.
+const maxFuzzSequencePixels = 1 << 18
+
+// FuzzDecodeAll decodes arbitrary bytes, starting from the fixtures, the
+// image sequences under testdata and the files that Encode writes, and
+// checks that DecodeAll returns without a panic, only a FormatError, an
+// UnsupportedError or io.ErrUnexpectedEOF, and metadata that is nil or
+// of 1 byte to 16 MiB. For a still file that Decode reads, it must
+// return the image that Decode returns as one frame, played once, or fail
+// on the metadata alone; where Decode fails other than with an
+// UnsupportedError, as it does for every image sequence, DecodeAll must
+// fail too. Each frame of a sequence must be of the size and colour
+// model of the Animation's Config, with bounds at the origin.
+func FuzzDecodeAll(f *testing.F) {
+	addDecodeSeeds(f)
+	for _, fx := range sequenceFixtures {
+		f.Add(readFixture(f, fx.name))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		// A caller with a budget checks the size of the frames before
+		// it decodes them, as DecodeFrameConfig reports it for a still
+		// file and the sample tables give it for a sequence.
+		if h, err := heif.Read(bytes.NewReader(data), heif.WithSequence); err == nil {
+			if s := h.Sequence; s != nil {
+				if uint64(len(s.Color.Samples))*uint64(s.Color.Width)*uint64(s.Color.Height) > maxFuzzSequencePixels {
+					return
+				}
+			} else if fc, err := DecodeFrameConfig(bytes.NewReader(data)); err == nil && fc.Width*fc.Height > maxFuzzPixels {
+				return
+			}
+		}
+		a, allErr := DecodeAll(bytes.NewReader(data))
+		checkDecodeError(t, "DecodeAll", allErr)
+		m, err := Decode(bytes.NewReader(data))
+		checkDecodeError(t, "Decode", err)
+		var ue UnsupportedError
+		if allErr == nil && err != nil && !errors.As(err, &ue) {
+			t.Fatalf("DecodeAll succeeded, but Decode: %v", err)
+		}
+		if allErr != nil {
+			return
+		}
+		for _, md := range [][]byte{a.ICCProfile, a.Exif, a.XMP} {
+			if md != nil && (len(md) == 0 || len(md) > 1<<24) {
+				t.Fatalf("DecodeAll returned metadata of %d bytes", len(md))
+			}
+		}
+		if err == nil {
+			c, _ := DecodeConfig(bytes.NewReader(data))
+			if a.Config != c || len(a.Frames) != 1 || a.LoopCount != 1 || a.Frames[0].Duration != 0 {
+				t.Fatalf("DecodeAll returned %+v with %d frames and loop count %d, but DecodeConfig %+v", a.Config, len(a.Frames), a.LoopCount, c)
+			}
+			if err := sameImage(a.Frames[0].Image, m); err != nil {
+				t.Fatalf("DecodeAll: %v", err)
+			}
+			return
+		}
+		if n := len(a.Frames); n == 0 || n > 1<<16 || a.LoopCount < 0 {
+			t.Fatalf("DecodeAll returned %d frames and loop count %d", n, a.LoopCount)
+		}
+		for i, fr := range a.Frames {
+			if fr.Image.Bounds() != image.Rect(0, 0, a.Config.Width, a.Config.Height) || fr.Image.ColorModel() != a.Config.ColorModel || fr.Duration < 0 {
+				t.Fatalf("frame %d of bounds %v with %v and duration %v, for the Config %+v", i, fr.Image.Bounds(), fr.Image.ColorModel(), fr.Duration, a.Config)
+			}
+		}
+	})
+}
+
+// addDecodeSeeds adds the fixtures and files that Encode writes to the
+// corpus of a decoding fuzz target.
+func addDecodeSeeds(f *testing.F) {
 	for _, fx := range fixtures {
 		f.Add(readFixture(f, fx.name))
 	}
@@ -366,54 +471,6 @@ func FuzzDecode(f *testing.F) {
 		}
 		f.Add(buf.Bytes())
 	}
-	f.Fuzz(func(t *testing.T, data []byte) {
-		c, cfgErr := DecodeConfig(bytes.NewReader(data))
-		checkDecodeError(t, "DecodeConfig", cfgErr)
-		fc, frameErr := DecodeFrameConfig(bytes.NewReader(data))
-		if fmt.Sprint(frameErr) != fmt.Sprint(cfgErr) {
-			t.Fatalf("DecodeFrameConfig: %v, but DecodeConfig: %v", frameErr, cfgErr)
-		}
-		if cfgErr == nil && (fc.ColorModel != c.ColorModel || fc.Width*fc.Height < c.Width*c.Height) {
-			t.Fatalf("DecodeFrameConfig %d × %d with %v, for an image of %d × %d with %v", fc.Width, fc.Height, fc.ColorModel, c.Width, c.Height, c.ColorModel)
-		}
-		if cfgErr == nil && fc.Width*fc.Height > maxFuzzPixels {
-			return
-		}
-		m, err := Decode(bytes.NewReader(data))
-		checkDecodeError(t, "Decode", err)
-		a, allErr := DecodeAll(bytes.NewReader(data))
-		checkDecodeError(t, "DecodeAll", allErr)
-		if err != nil && allErr == nil {
-			t.Fatalf("DecodeAll succeeded, but Decode: %v", err)
-		}
-		if allErr == nil {
-			if a.Config != c || len(a.Frames) != 1 {
-				t.Fatalf("DecodeAll returned %+v with %d frames, but DecodeConfig %+v", a.Config, len(a.Frames), c)
-			}
-			if err := sameImage(a.Frames[0].Image, m); err != nil {
-				t.Fatalf("DecodeAll: %v", err)
-			}
-			for _, md := range [][]byte{a.ICCProfile, a.Exif, a.XMP} {
-				if md != nil && (len(md) == 0 || len(md) > 1<<24) {
-					t.Fatalf("DecodeAll returned metadata of %d bytes", len(md))
-				}
-			}
-		}
-		if cfgErr != nil {
-			// Decode reads what DecodeConfig reads, and checks it the
-			// same way, before it decodes a tile.
-			if err == nil || err.Error() != cfgErr.Error() {
-				t.Fatalf("Decode: %v, but DecodeConfig: %v", err, cfgErr)
-			}
-			return
-		}
-		if err != nil {
-			return
-		}
-		if b := m.Bounds(); b.Min != (image.Point{}) || b.Dx() != c.Width || b.Dy() != c.Height || m.ColorModel() != c.ColorModel {
-			t.Fatalf("%T of bounds %v, but DecodeConfig %d × %d with %v", m, b, c.Width, c.Height, c.ColorModel)
-		}
-	})
 }
 
 // checkDecodeError fails t when err is not nil and not one of the errors

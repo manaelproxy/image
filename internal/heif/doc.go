@@ -22,7 +22,8 @@
 // a still AVIF image: the ISO base media file format (ISO/IEC 14496-12)
 // boxes that locate an AV1 image item, its alpha auxiliary image and their
 // properties, as the AV1 Image File Format v1.2.0 (AVIF) requires them.
-// It does not read or write the AV1 bitstream inside the items.
+// It also reads the tracks of an AVIF image sequence. It does not read or
+// write the AV1 bitstream inside the items and samples.
 //
 // # Reading
 //
@@ -90,8 +91,8 @@
 //
 //   - A file without the 'avif' brand (Section 6.2), such as a HEIF file
 //     of another codec.
-//   - Image sequences: a file with the 'avis' brand or a 'moov' box, so
-//     that it is not mistaken for its first frame.
+//   - Image sequences, below WithSequence: a file with the 'avis' brand
+//     or a 'moov' box, so that it is not mistaken for its first frame.
 //   - A primary item that is not an AV1 image item, such as a grid
 //     ('grid') or other derived image, and an alpha image that is not one.
 //   - Layered images, whose 'a1op' and 'lsel' properties are essential.
@@ -103,6 +104,44 @@
 //
 // Other auxiliary images, such as depth maps, thumbnails, metadata items
 // and entity groups are ignored.
+//
+// # Image sequences
+//
+// WithSequence, Read accepts the 'avis' brand, and returns a file with a
+// 'moov' box as a Sequence (AVIF Section 3) read from its tracks: the
+// colour track, the first track of the handler type 'pict' with an 'av01'
+// sample entry (AV1-ISOBMFF Section 2.2), and the alpha track, a track of
+// the handler type 'auxv' whose 'auxl' track reference names the colour
+// track and whose 'auxi' box gives the alpha URN (Section 4.1). Other
+// tracks are ignored. The 'meta' box that AVIF Section 6.3 expects beside
+// the tracks is read for the Exif and XMP of its primary item alone, and
+// may be left out.
+//
+// From each track, Read returns the size, 'av1C' and 'nclx' colour
+// information of the sample entry, the media timescale, and each sample
+// with its duration from 'stts' and whether 'stss' marks it a sync
+// sample, every sample being one without an 'stss' box. The samples are
+// located from 'stsc', 'stsz' or 'stz2', and 'stco' or 'co64', and must
+// lie in the file without overlapping one another, the data of the image
+// items or the ICC profile. The loop count comes from the edit list of
+// the colour track, as LoopCount describes.
+//
+// Read checks each table's entry count against the bytes of its box, and
+// the number of samples against MaxSamples, before it builds anything
+// from them, so what Read allocates for a sequence besides the file,
+// whose samples Sample.Data aliases, follows the number of samples.
+// Read returns an
+// UnsupportedError for a fragmented movie ('mvex'), more than 4096
+// tracks, a sample entry with a 'clap', 'irot' or 'imir' box or a track
+// matrix other than the identity, a pixel aspect ratio other than 1:1, an
+// edit list other than one edit of the whole media at the normal rate,
+// whose segment_duration is the duration of the samples, an alpha track
+// that is not AV1, whose samples differ from the colour track's in number
+// or in duration, of another size, or with an edit list that repeats it
+// another number of times than the colour track, so that the samples of
+// the two tracks pair up by their index, and samples in another file. Composition offsets ('ctts'), which AV1-ISOBMFF
+// Section 2.4 forbids, and an alpha track whose bit depth differs from
+// the colour track's, return a FormatError.
 //
 // # Writing
 //

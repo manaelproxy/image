@@ -30,12 +30,16 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"manael.org/x/image/avif"
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/ycbcr"
 )
 
 // avifDecodeVariants are the avifenc settings that TestAVIFDecodeAvifdec
@@ -101,9 +105,190 @@ func TestAVIFDecodeFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if strings.HasPrefix(filepath.Base(name), "sequence-") {
+				checkAVIFSequence(t, data)
+				return
+			}
 			checkAVIFDecode(t, data)
 		})
 	}
+}
+
+// avifSequenceVariants are the avifenc settings that
+// TestAVIFDecodeAllSequences encodes the sequences of the corpus with: 8
+// bits with a key frame every two frames, repeated twice, in a timescale
+// of milliseconds; 10 bits premultiplied, repeated without end; and
+// monochrome, played once.
+var avifSequenceVariants = []struct {
+	name string
+	args []string
+	ms   bool // the durations of the frames, in a timescale of 1000
+}{
+	{"8-bit-keyframes", []string{"-d", "8", "-y", "420", "-k", "2", "--repetition-count", "2", "--timescale", "1000"}, true},
+	{"10-bit-premultiplied", []string{"-d", "10", "-y", "420", "--premultiply", "--fps", "25"}, false},
+	{"monochrome", []string{"-d", "8", "-y", "400", "--repetition-count", "0"}, false},
+}
+
+// TestAVIFDecodeAllSequences encodes the canvases of each sequence of the
+// corpus with avifenc in each of avifSequenceVariants, and checks the
+// frames, durations and loop count that avif.DecodeAll returns against
+// avifdec, as checkAVIFSequence does. Each canvas that is opaque gets one
+// pixel of alpha 254, since avifenc writes every frame of a sequence
+// with alpha or none, as its first frame has it, and a frame of a
+// duration of 0 a duration of 1, which avifenc rejects.
+func TestAVIFDecodeAllSequences(t *testing.T) {
+	for _, s := range imagetest.Sequences() {
+		canvases := s.Canvases()
+		for _, v := range avifSequenceVariants {
+			t.Run(s.Name+"/"+v.name, func(t *testing.T) {
+				dir := t.TempDir()
+				args := append([]string{"-s", "8", "-q", "50", "--creation-time", "1", "--modification-time", "1"}, v.args...)
+				for i, c := range canvases {
+					if c.Opaque() {
+						c.Pix[3] = 254
+					}
+					if v.ms {
+						args = append(args, "--duration", fmt.Sprint(max(s.Frames[i].DurationMS, 1)))
+					}
+					args = append(args, writeInputPNG(t, dir, fmt.Sprintf("in-%d.png", i), c))
+				}
+				avifenc.run(t, dir, append(args, "out.avif")...)
+				checkAVIFSequence(t, readFile(t, filepath.Join(dir, "out.avif")))
+			})
+		}
+	}
+}
+
+// checkAVIFSequence checks that avif.DecodeAll returns for the image
+// sequence data, frame by frame, the image that ycbcr.ToImage converts
+// the planes that avifdec --index all decodes to, with the alpha planes
+// that it decodes from the samples of the alpha track, wrapped in a
+// sequence of their own, and the durations and the repeat count that
+// avifdec --info reports, and that avif.Decode and avif.DecodeConfig
+// return an UnsupportedError for it.
+func checkAVIFSequence(t *testing.T, data []byte) {
+	t.Helper()
+	f, err := heif.Read(bytes.NewReader(data), heif.WithSequence)
+	if err != nil || f.Sequence == nil {
+		t.Fatalf("heif.Read: %+v, %v; want a sequence", f, err)
+	}
+	s := f.Sequence
+	cc := sequenceHeader(t, s.Color.Samples[0].Data).ColorConfig
+	var colr *ycbcr.Description
+	if n := s.Color.Color; n != nil {
+		colr = &ycbcr.Description{ColourPrimaries: n.ColourPrimaries, TransferCharacteristics: n.TransferCharacteristics, MatrixCoefficients: n.MatrixCoefficients, FullRange: n.FullRange}
+	}
+	d := ycbcr.Describe(ycbcr.Description{
+		ColourPrimaries:         uint16(cc.ColorPrimaries),
+		TransferCharacteristics: uint16(cc.TransferCharacteristics),
+		MatrixCoefficients:      uint16(cc.MatrixCoefficients),
+		FullRange:               cc.ColorRange,
+	}, colr)
+	color := avifdecFrames(t, data)
+	var alpha []*ycbcr.Planes
+	if a := s.Alpha; a != nil {
+		var units [][]byte
+		for _, sm := range a.Samples {
+			units = append(units, sm.Data)
+		}
+		alpha = avifdecFrames(t, av1SequenceAVIF(sequenceHeader(t, a.Samples[0].Data), int(a.Width), int(a.Height), units))
+		if len(alpha) != len(color) {
+			t.Fatalf("avifdec decoded %d alpha frames and %d colour frames", len(alpha), len(color))
+		}
+	}
+
+	got, err := avif.DecodeAll(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	if len(got.Frames) != len(color) {
+		t.Fatalf("DecodeAll returned %d frames, avifdec %d", len(got.Frames), len(color))
+	}
+	info := avifdecInfo(t, data)
+	if got.LoopCount != info.loopCount {
+		t.Errorf("LoopCount %d, want %d for avifdec's repeat count", got.LoopCount, info.loopCount)
+	}
+	for i, fr := range got.Frames {
+		var ap *ycbcr.Planes
+		if alpha != nil {
+			ap = alpha[i]
+		}
+		want, err := ycbcr.ToImage(color[i], d, ap, s.Premultiplied)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sameImage(fr.Image, want); err != nil {
+			t.Errorf("frame %d against avifdec: %v", i, err)
+		}
+		if fr.Image.ColorModel() != got.Config.ColorModel || fr.Image.Bounds() != image.Rect(0, 0, got.Config.Width, got.Config.Height) {
+			t.Errorf("frame %d of %v with %v, want the Config %+v", i, fr.Image.Bounds(), fr.Image.ColorModel(), got.Config)
+		}
+		if i < len(info.durations) && fr.Duration != info.durations[i] {
+			t.Errorf("frame %d of duration %v, want %v", i, fr.Duration, info.durations[i])
+		}
+	}
+	if len(info.durations) != len(got.Frames) {
+		t.Errorf("avifdec --info reported %d durations for %d frames", len(info.durations), len(got.Frames))
+	}
+	var ue avif.UnsupportedError
+	if _, err := avif.Decode(bytes.NewReader(data)); !errors.As(err, &ue) {
+		t.Errorf("Decode: %v, want an UnsupportedError", err)
+	}
+	if _, err := avif.DecodeConfig(bytes.NewReader(data)); !errors.As(err, &ue) {
+		t.Errorf("DecodeConfig: %v, want an UnsupportedError", err)
+	}
+}
+
+// avifSequenceInfo is what avifdec --info reports of an image sequence:
+// the loop count that its repeat count gives, as avif.Animation counts
+// it, and the duration of each frame.
+type avifSequenceInfo struct {
+	loopCount int
+	durations []time.Duration
+}
+
+// avifdecInfo runs avifdec --info on the image sequence data. avifdec
+// prints the timescale ("N timescales per second"), each frame's
+// duration in it ("[duration S (D timescales)]"), and the repeat count,
+// the number of times the sequence is played after the first, or
+// "Infinite".
+func avifdecInfo(tb testing.TB, data []byte) avifSequenceInfo {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeFile(tb, dir, "in.avif", data)
+	out := string(avifdec.run(tb, dir, "--info", "in.avif"))
+	var info avifSequenceInfo
+	var timescale uint64
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "* Repeat Count"):
+			_, v, _ := strings.Cut(line, ":")
+			v = strings.TrimSpace(v)
+			if v == "Infinite" {
+				info.loopCount = 0
+				break
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				tb.Fatalf("avifdec repeat count %q", v)
+			}
+			info.loopCount = n + 1
+		case strings.Contains(line, "timescales per second"):
+			if _, err := fmt.Sscanf(line, "* %d timescales per second", &timescale); err != nil {
+				tb.Fatalf("avifdec timescale %q: %v", line, err)
+			}
+		case strings.HasPrefix(line, "* Decoded frame"):
+			_, rest, _ := strings.Cut(line, "[duration ")
+			_, rest, _ = strings.Cut(rest, "(")
+			var d uint64
+			if _, err := fmt.Sscanf(rest, "%d timescales", &d); err != nil || timescale == 0 {
+				tb.Fatalf("avifdec frame %q: %v", line, err)
+			}
+			info.durations = append(info.durations, time.Duration((d*uint64(time.Second)+timescale/2)/timescale))
+		}
+	}
+	return info
 }
 
 // checkAVIFDecode checks that avif.Decode and avif.DecodeConfig return
