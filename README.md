@@ -518,6 +518,8 @@ The tests check the 24 bytes and the 512 KiB on frames that use superres, loop r
 
 A file of a few hundred bytes can declare a frame of 2<sup>26</sup> luma samples, which `avif.Decode` would take up to 4.5 GiB to decode. A caller decoding untrusted input therefore limits the bytes it reads and checks the size of the frame from `DecodeFrameConfig`, rounded up, against its budget at 64 bytes per pixel and 1 MiB before calling `Decode`, giving it the bytes that `DecodeFrameConfig` read, as the package example shows.
 
+`avif.DecodeAll` reads, checks and allocates what `avif.Decode` does, with the same limits, and copies besides the ICC profile, Exif and XMP of the file, each of which it checks against the bound of 16 MiB before it allocates anything for it, so that what it allocates more is no larger than the file. A caller budgets it as it budgets `Decode`, counting the bytes it reads twice.
+
 `avif.Encode` takes time and memory in proportion to the pixels of the image it is given, which the caller controls. It rejects a nil image, or one outside 1 × 1 to 65536 × 65536, with a `FormatError` before allocating anything. On one goroutine it allocates about 13 bytes per pixel in all for an opaque image, and about 18 for one with alpha, which it codes as a second frame, besides the 2 MiB of scratch space of each goroutine more that the AV1 encoder searches in.
 
 The AV1 encoder lays the frame out in whole superblocks of 16-bit samples, so where an `int` is 32 bits `avif.Encode` returns an `UnsupportedError`, before allocating anything, for an image whose sides, rounded up to multiples of 128, hold 2<sup>30</sup> samples or more; nothing is rejected where an `int` is 64 bits.
