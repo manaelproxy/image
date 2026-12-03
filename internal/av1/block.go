@@ -274,7 +274,7 @@ type cdfs struct {
 	// comp_bwdref and comp_bwdref_p1, each by the context and then the
 	// element, compound_mode, comp_group_idx, compound_idx, new_mv,
 	// compound_type, wedge_index, zero_mv, ref_mv, drl_mode,
-	// interp_filter, use_obmc, interintra, interintra_mode,
+	// interp_filter, motion_mode, use_obmc, interintra, interintra_mode,
 	// wedge_interintra and seg_id_predicted.
 	yMode              [blockSizeGroups][intraModes + 1]uint16
 	isInter            [isInterContexts][3]uint16
@@ -295,6 +295,7 @@ type cdfs struct {
 	refMV              [refMVContexts][3]uint16
 	drlMode            [drlModeContexts][3]uint16
 	interpFilter       [interpFilterContexts][interpFilters + 1]uint16
+	motionMode         [blockSizes][motionModes + 1]uint16
 	useOBMC            [blockSizes][3]uint16
 	interIntra         [blockSizeGroups - 1][3]uint16
 	interIntraMode     [blockSizeGroups - 1][interIntraModes + 1]uint16

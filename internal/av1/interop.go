@@ -150,9 +150,11 @@ func EncodeVariedQMatrix(img image.Image, baseQIdx uint8, seed uint64, qmY, qmUV
 // those that use skip mode, and Wedge and DiffWtd those that predict
 // with COMPOUND_WEDGE and COMPOUND_DIFFWTD; InterIntraModes counts the
 // blocks with inter-intra prediction by interintra_mode, and
-// WedgeInterIntra those of them that blend with a wedge. It counts a block that uses intra block
-// copy or a transform size tree of an inter frame under IntraBC and
-// TxfmSplit.
+// WedgeInterIntra those of them that blend with a wedge; OBMC counts the
+// blocks of motion_mode OBMC, and MotionModeOBMC those of them that code
+// it with motion_mode rather than use_obmc. It counts a block that uses
+// intra block copy or a transform size tree of an inter frame under
+// IntraBC and TxfmSplit.
 type IntraToolUse struct {
 	FilterIntra, CFL, EdgeFilter, Palette, IntraBC int
 	Segment, DeltaQ, DeltaLF                       int
@@ -169,6 +171,7 @@ type IntraToolUse struct {
 	Wedge, DiffWtd                                 int
 	InterIntraModes                                [4]int
 	WedgeInterIntra                                int
+	OBMC, MotionModeOBMC                           int
 }
 
 // exported returns the counts of u as IntraToolUse.
@@ -181,7 +184,7 @@ func (u *intraToolUse) exported() IntraToolUse {
 		Inter: u.inter, InterModes: u.interModes, DualFilter: u.dualFilter, SegPredicted: u.segPredicted, Scaled: u.scaled,
 		Temporal: u.temporal, CompoundModes: u.compoundModes, Distance: u.distance, Unidirectional: u.unidirectional,
 		SkipMode: u.skipMode, Wedge: u.wedge, DiffWtd: u.diffWtd, InterIntraModes: u.interIntraModes,
-		WedgeInterIntra: u.wedgeInterIntra,
+		WedgeInterIntra: u.wedgeInterIntra, OBMC: u.obmc, MotionModeOBMC: u.motionModeOBMC,
 	}
 }
 
@@ -835,7 +838,12 @@ func (c *variedChooser) screenContentModes(t *tileCoder) {
 // difference, and a block of skip mode those of skip mode. One block in
 // three from 8 × 8 to 32 × 32 samples that predicts from one reference
 // frame blends its prediction with an intra prediction of a random
-// interintra_mode, by a random wedge or by the mode. The frames are split
+// interintra_mode, by a random wedge or by the mode. Three frames in four
+// set is_motion_mode_switchable, and half of them allow_warped_motion,
+// under which read_motion_mode() codes motion_mode rather than use_obmc
+// where the find warp samples process finds samples; one block in two
+// that predicts from one reference frame and for which the syntax codes
+// either uses OBMC. The frames are split
 // into 2 × 2 tiles where they have the superblocks for them. It returns
 // the sequence header, the temporal units, and what the frames decode
 // to, the reconstruction that writing them leaves. It is built only with
@@ -918,6 +926,7 @@ func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 	seq.EnableFilterIntra, seq.EnableIntraEdgeFilter = true, true
 	seq.EnableRefFrameMVs = true
 	seq.EnableJntComp, seq.EnableMaskedCompound = true, true
+	seq.EnableWarpedMotion = true
 	seq.EnableSuperres = mode == variedScaled
 	key := encoderFrameHeader(seq, baseQIdx, 1, 1, superresNum)
 	key.DisableFrameEndUpdateCDF = false
@@ -1020,6 +1029,8 @@ func encodeVariedInter(frames []image.Image, baseQIdx uint8, bitDepth int, seed 
 		h.ReferenceSelect = r.IntN(4) > 0
 		h.SkipModePresent = h.ReferenceSelect && r.IntN(3) > 0
 		h.InterpolationFilter, h.TxMode = Switchable, TxModeSelect
+		h.IsMotionModeSwitchable = r.IntN(4) > 0
+		h.AllowWarpedMotion = h.IsMotionModeSwitchable && r.IntN(2) == 0
 		h.Segmentation = SegmentationParams{}
 		switch (k - 1) % 7 {
 		case 0:
@@ -1262,6 +1273,7 @@ func (c *variedInterChooser) modes(t *tileCoder) {
 		b.mv[0] = c.mvDiff(t, b.mv[0])
 	}
 	variedInterIntra(r, t)
+	variedMotionMode(r, t)
 	for dir := range b.interpFilter {
 		b.interpFilter[dir] = InterpolationFilter(r.IntN(interpFilters))
 	}
@@ -1419,6 +1431,26 @@ func variedInterIntra(r *rand.Rand, t *tileCoder) {
 	}
 	b.interintra, b.interintraMode = true, interIntraMode(r.IntN(interIntraModes))
 	b.wedgeInterintra, b.wedgeIndex = r.IntN(2) == 0, r.IntN(wedgeTypes)
+}
+
+// variedMotionMode gives the current block, an inter block that
+// predicts from one reference frame without skip mode, whose mode,
+// motion vector and inter-intra prediction are chosen, motion_mode OBMC
+// one time in two where read_motion_mode() codes it.
+func variedMotionMode(r *rand.Rand, t *tileCoder) {
+	b := &t.b
+	if r.IntN(2) > 0 {
+		return
+	}
+	// The RefFrame[ 1 ] that read_ref_frames() and
+	// read_interintra_mode() set.
+	b.refFrame[1] = noneFrame
+	if b.interintra {
+		b.refFrame[1] = intraFrame
+	}
+	if t.readsMotionMode() {
+		b.motionMode = motionOBMC
+	}
 }
 
 // interTxSize gives the current block, an inter block, the transform

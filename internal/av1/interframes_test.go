@@ -14,7 +14,7 @@ import (
 // of the motion vector stack, motion vector differences, interpolation
 // filters and compound_type, or with skip mode where the frame allows
 // it, a block that predicts from one perhaps with inter-intra
-// prediction, with the segment, the transform sizes and the levels chosen at
+// prediction or OBMC, with the segment, the transform sizes and the levels chosen at
 // random among those the syntax can code.
 type interChooser struct{ randomChooser }
 
@@ -87,6 +87,7 @@ func (c *interChooser) modes(t *tileCoder) {
 		b.mv[0] = randomMVDiff(r, t, b.mv[0], 64)
 	}
 	chooseInterIntra(r, t)
+	chooseMotionMode(r, t)
 	for dir := range b.interpFilter {
 		b.interpFilter[dir] = InterpolationFilter(r.IntN(interpFilters))
 	}
@@ -237,6 +238,26 @@ func chooseInterIntra(r *rand.Rand, t *tileCoder) {
 	}
 	b.interintra, b.interintraMode = true, interIntraMode(r.IntN(interIntraModes))
 	b.wedgeInterintra, b.wedgeIndex = r.IntN(2) == 0, r.IntN(wedgeTypes)
+}
+
+// chooseMotionMode gives the current block, an inter block that predicts
+// from one reference frame without skip mode, whose mode, motion vector
+// and inter-intra prediction are chosen, motion_mode OBMC one time in two
+// where read_motion_mode() codes it.
+func chooseMotionMode(r *rand.Rand, t *tileCoder) {
+	b := &t.b
+	if r.IntN(2) > 0 {
+		return
+	}
+	// The RefFrame[ 1 ] that read_ref_frames() and
+	// read_interintra_mode() set.
+	b.refFrame[1] = noneFrame
+	if b.interintra {
+		b.refFrame[1] = intraFrame
+	}
+	if t.readsMotionMode() {
+		b.motionMode = motionOBMC
+	}
 }
 
 // interSegment gives the current block of an inter frame, whose skip

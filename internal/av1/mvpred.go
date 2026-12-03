@@ -666,6 +666,107 @@ func (t *tileCoder) hasOverlappableCandidates() bool {
 	return false
 }
 
+// leastSquaresSamplesMax is LEAST_SQUARES_SAMPLES_MAX of Section 3, the
+// most candidates that the find warp samples process scans.
+const leastSquaresSamplesMax = 8
+
+// warpSamples is the state of the find warp samples process of Section
+// 7.10.4 for the current block: NumSamples, NumSamplesScanned, and
+// CandList, whose first NumSamples entries hold the source and
+// destination positions of a sample, in units of 1/8 luma sample.
+type warpSamples struct {
+	n, scanned int
+	cands      [leastSquaresSamplesMax][4]int
+}
+
+// findWarpSamples is the find warp samples process of Section 7.10.4
+// for the current block, whose RefFrame and Mv are set: it scans the
+// blocks above, to the left, above and to the left and, for a block of
+// up to 64 samples each way, above and to the right that predict from
+// RefFrame[ 0 ] alone, and leaves in t.warp those whose motion vectors
+// are close enough to Mv[ 0 ], or the first of them if none is.
+func (t *tileCoder) findWarpSamples() {
+	f, b := t.f, &t.b
+	t.warp = warpSamples{}
+	w4, h4 := int(numW4[b.miSize]), int(numH4[b.miSize])
+	doTopLeft, doTopRight := true, true
+	if b.availU {
+		srcW := int(numW4[f.miSizes[t.mi(b.miRow-1, b.miCol)]])
+		if w4 <= srcW {
+			colOffset := -(b.miCol & (srcW - 1))
+			if colOffset < 0 {
+				doTopLeft = false
+			}
+			if colOffset+srcW > w4 {
+				doTopRight = false
+			}
+			t.addSample(-1, 0)
+		} else {
+			for i, step := 0, 0; i < min(w4, f.miCols-b.miCol); i += step {
+				step = min(w4, int(numW4[f.miSizes[t.mi(b.miRow-1, b.miCol+i)]]))
+				t.addSample(-1, i)
+			}
+		}
+	}
+	if b.availL {
+		srcH := int(numH4[f.miSizes[t.mi(b.miRow, b.miCol-1)]])
+		if h4 <= srcH {
+			if b.miRow&(srcH-1) != 0 {
+				// rowOffset is less than 0.
+				doTopLeft = false
+			}
+			t.addSample(0, -1)
+		} else {
+			for i, step := 0, 0; i < min(h4, f.miRows-b.miRow); i += step {
+				step = min(h4, int(numH4[f.miSizes[t.mi(b.miRow+i, b.miCol-1)]]))
+				t.addSample(i, -1)
+			}
+		}
+	}
+	if doTopLeft {
+		t.addSample(-1, -1)
+	}
+	if doTopRight && max(w4, h4) <= 16 {
+		t.addSample(-1, w4)
+	}
+	if t.warp.n == 0 && t.warp.scanned > 0 {
+		t.warp.n = 1
+	}
+}
+
+// addSample is the add sample process of Section 7.10.4.2 for the block
+// deltaRow and deltaCol mode info units from the current block.
+func (t *tileCoder) addSample(deltaRow, deltaCol int) {
+	f, b, w := t.f, &t.b, &t.warp
+	if w.scanned >= leastSquaresSamplesMax {
+		return
+	}
+	mvRow, mvCol := b.miRow+deltaRow, b.miCol+deltaCol
+	if !t.isInside(mvRow, mvCol) {
+		return
+	}
+	if r := &f.refs[t.mi(mvRow, mvCol)]; !r.written || r.refFrame[0] != b.refFrame[0] || r.refFrame[1] != noneFrame {
+		return
+	}
+	candSz := f.miSizes[t.mi(mvRow, mvCol)]
+	candW4, candH4 := int(numW4[candSz]), int(numH4[candSz])
+	candRow, candCol := mvRow&^(candH4-1), mvCol&^(candW4-1)
+	midY, midX := candRow*4+candH4*2-1, candCol*4+candW4*2-1
+	threshold := min(max(blockWidth(b.miSize), blockHeight(b.miSize), 16), 112)
+	mv := f.refs[t.mi(candRow, candCol)].mv[0]
+	mvDiffRow := absInt(int(mv[0]) - int(b.mv[0][0]))
+	mvDiffCol := absInt(int(mv[1]) - int(b.mv[0][1]))
+	valid := mvDiffRow+mvDiffCol <= threshold
+	w.scanned++
+	if !valid && w.scanned > 1 {
+		return
+	}
+	w.cands[w.n] = [4]int{midY * 8, midX * 8, midY*8 + int(mv[0]), midX*8 + int(mv[1])}
+	if valid {
+		w.n++
+	}
+}
+
 // readMV codes read_mv( ref ), Section 5.11.31, with the CDFs of MvCtx
 // ctx, and returns Mv[ ref ]: pred plus the difference that it codes,
 // which when writing is that between b.mv[ ref ] and pred.

@@ -1609,8 +1609,7 @@ func imageSamples(m image.Image) *ycbcr.Planes {
 // tools that av1.Decoder does not decode yet, with the issue that will
 // decode each: TestAV1DecodeArgon skips a stream that uses one.
 var argonUnsupported = map[av1.UnsupportedError]string{
-	"overlapped block motion compensation": "#326",
-	"warped motion":                        "#327",
+	"warped motion": "#327",
 }
 
 // TestAV1DecodeArgon decodes every stream of the Argon conformance suite
@@ -1621,7 +1620,7 @@ var argonUnsupported = map[av1.UnsupportedError]string{
 // argonUnsupported is skipped once the decoder reaches it; every other
 // stream must match. It logs how many of the streams that match use
 // compound prediction, COMPOUND_DISTANCE, skip mode, masked compound
-// prediction and inter-intra prediction.
+// prediction, inter-intra prediction and OBMC.
 func TestAV1DecodeArgon(t *testing.T) {
 	dir := argonDir(t)
 	streams, md5s := argonStreams(t)
@@ -1629,12 +1628,12 @@ func TestAV1DecodeArgon(t *testing.T) {
 		mu                           sync.Mutex
 		matched                      int
 		compound, distance, skipMode int
-		masked, interIntra           int
+		masked, interIntra, obmc     int
 		skipped                      = map[av1.UnsupportedError]int{}
 	)
 	t.Cleanup(func() {
-		t.Logf("%d streams match their MD5, %d of them with compound prediction, %d with COMPOUND_DISTANCE, %d with skip mode, %d with masked compound prediction and %d with inter-intra prediction; skipped for %v",
-			matched, compound, distance, skipMode, masked, interIntra, skipped)
+		t.Logf("%d streams match their MD5, %d of them with compound prediction, %d with COMPOUND_DISTANCE, %d with skip mode, %d with masked compound prediction, %d with inter-intra prediction and %d with OBMC; skipped for %v",
+			matched, compound, distance, skipMode, masked, interIntra, obmc, skipped)
 	})
 	for i, name := range streams {
 		t.Run(name, func(t *testing.T) {
@@ -1694,6 +1693,7 @@ func TestAV1DecodeArgon(t *testing.T) {
 				ii += c
 			}
 			interIntra += b2i(ii > 0)
+			obmc += b2i(u.OBMC > 0)
 			mu.Unlock()
 		})
 	}
@@ -1796,9 +1796,10 @@ func hashRawVideo(w hash.Hash, p *ycbcr.Planes) {
 // av1CompoundOptions keeps, with the frames that lag-in-frames lets
 // libaom code before those it shows, which predict from later frames,
 // and one-sided compound prediction, inter-intra prediction, which
-// av1MaskedOptions keeps, and the inter prediction tools that
-// av1.Decoder does not decode: OBMC, warped and global motion. They
-// enable temporal motion vectors, which av1.Decoder decodes.
+// av1MaskedOptions keeps, OBMC, which av1OBMCOptions keeps, and the
+// inter prediction tools that av1.Decoder does not decode: warped and
+// global motion. They enable temporal motion vectors, which av1.Decoder
+// decodes.
 var av1InterOptions = []string{
 	"-a", "auto-alt-ref=0", "-a", "enable-onesided-comp=0", "-a", "enable-ref-frame-mvs=1",
 	"-a", "enable-obmc=0", "-a", "enable-warped-motion=0", "-a", "enable-global-motion=0",
@@ -1922,9 +1923,9 @@ func TestAV1DecodeInterAvifenc(t *testing.T) {
 
 // av1CompoundOptions are the options of libaom, which avifenc passes it,
 // that leave out of an image sequence the inter prediction tools that
-// av1.Decoder does not decode, OBMC, warped and global motion, and
-// inter-intra prediction and masked compound prediction, which
-// av1MaskedOptions keeps, but keep the frames that lag-in-frames lets
+// av1.Decoder does not decode, warped and global motion, and inter-intra
+// prediction and masked compound prediction, which av1MaskedOptions
+// keeps, and OBMC, which av1OBMCOptions keeps, but keep the frames that lag-in-frames lets
 // libaom code before those it shows, which predict from later frames,
 // compound prediction from reference frames on both sides of a frame and
 // on one side, its distance weights, and temporal motion vectors.
@@ -2096,6 +2097,70 @@ func TestAV1DecodeMaskedCompoundAvifenc(t *testing.T) {
 		if n == 0 {
 			t.Errorf("no block with inter-intra prediction of interintra_mode %d", i)
 		}
+	}
+}
+
+// av1OBMCOptions are av1MaskedOptions with OBMC, which libaom chooses
+// for blocks that predict from one reference frame at speed 3 and
+// slower.
+var av1OBMCOptions = []string{
+	"-a", "enable-onesided-comp=1", "-a", "enable-dist-wtd-comp=1", "-a", "enable-masked-comp=1",
+	"-a", "enable-diff-wtd-comp=1", "-a", "enable-interinter-wedge=1",
+	"-a", "enable-interintra-comp=1", "-a", "enable-smooth-interintra=1", "-a", "enable-interintra-wedge=1",
+	"-a", "enable-ref-frame-mvs=1", "-a", "enable-obmc=1", "-a", "enable-warped-motion=0",
+	"-a", "enable-global-motion=0",
+}
+
+// TestAV1DecodeOBMCAvifenc is TestAV1DecodeMaskedCompoundAvifenc with
+// av1OBMCOptions, at speed 3 rather than 6, since libaom tries OBMC only
+// at speed 3 and slower: every frame of the image sequences that avifenc
+// (libaom) encodes with OBMC must equal what avifdec --index all (dav1d)
+// decodes, and blocks of motion_mode OBMC must appear in every sequence.
+func TestAV1DecodeOBMCAvifenc(t *testing.T) {
+	var src image.Image
+	for _, c := range imagetest.Corpus() {
+		if c.Name == "photo-rgba" {
+			src = c.Image
+		}
+	}
+	if src == nil {
+		t.Fatal("no photo-rgba in the corpus")
+	}
+	frames := panFrames(src, 12, 3, 2)
+	for _, c := range []struct {
+		name string
+		opts []string
+	}{
+		{"420", []string{"-y", "420"}},
+		{"420-10-bit", []string{"-y", "420", "-d", "10"}},
+		{"400", []string{"-y", "400"}},
+		{"400-10-bit", []string{"-y", "400", "-d", "10"}},
+		{"slow", []string{"-y", "420", "-s", "2", "-q", "70"}},
+		{"tiles", []string{"-y", "420", "--tilerowslog2", "1", "--tilecolslog2", "1"}},
+		{"q20", []string{"-y", "420", "-q", "20"}},
+		{"q90", []string{"-y", "420", "-q", "90"}},
+		{"s0", []string{"-y", "420", "-s", "0"}},
+		{"s1-10-bit", []string{"-y", "420", "-d", "10", "-s", "1"}},
+		{"s0-400-10-bit", []string{"-y", "400", "-d", "10", "-s", "0", "-q", "70"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			opts := append(append([]string{"-q", "50", "-s", "3"}, c.opts...), av1OBMCOptions...)
+			data := avifencEncodeFrames(t, frames, opts...)
+			got, u := decodeAV1Sequence(t, av1Samples(t, data))
+			want := avifdecFrames(t, data)
+			if len(got) != len(want) {
+				t.Fatalf("%d frames output, avifdec wrote %d", len(got), len(want))
+			}
+			for i := range got {
+				if diff := compareSamples(got[i], want[i]); diff != "" {
+					t.Errorf("frame %d: %s", i, diff)
+				}
+			}
+			t.Logf("%d inter blocks, %d with OBMC", u.Inter, u.OBMC)
+			if u.OBMC == 0 {
+				t.Error("no block with OBMC")
+			}
+		})
 	}
 }
 
@@ -2340,6 +2405,8 @@ func decodeVariedInter(t *testing.T, encode func([]image.Image, uint8, int, uint
 							use.InterIntraModes[i] += n
 						}
 						use.WedgeInterIntra += u.WedgeInterIntra
+						use.OBMC += u.OBMC
+						use.MotionModeOBMC += u.MotionModeOBMC
 					})
 				}
 			}
@@ -2362,6 +2429,7 @@ func checkVariedInterUse(t *testing.T, use *av1.IntraToolUse) {
 		{"chroma from luma", use.CFL}, {"filter intra", use.FilterIntra}, {"txfm_split", use.TxfmSplit},
 		{"COMPOUND_DISTANCE", use.Distance}, {"two reference frames on the same side", use.Unidirectional}, {"skip mode", use.SkipMode},
 		{"COMPOUND_WEDGE", use.Wedge}, {"COMPOUND_DIFFWTD", use.DiffWtd}, {"inter-intra prediction with a wedge", use.WedgeInterIntra},
+		{"OBMC", use.OBMC}, {"OBMC coded by motion_mode", use.MotionModeOBMC},
 	} {
 		if u.n == 0 {
 			t.Errorf("no block used %s", u.name)

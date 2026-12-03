@@ -20,7 +20,10 @@
 
 package av1
 
-import "testing"
+import (
+	"math/rand/v2"
+	"testing"
+)
 
 // TestLowerMVPrecision checks the lower precision process of Section
 // 7.10.2.10: with force_integer_mv it rounds to whole samples, halves
@@ -129,5 +132,161 @@ func TestSetupGlobalMV(t *testing.T) {
 				t.Errorf("%v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestFindWarpSamples checks the find warp samples process of Section
+// 7.10.4 against its literal transcription in refFindWarpSamples, for
+// blocks of 8 × 8 luma samples or more among blocks of random partitions,
+// some not yet written, that predict from one reference frame or two, or
+// are intra or inter-intra, with motion vectors near or far from that
+// of the block, in frames and tiles that end at the block or past it.
+// Every number of samples must be reached, and the case where only a
+// sample whose motion vector is too far is found.
+func TestFindWarpSamples(t *testing.T) {
+	r := rand.New(rand.NewPCG(13, 14))
+	sizeOf := func(w4, h4 int) blockSize {
+		for s := range blockSizes {
+			if int(numW4[s]) == w4 && int(numH4[s]) == h4 {
+				return s
+			}
+		}
+		panic("no block size")
+	}
+	var counts [leastSquaresSamplesMax + 1]int
+	farOnly := 0
+	for i := range 3000 {
+		miCols, miRows := 2*(4+r.IntN(29)), 2*(4+r.IntN(29))
+		fr := &refWarpFrame{miRows: miRows, miCols: miCols, miRowEnd: miRows, miColEnd: miCols}
+		fr.miSizes = make([][]blockSize, miRows)
+		fr.refFrames = make([][][2]int8, miRows)
+		fr.written = make([][]bool, miRows)
+		fr.mvs = make([][][2]motionVector, miRows)
+		for row := range miRows {
+			fr.miSizes[row] = make([]blockSize, miCols)
+			fr.refFrames[row] = make([][2]int8, miCols)
+			fr.written[row] = make([]bool, miCols)
+			fr.mvs[row] = make([][2]motionVector, miCols)
+		}
+		base := motionVector{int32(r.IntN(256) - 128), int32(r.IntN(256) - 128)}
+		spread := []int32{8, 32, 128}[i%3]
+		type placed struct{ row, col int }
+		var blocks []placed
+		var place func(row, col, w4, h4 int)
+		place = func(row, col, w4, h4 int) {
+			if row >= miRows || col >= miCols {
+				return
+			}
+			switch {
+			case w4 == h4 && w4 > 1 && r.IntN(4) > 0:
+				n := w4 / 2
+				place(row, col, n, n)
+				place(row, col+n, n, n)
+				place(row+n, col, n, n)
+				place(row+n, col+n, n, n)
+				return
+			case w4 == h4 && w4 > 1 && r.IntN(2) == 0:
+				place(row, col, w4, h4/2)
+				place(row+h4/2, col, w4, h4/2)
+				return
+			case w4 == h4 && w4 > 1 && r.IntN(2) == 0:
+				place(row, col, w4/2, h4)
+				place(row, col+w4/2, w4/2, h4)
+				return
+			}
+			size := sizeOf(w4, h4)
+			ref := [2]int8{lastFrame, noneFrame}
+			if r.IntN(4) == 0 {
+				ref[0] = goldenFrame
+			}
+			switch r.IntN(8) {
+			case 0:
+				ref = [2]int8{intraFrame, noneFrame}
+			case 1:
+				ref[1] = int8(bwdrefFrame + r.IntN(3))
+			case 2:
+				ref[1] = intraFrame
+			}
+			mv := motionVector{base[0] + r.Int32N(2*spread+1) - spread, base[1] + r.Int32N(2*spread+1) - spread}
+			written := r.IntN(8) > 0
+			for y := row; y < min(row+h4, miRows); y++ {
+				for x := col; x < min(col+w4, miCols); x++ {
+					fr.miSizes[y][x], fr.refFrames[y][x], fr.written[y][x] = size, ref, written
+					fr.mvs[y][x][0] = mv
+				}
+			}
+			if w4 >= 2 && h4 >= 2 {
+				blocks = append(blocks, placed{row, col})
+			}
+		}
+		for row := 0; row < miRows; row += 32 {
+			for col := 0; col < miCols; col += 32 {
+				place(row, col, 32, 32)
+			}
+		}
+		if len(blocks) == 0 {
+			continue
+		}
+		// The largest block one time in four, so that blocks of 128
+		// samples, whose threshold Clip3() bounds, are among them.
+		cur := blocks[r.IntN(len(blocks))]
+		if r.IntN(4) == 0 {
+			for _, p := range blocks {
+				if numW4[fr.miSizes[p.row][p.col]]+numH4[fr.miSizes[p.row][p.col]] > numW4[fr.miSizes[cur.row][cur.col]]+numH4[fr.miSizes[cur.row][cur.col]] {
+					cur = p
+				}
+			}
+		}
+		fr.miRow, fr.miCol, fr.miSize = cur.row, cur.col, fr.miSizes[cur.row][cur.col]
+		if r.IntN(3) == 0 {
+			// A tile of superblocks of 64 × 64 samples that starts at the
+			// block's superblock and ends one past it.
+			fr.miRowStart, fr.miColStart = cur.row&^15, cur.col&^15
+			fr.miRowEnd, fr.miColEnd = min(fr.miRowStart+32, miRows), min(fr.miColStart+32, miCols)
+		}
+		fr.refFrame = [2]int8{lastFrame, noneFrame}
+		if r.IntN(4) == 0 {
+			fr.refFrame[0] = goldenFrame
+		}
+		fr.mv[0] = motionVector{base[0] + r.Int32N(17) - 8, base[1] + r.Int32N(17) - 8}
+		isInside := func(row, col int) bool {
+			return col >= fr.miColStart && col < fr.miColEnd && row >= fr.miRowStart && row < fr.miRowEnd
+		}
+		fr.availU, fr.availL = isInside(fr.miRow-1, fr.miCol), isInside(fr.miRow, fr.miCol-1)
+
+		f := &frameState{miCols: miCols, miRows: miRows, refs: make([]miRef, miCols*miRows), miSizes: make([]blockSize, miCols*miRows)}
+		for row := range miRows {
+			for col := range miCols {
+				k := row*miCols + col
+				mv := fr.mvs[row][col][0]
+				f.miSizes[k] = fr.miSizes[row][col]
+				f.refs[k] = miRef{written: fr.written[row][col], refFrame: fr.refFrames[row][col], mv: [2][2]int16{{int16(mv[0]), int16(mv[1])}}}
+			}
+		}
+		tc := &tileCoder{f: f, miRowStart: fr.miRowStart, miRowEnd: fr.miRowEnd, miColStart: fr.miColStart, miColEnd: fr.miColEnd}
+		tc.b = block{miRow: fr.miRow, miCol: fr.miCol, miSize: fr.miSize, availU: fr.availU, availL: fr.availL, refFrame: fr.refFrame, mv: fr.mv}
+		tc.findWarpSamples()
+		n, scanned, cands := refFindWarpSamples(fr)
+		if tc.warp.n != n || tc.warp.scanned != scanned || tc.warp.cands != cands {
+			t.Fatalf("case %d, block size %d at %d, %d: NumSamples %d, NumSamplesScanned %d, CandList %v, want %d, %d, %v",
+				i, fr.miSize, fr.miCol, fr.miRow, tc.warp.n, tc.warp.scanned, tc.warp.cands, n, scanned, cands)
+		}
+		counts[n]++
+		if n == 1 && scanned > 0 {
+			d := cands[0]
+			mv := motionVector{int32(d[2] - d[0]), int32(d[3] - d[1])}
+			if max(mv[0]-fr.mv[0][0], fr.mv[0][0]-mv[0])+max(mv[1]-fr.mv[0][1], fr.mv[0][1]-mv[1]) > int32(min(max(blockWidth(fr.miSize), blockHeight(fr.miSize), 16), 112)) {
+				farOnly++
+			}
+		}
+	}
+	t.Logf("blocks by NumSamples %v, %d with only a sample too far", counts, farOnly)
+	for n, c := range counts {
+		if c == 0 {
+			t.Errorf("no block with NumSamples %d", n)
+		}
+	}
+	if farOnly == 0 {
+		t.Error("no block whose only sample is too far")
 	}
 }

@@ -28,10 +28,12 @@ package av1
 // blends with a wedge or by their difference; skip mode predicts so from
 // the two reference frames that skip_mode_params() chooses. A block that
 // predicts from one reference frame may blend its prediction with an
-// intra prediction. The syntax of the tools that later parts of the
-// decoder add, overlapped block motion compensation and warped motion,
-// is read where it is coded, and a block that uses one of them returns
-// an UnsupportedError; the writing direction codes that neither is used.
+// intra prediction, or with overlapped block motion compensation blend
+// it with predictions from the motion vectors of the blocks above and to
+// the left. The syntax of warped motion, which a later part of the
+// decoder adds, is read where it is coded, and a block that uses it
+// returns an UnsupportedError; the writing direction codes that it is
+// not used.
 // A reference frame may be of another size than the frame, as
 // frame_size_with_refs() and superres code it, which the inter
 // prediction scales.
@@ -40,6 +42,17 @@ package av1
 const (
 	noneFrame      = -1 // NONE
 	segLvlGlobalMV = 7  // SEG_LVL_GLOBALMV
+)
+
+// motionMode is motion_mode, Section 6.10.27.
+type motionMode uint8
+
+const (
+	motionSimple    motionMode = iota // SIMPLE
+	motionOBMC                        // OBMC
+	motionLocalWarp                   // LOCALWARP
+
+	motionModes = 3 // MOTION_MODES
 )
 
 // sizeGroup is Size_Group of Section 9.3, by block size.
@@ -318,6 +331,7 @@ func (t *tileCoder) interBlockModeInfo() {
 			u.interIntraModes[b.interintraMode]++
 			u.wedgeInterIntra += b2i(b.wedgeInterintra)
 		}
+		u.obmc += b2i(b.motionMode == motionOBMC)
 	}
 }
 
@@ -723,32 +737,57 @@ func (t *tileCoder) interIntra() {
 	}
 }
 
-// motionMode codes read_motion_mode( isCompound ), Section 5.11.27,
-// which reads use_obmc or motion_mode where the block may use overlapped
-// block motion compensation or local warped motion: not with skip mode,
-// compound prediction or inter-intra prediction. A block that uses
-// either returns an UnsupportedError, and so does one for which the
-// syntax reads motion_mode or use_obmc by the number of warp samples of
-// Section 7.10.4, which is that of warped motion; the writing direction
-// codes SIMPLE.
+// motionMode codes read_motion_mode( isCompound ), Section 5.11.27, and
+// sets motion_mode: SIMPLE where readsMotionMode finds that the syntax
+// codes none, and otherwise use_obmc, which selects OBMC or SIMPLE, or,
+// where the find warp samples process of Section 7.10.4 finds samples
+// and the frame allows local warped motion from the reference frame,
+// motion_mode. A block of LOCALWARP returns an UnsupportedError. When
+// writing, motion_mode is that of the block, which must be SIMPLE where
+// the syntax codes none and OBMC or SIMPLE where it codes use_obmc.
 func (t *tileCoder) motionMode() {
+	h, b := t.f.hdr, &t.b
+	want := b.motionMode
+	b.motionMode = motionSimple
+	if t.readsMotionMode() {
+		t.findWarpSamples()
+		if h.ForceIntegerMV || t.warp.n == 0 || !h.AllowWarpedMotion || t.isScaled(b.refFrame[0]) {
+			if t.symbol(t.cdf.useOBMC[b.miSize][:], b2i(want == motionOBMC)) == 1 {
+				b.motionMode = motionOBMC
+			}
+		} else {
+			b.motionMode = motionMode(t.symbol(t.cdf.motionMode[b.miSize][:], int(want)))
+			if t.uses != nil {
+				t.uses.motionModeOBMC += b2i(b.motionMode == motionOBMC)
+			}
+		}
+	}
+	if t.enc != nil && b.motionMode != want {
+		panic("av1: encoder chose a motion_mode the syntax cannot code")
+	}
+	if b.motionMode == motionLocalWarp {
+		t.err = UnsupportedError("warped motion")
+	}
+}
+
+// readsMotionMode reports whether read_motion_mode() of Section 5.11.27
+// codes use_obmc or motion_mode for the current block, whose RefFrame,
+// YMode and skip_mode are set: not with skip mode, compound prediction,
+// inter-intra prediction or global motion other than a translation that
+// warps a block of GLOBALMV, nor for a block smaller than 8 samples in
+// either direction, in a frame without is_motion_mode_switchable, or
+// without an inter block above or to the left, which the has
+// overlappable candidates process of Section 7.10.3 looks for.
+func (t *tileCoder) readsMotionMode() bool {
 	h, b := t.f.hdr, &t.b
 	switch {
 	case b.skipMode, !h.IsMotionModeSwitchable,
 		min(blockWidth(b.miSize), blockHeight(b.miSize)) < 8,
 		!h.ForceIntegerMV && (b.yMode == globalMV || b.yMode == globalGlobalMV) && h.GmType[b.refFrame[0]] > Translation,
-		t.isCompound(), b.refFrame[1] == intraFrame, !t.hasOverlappableCandidates():
-		return
-	case !h.ForceIntegerMV && h.AllowWarpedMotion && !t.isScaled(b.refFrame[0]):
-		// The syntax reads motion_mode unless NumSamples is 0, and
-		// use_obmc for a reference frame that is_scaled(), which local
-		// warped motion does not predict from.
-		t.err = UnsupportedError("warped motion")
-		return
+		t.isCompound(), b.refFrame[1] == intraFrame:
+		return false
 	}
-	if t.symbol(t.cdf.useOBMC[b.miSize][:], 0) == 1 {
-		t.err = UnsupportedError("overlapped block motion compensation")
-	}
+	return t.hasOverlappableCandidates()
 }
 
 // compoundType codes read_compound_type( isCompound ), Section 5.11.29,
