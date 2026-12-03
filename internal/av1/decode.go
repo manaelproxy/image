@@ -98,8 +98,10 @@ func (m *Image) Decode() (*ycbcr.Planes, error) {
 // temporal unit with a sequence header and a key frame.
 //
 // It keeps up to eight reference frames, each of the samples of its
-// frame, two bytes for each, and what Section 7.20 saves with them, and
-// decodes each frame as Decode does.
+// frame, two bytes for each, and what Section 7.20 saves with them, at
+// most 4 bytes for each luma sample of the frame with its sides rounded
+// up to multiples of 128 and 32 KiB more, and decodes each frame as
+// Decode does, allocating at most what Decode allocates for it.
 type Stream struct {
 	d streamDecoder
 }

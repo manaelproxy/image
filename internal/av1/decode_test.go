@@ -299,3 +299,89 @@ func TestDecodeMemory(t *testing.T) {
 		}
 	}
 }
+
+// maxRefBytes is the most that each reference frame that Stream keeps
+// holds for each luma sample of its frame whose sides are rounded up to
+// multiples of 128, and maxRefFixed what it holds besides, as the
+// documentation of Stream states: two bytes for each sample of the frame,
+// three for each luma sample at 4:2:0, the motion vectors that Section
+// 7.20 saves of each 8 × 8 block and the segment ids of each 4 × 4 block,
+// and the CDFs and the frame header.
+const (
+	maxRefBytes = 4
+	maxRefFixed = 32 << 10
+)
+
+// TestStreamMemory checks maxRefBytes and maxRefFixed on streams of a key
+// frame and eight inter frames, each saved into a slot of its own, so
+// that the eight slots hold eight frames: frames with segmentation, whose
+// segment ids are saved, and motion vectors, at 8 and 10 bits, of 4:2:0
+// samples and monochrome, large enough to show the cost per sample and
+// small enough to show the fixed cost. What the Stream holds once the
+// stream is decoded is measured after a collection, so that only the
+// reference frames count, and what decoding each temporal unit allocates
+// is checked against maxDecodeBytes and maxDecodeFixed, which bound
+// Image.Decode. The race detector moves more of the decoder's
+// values to the heap, so the test runs without it.
+func TestStreamMemory(t *testing.T) {
+	if raceEnabled {
+		t.Skip("measures allocations, which the race detector adds to")
+	}
+	for _, c := range []struct {
+		name          string
+		width, height int
+		bitDepth      int
+		mono, sb128   bool
+	}{
+		{"8-bit 4:2:0 264 × 136", 264, 136, 8, false, false},
+		{"10-bit 4:2:0 264 × 136 in 128 × 128 superblocks", 264, 136, 10, false, true},
+		{"8-bit monochrome 264 × 136", 264, 136, 8, true, false},
+		{"8-bit 4:2:0 16 × 16", 16, 16, 8, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			seq := interSequence(c.width, c.height, c.bitDepth, c.mono, func(s *SequenceHeader) { s.Use128x128Superblock = c.sb128 })
+			b := newInterStreamBuilder(t, seq, TileInfo{UniformSpacing: true}, 5)
+			for i := range numRefFrames {
+				h := b.interHeader()
+				h.RefreshFrameFlags = 1 << i
+				s := &h.Segmentation
+				*s = SegmentationParams{Enabled: true, UpdateMap: true, UpdateData: true}
+				s.FeatureEnabled[1][segLvlAltQ], s.FeatureData[1][segLvlAltQ] = true, 40
+				b.inter(h)
+			}
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			var s Stream
+			samples := uint64((c.width+127)&^127) * uint64((c.height+127)&^127)
+			for i, data := range b.units {
+				var b0, b1 runtime.MemStats
+				runtime.ReadMemStats(&b0)
+				if _, err := s.Decode(data); err != nil {
+					t.Fatalf("unit %d: %v", i, err)
+				}
+				runtime.ReadMemStats(&b1)
+				if n := b1.TotalAlloc - b0.TotalAlloc; n > maxDecodeBytes*samples+maxDecodeFixed {
+					t.Errorf("unit %d: Decode allocated %d bytes for %d samples of the frame rounded up to superblocks, want at most %d per sample and %d more", i, n, samples, maxDecodeBytes, maxDecodeFixed)
+				}
+			}
+			runtime.GC()
+			runtime.ReadMemStats(&after)
+			frames := map[*uint16]bool{}
+			for _, f := range s.d.frames {
+				if f.mvs == nil || f.segmentIDs == nil {
+					t.Fatal("a slot holds a frame without motion vectors or segment ids")
+				}
+				frames[&f.planes.Y[0]] = true
+			}
+			runtime.KeepAlive(b)
+			if len(frames) != numRefFrames {
+				t.Fatalf("the slots hold %d frames, want %d", len(frames), numRefFrames)
+			}
+			n := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+			if n > int64(numRefFrames*(maxRefBytes*samples+maxRefFixed)) {
+				t.Errorf("Stream holds %d bytes in %d reference frames of %d samples rounded up to superblocks, want at most %d per sample and %d more for each", n, numRefFrames, samples, maxRefBytes, maxRefFixed)
+			}
+		})
+	}
+}

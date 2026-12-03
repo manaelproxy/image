@@ -25,6 +25,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"reflect"
 	"slices"
 	"time"
@@ -207,17 +208,25 @@ func DecodeHDRConfig(r io.Reader) (HDRConfig, error) {
 // undo. An exif_tiff_header_offset past the end of its item returns a
 // FormatError.
 //
-// A sequence returns an UnsupportedError for more than 65536 samples, for
-// a sample entry with a 'clap', 'irot' or 'imir' box or a track header
-// with a matrix other than the identity, for an edit list other than one
-// edit of the whole media at the normal rate, for a sample that outputs
-// more than one frame or a frame of another size than its sample entry,
-// and for an alpha track whose samples differ in number or in duration
-// from the colour track's, or whose edit list does. It returns a FormatError for a first sample
-// that is not a sync sample, a sync sample that does not start with a
-// sequence header and a shown key frame, a sequence header that differs
-// from the first or from the 'av1C' box, a sample that outputs no frame,
-// and a 'ctts' box, which AV1-ISOBMFF Section 2.4 forbids.
+// A sequence returns an UnsupportedError for more than 65536 samples, or
+// where an int is 32 bits for frames of more pixels together than it
+// counts, for a sample entry with a 'clap', 'irot' or 'imir' box or a
+// track header with a matrix other than the identity, for an edit list
+// other than one edit of the whole media at the normal rate, for a sample
+// that outputs more than one frame or a frame of another size than its
+// sample entry, and for an alpha track whose samples differ in number or
+// in duration from the colour track's, or whose edit list does. It returns
+// a FormatError for a first sample that is not a sync sample, a sync
+// sample that does not start with a sequence header and a shown key frame,
+// a sequence header that differs from the first or from the 'av1C' box, a
+// sample that outputs no frame, and a 'ctts' box, which AV1-ISOBMFF
+// Section 2.4 forbids.
+//
+// DecodeAll holds every frame it returns, besides the reference frames of
+// a sequence, and a small file can declare many large frames;
+// DecodeAllConfig reports their number and their pixels, so that a
+// caller can check them against its budget first, as the package
+// documentation describes.
 func DecodeAll(r io.Reader) (*Animation, error) {
 	h, err := heif.Read(r, heif.WithSequence)
 	if err != nil {
@@ -246,10 +255,64 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 	}, nil
 }
 
-// decodeSequence decodes the image sequence of h, which heif.Read has
-// read with its metadata.
-func decodeSequence(h *heif.File) (*Animation, error) {
-	s := h.Sequence
+// DecodeAllConfig returns the colour model and size of the frames of an
+// AVIF file, their number and their pixels together without decoding
+// any of them, so that a caller can check them against its budget
+// before calling DecodeAll, as DecodeFrameConfig lets it before Decode.
+// A still file is reported as the one frame that DecodeAll returns for
+// it.
+//
+// DecodeAllConfig reads r to its end, as DecodeAll does, and reads and
+// checks the container, the sample tables and the metadata, and the
+// headers of the AV1 data of a still file or of the first sample of each
+// track of a sequence, as DecodeAll does before it decodes a frame. It
+// returns the errors that DecodeAll returns for them, the
+// UnsupportedError for more than 65536 samples among them, but decodes
+// no tile, so it allocates in proportion to the file and to the number
+// of samples, whatever the size of the frames. DecodeAll may still fail
+// on a file that DecodeAllConfig reads, on a frame that only decoding
+// finds malformed or unsupported, such as a sample after the first that
+// outputs no frame or one of another size.
+func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
+	h, err := heif.Read(r, heif.WithSequence)
+	if err != nil {
+		return AnimationConfig{}, convertError(err)
+	}
+	if h.Sequence != nil {
+		s, err := openSequence(h.Sequence)
+		if err != nil {
+			return AnimationConfig{}, err
+		}
+		n := len(h.Sequence.Color.Samples)
+		// openSequence has checked that the product fits in an int.
+		return AnimationConfig{Config: s.config, Frames: n, FramePixels: n * s.config.Width * s.config.Height}, nil
+	}
+	f, err := parse(h)
+	if err != nil {
+		return AnimationConfig{}, err
+	}
+	return AnimationConfig{Config: f.config(), Frames: 1, FramePixels: f.color.Header.UpscaledWidth * f.color.Header.FrameHeight}, nil
+}
+
+// sequence is what openSequence makes of an image sequence before any of
+// its frames is decoded: the decoders of its tracks, the colour
+// description that applies to the colour track, and the colour model and
+// size of the frames.
+type sequence struct {
+	color, alpha *track
+	description  ycbcr.Description
+	config       image.Config
+}
+
+// openSequence checks the first sample of each track of s, which
+// heif.Read has read, and the colour model of the frames, everything
+// that DecodeAll checks before it decodes a frame.
+func openSequence(s *heif.Sequence) (*sequence, error) {
+	// The frames of an Animation hold more pixels together than an int
+	// counts only where it is 32 bits, where they could not be held.
+	if uint64(len(s.Color.Samples))*uint64(s.Color.Width)*uint64(s.Color.Height) > math.MaxInt {
+		return nil, UnsupportedError("image sequence of more pixels than an int counts")
+	}
 	color, err := openTrack(&s.Color)
 	if err != nil {
 		return nil, err
@@ -290,8 +353,22 @@ func decodeSequence(h *heif.File) (*Animation, error) {
 	if err != nil {
 		return nil, convertError(err)
 	}
+	return &sequence{
+		color: color, alpha: alpha, description: desc,
+		config: image.Config{ColorModel: model, Width: int(s.Color.Width), Height: int(s.Color.Height)},
+	}, nil
+}
+
+// decodeSequence decodes the image sequence of h, which heif.Read has
+// read with its metadata.
+func decodeSequence(h *heif.File) (*Animation, error) {
+	sq, err := openSequence(h.Sequence)
+	if err != nil {
+		return nil, err
+	}
+	s := h.Sequence
 	a := &Animation{
-		Config:     image.Config{ColorModel: model, Width: int(s.Color.Width), Height: int(s.Color.Height)},
+		Config:     sq.config,
 		LoopCount:  s.LoopCount,
 		Frames:     make([]Frame, len(s.Color.Samples)),
 		ICCProfile: h.Metadata.ICCProfile,
@@ -299,17 +376,17 @@ func decodeSequence(h *heif.File) (*Animation, error) {
 		XMP:        h.Metadata.XMP,
 	}
 	for i := range a.Frames {
-		p, err := color.next(i)
+		p, err := sq.color.next(i)
 		if err != nil {
 			return nil, err
 		}
 		var ap *ycbcr.Planes
-		if alpha != nil {
-			if ap, err = alpha.next(i); err != nil {
+		if sq.alpha != nil {
+			if ap, err = sq.alpha.next(i); err != nil {
 				return nil, err
 			}
 		}
-		m, err := ycbcr.ToImage(p, desc, ap, s.Premultiplied)
+		m, err := ycbcr.ToImage(p, sq.description, ap, s.Premultiplied)
 		if err != nil {
 			return nil, convertError(err)
 		}

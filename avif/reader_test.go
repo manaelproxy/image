@@ -28,6 +28,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"math/bits"
 	"reflect"
 	"runtime"
@@ -866,16 +867,21 @@ func TestDecodeAllSequenceWriter(t *testing.T) {
 
 // TestDecodeAllSequenceErrors checks the errors that DecodeAll returns
 // for image sequences whose AV1 samples break what AV1-ISOBMFF and AVIF
-// require of a track, or that it does not decode.
+// require of a track, or that it does not decode, and that
+// DecodeAllConfig returns the same error for those that DecodeAll finds
+// before it decodes a frame, and reports the others' frames.
 func TestDecodeAllSequenceErrors(t *testing.T) {
 	other := readSequence(t, "sequence-monochrome.avif").Color.Samples[0]
 	for _, tc := range []struct {
 		name string
 		edit func(s *heif.Sequence)
 		want error
+		// config reports an error that DecodeAll finds before it
+		// decodes a frame, which DecodeAllConfig returns too.
+		config bool
 	}{
-		{"first sample not a sync sample", func(s *heif.Sequence) { s.Color.Samples[0].Sync = false }, FormatError("")},
-		{"sync sample without a sequence header", func(s *heif.Sequence) { s.Color.Samples[1].Sync = true }, FormatError("")},
+		{"first sample not a sync sample", func(s *heif.Sequence) { s.Color.Samples[0].Sync = false }, FormatError(""), true},
+		{"sync sample without a sequence header", func(s *heif.Sequence) { s.Color.Samples[1].Sync = true }, FormatError(""), false},
 		{"sync sample without a key frame", func(s *heif.Sequence) {
 			// The temporal delimiter and the sequence header of the
 			// first sample, before the inter frame of the second.
@@ -885,19 +891,19 @@ func TestDecodeAllSequenceErrors(t *testing.T) {
 				panic(fmt.Sprintf("first sample of %+v, %v", o.Header, err))
 			}
 			s.Color.Samples[1] = heif.Sample{Data: slices.Concat(first[:2+n], second[2:]), Duration: s.Color.Samples[1].Duration, Sync: true}
-		}, FormatError("")},
+		}, FormatError(""), false},
 		{"sequence header that changes", func(s *heif.Sequence) {
 			s.Color.Samples[1].Data, s.Color.Samples[1].Sync = other.Data, true
-		}, FormatError("")},
-		{"'av1C' of another level", func(s *heif.Sequence) { s.Color.Config.SeqLevelIdx0++ }, FormatError("")},
-		{"sample entry larger than the frames", func(s *heif.Sequence) { s.Color.Width++; s.Alpha.Width++ }, FormatError("")},
-		{"sample of no frame", func(s *heif.Sequence) { s.Color.Samples[1].Data = []byte{0x12, 0} }, FormatError("")},
+		}, FormatError(""), false},
+		{"'av1C' of another level", func(s *heif.Sequence) { s.Color.Config.SeqLevelIdx0++ }, FormatError(""), true},
+		{"sample entry larger than the frames", func(s *heif.Sequence) { s.Color.Width++; s.Alpha.Width++ }, FormatError(""), true},
+		{"sample of no frame", func(s *heif.Sequence) { s.Color.Samples[1].Data = []byte{0x12, 0} }, FormatError(""), false},
 		{"OBU past the end of a sample", func(s *heif.Sequence) {
 			d := s.Color.Samples[1].Data
 			s.Color.Samples[1].Data = d[:len(d)-1]
-		}, FormatError("")},
-		{"alpha sample of no frame", func(s *heif.Sequence) { s.Alpha.Samples[2].Data = []byte{0x12, 0} }, FormatError("")},
-		{"alpha first sample not a sync sample", func(s *heif.Sequence) { s.Alpha.Samples[0].Sync = false }, FormatError("")},
+		}, FormatError(""), false},
+		{"alpha sample of no frame", func(s *heif.Sequence) { s.Alpha.Samples[2].Data = []byte{0x12, 0} }, FormatError(""), false},
+		{"alpha first sample not a sync sample", func(s *heif.Sequence) { s.Alpha.Samples[0].Sync = false }, FormatError(""), true},
 		{"sample of two frames", func(s *heif.Sequence) {
 			// The sample of the third, without its temporal delimiter.
 			third := s.Color.Samples[2].Data
@@ -905,15 +911,25 @@ func TestDecodeAllSequenceErrors(t *testing.T) {
 				panic("sample without a temporal delimiter")
 			}
 			s.Color.Samples[1].Data = slices.Concat(s.Color.Samples[1].Data, third[2:])
-		}, UnsupportedError("")},
-		{"alpha samples of other durations", func(s *heif.Sequence) { s.Alpha.Samples[1].Duration++ }, UnsupportedError("")},
+		}, UnsupportedError(""), false},
+		{"alpha samples of other durations", func(s *heif.Sequence) { s.Alpha.Samples[1].Duration++ }, UnsupportedError(""), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := readSequence(t, "sequence-alpha.avif")
 			tc.edit(s)
-			_, err := DecodeAll(bytes.NewReader(writeSequence(s)))
+			data := writeSequence(s)
+			_, err := DecodeAll(bytes.NewReader(data))
 			if reflect.TypeOf(err) != reflect.TypeOf(tc.want) {
 				t.Errorf("DecodeAll: %v (%T), want a %T", err, err, tc.want)
+			}
+			c, cerr := DecodeAllConfig(bytes.NewReader(data))
+			switch {
+			case tc.config && cerr != err:
+				t.Errorf("DecodeAllConfig: %v, want the error of DecodeAll, %v", cerr, err)
+			case !tc.config && cerr != nil:
+				t.Errorf("DecodeAllConfig: %v, want the frames that DecodeAll would decode", cerr)
+			case !tc.config && c.Frames != len(s.Color.Samples):
+				t.Errorf("DecodeAllConfig reported %d frames, want %d", c.Frames, len(s.Color.Samples))
 			}
 		})
 	}
@@ -924,7 +940,7 @@ func TestDecodeAllSequenceErrors(t *testing.T) {
 // allows, with frame_size_override_flag (Section 5.9.2), below the
 // maximum size of the sequence header, which AV1-ISOBMFF Section 2.2.4
 // requires the sample entry to be, but which would not be of the size of
-// the Animation. The sequence is the first sample of
+// the Animation, and that DecodeAllConfig returns it too. The sequence is the first sample of
 // sequence-monochrome.avif, its key frame, with a maximum 16 samples
 // wider than the frame, and without its alpha track.
 func TestDecodeAllSequenceSmallerFrame(t *testing.T) {
@@ -961,10 +977,15 @@ func TestDecodeAllSequenceSmallerFrame(t *testing.T) {
 	}
 	s.Color.Samples = []heif.Sample{{Data: av1.AppendOBU(data, frame, payload), Duration: sm.Duration, Sync: true}}
 	s.Color.Width = uint32(seq.MaxFrameWidth)
-	_, err = DecodeAll(bytes.NewReader(writeSequence(s)))
+	file := writeSequence(s)
+	_, err = DecodeAll(bytes.NewReader(file))
 	var ue UnsupportedError
 	if !errors.As(err, &ue) {
 		t.Errorf("DecodeAll: %v (%T), want an UnsupportedError", err, err)
+	}
+	// The first sample is checked before any frame is decoded.
+	if _, cerr := DecodeAllConfig(bytes.NewReader(file)); cerr != err {
+		t.Errorf("DecodeAllConfig: %v, want the error of DecodeAll, %v", cerr, err)
 	}
 	// The same sample in a sample entry of the size of its frame breaks
 	// what AV1-ISOBMFF requires of the sample entry.
@@ -976,15 +997,216 @@ func TestDecodeAllSequenceSmallerFrame(t *testing.T) {
 	}
 }
 
-// TestDecodeAllSequenceTruncated checks that DecodeAll returns
-// io.ErrUnexpectedEOF for every prefix of an image sequence.
+// TestDecodeAllSequenceTruncated checks that DecodeAll and
+// DecodeAllConfig return io.ErrUnexpectedEOF for every prefix of an
+// image sequence.
 func TestDecodeAllSequenceTruncated(t *testing.T) {
 	data := readFixture(t, "sequence-alpha.avif")
 	for n := range len(data) {
 		if _, err := DecodeAll(bytes.NewReader(data[:n])); err != io.ErrUnexpectedEOF {
 			t.Fatalf("DecodeAll of %d bytes of %d: %v", n, len(data), err)
 		}
+		if _, err := DecodeAllConfig(bytes.NewReader(data[:n])); err != io.ErrUnexpectedEOF {
+			t.Fatalf("DecodeAllConfig of %d bytes of %d: %v", n, len(data), err)
+		}
 	}
+}
+
+// allConfigOf returns the AnimationConfig that DecodeAllConfig must
+// return for data, of which DecodeAll returned a: the Config and the
+// number of frames of a, and as the pixels of the frames those of the
+// frame that DecodeFrameConfig reports for a still file, which Decode
+// reads, or the number of frames times their size for a sequence.
+func allConfigOf(data []byte, a *Animation) AnimationConfig {
+	c := AnimationConfig{Config: a.Config, Frames: len(a.Frames), FramePixels: len(a.Frames) * a.Config.Width * a.Config.Height}
+	if fc, err := DecodeFrameConfig(bytes.NewReader(data)); err == nil {
+		c.FramePixels = fc.Width * fc.Height
+	}
+	return c
+}
+
+// TestDecodeAllConfig checks that DecodeAllConfig describes what
+// DecodeAll returns for each file under testdata, still or a sequence,
+// or returns the same error for the files that DecodeAll does not read.
+func TestDecodeAllConfig(t *testing.T) {
+	var names []string
+	for _, fx := range fixtures {
+		names = append(names, fx.name)
+	}
+	for _, fx := range sequenceFixtures {
+		names = append(names, fx.name)
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			data := readFixture(t, name)
+			a, err := DecodeAll(bytes.NewReader(data))
+			c, cerr := DecodeAllConfig(bytes.NewReader(data))
+			if err != nil {
+				if cerr != err {
+					t.Errorf("DecodeAllConfig: %v, want the error of DecodeAll, %v", cerr, err)
+				}
+				return
+			}
+			if cerr != nil {
+				t.Fatalf("DecodeAllConfig: %v", cerr)
+			}
+			if want := allConfigOf(data, a); c != want {
+				t.Errorf("DecodeAllConfig = %+v, want %+v", c, want)
+			}
+		})
+	}
+}
+
+// TestDecodeAllConfigLargestSequence checks the check that the package
+// documentation asks a caller decoding untrusted image sequences to make
+// before DecodeAll: a file of a thousand samples of a few hundred bytes,
+// each a key frame of 2²⁶ luma samples, the most that DecodeAll decodes,
+// with an alpha track of the same frames as well, reports them through
+// DecodeAllConfig, which allocates in proportion to the file and to the
+// number of samples, for the sample tables, and not to the frames. Where an int is 32 bits, the pixels of the frames together
+// are more than it counts, and DecodeAllConfig and DecodeAll return an
+// UnsupportedError for them.
+func TestDecodeAllConfigLargestSequence(t *testing.T) {
+	// The sizes are variables, so that the pixels of the frames, which
+	// overflow an int of 32 bits, are not a constant that would not
+	// compile there.
+	n, width, height := 1000, 8192, 8192
+	ycc := image.NewYCbCr(image.Rect(0, 0, 16, 16), image.YCbCrSubsampleRatio420)
+	gray := image.NewGray(image.Rect(0, 0, 16, 16))
+	track := func(m image.Image, bitDepth int) heif.Track {
+		p := largeItem(t, m, width, height, bitDepth)
+		tr := heif.Track{Width: uint32(width), Height: uint32(height), Config: p.Config, Timescale: 30, Samples: make([]heif.Sample, n)}
+		for i := range tr.Samples {
+			tr.Samples[i] = heif.Sample{Data: p.Data, Duration: 1, Sync: true}
+		}
+		return tr
+	}
+	for _, tc := range []struct {
+		name     string
+		bitDepth int
+		alpha    bool
+		model    color.Model
+	}{
+		{"8-bit", 8, false, color.YCbCrModel},
+		{"10-bit with alpha", 10, true, color.NRGBA64Model},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &heif.Sequence{Color: track(ycc, tc.bitDepth), LoopCount: 1}
+			if tc.alpha {
+				a := track(gray, tc.bitDepth)
+				s.Alpha = &a
+			}
+			data := writeSequence(s)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			c, err := DecodeAllConfig(bytes.NewReader(data))
+			runtime.ReadMemStats(&after)
+			if uint64(n)*uint64(width)*uint64(height) > math.MaxInt {
+				var ue UnsupportedError
+				if !errors.As(err, &ue) {
+					t.Errorf("DecodeAllConfig of %d frames of %d × %d: %v, want an UnsupportedError", n, width, height, err)
+				}
+				if _, err := DecodeAll(bytes.NewReader(data)); !errors.As(err, &ue) {
+					t.Errorf("DecodeAll of %d frames of %d × %d: %v, want an UnsupportedError", n, width, height, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DecodeAllConfig of %d bytes: %v", len(data), err)
+			}
+			want := AnimationConfig{Config: image.Config{ColorModel: tc.model, Width: width, Height: height}, Frames: n, FramePixels: n * width * height}
+			if c != want {
+				t.Errorf("DecodeAllConfig = %+v, want %+v", c, want)
+			}
+			if got := after.TotalAlloc - before.TotalAlloc; !raceEnabled && got > uint64(2*len(data)+maxFrameFixed*n+1<<16) {
+				t.Errorf("DecodeAllConfig allocated %d bytes for a %d-byte file of %d samples", got, len(data), n)
+			}
+		})
+	}
+}
+
+// maxFrameBytes is the most that DecodeAll holds for each pixel of the
+// frames that DecodeAllConfig reports, and maxFrameFixed what it holds
+// besides for each frame, as the package documentation states: 8 bytes
+// per pixel for an *image.NRGBA64 or an *image.RGBA64, and what the
+// allocator rounds them up to, and for each frame the Frame, the
+// header of its image and the entries of the sample tables.
+const (
+	maxFrameBytes = 10
+	maxFrameFixed = 512
+)
+
+// TestDecodeAllMemory checks maxFrameBytes and maxFrameFixed on the
+// files under testdata, still and sequences, measuring what DecodeAll
+// holds once it returns, after a collection, besides the copies of the
+// metadata, which are no larger than the file, and heapNoise. It also checks that
+// DecodeAll allocates, for each frame, no more than Decode would to decode
+// and convert it, maxDecodeBytes and maxDecodeFixed without the 8 bytes
+// per pixel of a transformative property, which a sequence does not
+// have, and besides the file and the 4 MiB of the container.
+func TestDecodeAllMemory(t *testing.T) {
+	if raceEnabled {
+		t.Skip("measures allocations, which the race detector adds to")
+	}
+	var names []string
+	for _, fx := range fixtures {
+		if fx.typ != "" {
+			names = append(names, fx.name)
+		}
+	}
+	for _, fx := range sequenceFixtures {
+		names = append(names, fx.name)
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			data := readFixture(t, name)
+			c, err := DecodeAllConfig(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The first call sets up what the decoder initialises
+			// once, which the second does not count.
+			if _, err := DecodeAll(bytes.NewReader(data)); err != nil {
+				t.Fatal(err)
+			}
+			var before, after runtime.MemStats
+			collect()
+			runtime.ReadMemStats(&before)
+			a, err := DecodeAll(bytes.NewReader(data))
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			total := after.TotalAlloc - before.TotalAlloc
+			collect()
+			runtime.ReadMemStats(&after)
+			held := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+			runtime.KeepAlive(a)
+			if limit := int64(maxFrameBytes*c.FramePixels + maxFrameFixed*c.Frames + len(data) + heapNoise); held > limit {
+				t.Errorf("DecodeAll holds %d bytes for %d frames of %d pixels together, want at most %d", held, c.Frames, c.FramePixels, limit)
+			}
+			w, h := (c.Config.Width+127)&^127, (c.Config.Height+127)&^127
+			if fc, err := DecodeFrameConfig(bytes.NewReader(data)); err == nil {
+				w, h = (fc.Width+127)&^127, (fc.Height+127)&^127
+			}
+			perFrame := (maxDecodeBytes-8)*uint64(w)*uint64(h) + maxDecodeFixed - 4<<20
+			if limit := uint64(c.Frames)*perFrame + 4<<20 + 2*uint64(len(data)); total > limit {
+				t.Errorf("DecodeAll allocated %d bytes for %d frames of %d × %d pixels rounded up to superblocks, want at most %d", total, c.Frames, w, h, limit)
+			}
+		})
+	}
+}
+
+// heapNoise is what the heap may grow by between two measurements
+// without the code under test, for the runtime's own allocations.
+const heapNoise = 16 << 10
+
+// collect runs the garbage collector twice, so that what the first
+// collection moves to the victim cache of a sync.Pool is freed too, and
+// the heap holds only what is reachable.
+func collect() {
+	runtime.GC()
+	runtime.GC()
 }
 
 // testMasteringDisplay is a mastering display of BT.2020 primaries in
