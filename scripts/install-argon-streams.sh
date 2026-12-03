@@ -3,7 +3,9 @@
 # AOMedia's conformance streams for AV1, with their reference MD5s, for
 # the interoperability tests in internal/interop: the streams/*.obu and
 # md5_ref/*.md5 files of the profile0_core, profile0_core_special,
-# profile0_not_annexb and profile0_not_annexb_special sets.
+# profile0_not_annexb, profile0_not_annexb_special and profile0_stress
+# sets, and the streams/*.obu files of the profile0_error set, which
+# have no reference MD5.
 #
 # Usage: scripts/install-argon-streams.sh [DIR]
 #
@@ -12,7 +14,7 @@
 # codecs; ARGON points the tests at another copy.
 #
 # The suite is published only as one ZIP archive of 7 GB, of which these
-# files take about 714 MB. scripts/argon-streams.txt lists each file with
+# files take about 1.4 GB. scripts/argon-streams.txt lists each file with
 # its SHA-256, the offset of its local file header in the archive, and
 # the number of bytes up to the next member, so each is read on its own
 # with an HTTP range request and unpacked by funzip, which comes with

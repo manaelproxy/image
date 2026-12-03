@@ -28,6 +28,7 @@ import (
 	"crypto/md5"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"image"
@@ -1608,86 +1609,206 @@ func imageSamples(m image.Image) *ycbcr.Planes {
 	return p
 }
 
-// TestAV1DecodeArgon decodes every stream of the Argon conformance suite
-// that scripts/install-argon-streams.sh installs, the AV1 Main profile
-// streams, with av1.Decoder, and checks the MD5 of what it outputs,
-// written as the suite's reference decoder writes it, against the
-// stream's reference MD5: every stream must match. It logs how many of
-// them use compound prediction, COMPOUND_DISTANCE, skip mode, masked
-// compound prediction, inter-intra prediction, OBMC, LOCALWARP, with
-// LocalValid and without, and global motion that warps.
+// TestAV1DecodeArgon decodes every stream of the sets of the Argon
+// conformance suite that cover the decoding process, of the AV1 Main
+// profile streams that scripts/install-argon-streams.sh installs, with
+// av1.Decoder, and checks the MD5 of what it outputs, written as the
+// suite's reference decoder writes it, against the stream's reference
+// MD5: every stream must match. It logs how many of them use the inter
+// prediction tools that argonUse counts.
 func TestAV1DecodeArgon(t *testing.T) {
 	dir := argonDir(t)
-	streams, md5s := argonStreams(t)
-	var (
-		mu                                sync.Mutex
-		matched                           int
-		compound, distance, skipMode      int
-		masked, interIntra, obmc          int
-		localWarp, localInvalid, globalWp int
-	)
-	t.Cleanup(func() {
-		t.Logf("%d streams match their MD5, %d of them with compound prediction, %d with COMPOUND_DISTANCE, %d with skip mode, %d with masked compound prediction, %d with inter-intra prediction, %d with OBMC, %d with LOCALWARP, %d with LOCALWARP whose LocalValid is 0, and %d with global motion that warps",
-			matched, compound, distance, skipMode, masked, interIntra, obmc, localWarp, localInvalid, globalWp)
-	})
+	streams, md5s := argonStreams(t, argonCoverage)
+	var use argonUse
+	t.Cleanup(func() { t.Log(use.String()) })
 	for i, name := range streams {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ref, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(md5s[i])))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !argonMD5.Match(ref) {
-				t.Fatalf("%s: %q is not an MD5 as md5sum prints it", md5s[i], ref)
-			}
+			decodeArgonMD5(t, dir, name, md5s[i], &use)
+		})
+	}
+}
+
+// TestAV1DecodeArgonStress is TestAV1DecodeArgon on the streams of the
+// suite's stress sets, which reach the limits of the levels from 5.0 to
+// 6.3 with frames of up to 8192 × 4352 samples. The decoder of such a
+// stream holds up to about 2 GB while it decodes, so no more than
+// argonStressStreams of them decode at once, which leaves room on a CI
+// runner of 16 GB.
+//
+// The streams take hours of processor time, so ARGON_STRESS_SHARD, set
+// to i/n, decodes only the i-th of every n of them, counting from 1, for
+// n jobs to share them; unset, it decodes all of them.
+func TestAV1DecodeArgonStress(t *testing.T) {
+	dir := argonDir(t)
+	streams, md5s := argonStreams(t, argonStress)
+	shard, shards := 1, 1
+	if v := os.Getenv("ARGON_STRESS_SHARD"); v != "" {
+		if _, err := fmt.Sscanf(v, "%d/%d", &shard, &shards); err != nil || shards < 1 || shard < 1 || shard > shards {
+			t.Fatalf("ARGON_STRESS_SHARD=%q is not i/n with 1 ≤ i ≤ n", v)
+		}
+	}
+	sem := make(chan struct{}, argonStressStreams)
+	var use argonUse
+	t.Cleanup(func() { t.Log(use.String()) })
+	for i, name := range streams {
+		if i%shards != shard-1 {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			decodeArgonMD5(t, dir, name, md5s[i], &use)
+		})
+	}
+}
+
+// argonStressStreams is how many streams TestAV1DecodeArgonStress
+// decodes at once.
+const argonStressStreams = 4
+
+// decodeArgonMD5 decodes the stream name of the suite in dir, temporal
+// unit by temporal unit, and checks the MD5 of the frames it outputs
+// against the reference MD5 in the file md5Name, adding what it uses to
+// use if it matches.
+func decodeArgonMD5(t *testing.T, dir, name, md5Name string, use *argonUse) {
+	t.Helper()
+	ref, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(md5Name)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !argonMD5.Match(ref) {
+		t.Fatalf("%s: %q is not an MD5 as md5sum prints it", md5Name, ref)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	units, err := argonTemporalUnits(name, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d av1.Decoder
+	h := md5.New()
+	frames := 0
+	for n, tu := range units {
+		out, err := d.Decode(tu)
+		if err != nil {
+			t.Fatalf("temporal unit %d of %d: %v", n, len(units), err)
+		}
+		for _, p := range out {
+			hashRawVideo(h, p)
+		}
+		frames += len(out)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != string(ref[:32]) {
+		t.Errorf("MD5 of the %d frames output %s, want %s", frames, got, ref[:32])
+		return
+	}
+	use.add(d.Use())
+}
+
+// argonUse counts the streams that match their MD5 and how many of them
+// use compound prediction, COMPOUND_DISTANCE, skip mode, masked compound
+// prediction, inter-intra prediction, OBMC, LOCALWARP, with LocalValid
+// and without, and global motion that warps.
+type argonUse struct {
+	mu                                sync.Mutex
+	matched                           int
+	compound, distance, skipMode      int
+	masked, interIntra, obmc          int
+	localWarp, localInvalid, globalWp int
+}
+
+// add counts a stream that matches its MD5 and whose decoder used u.
+func (a *argonUse) add(u av1.IntraToolUse) {
+	compound, interIntra := 0, 0
+	for _, c := range u.CompoundModes {
+		compound += c
+	}
+	for _, c := range u.InterIntraModes {
+		interIntra += c
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.matched++
+	a.compound += b2i(compound > 0)
+	a.distance += b2i(u.Distance > 0)
+	a.skipMode += b2i(u.SkipMode > 0)
+	a.masked += b2i(u.Wedge+u.DiffWtd > 0)
+	a.interIntra += b2i(interIntra > 0)
+	a.obmc += b2i(u.OBMC > 0)
+	a.localWarp += b2i(u.LocalWarp > 0)
+	a.localInvalid += b2i(u.LocalWarp > u.LocalValid)
+	a.globalWp += b2i(u.GlobalWarp > 0)
+}
+
+func (a *argonUse) String() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return fmt.Sprintf("%d streams match their MD5, %d of them with compound prediction, %d with COMPOUND_DISTANCE, %d with skip mode, %d with masked compound prediction, %d with inter-intra prediction, %d with OBMC, %d with LOCALWARP, %d with LOCALWARP whose LocalValid is 0, and %d with global motion that warps",
+		a.matched, a.compound, a.distance, a.skipMode, a.masked, a.interIntra, a.obmc, a.localWarp, a.localInvalid, a.globalWp)
+}
+
+// TestAV1DecodeArgonError decodes every stream of the error sets of the
+// Argon conformance suite that scripts/install-argon-streams.sh
+// installs, each crafted to break one requirement of bitstream
+// conformance (Argon Streams AV1 user manual, Section 6.1.4), with
+// av1.Decoder, temporal unit by temporal unit until one returns an
+// error. The specification defines no output for such a stream, so no
+// MD5 is checked: the decoder must return from each temporal unit
+// without a panic, and an error it returns must be a FormatError or an
+// UnsupportedError. It logs how many of the streams it rejects.
+func TestAV1DecodeArgonError(t *testing.T) {
+	dir := argonDir(t)
+	streams, _ := argonStreams(t, argonError)
+	var (
+		mu       sync.Mutex
+		rejected int
+	)
+	t.Cleanup(func() {
+		t.Logf("%d of the %d error streams rejected", rejected, len(streams))
+	})
+	for _, name := range streams {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
 			if err != nil {
 				t.Fatal(err)
 			}
-			units, err := argonTemporalUnits(name, data)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var d av1.Decoder
-			h := md5.New()
-			frames := 0
-			for n, tu := range units {
-				out, err := d.Decode(tu)
-				if err != nil {
-					t.Fatalf("temporal unit %d of %d: %v", n, len(units), err)
-				}
-				for _, p := range out {
-					hashRawVideo(h, p)
-				}
-				frames += len(out)
-			}
-			if got := hex.EncodeToString(h.Sum(nil)); got != string(ref[:32]) {
-				t.Errorf("MD5 of the %d frames output %s, want %s", frames, got, ref[:32])
+			err = decodeArgonError(name, data)
+			if err == nil {
 				return
 			}
-			u := d.Use()
-			n := 0
-			for _, c := range u.CompoundModes {
-				n += c
+			t.Log(err)
+			var fe av1.FormatError
+			var ue av1.UnsupportedError
+			if !errors.As(err, &fe) && !errors.As(err, &ue) {
+				t.Errorf("%v is neither a FormatError nor an UnsupportedError", err)
 			}
 			mu.Lock()
-			matched++
-			compound += b2i(n > 0)
-			distance += b2i(u.Distance > 0)
-			skipMode += b2i(u.SkipMode > 0)
-			masked += b2i(u.Wedge+u.DiffWtd > 0)
-			ii := 0
-			for _, c := range u.InterIntraModes {
-				ii += c
-			}
-			interIntra += b2i(ii > 0)
-			obmc += b2i(u.OBMC > 0)
-			localWarp += b2i(u.LocalWarp > 0)
-			localInvalid += b2i(u.LocalWarp > u.LocalValid)
-			globalWp += b2i(u.GlobalWarp > 0)
+			rejected++
 			mu.Unlock()
 		})
 	}
+}
+
+// decodeArgonError decodes the stream name of an error set of the suite,
+// held in data, temporal unit by temporal unit, and returns the first
+// error, of splitting it into temporal units or of decoding one.
+func decodeArgonError(name string, data []byte) error {
+	units, err := argonTemporalUnits(name, data)
+	if err != nil {
+		return err
+	}
+	var d av1.Decoder
+	for n, tu := range units {
+		if _, err := d.Decode(tu); err != nil {
+			return fmt.Errorf("temporal unit %d of %d: %w", n, len(units), err)
+		}
+	}
+	return nil
 }
 
 // argonTemporalUnits splits a stream of the suite, by its path, into its
