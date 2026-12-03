@@ -412,6 +412,30 @@ func TestEncodeQuality(t *testing.T) {
 	}
 }
 
+// TestEncodeMaxGoroutines checks that Encode writes the same file with
+// Options.MaxGoroutines 1, 3 or negative as without it, for a photograph
+// of 256x192 pixels given an alpha ramp, whose colour and alpha frames
+// each have three rows of four superblocks, which up to two goroutines
+// search.
+func TestEncodeMaxGoroutines(t *testing.T) {
+	src := imagetest.Corpus()[1].Image
+	b := src.Bounds()
+	m := image.NewNRGBA(b)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := color.NRGBAModel.Convert(src.At(x, y)).(color.NRGBA)
+			c.A = uint8(x - b.Min.X)
+			m.SetNRGBA(x, y, c)
+		}
+	}
+	want := encodeBytes(t, m, nil)
+	for _, n := range []int{1, 3, -1} {
+		if got := encodeBytes(t, m, &Options{Quality: DefaultQuality, MaxGoroutines: n}); !bytes.Equal(got, want) {
+			t.Errorf("Encode with MaxGoroutines %d differs from Encode without it", n)
+		}
+	}
+}
+
 func encodeBytes(t testing.TB, m image.Image, o *Options) []byte {
 	t.Helper()
 	var buf bytes.Buffer

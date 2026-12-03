@@ -75,6 +75,15 @@ type Options struct {
 	ICCProfile []byte
 	Exif       []byte
 	XMP        []byte
+
+	// MaxGoroutines is the most goroutines that the AV1 encoder's search
+	// runs in, as libavif's maxThreads and avifenc's -j set the threads
+	// of the encoder. Zero or a negative value means GOMAXPROCS, and a
+	// value above GOMAXPROCS changes nothing, so that the search runs in
+	// min(MaxGoroutines, GOMAXPROCS) goroutines at most, and in fewer for
+	// a small image. The file is the same whatever the value; Untrusted
+	// input in the package documentation describes when to set it.
+	MaxGoroutines int
 }
 
 // The colour description that Encode writes, in the sequence header and
@@ -198,9 +207,10 @@ func encode(m image.Image, o *Options) (*encoded, error) {
 	if err != nil {
 		return nil, err
 	}
-	quality := DefaultQuality
+	quality, goroutines := DefaultQuality, 0
 	if o != nil {
 		quality = min(max(o.Quality, av1.MinQuality), av1.MaxQuality)
+		goroutines = o.MaxGoroutines
 	}
 	c, n := sequenceColor, itemColor
 	if len(md.ICCProfile) != 0 {
@@ -211,7 +221,7 @@ func encode(m image.Image, o *Options) (*encoded, error) {
 	if err != nil {
 		return nil, convertError(err)
 	}
-	ce, err := av1.Encode(planes, &av1.Options{Quality: quality, Color: &c})
+	ce, err := av1.Encode(planes, &av1.Options{Quality: quality, Color: &c, MaxGoroutines: goroutines})
 	if err != nil {
 		return nil, convertError(err)
 	}
@@ -223,7 +233,7 @@ func encode(m image.Image, o *Options) (*encoded, error) {
 		// and av1.Encode codes when it is given no colour description.
 		// It has no 'colr' property, which Section 4.1 says should be
 		// omitted.
-		ae, err := av1.Encode(alpha, &av1.Options{Quality: av1.MaxQuality})
+		ae, err := av1.Encode(alpha, &av1.Options{Quality: av1.MaxQuality, MaxGoroutines: goroutines})
 		if err != nil {
 			return nil, convertError(err)
 		}
