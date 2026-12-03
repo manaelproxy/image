@@ -26,7 +26,9 @@
 // FromImage converts an image.Image to the 8-bit planes that av1.Encode
 // takes: 4:2:0 Y′CbCr, or a monochrome plane for a greyscale image, and
 // the plane of the alpha auxiliary image (AVIF, Section 4.1) for an
-// image that is not opaque.
+// image that is not opaque. ToPlanes converts it by the same equations
+// to the 8-bit or 10-bit Planes that av1.EncodePlanes takes, rounding
+// each sample once from the 16-bit colour values of image/color.
 //
 // ToImage converts the other way, the 8-bit and 10-bit 4:2:0 and
 // monochrome samples that the AV1 decoding process outputs, with the

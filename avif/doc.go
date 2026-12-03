@@ -143,16 +143,21 @@
 //
 // # Encoding
 //
-// Encode writes an image as an AV1 intra frame of the Main profile: 8-bit
+// Encode writes an image as an AV1 intra frame of the Main profile:
 // Y′CbCr with 4:2:0 chroma subsampling, by the BT.601 matrix in the full
-// range, or a monochrome frame for a greyscale image. The colour values
-// are taken to be sRGB, as the file says in its colour description, or
-// to be in the colour space of the ICC profile that Options gives. An
-// image that is not opaque gets an alpha auxiliary image, coded
-// losslessly, so that its alpha is kept exactly. Options.Quality sets
-// the quantizer of the colour image, from 1 to 100 as in image/jpeg; at
-// 100 the frame is lossless, so that only the conversion to Y′CbCr
-// rounds the colour.
+// range, or a monochrome frame for a greyscale image. The bit depth
+// follows the type of the image, as image/png writes 16-bit images at 16
+// bits: an *image.Gray16, *image.NRGBA64 or *image.RGBA64 is coded at 10
+// bits, which Decode returns as an *image.Gray16 or *image.NRGBA64, so
+// that its precision beyond 8 bits is kept, and any other image at 8
+// bits. The colour values are taken to be sRGB, as the file says in its
+// colour description, or to be in the colour space of the ICC profile
+// that Options gives, at either bit depth: a 10-bit image is not HDR. An
+// image that is not opaque gets an alpha auxiliary image of the same bit
+// depth, coded losslessly, so that its alpha is kept exactly.
+// Options.Quality sets the quantizer of the colour image, from 1 to 100
+// as in image/jpeg; at 100 the frame is lossless, so that only the
+// conversion to Y′CbCr rounds the colour.
 //
 // The frame is coded at the maximum parameters level of AV1, which
 // constrains nothing, so the file declares no AVIF profile brand, such
@@ -171,8 +176,7 @@
 //
 // The file holds none of the transformative properties, such as rotation
 // or cropping. Nor does the package write image sequences ('avis'),
-// samples of more than 8 bits, or HDR images with the PQ or HLG transfer
-// functions.
+// 12-bit samples, or HDR images with the PQ or HLG transfer functions.
 //
 // # Untrusted input
 //
@@ -269,7 +273,8 @@
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and like Decode runs to its end
 // once called. On one goroutine it allocates about 13 bytes per pixel in
-// all for an opaque image and 18 for one with alpha, and the AV1
+// all for an opaque image, at 8 or 10 bits, and 21 for one with alpha,
+// or 24 at 10 bits, and the AV1
 // encoder's search runs in up to GOMAXPROCS goroutines besides the
 // caller's, or up to Options.MaxGoroutines if that is fewer, each of
 // which allocates about 2 MiB of scratch space more. The output does not

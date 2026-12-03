@@ -247,7 +247,10 @@ const fuzzNilOptions = 0xff
 // lossless, the Y′CbCr samples of the image that Decode returns must be
 // those that ycbcr.FromImage converts the image to, which are the
 // image's own for an *image.Gray, and for an *image.YCbCr and an
-// *image.NYCbCrA of 4:2:0 at even coordinates.
+// *image.NYCbCrA of 4:2:0 at even coordinates; the frames of an
+// *image.Gray16, *image.NRGBA64 or *image.RGBA64, which kinds 6, 4 and 7
+// make and Encode codes at 10 bits, must hold the samples that
+// ycbcr.ToPlanes converts it to.
 func FuzzEncode(f *testing.F) {
 	gradient := func(w, h int, a uint8) []byte {
 		m := image.NewNRGBA(image.Rect(0, 0, w, h))
@@ -266,6 +269,9 @@ func FuzzEncode(f *testing.F) {
 	f.Add(uint8(5), uint8(7), int8(2), int8(0), uint8(90), bytes.Repeat([]byte{0x03, 0xff, 0x00, 0x7f, 0x80}, 40), []byte{}, []byte{}, []byte{})
 	f.Add(uint8(6), uint8(10), int8(-1), int8(3), uint8(100), gradient(10, 8, 0x30), []byte{}, []byte{}, []byte{})
 	f.Add(uint8(7), uint8(5), int8(1), int8(-2), uint8(fuzzNilOptions), gradient(10, 6, 0x90), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(4), uint8(9), int8(-1), int8(1), uint8(100), gradient(9, 3, 0x70), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(7), uint8(7), int8(0), int8(1), uint8(100), gradient(7, 4, 0xd0), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(6), uint8(6), int8(0), int8(0), uint8(45), gradient(6, 6, 0x20), []byte("icc"), []byte{}, []byte{})
 	f.Add(uint8(8), uint8(6), int8(0), int8(0), uint8(60), gradient(6, 7, 0x20), []byte{}, []byte{}, []byte{})
 	f.Add(uint8(9), uint8(11), int8(2), int8(4), uint8(100), append([]byte{1}, gradient(11, 5, 0x70)...), []byte{}, []byte{}, []byte{})
 	f.Add(uint8(10), uint8(12), int8(0), int8(2), uint8(100), append([]byte{0}, gradient(12, 6, 0x50)...), []byte{}, []byte{}, []byte{})
@@ -321,7 +327,16 @@ func FuzzEncode(f *testing.F) {
 		if q < 100 {
 			return
 		}
-		converted, _, err := ycbcr.FromImage(src, ycbcr.Format{MatrixCoefficients: ycbcr.BT601, FullRange: true})
+		if bitDepth(src) == 10 {
+			// Decode returns no samples of a 10-bit frame, but the
+			// reconstruction, which it matches, holds them.
+			planes, alpha := convertedPlanes(t, src)
+			if !samePixels(framePlanes(e.color), planes) || alpha != nil && !samePixels(framePlanes(e.alpha), alpha) {
+				t.Fatalf("lossless encoding of %T %v: samples differ from those of ycbcr.ToPlanes", src, src.Bounds())
+			}
+			return
+		}
+		converted, _, err := ycbcr.FromImage(src, sampleFormat)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -85,18 +85,18 @@ The decoder is an AV1 Main profile decoder, because the AOMedia Patent License c
 
 The decoder is judged conformant on the AV1 Main profile streams of the [Argon conformance suite](https://aomedia.org/av1-video-decoder-verification-tool/), version 2.1.1: it decodes all 977 streams of its `profile0_core`, `profile0_core_special`, `profile0_not_annexb`, `profile0_not_annexb_special` and `profile0_stress` sets to the reference MD5 of each. It does not implement large scale tile decoding, which the specification makes optional, so the suite's `profile0_large_scale_tile` sets are not run; PATENTS.md records this evidence and the sets left out.
 
-| Feature                                                  | Decode                    | Encode                                  |
-| -------------------------------------------------------- | ------------------------- | --------------------------------------- |
-| AV1 Main profile: 8-bit and 10-bit, 4:2:0 and monochrome | Supported                 | 8-bit 4:2:0 and monochrome              |
-| Film grain synthesis                                     | Supported                 | Not in scope                            |
-| Alpha auxiliary image                                    | Straight or premultiplied | Supported, lossless                     |
-| Colour description (`colr` of type `nclx`)               | BT.709, BT.601, BT.2020   | sRGB or ICC profile, BT.601, full range |
-| HDR transfer functions (PQ, HLG) and 10-bit encoding     | Later                     | Later                                   |
-| AV1 High profile (4:4:4), Professional profile (12-bit)  | Later                     | Not in scope                            |
-| Grid (`grid`) derived images                             | Later                     | Not in scope                            |
-| Transformative properties (`clap`, `irot`, `imir`)       | Supported                 | Not written                             |
-| Image sequences (`avis`)                                 | Supported, `DecodeAll`    | Later                                   |
-| Metadata (ICC, Exif, XMP)                                | Returned                  | Written as given                        |
+| Feature                                                  | Decode                    | Encode                                                     |
+| -------------------------------------------------------- | ------------------------- | ---------------------------------------------------------- |
+| AV1 Main profile: 8-bit and 10-bit, 4:2:0 and monochrome | Supported                 | Supported: 10-bit for 16-bit image types, 8-bit for others |
+| Film grain synthesis                                     | Supported                 | Not in scope                                               |
+| Alpha auxiliary image                                    | Straight or premultiplied | Supported, lossless                                        |
+| Colour description (`colr` of type `nclx`)               | BT.709, BT.601, BT.2020   | sRGB or ICC profile, BT.601, full range                    |
+| HDR transfer functions (PQ, HLG)                         | Later                     | Later                                                      |
+| AV1 High profile (4:4:4), Professional profile (12-bit)  | Later                     | Not in scope                                               |
+| Grid (`grid`) derived images                             | Later                     | Not in scope                                               |
+| Transformative properties (`clap`, `irot`, `imir`)       | Supported                 | Not written                                                |
+| Image sequences (`avis`)                                 | Supported, `DecodeAll`    | Later                                                      |
+| Metadata (ICC, Exif, XMP)                                | Returned                  | Written as given                                           |
 
 `avif.Decode` reads the container with `internal/heif`, decodes the AV1 frames of the primary item and its alpha image with the decoder in `internal/av1`, and converts their samples with `internal/ycbcr` to the image types described under [Image types](#image-types), all three written from the specifications. The image of an item is the first frame of its AV1 data, the shown key frame that AVIF Section 2.1 and AV1-ISOBMFF Section 2.4 require it to start with, with film grain added if the frame applies it.
 
@@ -110,13 +110,15 @@ The decoder is judged conformant on the AV1 Main profile streams of the [Argon c
 
 `avif.DecodeAll` returns the frames, durations and loop count that `avifdec` decodes and reports for the files that `avifenc` writes from the sequences of the corpus, at 8 and 10 bits, in 4:2:0 and monochrome, with alpha, premultiplied or not, with several key frames, and with finite and infinite repetition, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
-`avif.Encode` converts the image to 8-bit Y′CbCr with 4:2:0 chroma subsampling, by the BT.601 matrix in the full range, with the colour handling of `internal/ycbcr`, or to a monochrome frame when its colour model is greyscale; codes it as an AV1 intra frame with the encoder in `internal/av1`; and writes the container with `internal/heif`, all three written from the specifications.
+`avif.Encode` converts the image to Y′CbCr with 4:2:0 chroma subsampling, by the BT.601 matrix in the full range, with the colour handling of `internal/ycbcr`, or to a monochrome frame when its colour model is greyscale; codes it as an AV1 intra frame with the encoder in `internal/av1`; and writes the container with `internal/heif`, all three written from the specifications.
+
+The bit depth follows the type of the image, as `image/png` writes 16-bit images at 16 bits: `*image.Gray16`, `*image.NRGBA64` and `*image.RGBA64` are coded at 10 bits, each sample rounded once from their 16-bit values, so that `avif.Decode` returns them as `*image.Gray16` and `*image.NRGBA64` with their precision beyond 8 bits, and every other type at 8 bits. There is no option to choose it. A 10-bit image is still SDR: the file describes its colour as it describes that of an 8-bit one.
 
 The colour values of an `image.Image` are taken to be sRGB, which the file says with the BT.709 colour primaries, the sRGB transfer characteristics and the BT.601 matrix in the full range (1, 13 and 6 in ITU-T H.273), in both the sequence header and a `colr` property, so that an `*image.YCbCr` with 4:2:0 subsampling is coded as it is.
 
 With an ICC profile in `avif.Options`, the colour values are taken to be in the profile's colour space instead, and the file says so with unspecified colour primaries and transfer characteristics (2 and 2) beside the same matrix and range, in both places, as `avifenc` writes a file with a profile, so that it does not claim sRGB for, say, Display P3. The profile is written in a `colr` property of type `prof` of the colour image, beside its `nclx` property, which gives the matrix and range that the profile does not; the alpha image gets neither, as AVIF Section 4.1 says its `colr` property should be omitted.
 
-An image that is not opaque gets an alpha auxiliary image, a monochrome frame coded losslessly at every quality, so that its alpha is kept exactly, rounded to 8 bits.
+An image that is not opaque gets an alpha auxiliary image, a monochrome frame of the bit depth of the colour image coded losslessly at every quality, so that its alpha is kept exactly, rounded to 8 or 10 bits.
 
 `avifdec` reads every file that `avif.Encode` writes, as [CONTRIBUTING.md](CONTRIBUTING.md) describes. The frame is coded at the maximum parameters level of AV1, so the file declares no AVIF profile brand, such as the `MA1B` of the Baseline profile, which requires level 5.1 or lower.
 
@@ -272,6 +274,8 @@ The conversion inverts the equations of ITU-T H.273, Section 8.3, for BT.709, BT
 
 `Decode` returns an `UnsupportedError` rather than colours it would misread: the PQ and HLG transfer characteristics, other matrices such as YCgCo, ICtCp and the constant luminance ones, and 12-bit, 4:4:4 and 4:2:2 samples.
 
+`avif.Encode` chooses the bit depth from the type of the image, as `image/png` does, so that `Decode` gives back the type of image it was given: `*image.Gray16`, `*image.NRGBA64` and `*image.RGBA64` are coded at 10 bits and returned as `*image.Gray16` and `*image.NRGBA64`, the colour of an `*image.RGBA64` divided by its alpha, and every other type at 8 bits.
+
 ### Options
 
 `Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`. `webp.Options` and `avif.Options` hold the metadata fields described under [Metadata](#metadata). `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
@@ -288,7 +292,7 @@ APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLev
 
 ### Alpha
 
-Alpha is preserved when present, exactly in lossy WebP as well, whose `ALPH` chunk is coded losslessly, and in AVIF, whose alpha auxiliary image is coded losslessly at every quality, rounded to 8 bits. An image whose alpha is fully opaque is encoded without an alpha channel.
+Alpha is preserved when present, exactly in lossy WebP as well, whose `ALPH` chunk is coded losslessly, and in AVIF, whose alpha auxiliary image is coded losslessly at every quality, rounded to 10 bits for the image types of 16-bit samples and to 8 bits for the others. An image whose alpha is fully opaque is encoded without an alpha channel.
 
 Lossless WebP also keeps the colour of fully transparent pixels, as `image/png` does, so that decoding returns exactly the pixels that were encoded. Lossy WebP does not keep it: the encoder replaces it, so that it costs nothing to code and does not bleed into the visible pixels at the edge.
 
@@ -537,7 +541,7 @@ A file of a few hundred bytes can declare a frame of 2<sup>26</sup> luma samples
 
 For an image sequence, `avif.DecodeAll` reads and checks the sample tables before it decodes a frame: it returns an `UnsupportedError` for more than 65536 samples, and a `FormatError` for samples that lie outside the file or overlap, so that the same bytes are not decoded twice. It then decodes the frames one by one and holds every frame it returns, besides what `avif.Decode` allocates for one frame and up to eight reference frames for the colour track and the alpha track each. A sample of a few bytes can show a frame again, so a small file can still make it return many frames of the size of its sample entry, and `avif.DecodeFrameConfig` returns an `UnsupportedError` for a sequence, so a caller has, until [#384](https://github.com/manaelproxy/image/issues/384), no way to bound that work before it calls `DecodeAll`.
 
-`avif.Encode` takes time and memory in proportion to the pixels of the image it is given, which the caller controls. It rejects a nil image, or one outside 1 × 1 to 65536 × 65536, with a `FormatError` before allocating anything. On one goroutine it allocates about 13 bytes per pixel in all for an opaque image, and about 18 for one with alpha, which it codes as a second frame, besides the 2 MiB of scratch space of each goroutine more that the AV1 encoder searches in.
+`avif.Encode` takes time and memory in proportion to the pixels of the image it is given, which the caller controls. It rejects a nil image, or one outside 1 × 1 to 65536 × 65536, with a `FormatError` before allocating anything. On one goroutine it allocates about 13 bytes per pixel in all for an opaque image, at 8 or 10 bits, and about 21 for one with alpha, which it codes as a second frame, or 24 at 10 bits, besides the 2 MiB of scratch space of each goroutine more that the AV1 encoder searches in.
 
 The AV1 encoder lays the frame out in whole superblocks of 16-bit samples, so where an `int` is 32 bits `avif.Encode` returns an `UnsupportedError`, before allocating anything, for an image whose sides, rounded up to multiples of 128, hold 2<sup>30</sup> samples or more; nothing is rejected where an `int` is 64 bits.
 

@@ -26,6 +26,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -41,9 +42,10 @@ var formats = func() []Format {
 
 // reference evaluates equations 45 to 47 and 30 to 32 or 36 to 38 of
 // H.273, Section 8.3, in floating point for straight colour values from
-// 0 to 1, for chroma averaged over the pixels given. It returns the
-// unrounded Y of the first pixel, and Cb and Cr.
-func reference(f Format, px [][3]float64) (y, cb, cr float64) {
+// 0 to 1, for chroma averaged over the pixels given, with BitDepthY and
+// BitDepthC bitDepth. It returns the unrounded Y of the first pixel, and
+// Cb and Cr.
+func reference(f Format, px [][3]float64, bitDepth int) (y, cb, cr float64) {
 	kr, kb, _ := coefficients(f.MatrixCoefficients)
 	KR, KB := float64(kr)/kDen, float64(kb)/kDen
 	var pb, pr float64
@@ -58,16 +60,18 @@ func reference(f Format, px [][3]float64) (y, cb, cr float64) {
 	pb /= float64(len(px))
 	pr /= float64(len(px))
 	if f.FullRange {
-		return 255 * y, 255*pb + 128, 255*pr + 128
+		m, half := math.Exp2(float64(bitDepth))-1, math.Exp2(float64(bitDepth-1))
+		return m * y, m*pb + half, m*pr + half
 	}
-	return 219*y + 16, 224*pb + 128, 224*pr + 128
+	s := math.Exp2(float64(bitDepth - 8))
+	return s * (219*y + 16), s * (224*pb + 128), s * (224*pr + 128)
 }
 
-// matches reports whether the sample got is Clip1(Round(want)), allowing
-// either neighbour when want is so near a half that floating point
-// cannot decide it.
-func matches(got uint8, want float64) bool {
-	r := math.Min(math.Floor(want+0.5), 255)
+// matches reports whether the sample got of bitDepth bits is
+// Clip1(Round(want)), allowing either neighbour when want is so near a
+// half that floating point cannot decide it.
+func matches(got uint16, want float64, bitDepth int) bool {
+	r := math.Min(math.Floor(want+0.5), math.Exp2(float64(bitDepth))-1)
 	if float64(got) == r {
 		return true
 	}
@@ -103,83 +107,199 @@ func TestFromImageCorpus(t *testing.T) {
 				if got != m {
 					checkSamples(t, m, f, got)
 				}
-				checkAlpha(t, m, alpha)
+				var a *Planes
+				if alpha != nil {
+					a = widen(alpha)
+				}
+				checkAlpha(t, m, a, 8)
 			})
 		}
 	}
 }
 
-func checkSamples(t *testing.T, m image.Image, f Format, got image.Image) {
-	t.Helper()
-	b := m.Bounds()
-	if g, ok := got.(*image.Gray); ok {
-		if model := m.ColorModel(); model != color.GrayModel && model != color.Gray16Model {
-			t.Fatalf("*image.Gray for colour model %v", model)
+// TestToPlanesCorpus checks every sample that ToPlanes produces for the
+// corpus and for its 16-bit versions, at 8 and 10 bits in every format,
+// against the equations of H.273, and the alpha plane against the
+// image's alpha. At 8 bits the samples must be those of FromImage, but
+// for an image that FromImage returns as it is.
+func TestToPlanesCorpus(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		if testing.Short() && c.Kind == imagetest.Photo {
+			continue
 		}
-		for y := range b.Dy() {
-			for x := range b.Dx() {
-				wy, _, _ := reference(f, [][3]float64{straightAt(m, b.Min.X+x, b.Min.Y+y)})
-				if gy := g.GrayAt(g.Rect.Min.X+x, g.Rect.Min.Y+y).Y; !matches(gy, wy) {
-					t.Fatalf("Y at (%d, %d) = %d, want %.4f", x, y, gy, wy)
-				}
+		for _, deep := range []bool{false, true} {
+			m := c.Image
+			if deep {
+				m = imagetest.Deep(m)
 			}
-		}
-		return
-	}
-	yc, ok := got.(*image.YCbCr)
-	if !ok {
-		t.Fatalf("%T, want *image.YCbCr", got)
-	}
-	if yc.SubsampleRatio != image.YCbCrSubsampleRatio420 || yc.Rect.Dx() != b.Dx() || yc.Rect.Dy() != b.Dy() {
-		t.Fatalf("%v %v, want 4:2:0 of %v", yc.SubsampleRatio, yc.Rect, b)
-	}
-	o := yc.Rect.Min
-	errs := 0
-	for y := 0; y < b.Dy(); y += 2 {
-		for x := 0; x < b.Dx(); x += 2 {
-			var px [][3]float64
-			for _, d := range []image.Point{{0, 0}, {1, 0}, {0, 1}, {1, 1}} {
-				if x+d.X < b.Dx() && y+d.Y < b.Dy() {
-					px = append(px, straightAt(m, b.Min.X+x+d.X, b.Min.Y+y+d.Y))
-				}
-			}
-			_, wcb, wcr := reference(f, px)
-			for i, p := range px {
-				d := []image.Point{{0, 0}, {1, 0}, {0, 1}, {1, 1}}[i]
-				if i > 0 && (x+d.X >= b.Dx() || y+d.Y >= b.Dy()) {
-					continue
-				}
-				wy, _, _ := reference(f, [][3]float64{p})
-				if gy := yc.Y[yc.YOffset(o.X+x+d.X, o.Y+y+d.Y)]; !matches(gy, wy) && errs < 5 {
-					errs++
-					t.Errorf("Y at (%d, %d) = %d, want %.4f", x+d.X, y+d.Y, gy, wy)
-				}
-			}
-			ci := yc.COffset(o.X+x, o.Y+y)
-			if !matches(yc.Cb[ci], wcb) || !matches(yc.Cr[ci], wcr) {
-				if errs < 5 {
-					errs++
-					t.Errorf("Cb, Cr at (%d, %d) = %d, %d, want %.4f, %.4f", x, y, yc.Cb[ci], yc.Cr[ci], wcb, wcr)
+			for _, f := range formats {
+				for _, depth := range []int{8, 10} {
+					t.Run(fmt.Sprintf("%s/deep%t/mc%d-full%t/%d-bit", c.Name, deep, f.MatrixCoefficients, f.FullRange, depth), func(t *testing.T) {
+						p, alpha, err := ToPlanes(m, f, depth)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if p.BitDepth != depth {
+							t.Fatalf("%d-bit planes, want %d", p.BitDepth, depth)
+						}
+						checkPlanes(t, m, f, p)
+						checkAlpha(t, m, alpha, depth)
+						if depth != 8 {
+							return
+						}
+						want, _, err := FromImage(m, f)
+						if err != nil {
+							t.Fatal(err)
+						}
+						// An image that FromImage returns as it is holds
+						// samples that image/color made.
+						if want == m {
+							return
+						}
+						if w := widen(want); !samePlanes(p, w) {
+							t.Error("8-bit samples differ from those of FromImage")
+						}
+					})
 				}
 			}
 		}
 	}
 }
 
-func checkAlpha(t *testing.T, m image.Image, alpha *image.Gray) {
+// widen returns the samples of an *image.YCbCr with 4:2:0 subsampling or
+// an *image.Gray as 8-bit planes.
+func widen(m image.Image) *Planes {
+	w16 := func(s []uint8) []uint16 {
+		d := make([]uint16, len(s))
+		for i, v := range s {
+			d[i] = uint16(v)
+		}
+		return d
+	}
+	b := m.Bounds()
+	p := &Planes{Width: b.Dx(), Height: b.Dy(), BitDepth: 8, SubsamplingX: true, SubsamplingY: true}
+	switch m := m.(type) {
+	case *image.YCbCr:
+		p.Y, p.YStride = w16(m.Y[m.YOffset(b.Min.X, b.Min.Y):]), m.YStride
+		p.Cb, p.Cr, p.CStride = w16(m.Cb[m.COffset(b.Min.X, b.Min.Y):]), w16(m.Cr[m.COffset(b.Min.X, b.Min.Y):]), m.CStride
+	case *image.Gray:
+		p.Monochrome, p.Y, p.YStride = true, w16(m.Pix[m.PixOffset(b.Min.X, b.Min.Y):]), m.Stride
+	default:
+		panic(fmt.Sprintf("widen of %T", m))
+	}
+	return p
+}
+
+// samePlanes reports whether a and b, whose strides may differ, hold the
+// same samples.
+func samePlanes(a, b *Planes) bool {
+	if a.Width != b.Width || a.Height != b.Height || a.Monochrome != b.Monochrome {
+		return false
+	}
+	same := func(p, q []uint16, ps, qs, w, h int) bool {
+		for y := range h {
+			if !slices.Equal(p[y*ps:y*ps+w], q[y*qs:y*qs+w]) {
+				return false
+			}
+		}
+		return true
+	}
+	if !same(a.Y, b.Y, a.YStride, b.YStride, a.Width, a.Height) {
+		return false
+	}
+	cw, ch := (a.Width+1)/2, (a.Height+1)/2
+	return a.Monochrome || same(a.Cb, b.Cb, a.CStride, b.CStride, cw, ch) && same(a.Cr, b.Cr, a.CStride, b.CStride, cw, ch)
+}
+
+// checkSamples checks the samples of an image that FromImage returns as
+// checkPlanes checks planes.
+func checkSamples(t *testing.T, m image.Image, f Format, got image.Image) {
+	t.Helper()
+	switch got.(type) {
+	case *image.Gray, *image.YCbCr:
+	default:
+		t.Fatalf("%T, want *image.Gray or *image.YCbCr", got)
+	}
+	if yc, ok := got.(*image.YCbCr); ok && yc.SubsampleRatio != image.YCbCrSubsampleRatio420 {
+		t.Fatalf("%v, want 4:2:0", yc.SubsampleRatio)
+	}
+	checkPlanes(t, m, f, widen(got))
+}
+
+// checkPlanes checks that p holds the samples of m in format f at its
+// bit depth: a monochrome plane of luma exactly for an image of a
+// greyscale colour model, and otherwise 4:2:0 planes, every sample of
+// which is that of the equations of H.273.
+func checkPlanes(t *testing.T, m image.Image, f Format, p *Planes) {
 	t.Helper()
 	b := m.Bounds()
-	opaque := imagetest.Opaque(m)
-	if opaque != (alpha == nil) {
-		t.Fatalf("alpha plane present %t for an image opaque %t", alpha != nil, opaque)
+	if p.Width != b.Dx() || p.Height != b.Dy() || !p.SubsamplingX || !p.SubsamplingY {
+		t.Fatalf("planes of %dx%d, subsampled %v, %v; want 4:2:0 or monochrome of %v", p.Width, p.Height, p.SubsamplingX, p.SubsamplingY, b)
+	}
+	if model := m.ColorModel(); p.Monochrome != (model == color.GrayModel || model == color.Gray16Model) {
+		t.Fatalf("monochrome %v for colour model %v", p.Monochrome, model)
+	}
+	depth := p.BitDepth
+	errs := 0
+	for y := 0; y < b.Dy(); y += 2 {
+		for x := 0; x < b.Dx(); x += 2 {
+			var px [][3]float64
+			var at []image.Point
+			for _, d := range []image.Point{{0, 0}, {1, 0}, {0, 1}, {1, 1}} {
+				if x+d.X < b.Dx() && y+d.Y < b.Dy() {
+					px = append(px, straightAt(m, b.Min.X+x+d.X, b.Min.Y+y+d.Y))
+					at = append(at, image.Pt(x+d.X, y+d.Y))
+				}
+			}
+			for i, q := range at {
+				wy, _, _ := reference(f, px[i:i+1], depth)
+				if gy := p.Y[q.Y*p.YStride+q.X]; !matches(gy, wy, depth) && errs < 5 {
+					errs++
+					t.Errorf("Y at %v = %d, want %.4f", q, gy, wy)
+				}
+			}
+			if p.Monochrome {
+				continue
+			}
+			_, wcb, wcr := reference(f, px, depth)
+			ci := y/2*p.CStride + x/2
+			if !matches(p.Cb[ci], wcb, depth) || !matches(p.Cr[ci], wcr, depth) {
+				if errs < 5 {
+					errs++
+					t.Errorf("Cb, Cr at (%d, %d) = %d, %d, want %.4f, %.4f", x, y, p.Cb[ci], p.Cr[ci], wcb, wcr)
+				}
+			}
+		}
+	}
+}
+
+// checkAlpha checks that alpha is nil for an opaque image m and
+// otherwise a monochrome plane of bitDepth bits holding m's alpha
+// rounded to bitDepth bits.
+func checkAlpha(t *testing.T, m image.Image, alpha *Planes, bitDepth int) {
+	t.Helper()
+	b := m.Bounds()
+	maxV := uint32(1)<<bitDepth - 1
+	translucent := false
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			_, _, _, a := m.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			translucent = translucent || (a*maxV+0x7fff)/0xffff != maxV
+		}
+	}
+	if translucent != (alpha != nil) {
+		t.Fatalf("alpha plane present %t for an image whose alpha is not all %d %t", alpha != nil, maxV, translucent)
 	}
 	if alpha == nil {
 		return
 	}
+	if !alpha.Monochrome || alpha.BitDepth != bitDepth || alpha.Width != b.Dx() || alpha.Height != b.Dy() {
+		t.Fatalf("alpha plane monochrome %v, %d bits, %dx%d", alpha.Monochrome, alpha.BitDepth, alpha.Width, alpha.Height)
+	}
 	for y := range b.Dy() {
 		for x := range b.Dx() {
 			_, _, _, a := m.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			if want, got := uint8((a*255+0x7fff)/0xffff), alpha.GrayAt(alpha.Rect.Min.X+x, alpha.Rect.Min.Y+y).Y; got != want {
+			if want, got := (a*maxV+0x7fff)/0xffff, alpha.Y[y*alpha.YStride+x]; uint32(got) != want {
 				t.Fatalf("alpha at (%d, %d) = %d, want %d", x, y, got, want)
 			}
 		}
@@ -388,6 +508,127 @@ func TestFromImageErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, err := FromImage(tc.m, tc.f)
+			var ue UnsupportedError
+			if !errors.As(err, &ue) {
+				t.Errorf("error %v, want an UnsupportedError", err)
+			}
+		})
+	}
+}
+
+// TestToPlanesValues checks 10-bit samples worked out by hand from
+// H.273, from 16-bit colour, which ToPlanes rounds once.
+func TestToPlanesValues(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		f         Format
+		c         color.NRGBA64
+		y, cb, cr uint16
+	}{
+		{"white full", Format{BT601, true}, color.NRGBA64{0xffff, 0xffff, 0xffff, 0xffff}, 1023, 512, 512},
+		{"black limited", Format{BT709, false}, color.NRGBA64{0, 0, 0, 0xffff}, 64, 512, 512},
+		{"white limited", Format{BT2020NCL, false}, color.NRGBA64{0xffff, 0xffff, 0xffff, 0xffff}, 940, 512, 512},
+		// Y = Round(1023 × 0.299) = 306; E′PR = 0.5, and Cr = 1023.5
+		// rounds to 1024, which Clip1C clips; Cb = Round(1023 × 0.5 ×
+		// −0.299 / 0.886 + 512) = 339.
+		{"red BT.601 full", Format{BT601, true}, color.NRGBA64{0xffff, 0, 0, 0xffff}, 306, 339, 1023},
+		// Y = Round(4 × (219 × 0.299 + 16)) = 326, Cr = 4 × (224 × 0.5 +
+		// 128) = 960, Cb = Round(4 × (224 × 0.5 × −0.299 / 0.886 + 128))
+		// = 361.
+		{"red BT.601 limited", Format{BT601, false}, color.NRGBA64{0xffff, 0, 0, 0xffff}, 326, 361, 960},
+		// E′Y = 0x8000 / 0xffff, so Y = Round(1023 × 0.500008) = 512,
+		// where a conversion through 8 bits would give Round(255 ×
+		// 0.500008) = 128, which scales to 128 × 1023 / 255 = 513.5.
+		{"grey half full", Format{BT709, true}, color.NRGBA64{0x8000, 0x8000, 0x8000, 0xffff}, 512, 512, 512},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := image.NewNRGBA64(image.Rect(0, 0, 2, 2))
+			for i := range 4 {
+				m.SetNRGBA64(i%2, i/2, tc.c)
+			}
+			p, alpha, err := ToPlanes(m, tc.f, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Y[0] != tc.y || p.Cb[0] != tc.cb || p.Cr[0] != tc.cr || alpha != nil {
+				t.Errorf("Y, Cb, Cr = %d, %d, %d, alpha %v; want %d, %d, %d, none", p.Y[0], p.Cb[0], p.Cr[0], alpha, tc.y, tc.cb, tc.cr)
+			}
+		})
+	}
+}
+
+// TestToPlanesAlpha checks 10-bit alpha from straight and premultiplied
+// 16-bit images, and that alpha that rounds to the maximum gives no
+// alpha plane.
+func TestToPlanesAlpha(t *testing.T) {
+	n := image.NewNRGBA64(image.Rect(0, 0, 3, 1))
+	n.SetNRGBA64(0, 0, color.NRGBA64{0xc000, 0x4000, 0x2000, 0})
+	n.SetNRGBA64(1, 0, color.NRGBA64{0xc000, 0x4000, 0x2000, 0x8000})
+	n.SetNRGBA64(2, 0, color.NRGBA64{0xc000, 0x4000, 0x2000, 0xffe0})
+	p, a, err := ToPlanes(n, Format{BT601, true}, 10)
+	// 0x8000 × 1023 / 0xffff = 511.508 rounds to 512, and 0xffe0 to
+	// 1022.52, which rounds to 1023.
+	if err != nil || a == nil || !slices.Equal(a.Y, []uint16{0, 512, 1023}) {
+		t.Fatalf("NRGBA64: alpha %v, %v", a, err)
+	}
+	// The colour of a straight image is kept whatever its alpha.
+	if p.Y[0] != p.Y[1] || p.Y[1] != p.Y[2] {
+		t.Errorf("NRGBA64: Y %v, want the same for the same colour", p.Y)
+	}
+
+	r := image.NewRGBA64(image.Rect(0, 0, 2, 1))
+	r.SetRGBA64(0, 0, color.RGBA64{0x3000, 0x1000, 0x800, 0x8000})
+	r.SetRGBA64(1, 0, color.RGBA64{0x3000, 0x1000, 0x800, 0x8000})
+	p, a, err = ToPlanes(r, Format{BT601, true}, 10)
+	if err != nil || a == nil || !slices.Equal(a.Y, []uint16{512, 512}) {
+		t.Fatalf("RGBA64: alpha %v, %v", a, err)
+	}
+	s := image.NewNRGBA64(r.Rect)
+	for x := range 2 {
+		c := color.NRGBA64Model.Convert(r.At(x, 0)).(color.NRGBA64)
+		c.A = 0xffff
+		s.SetNRGBA64(x, 0, c)
+	}
+	want, _, _ := ToPlanes(s, Format{BT601, true}, 10)
+	if !samePlanes(p, want) {
+		t.Errorf("RGBA64: Y %v, want %v, that of the colour divided by alpha", p.Y, want.Y)
+	}
+
+	n.SetNRGBA64(0, 0, color.NRGBA64{A: 0xffe0})
+	n.SetNRGBA64(1, 0, color.NRGBA64{A: 0xffff})
+	if _, a, err := ToPlanes(n, Format{BT601, true}, 10); err != nil || a != nil {
+		t.Errorf("NRGBA64 of alpha that rounds to 1023: alpha %v, %v; want none", a, err)
+	}
+	if _, a, err := ToPlanes(n, Format{BT601, true}, 8); err != nil || a != nil {
+		t.Errorf("NRGBA64 of alpha that rounds to 255: alpha %v, %v; want none", a, err)
+	}
+
+	g := image.NewGray16(image.Rect(0, 0, 2, 1))
+	g.SetGray16(1, 0, color.Gray16{Y: 0xffff})
+	p, a, err = ToPlanes(g, Format{BT601, true}, 10)
+	if err != nil || a != nil || !p.Monochrome || !slices.Equal(p.Y, []uint16{0, 1023}) {
+		t.Errorf("Gray16: %+v, alpha %v, %v; want monochrome 0, 1023 and no alpha", p, a, err)
+	}
+}
+
+func TestToPlanesErrors(t *testing.T) {
+	ok := image.NewNRGBA64(image.Rect(0, 0, 2, 2))
+	for _, tc := range []struct {
+		name  string
+		m     image.Image
+		f     Format
+		depth int
+	}{
+		{"nil", nil, Format{BT601, true}, 10},
+		{"12-bit", ok, Format{BT601, true}, 12},
+		{"16-bit", ok, Format{BT601, true}, 16},
+		{"0-bit", ok, Format{BT601, true}, 0},
+		{"identity", ok, Format{0, true}, 10},
+		{"too wide", &image.NRGBA64{Rect: image.Rect(0, 0, MaxSize+1, 1)}, Format{BT601, true}, 10},
+		{"too high", &image.Gray16{Rect: image.Rect(0, 0, 1, MaxSize+1)}, Format{BT601, true}, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := ToPlanes(tc.m, tc.f, tc.depth)
 			var ue UnsupportedError
 			if !errors.As(err, &ue) {
 				t.Errorf("error %v, want an UnsupportedError", err)
