@@ -394,9 +394,10 @@ func encodedBits(m *ImageMetadata) uint32 {
 // index uses it and the LZ77 distances of rows of the given width, and
 // the values of the residuals in the context of each leaf, nil for a
 // leaf that codes none. The contexts are those of the tree and of its
-// leaves, and the symbols are in them.
-func planTreeStream(tree []maNode, chans []Channel, stream int32, rowWidth uint32) (*entropyPlan, *entropyPlan, []*valueBins) {
-	syms := residualSymbols(tree, chans, stream)
+// leaves, and the symbols are in them. The residuals are taken from rc,
+// or put in it, unless it is nil.
+func planTreeStream(tree []maNode, chans []Channel, stream int32, rowWidth uint32, rc *residualCache) (*entropyPlan, *entropyPlan, []*valueBins) {
+	syms := rc.symbols(tree, chans, stream)
 	defer symbolBufs.put(syms)
 	leaves := treeLeaves(tree)
 	bins := make([]*valueBins, leaves)
@@ -422,20 +423,121 @@ func treeLeaves(tree []maNode) int {
 // stream of the given index codes it, in the context of the leaf. The
 // caller may put them back in symbolBufs once it is done with them.
 func residualSymbols(tree []maNode, chans []Channel, stream int32) []entropySymbol {
+	var rc *residualCache
+	return rc.symbols(tree, chans, stream)
+}
+
+// residualCache holds the residuals of the channels of the streams that
+// the encoder plans while it chooses between their transforms and trees,
+// so that each is predicted once. The residuals of a channel depend only
+// on its samples, on its tree as filterTree filters it, and on the
+// samples of the channels before it whose properties that tree tests
+// (Sneyers et al. 2025, Section 5.2.1), not on the trees of the other
+// channels or on the transforms that gave the others: the fixed trees
+// give a channel the same tree for several of them, and a palette of one
+// channel leaves the others unchanged, and several RCTs give the same
+// channels. Channels are compared by their samples, which the encoder
+// never changes once made.
+type residualCache struct {
+	entries []*residualEntry
+}
+
+// residualEntry holds the residuals of a channel with a tree.
+type residualEntry struct {
+	// nodes are those of the tree of the channel as filterTree filters
+	// it, with the context of each leaf its index among the leaves.
+	nodes []maNode
+	// ch is the channel and refs the samples of the channels whose
+	// properties the tree tests, nil for one that is missing.
+	ch   Channel
+	refs [][]int32
+	// syms are the residuals, in the contexts of the leaves of nodes.
+	syms []entropySymbol
+}
+
+// symbols returns the residuals of chans with tree, as residualSymbols
+// does, taken from rc or put in it if rc is not nil.
+func (rc *residualCache) symbols(tree []maNode, chans []Channel, stream int32) []entropySymbol {
 	total := 0
 	for _, c := range chans {
 		total += len(c.Pix)
 	}
 	syms := symbolBufs.get(total)
 	s := &modularStream{tree: tree, wp: defaultWPHeader, stream: stream}
+	var contexts []uint32
 	for i := range chans {
-		pix := chans[i].Pix
-		s.predictChannel(chans, i, func(leaf *maNode, prediction int64, at int) int32 {
-			v := pix[at]
-			syms = append(syms, entropySymbol{ctx: leaf.context, value: packSigned(int32(int64(v) - prediction))})
-			return v
-		}, nil)
+		t := filterTree(tree, [numStaticProperties]int32{int32(i), stream})
+		if rc == nil {
+			syms = appendResiduals(syms, s, &t, chans, i)
+			continue
+		}
+		// The leaves of t are numbered from 0 for the cache, and contexts
+		// maps them back to the contexts of tree.
+		contexts = contexts[:0]
+		for k := range t.nodes {
+			if n := &t.nodes[k]; n.property < 0 {
+				contexts = append(contexts, n.context)
+				n.context = uint32(len(contexts) - 1)
+			}
+		}
+		for _, sym := range rc.residuals(s, &t, chans, i) {
+			syms = append(syms, entropySymbol{ctx: contexts[sym.ctx], value: sym.value})
+		}
 	}
+	return syms
+}
+
+// residuals returns the residuals of channel i of chans, of stream s,
+// with t, its tree as filterTree filters it, taken from rc or put in it.
+func (rc *residualCache) residuals(s *modularStream, t *channelTree, chans []Channel, i int) []entropySymbol {
+	c := &chans[i]
+	refs := s.references(chans, i, t.numRefs)
+	sameRefs := func(e *residualEntry) bool {
+		return slices.EqualFunc(e.refs, refs, func(pix []int32, o *Channel) bool {
+			return o == nil && pix == nil || o != nil && sameSamples(pix, o.Pix)
+		})
+	}
+	for _, e := range rc.entries {
+		if sameSize(&e.ch, c) && slices.Equal(e.nodes, t.nodes) && sameSamples(e.ch.Pix, c.Pix) && sameRefs(e) {
+			return e.syms
+		}
+	}
+	e := &residualEntry{nodes: t.nodes, ch: *c, refs: make([][]int32, len(refs))}
+	for k, o := range refs {
+		if o != nil {
+			e.refs[k] = o.Pix
+		}
+	}
+	e.syms = appendResiduals(symbolBufs.get(len(c.Pix)), s, t, chans, i)
+	rc.entries = append(rc.entries, e)
+	return e.syms
+}
+
+// release returns the buffers of rc to their pools, once it is no longer
+// used.
+func (rc *residualCache) release() {
+	for _, e := range rc.entries {
+		symbolBufs.put(e.syms)
+	}
+	rc.entries = nil
+}
+
+// sameSamples reports whether a and b hold the same samples, which they
+// do without comparing them if they are the same slice.
+func sameSamples(a, b []int32) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0] || slices.Equal(a, b))
+}
+
+// appendResiduals appends to syms the residuals of channel i of chans, of
+// stream s, with t, its tree as filterTree filters it, in the contexts of
+// the leaves of t.
+func appendResiduals(syms []entropySymbol, s *modularStream, t *channelTree, chans []Channel, i int) []entropySymbol {
+	pix := chans[i].Pix
+	s.predictFiltered(t, chans, i, func(leaf *maNode, prediction int64, at int) int32 {
+		v := pix[at]
+		syms = append(syms, entropySymbol{ctx: leaf.context, value: packSigned(int32(int64(v) - prediction))})
+		return v
+	}, nil)
 	return syms
 }
 

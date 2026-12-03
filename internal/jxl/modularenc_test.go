@@ -23,6 +23,7 @@ package jxl
 import (
 	"image"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -242,6 +243,70 @@ func TestEncodeModularHeaders(t *testing.T) {
 			want.Metadata.Modular16BitBuffers = c.buffers
 			if !sameHeaders(parsed, &want) {
 				t.Errorf("headers read back as %+v, want %+v", parsed, &want)
+			}
+		})
+	}
+}
+
+// TestResidualCache checks that the residuals that a residualCache gives
+// for each fixed tree are those that residualSymbols predicts, across
+// the candidates of a stream that chooseStream plans with one cache: no
+// transform and each RCT, the palettes of the values of the channels of
+// an RCT in turn, and the palette of the colours, on images in colour with an extra channel of
+// the same size or subsampled. It checks too that the cache predicts the
+// residuals of fewer channels than the trees give it.
+func TestResidualCache(t *testing.T) {
+	for _, layout := range []string{"rgba", "rgb-subsampled"} {
+		t.Run(layout, func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(3, uint64(len(layout))))
+			chans := fewValueChannels(rng, 4, 23, 17, []int32{0, 255, 85, 127, 51, 200})
+			if layout == "rgb-subsampled" {
+				chans[3] = fewValueChannels(rng, 1, 12, 9, []int32{0, 255, 85})[0]
+				chans[3].HShift, chans[3].VShift = 1, 1
+			}
+			// Noise on the first channel, so that it takes no palette and
+			// its errors spread over the contexts.
+			for i := range chans[0].Pix {
+				chans[0].Pix[i] = rng.Int32N(256)
+			}
+			base := &transformed{bits: 8, stream: 2, chans: chans, index: make([]bool, len(chans))}
+			cands := []*transformed{base}
+			for _, k := range rctTypes {
+				cands = append(cands, base.withRCT(k))
+			}
+			// The palettes of the values of the channels in turn, on top
+			// of those before them.
+			p := cands[1]
+			for j := range p.chans {
+				if next := p.withChannelPalette(j + p.nbMeta); next != nil {
+					cands = append(cands, next)
+					p = next
+				}
+			}
+			if p := base.withColorPalette(); p != nil {
+				cands = append(cands, p)
+			}
+			if len(cands) < len(rctTypes)+3 {
+				t.Fatalf("%d candidates", len(cands))
+			}
+
+			var rc residualCache
+			defer rc.release()
+			planned := 0
+			for k, p := range cands {
+				for j, tree := range fixedTrees(channelRoles(p.chans, p.index), p.bits) {
+					want := residualSymbols(tree, p.chans, p.stream)
+					got := rc.symbols(tree, p.chans, p.stream)
+					if !slices.Equal(got, want) {
+						t.Errorf("candidate %d, tree %d: residuals differ from those predicted", k, j)
+					}
+					symbolBufs.put(got)
+					symbolBufs.put(want)
+					planned += len(p.chans)
+				}
+			}
+			if len(rc.entries) >= planned {
+				t.Errorf("%d channels predicted for %d planned", len(rc.entries), planned)
 			}
 		})
 	}

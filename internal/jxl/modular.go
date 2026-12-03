@@ -177,9 +177,16 @@ func (s *modularStream) decodeChannel(r *bitReader, d *symbolDecoder, chans []Ch
 // from Pix. After each row, a stop that returns true ends the walk; a
 // nil stop never does.
 func (s *modularStream) predictChannel(chans []Channel, i int, sample func(leaf *maNode, prediction int64, at int) int32, stop func() bool) {
+	t := filterTree(s.tree, [numStaticProperties]int32{int32(i), s.stream})
+	s.predictFiltered(&t, chans, i, sample, stop)
+}
+
+// predictFiltered is predictChannel with t, the tree of the stream as
+// filterTree filters it for channel i, whose leaves are those passed to
+// sample.
+func (s *modularStream) predictFiltered(t *channelTree, chans []Channel, i int, sample func(leaf *maNode, prediction int64, at int) int32, stop func() bool) {
 	c := &chans[i]
 	w, h := c.Width, c.Height
-	t := filterTree(s.tree, [numStaticProperties]int32{int32(i), s.stream})
 	var wp *wpState
 	if t.usesWP {
 		wp = newWPState(&s.wp, w)
