@@ -792,17 +792,18 @@
 // (Section 6.1). It divides each other coefficient by its step, from
 // the default DCT8 quantisation table, the global scale divided by the
 // quantisation and the X and B scales of the frame header, and rounds it
-// to the nearest integer, B less the dequantised Y that the default
-// colour correlation adds back. HfGlobal holds the default quantisation
-// tables and coefficient orders, one set of histograms and one entropy
-// code that every group shares, whose contexts the entropy encoder
-// clusters in fixed ranges of their indices. Each group codes each
-// varblock, Y, X and B in turn, as the number of its non-zero
-// coefficients and then its coefficients in the natural order up to the
-// last non-zero one, in the contexts that the format defines (Section
-// 6.4.4). It allocates the quantised coefficients of the frame, 12 bytes
-// for each pixel rounded up to whole blocks, and the symbols of one group
-// at a time.
+// to the nearest integer, or to 0 if it is less than 0.7 of a step, a
+// dead zone that saves the bits of tokens worth less than their error, B
+// less the dequantised Y that the default colour correlation adds back.
+// HfGlobal holds the default quantisation tables and coefficient orders,
+// one set of histograms and one entropy code that every group shares,
+// whose contexts the entropy encoder clusters in fixed ranges of their
+// indices. Each group codes each varblock, Y, X and B in turn, as the
+// number of its non-zero coefficients and then its coefficients in the
+// natural order up to the last non-zero one, in the contexts that the
+// format defines (Section 6.4.4). It allocates the quantised coefficients
+// of the frame, 12 bytes for each pixel rounded up to whole blocks, and
+// the symbols of one group at a time.
 //
 // writeVarDCTFrame writes the frame header, the table of contents and
 // the sections of encodeLF and encodeHF, a complete XYB VarDCT frame,

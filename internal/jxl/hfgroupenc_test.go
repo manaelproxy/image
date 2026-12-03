@@ -51,3 +51,48 @@ func TestDCT8(t *testing.T) {
 		}
 	}
 }
+
+// TestQuantizeHFDeadZone checks the dead zone of quantizeHF: a Y
+// coefficient just below hfZeroThreshold steps is quantised to 0, one
+// just above it to 1, and one of 1.4 steps to 1, rounded as before, in
+// each position of the block.
+func TestQuantizeHFDeadZone(t *testing.T) {
+	h, _ := varDCTHeaders(8, 8)
+	f := vardctFrameHeader(&h.Metadata, h.Size)
+	d := f.dimensions()
+	q, quant := qualityQuantizer(75)
+	var tables [numQuantTables]quantEncoding
+	dq := frameDequantizer(&f, q, &tables)
+	m, err := dq.matrix(DCT8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k := 1; k < 64; k++ {
+		step := m[64+k] * dq.invGlobalScale / float32(quant)
+		for _, c := range []struct {
+			steps float32
+			want  int32
+		}{
+			{hfZeroThreshold - 0.01, 0},
+			{hfZeroThreshold + 0.01, 1},
+			{1.4, 1},
+			{-(hfZeroThreshold - 0.01), 0},
+			{-(hfZeroThreshold + 0.01), -1},
+		} {
+			var coeffs [64]float32
+			coeffs[k] = c.steps * step
+			var xyb [3]Plane
+			for i := range xyb {
+				xyb[i] = Plane{Width: 8, Height: 8, Pix: make([]float32, 64)}
+			}
+			idct2D(coeffs[:], 8, 8, xyb[1].Pix, 8, make([]float32, idctScratch(8, 8)))
+			groups, err := quantizeHF(&xyb, &d, dq, quant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := groups[0].Coeffs[1][k]; got != c.want {
+				t.Errorf("position %d, %g steps: quantised to %d, want %d", k, c.steps, got, c.want)
+			}
+		}
+	}
+}

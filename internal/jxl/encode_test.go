@@ -351,18 +351,20 @@ func TestEncodeImageErrors(t *testing.T) {
 // of the corpus decodes to. Each is 1 to 2 dB below the least that the
 // encoder reaches on the corpus, which the illustrations and the binary
 // alpha mask set: every varblock is a DCT8 of the same quantisation, with
-// no filter, so that sharp edges ring. alpha-transparent, whose colour,
-// under alpha 0 everywhere, is noise, is not held to them.
+// no filter, so that sharp edges ring, and the dead zone of quantizeHF
+// sets small coefficients to 0, trading error for size.
+// alpha-transparent, whose colour, under alpha 0 everywhere, is noise, is
+// not held to them.
 var lossyPSNR = []struct {
 	quality int
 	psnr    float64
 }{
-	{1, 16},
-	{10, 19},
-	{50, 24},
+	{1, 15},
+	{10, 18},
+	{50, 23},
 	{75, 26},
-	{90, 30},
-	{100, 41},
+	{90, 29},
+	{100, 38},
 }
 
 // encodeLossy encodes m with EncodeLossyImage and the options opts, and
@@ -449,8 +451,9 @@ func TestEncodeLossyImageCorpus(t *testing.T) {
 // TestEncodeLossyImage encodes images of each type that EncodeLossyImage
 // reads, of odd bounds that do not start at the origin, in one group and
 // in several, and checks the headers and the alpha that Decode returns,
-// and that the colour is within a PSNR of 30 dB at quality 90. An image
-// is greyscale and has alpha as its samples say.
+// and that the colour is within a PSNR of 29 dB at quality 90, as
+// lossyPSNR requires of the corpus. An image is greyscale and has alpha
+// as its samples say.
 func TestEncodeLossyImage(t *testing.T) {
 	r := image.Rect(-3, 2, 14, 11)
 	big := image.Rect(5, -7, 5+301, -7+263)
@@ -518,8 +521,8 @@ func TestEncodeLossyImage(t *testing.T) {
 				alpha = alpha || want[3][i] != 0xffff
 			}
 			e := encodeLossy(t, c.m, &LossyOptions{Quality: 90})
-			if psnr := e.checkLossy(t, want, b.Dx(), b.Dy(), gray, alpha, alpha && !c.straight, c.bits, c.level); psnr < 30 {
-				t.Errorf("PSNR %.2f dB, want at least 30", psnr)
+			if psnr := e.checkLossy(t, want, b.Dx(), b.Dy(), gray, alpha, alpha && !c.straight, c.bits, c.level); psnr < 29 {
+				t.Errorf("PSNR %.2f dB, want at least 29", psnr)
 			}
 		})
 	}
@@ -577,10 +580,13 @@ func TestQualityQuantizer(t *testing.T) {
 }
 
 // TestEncodeLossyImageQuality checks that the file that EncodeLossyImage
-// writes from a photograph does not grow, and its error does not fall,
-// as the quality falls from 100 to 1, every 3, and that the options are
-// clamped: nil gives DefaultQuality, and a quality out of range the
-// nearest in it.
+// writes from a photograph does not grow, and its PSNR does not rise by
+// more than psnrSlack, as the quality falls from 100 to 1, every 3, and
+// that the options are clamped: nil gives DefaultQuality, and a quality
+// out of range the nearest in it. A coarser step can bring a coefficient
+// nearer its reconstruction by chance, which over the few blocks of the
+// part of the photograph that the race detector encodes raises the PSNR
+// by 0.04 dB from quality 28 to 25.
 func TestEncodeLossyImageQuality(t *testing.T) {
 	m := imagetest.Corpus()[1].Image
 	if raceEnabled {
@@ -595,12 +601,13 @@ func TestEncodeLossyImageQuality(t *testing.T) {
 		}
 		return buf.Bytes()
 	}
+	const psnrSlack = 0.1
 	lastSize, lastPSNR := 0, math.Inf(1)
 	for quality := 100; quality >= 1; quality -= 3 {
 		data := encode(&LossyOptions{Quality: quality})
 		e := decodeFile(t, data)
 		psnr := e.checkLossy(t, want, b.Dx(), b.Dy(), false, false, false, 8, 5)
-		if lastSize != 0 && (len(data) > lastSize || psnr > lastPSNR) {
+		if lastSize != 0 && (len(data) > lastSize || psnr > lastPSNR+psnrSlack) {
 			t.Errorf("quality %d: %d bytes at %.2f dB, after %d at %.2f", quality, len(data), psnr, lastSize, lastPSNR)
 		}
 		lastSize, lastPSNR = len(data), psnr
