@@ -156,11 +156,31 @@ func FuzzDecode(f *testing.F) {
 	})
 }
 
-// fuzzImage returns an image of kind kind%9, w pixels wide and as tall as
-// pix fills, at least 1, with its bounds at (x0, y0), its samples taken
-// from pix in turn.
+// fuzzKinds is the number of image types that fuzzImage makes.
+const fuzzKinds = 12
+
+// fuzzImage returns an image of type kind%fuzzKinds, of the bits of kind
+// below the highest, w pixels wide and as tall as pix fills, at least 1,
+// with its bounds at (x0, y0), its samples taken from pix in turn. With
+// the highest bit of kind set, the image is wrapped in a generic, so that
+// Encode reads it through its colour model and At, as it reads a type
+// that is not the standard library's.
 func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
-	bpp := []int{1, 2, 4, 8, 4, 8, 1, 3, 4}[kind%9]
+	m := standardImage((kind&0x7f)%fuzzKinds, w, x0, y0, pix)
+	if kind&0x80 != 0 {
+		return generic{m}
+	}
+	return m
+}
+
+// generic is an image of a type that Encode does not know, which reads
+// the image that it holds.
+type generic struct{ image.Image }
+
+// standardImage returns the image of the standard library type of kind,
+// which is less than fuzzKinds, as fuzzImage describes.
+func standardImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
+	bpp := []int{1, 2, 4, 8, 4, 8, 1, 3, 4, 1, 2, 4}[kind]
 	h := max(1, min(len(pix)/(bpp*w), 32))
 	r := image.Rect(x0, y0, x0+w, y0+h)
 	next := func(i int) uint8 {
@@ -171,7 +191,7 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 	}
 	var buf []uint8
 	var m image.Image
-	switch kind % 9 {
+	switch kind {
 	case 0:
 		g := image.NewGray(r)
 		buf, m = g.Pix, g
@@ -204,7 +224,7 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 			}
 		}
 		return g
-	default:
+	case 8:
 		g := image.NewNYCbCrA(r, image.YCbCrSubsampleRatio444)
 		for i, p := range [][]uint8{g.Y, g.Cb, g.Cr, g.A} {
 			for j := range p {
@@ -212,6 +232,15 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 			}
 		}
 		return g
+	case 9:
+		g := image.NewAlpha(r)
+		buf, m = g.Pix, g
+	case 10:
+		g := image.NewAlpha16(r)
+		buf, m = g.Pix, g
+	case 11:
+		g := image.NewCMYK(r)
+		buf, m = g.Pix, g
 	}
 	for i := range buf {
 		buf[i] = next(i)
@@ -236,14 +265,16 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 	return m
 }
 
-// FuzzEncode checks that Encode writes any image of each type, size and
-// bounds, with any options, or returns the error that it documents for
-// them, and that DecodeAll returns its metadata and its pixels: exactly
-// for a lossless file, and with its alpha exactly for a lossy one.
+// FuzzEncode checks that Encode writes any image of each standard library
+// type, and of a type that it does not know, of any size and bounds, with
+// any options, or returns the error that it documents for them, and that
+// DecodeAll returns its metadata and its pixels: exactly for a lossless
+// file, and with its alpha exactly for a lossy one.
 func FuzzEncode(f *testing.F) {
 	f.Add(uint8(0), uint8(7), int8(0), int8(0), uint8(75), uint8(0), []byte{1, 2, 3}, []byte{}, []byte{}, []byte{})
-	for kind := range uint8(9) {
-		f.Add(kind, uint8(5+kind), int8(kind)-4, int8(3), uint8(10*kind), uint8(kind%2), bytes.Repeat([]byte{9, 200, 31, 0, 255, 77}, 20), []byte{}, []byte{}, []byte{})
+	for kind := range uint8(fuzzKinds) {
+		f.Add(kind, uint8(5+kind), int8(kind)-4, int8(3), uint8(8*kind), uint8(kind%2), bytes.Repeat([]byte{9, 200, 31, 0, 255, 77}, 20), []byte{}, []byte{}, []byte{})
+		f.Add(kind|0x80, uint8(3+kind), int8(2), int8(kind)-5, uint8(9*kind), uint8(1-kind%2), bytes.Repeat([]byte{255, 3, 128, 64, 0, 251}, 20), []byte{}, []byte{}, []byte{})
 	}
 	f.Add(uint8(4), uint8(6), int8(1), int8(-1), uint8(90), uint8(1), []byte{1, 2, 3, 4, 5}, []byte("icc"), []byte("MM\x00*exif"), []byte("<x/>"))
 	f.Add(uint8(2), uint8(6), int8(0), int8(0), uint8(90), uint8(0), []byte{1, 2, 3, 4, 5}, []byte("icc"), []byte{}, []byte{})
@@ -257,17 +288,23 @@ func FuzzEncode(f *testing.F) {
 		}
 		var buf bytes.Buffer
 		err := Encode(&buf, m, o)
+		// Encode does not document which of two faults of the options it
+		// reports, so either error is the one it returns for both.
+		badExif := len(exif) != 0 && !bytes.HasPrefix(exif, exifLittleEndian) && !bytes.HasPrefix(exif, exifBigEndian)
+		lossyICC := len(icc) != 0 && !o.Lossless
 		switch {
-		case len(exif) != 0 && !bytes.HasPrefix(exif, exifLittleEndian) && !bytes.HasPrefix(exif, exifBigEndian):
-			if _, ok := err.(FormatError); !ok {
-				t.Fatalf("Encode: %v for Exif without a byte-order mark", err)
+		case badExif || lossyICC:
+			switch err.(type) {
+			case FormatError:
+				if badExif {
+					return
+				}
+			case UnsupportedError:
+				if lossyICC {
+					return
+				}
 			}
-			return
-		case len(icc) != 0 && !o.Lossless:
-			if _, ok := err.(UnsupportedError); !ok {
-				t.Fatalf("Encode: %v for an ICC profile without Lossless", err)
-			}
-			return
+			t.Fatalf("Encode: %v for Exif without a byte-order mark %t and an ICC profile without Lossless %t", err, badExif, lossyICC)
 		case err != nil:
 			t.Fatalf("Encode: %v", err)
 		}
