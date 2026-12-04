@@ -27,8 +27,11 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"slices"
 	"testing"
 
+	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/jpegdata"
 	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/internal/jxlcontainer"
 )
@@ -161,6 +164,58 @@ func FuzzDecode(f *testing.F) {
 		}
 		if a.Config != c || len(a.Frames) != 1 || !sameSamples(a.Frames[0].Image, m) {
 			t.Fatalf("DecodeAll returned %+v, unlike Decode and DecodeConfig", a)
+		}
+	})
+}
+
+// fuzzMaxJPEGBlocks bounds the JPEG files that FuzzRecompressJPEG
+// recompresses, so that it spends its time on their structure rather
+// than on large frames.
+const fuzzMaxJPEGBlocks = 1 << 14
+
+// FuzzRecompressJPEG checks that RecompressJPEG returns only the errors
+// that it documents, without writing anything, for any input, and that
+// DecodeAll reads every file that it writes, to an image of the size of
+// the JPEG file, turned by its orientation. It starts from the JPEG files
+// that image/jpeg writes of the corpus images of at most 64 × 64 pixels,
+// of which the greyscale ones are not recompressed, and one with Exif
+// and XMP.
+func FuzzRecompressJPEG(f *testing.F) {
+	for _, c := range imagetest.Corpus() {
+		if b := c.Image.Bounds(); b.Dx()*b.Dy() <= 64*64 {
+			f.Add(testJPEG(f, c.Image))
+		}
+	}
+	jpg := testJPEG(f, corpusImage(f, "odd-17x13"))
+	f.Add(slices.Concat(jpg[:2],
+		jpegSegment(0xe1, []byte("Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00")),
+		jpegSegment(0xe1, []byte("http://ns.adobe.com/xap/1.0/\x00<x/>")),
+		jpg[2:]))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var buf bytes.Buffer
+		err := recompressJPEG(&buf, data, fuzzMaxJPEGBlocks)
+		if err != nil {
+			if !documented(err) {
+				t.Fatalf("RecompressJPEG returned %v", err)
+			}
+			if buf.Len() != 0 {
+				t.Fatalf("%d bytes written with %v", buf.Len(), err)
+			}
+			return
+		}
+		a, err := DecodeAll(&buf)
+		if err != nil {
+			t.Fatalf("DecodeAll: %v", err)
+		}
+		w, h, err := jpegdata.FrameSize(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Config.Width != w || a.Config.Height != h {
+			w, h = h, w
+		}
+		if a.Config.Width != w || a.Config.Height != h {
+			t.Fatalf("DecodeAll returned an image of %d × %d for a JPEG file of %d × %d", a.Config.Width, a.Config.Height, h, w)
 		}
 	})
 }

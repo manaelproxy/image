@@ -44,7 +44,7 @@ import (
 // that it would not, which a coding choice that the model does not
 // record makes, returns an UnsupportedError.
 func Decode(data []byte, maxBlocks int) (*JPEG, error) {
-	j, err := parse(data, maxBlocks)
+	j, err := parse(data, maxBlocks, false)
 	if err != nil {
 		return nil, err
 	}
@@ -53,6 +53,20 @@ func Decode(data []byte, maxBlocks int) (*JPEG, error) {
 		return nil, UnsupportedError("a file that the model does not write again byte for byte")
 	}
 	return j, nil
+}
+
+// FrameSize returns the width and the height of the frame of the JPEG
+// file data, which it parses as Decode does up to the end of the frame
+// header, without allocating the coefficients, so that a caller rejects
+// a frame larger than it takes before Decode allocates them. It returns
+// the errors that Decode returns for the segments that it parses, the
+// frame header included, and for a file that has none.
+func FrameSize(data []byte) (width, height int, err error) {
+	j, err := parse(data, 0, true)
+	if err != nil {
+		return 0, 0, err
+	}
+	return j.Width, j.Height, nil
 }
 
 // errDiffers stops Encode once its output differs from the file.
@@ -78,6 +92,9 @@ type parser struct {
 	data      []byte
 	pos       int
 	maxBlocks int
+	// headerOnly stops the parsing at the end of the frame header, before
+	// the coefficients are allocated.
+	headerOnly bool
 
 	sof bool
 	// progressive caches whether the frame header is SOF2, which every
@@ -104,11 +121,14 @@ func isMarker(b byte) bool {
 	return b >= 0xc0 && b != markerSOI && b != 0xff
 }
 
-func parse(data []byte, maxBlocks int) (*JPEG, error) {
+// parse parses data, or with headerOnly only up to the end of the frame
+// header, which returns the JPEG of the frame header and the segments
+// before it.
+func parse(data []byte, maxBlocks int, headerOnly bool) (*JPEG, error) {
 	if len(data) < 2 || data[0] != 0xff || data[1] != markerSOI {
 		return nil, FormatError("missing SOI marker")
 	}
-	p := &parser{j: &JPEG{}, data: data, pos: 2, maxBlocks: maxBlocks}
+	p := &parser{j: &JPEG{}, data: data, pos: 2, maxBlocks: maxBlocks, headerOnly: headerOnly}
 	j := p.j
 	for {
 		start := p.pos
@@ -128,6 +148,9 @@ func parse(data []byte, maxBlocks int) (*JPEG, error) {
 			return nil, err
 		}
 		j.Markers = append(j.Markers, m)
+		if headerOnly && p.sof {
+			return j, nil
+		}
 		if m == markerEOI {
 			break
 		}
@@ -297,6 +320,9 @@ func (p *parser) frame(seg []byte) error {
 		if c.Tq > 3 {
 			return FormatError("quantisation table destination out of range")
 		}
+	}
+	if p.headerOnly {
+		return nil
 	}
 	mx, my, _, _ := mcus(j.Width, j.Height, j.Components)
 	total := 0

@@ -25,20 +25,23 @@ import (
 	"image"
 	"time"
 
+	"manael.org/x/image/internal/jpegdata"
 	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/internal/jxlcontainer"
 )
 
-// FormatError reports that the input is not a valid JPEG XL file, or that
-// Encode was given an image or metadata that JPEG XL cannot hold.
+// FormatError reports that the input is not a valid JPEG XL file, or
+// for RecompressJPEG not a valid JPEG file, or that Encode was given an
+// image or metadata that JPEG XL cannot hold.
 type FormatError string
 
 func (e FormatError) Error() string { return "jpegxl: invalid format: " + string(e) }
 
 // UnsupportedError reports that the input is a valid JPEG XL file that
-// uses a feature outside the package's scope, such as an animation, or
-// that Encode was given an image or options that the package does not
-// encode, such as an ICC profile with lossy coding.
+// uses a feature outside the package's scope, such as an animation, that
+// Encode was given an image or options that the package does not
+// encode, such as an ICC profile with lossy coding, or that
+// RecompressJPEG was given a JPEG file that it does not recompress.
 type UnsupportedError string
 
 func (e UnsupportedError) Error() string { return "jpegxl: unsupported feature: " + string(e) }
@@ -96,8 +99,14 @@ func convertError(err error) error {
 		ju jxl.UnsupportedError
 		cf jxlcontainer.FormatError
 		cu jxlcontainer.UnsupportedError
+		df jpegdata.FormatError
+		du jpegdata.UnsupportedError
 	)
 	switch {
+	case errors.As(err, &df):
+		return FormatError(df)
+	case errors.As(err, &du):
+		return UnsupportedError(du)
 	case errors.As(err, &jf):
 		return FormatError(jf)
 	case errors.As(err, &ju):

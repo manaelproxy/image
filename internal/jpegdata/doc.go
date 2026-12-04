@@ -87,7 +87,9 @@
 // Decode allocates the coefficients of the frame once it has read the
 // frame header, after checking their number against the limit that the
 // caller gives and against what an int counts; every other allocation grows with the bytes read. No
-// file may make it panic or loop.
+// file may make it panic or loop. FrameSize parses a file up to the end
+// of its frame header, without allocating the coefficients, so that a
+// caller bounds the size of the frame before Decode allocates them.
 //
 // # Writing
 //
