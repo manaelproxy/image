@@ -287,7 +287,7 @@ func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 		// openSequence has checked that the product fits in an int.
 		return AnimationConfig{Config: s.config, Frames: n, FramePixels: n * s.config.Width * s.config.Height}, nil
 	}
-	f, err := parse(h)
+	f, err := parse(h, false)
 	if err != nil {
 		return AnimationConfig{}, err
 	}
@@ -410,9 +410,6 @@ type track struct {
 	// of.
 	first  *av1.Image
 	stream av1.Stream
-	// seq is the sequence header in force in stream that has been
-	// checked against that of first.
-	seq *av1.SequenceHeader
 }
 
 // openTrack checks the first sample of tr, which must be a sync sample,
@@ -477,30 +474,51 @@ func checkFrameSize(tr *heif.Track, w, h int) error {
 	return nil
 }
 
+// checkSequenceHeaders returns a FormatError for a sample, data, with a
+// sequence header OBU that differs from that of the first sample: AVIF
+// Section 3 requires the sequence headers of a track to be identical. It
+// runs before the sample is decoded, since no frame is larger than the
+// maximum size of its sequence header (frame_size(), AV1 Section 5.9.5),
+// and that of the first sample is the size of the sample entry, which
+// DecodeAllConfig reports: a sample with a larger one would make the
+// decoder allocate for a larger frame before the frame could be
+// rejected. The OBUs are read as the decoder reads them, and the scan
+// stops at one it cannot read, where decoding fails too.
+func (t *track) checkSequenceHeaders(data []byte) error {
+	for len(data) > 0 {
+		o, n, err := av1.ReadOBU(data)
+		if err != nil {
+			return nil
+		}
+		if o.Header.Type == av1.OBUSequenceHeader {
+			seq, err := av1.ParseSequenceHeader(o.Payload)
+			if err != nil {
+				return sampleError(err)
+			}
+			if !reflect.DeepEqual(seq, t.first.Sequence) {
+				return FormatError("sequence header that differs from that of the first sample")
+			}
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
 // next decodes sample i, the sample after the one decoded before, and
 // returns the frame it outputs.
 func (t *track) next(i int) (*ycbcr.Planes, error) {
 	sm := &t.tr.Samples[i]
+	if err := t.checkSequenceHeaders(sm.Data); err != nil {
+		return nil, err
+	}
 	if sm.Sync && i > 0 {
-		img, err := parseSyncSample(sm.Data)
-		if err != nil {
+		if _, err := parseSyncSample(sm.Data); err != nil {
 			return nil, err
-		}
-		// AVIF Section 3: the sequence headers of a track are
-		// identical.
-		if !reflect.DeepEqual(img.Sequence, t.first.Sequence) {
-			return nil, FormatError("sequence header that differs from that of the first sample")
 		}
 	}
 	out, err := t.stream.Decode(sm.Data)
 	if err != nil {
 		return nil, sampleError(err)
-	}
-	if seq := t.stream.Sequence(); seq != t.seq {
-		if !reflect.DeepEqual(seq, t.first.Sequence) {
-			return nil, FormatError("sequence header that differs from that of the first sample")
-		}
-		t.seq = seq
 	}
 	// AV1-ISOBMFF Section 2.4: a sample is a temporal unit, of which
 	// one frame is presented.

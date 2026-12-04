@@ -318,14 +318,15 @@
 // 5 MiB, these rates hold too.
 //
 // DecodeAll reads the sample tables before it decodes a frame, checks
-// every sample against the file, and returns an UnsupportedError for
-// more than 65536 samples, and samples that overlap a FormatError, so
-// that a file cannot make it decode the same bytes more than once. A
-// sample of a few bytes can still show a frame again, so a small file
-// can make DecodeAll return up to 65536 frames of 2²⁶ pixels each. Where
-// an int is 32 bits, DecodeAll and DecodeAllConfig return an
-// UnsupportedError for a sequence whose frames hold more pixels together
-// than an int counts.
+// every sample against the file, and returns an UnsupportedError for more
+// than 65536 samples, and samples that overlap a FormatError, so that a
+// file cannot make it decode the same bytes more than once. It checks the
+// sequence headers of each sample against the first before it decodes the
+// sample, so that no frame is larger than the sample entry. A sample of a
+// few bytes can still show a frame again, so a small file can make
+// DecodeAll return up to 65536 frames of 2²⁶ pixels each. Where an int is
+// 32 bits, DecodeAll and DecodeAllConfig return an UnsupportedError for a
+// sequence whose frames hold more pixels together than an int counts.
 //
 // A program that decodes image sequences from untrusted sources therefore
 // calls DecodeAllConfig first, as the example for sequences shows. It

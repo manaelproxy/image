@@ -30,6 +30,7 @@ import (
 	"reflect"
 	"testing"
 
+	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/ycbcr"
 )
 

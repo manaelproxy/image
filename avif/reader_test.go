@@ -1209,6 +1209,50 @@ func collect() {
 	runtime.GC()
 }
 
+// TestDecodeAllSequenceLargerHeader checks that DecodeAll rejects a
+// sample whose sequence header declares larger frames than the first
+// sample's before it decodes the sample, so that the frames that
+// DecodeAllConfig reports bound what it allocates: a sample that is not
+// a sync sample, which DecodeAll does not parse as one, and a first
+// sample with a second sequence header after its frame, each followed by
+// a key frame of 2048 × 2048 samples, whose samples alone would take
+// 12 MiB.
+func TestDecodeAllSequenceLargerHeader(t *testing.T) {
+	ycc := image.NewYCbCr(image.Rect(0, 0, 16, 16), image.YCbCrSubsampleRatio420)
+	large := largeItem(t, ycc, 2048, 2048, 8).Data
+	for _, tc := range []struct {
+		name string
+		edit func(s *heif.Sequence)
+	}{
+		{"sample that is not a sync sample", func(s *heif.Sequence) {
+			s.Color.Samples[1].Data, s.Color.Samples[1].Sync = large, false
+		}},
+		{"second sequence header in the first sample", func(s *heif.Sequence) {
+			s.Color.Samples[0].Data = slices.Concat(s.Color.Samples[0].Data, large)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := readSequence(t, "sequence-alpha.avif")
+			tc.edit(s)
+			data := writeSequence(s)
+			if c, err := DecodeAllConfig(bytes.NewReader(data)); err != nil || c.Config.Width != 96 || c.Config.Height != 64 {
+				t.Fatalf("DecodeAllConfig = %+v, %v, want frames of 96 × 64", c, err)
+			}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := DecodeAll(bytes.NewReader(data))
+			runtime.ReadMemStats(&after)
+			var fe FormatError
+			if !errors.As(err, &fe) {
+				t.Errorf("DecodeAll: %v (%T), want a FormatError", err, err)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; n > 8<<20 {
+				t.Errorf("DecodeAll allocated %d bytes, as if it decoded the larger frame", n)
+			}
+		})
+	}
+}
+
 // testMasteringDisplay is a mastering display of BT.2020 primaries in
 // the order green, blue, red that ITU-T H.265 recommends, with the D65
 // white point and a luminance from 0.005 to 1000 cd/m².
