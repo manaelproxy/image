@@ -146,14 +146,24 @@
 // superblock, against the references that each tile starts at
 // Wiener_Taps_Mid and Sgrproj_Xqd_Mid.
 //
-// The tile syntax decodes frames of 8 and 10 bits, those of the Main
-// profile. The bit depth selects the column of Dc_Qlookup and Ac_Qlookup
-// (Section 7.12.2), and bounds the palette colours, the dequantized
-// coefficients, the intermediate ranges of the inverse transforms and
-// the samples that the prediction and the reconstruction clip to. The
-// decoder returns the samples as ycbcr.Planes at the bit depth of the
-// frame, which internal/ycbcr converts to the image types of the AVIF
-// decoder, so that a 10-bit frame keeps its precision. Encode writes
+// The tile syntax decodes frames of 8, 10 and 12 bits, in 4:2:0, 4:2:2,
+// 4:4:4 and monochrome, those of the Main, High and Professional
+// profiles (Annex A.2), by the same processes, which the specification
+// defines for every bit depth and subsampling. The bit depth selects
+// the column of Dc_Qlookup and Ac_Qlookup (Section 7.12.2), and bounds
+// the palette colours, the dequantized coefficients, the intermediate
+// ranges of the inverse transforms and the samples that the prediction
+// and the reconstruction clip to; at 12 bits it also sets the rounding
+// variables InterRound0 and InterRound1 of Section 7.11.3.2, which the
+// inter prediction and the Wiener filter use. The subsampling sets the
+// size of each chroma block by Subsampled_Size (Section 5.11.38), the
+// chroma transform size, the chroma edges of the loop filter, the
+// chroma direction of CDEF by Cdef_Uv_Dir for 4:2:2 (Section 7.15.1),
+// the restoration units of the chroma planes, and the chroma grain of
+// film grain synthesis. The decoder returns the samples as
+// ycbcr.Planes at the bit depth and subsampling of the frame, which
+// internal/ycbcr converts to the image types of the AVIF decoder, so
+// that a 10-bit or 12-bit frame keeps its precision. Encode writes
 // 8-bit frames and EncodePlanes 8-bit or 10-bit ones, with the same
 // search; the tests also code 10-bit frames with choices of their own,
 // to check the decoder against the reference decoder.

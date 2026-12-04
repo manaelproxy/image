@@ -38,9 +38,10 @@ import (
 )
 
 // ycbcrDecodeVariants are the avifenc settings that TestYCbCrDecodeAvifdec
-// encodes the corpus with: 8 and 10 bits, 4:2:0 and monochrome, each
-// matrix that ycbcr.ToImage converts with, including an unspecified one,
-// both ranges, and premultiplied alpha. Each is lossy, so that the
+// encodes the corpus with: 8, 10 and 12 bits, 4:2:0, 4:2:2, 4:4:4 and
+// monochrome, each matrix that ycbcr.ToImage converts with, including an
+// unspecified one and the identity matrix of 4:4:4, both ranges, and
+// premultiplied alpha. Each is lossy, so that the
 // decoded colours include some outside the RGB cube and, with
 // premultiplied alpha, some above alpha.
 var ycbcrDecodeVariants = []struct {
@@ -59,6 +60,19 @@ var ycbcrDecodeVariants = []struct {
 	{"10-bit-mono-full", []string{"-d", "10", "-y", "400", "--cicp", "1/13/6", "-r", "full"}, 10, false},
 	{"8-bit-premultiplied-bt601-full", []string{"-d", "8", "-y", "420", "--cicp", "1/13/6", "-r", "full", "--premultiply"}, 8, true},
 	{"10-bit-premultiplied-bt709-limited", []string{"-d", "10", "-y", "420", "--cicp", "1/13/1", "-r", "limited", "--premultiply"}, 10, true},
+	{"8-bit-422-bt601-full", []string{"-d", "8", "-y", "422", "--cicp", "1/13/6", "-r", "full"}, 8, false},
+	{"8-bit-444-bt601-full", []string{"-d", "8", "-y", "444", "--cicp", "1/13/6", "-r", "full"}, 8, false},
+	{"8-bit-444-bt709-limited", []string{"-d", "8", "-y", "444", "--cicp", "1/13/1", "-r", "limited"}, 8, false},
+	{"8-bit-444-identity-full", []string{"-d", "8", "-y", "444", "--cicp", "1/13/0", "-r", "full"}, 8, false},
+	{"10-bit-422-bt2020-limited", []string{"-d", "10", "-y", "422", "--cicp", "9/14/9", "-r", "limited"}, 10, false},
+	{"10-bit-444-identity-limited", []string{"-d", "10", "-y", "444", "--cicp", "1/13/0", "-r", "limited"}, 10, false},
+	{"12-bit-bt709-full", []string{"-d", "12", "-y", "420", "--cicp", "1/13/1", "-r", "full"}, 12, false},
+	{"12-bit-422-bt601-limited", []string{"-d", "12", "-y", "422", "--cicp", "1/13/6", "-r", "limited"}, 12, false},
+	{"12-bit-444-bt2020-full", []string{"-d", "12", "-y", "444", "--cicp", "9/14/9", "-r", "full"}, 12, false},
+	{"12-bit-444-identity-full", []string{"-d", "12", "-y", "444", "--cicp", "1/13/0", "-r", "full"}, 12, false},
+	{"12-bit-mono-limited", []string{"-d", "12", "-y", "400", "--cicp", "1/13/1", "-r", "limited"}, 12, false},
+	{"8-bit-444-premultiplied-bt601-full", []string{"-d", "8", "-y", "444", "--cicp", "1/13/6", "-r", "full", "--premultiply"}, 8, true},
+	{"12-bit-422-premultiplied-bt709-full", []string{"-d", "12", "-y", "422", "--cicp", "1/13/1", "-r", "full", "--premultiply"}, 12, true},
 }
 
 // TestYCbCrDecodeAvifdec encodes the corpus with avifenc in each of
@@ -319,8 +333,23 @@ func avifdecPlanes(tb testing.TB, data []byte) *ycbcr.Planes {
 	return readY4MPlanes(tb, readFile(tb, filepath.Join(dir, "out.y4m")))
 }
 
+// y4mColorSpaces are the values of the C parameter of a Y4M header
+// that avifdec writes, by the format of the planes they describe. For
+// 8-bit 4:4:4 with alpha it writes "444alpha", with the alpha plane
+// after the chroma planes.
+var y4mColorSpaces = map[string]struct {
+	depth                 int
+	mono, ssX, ssY, alpha bool
+}{
+	"444alpha": {8, false, false, false, true},
+	"mono":     {8, true, true, true, false}, "mono10": {10, true, true, true, false}, "mono12": {12, true, true, true, false},
+	"420jpeg": {8, false, true, true, false}, "420": {8, false, true, true, false}, "420p10": {10, false, true, true, false}, "420p12": {12, false, true, true, false},
+	"422": {8, false, true, false, false}, "422p10": {10, false, true, false, false}, "422p12": {12, false, true, false, false},
+	"444": {8, false, false, false, false}, "444p10": {10, false, false, false, false}, "444p12": {12, false, false, false, false},
+}
+
 // readY4MPlanes parses the single frame of a Y4M file that avifdec
-// writes, 4:2:0 or monochrome, 8 or 10 bits.
+// writes, 4:2:0, 4:2:2, 4:4:4 or monochrome, of 8, 10 or 12 bits.
 func readY4MPlanes(tb testing.TB, raw []byte) *ycbcr.Planes {
 	tb.Helper()
 	header, rest, ok := bytes.Cut(raw, []byte("\n"))
@@ -329,28 +358,36 @@ func readY4MPlanes(tb testing.TB, raw []byte) *ycbcr.Planes {
 		tb.Fatalf("avifdec wrote no Y4M frame: %q", raw[:min(len(raw), 80)])
 	}
 	p := &ycbcr.Planes{BitDepth: 8, SubsamplingX: true, SubsamplingY: true}
+	// The alpha plane of "444alpha", which is left out: the alpha image
+	// is read from the alpha item.
+	alphaPlane := false
 	for _, f := range strings.Fields(string(header))[1:] {
 		var err error
-		switch {
-		case f[0] == 'W':
+		switch f[0] {
+		case 'W':
 			p.Width, err = strconv.Atoi(f[1:])
-		case f[0] == 'H':
+		case 'H':
 			p.Height, err = strconv.Atoi(f[1:])
-		case f == "Cmono":
-			p.Monochrome = true
-		case f == "Cmono10":
-			p.Monochrome, p.BitDepth = true, 10
-		case f == "C420p10":
-			p.BitDepth = 10
-		case f[0] == 'C' && !strings.HasPrefix(f, "C420"):
-			tb.Fatalf("Y4M colour space %s, want 4:2:0 or monochrome of 8 or 10 bits", f)
+		case 'C':
+			c, ok := y4mColorSpaces[f[1:]]
+			if !ok {
+				tb.Fatalf("Y4M colour space %s, want 4:2:0, 4:2:2, 4:4:4 or monochrome of 8, 10 or 12 bits", f)
+			}
+			p.BitDepth, p.Monochrome, p.SubsamplingX, p.SubsamplingY = c.depth, c.mono, c.ssX, c.ssY
+			alphaPlane = c.alpha
 		}
 		if err != nil {
 			tb.Fatalf("Y4M header %q: %v", header, err)
 		}
 	}
 	w, h := p.Width, p.Height
-	cw, ch := (w+1)/2, (h+1)/2
+	cw, ch := w, h
+	if p.SubsamplingX {
+		cw = (w + 1) / 2
+	}
+	if p.SubsamplingY {
+		ch = (h + 1) / 2
+	}
 	n := w * h
 	if !p.Monochrome {
 		n += 2 * cw * ch
@@ -358,6 +395,12 @@ func readY4MPlanes(tb testing.TB, raw []byte) *ycbcr.Planes {
 	bps := 1
 	if p.BitDepth > 8 {
 		bps = 2
+	}
+	if alphaPlane {
+		if len(pix) != (n+w*h)*bps {
+			tb.Fatalf("Y4M frame of %d bytes, want %d", len(pix), (n+w*h)*bps)
+		}
+		pix = pix[:n*bps]
 	}
 	if len(pix) != n*bps {
 		tb.Fatalf("Y4M frame of %d bytes, want %d", len(pix), n*bps)

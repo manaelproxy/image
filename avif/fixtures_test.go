@@ -67,6 +67,14 @@ var fixtures = []struct {
 	{"grid-alpha.avif", "*image.NYCbCrA", 128, 96, "5644d250e8cea005f449c081ff0414a4f1a8f17452b4a3103060e3d2974fbebc"},
 	{"grid-monochrome-odd.avif", "*image.Gray", 387, 67, "05d5b5c6c005d8707af6a67b65f90fe6d95b9ca00e3ec9c0eb5c51f76e693944"},
 	{"grid-transforms.avif", "*image.NYCbCrA", 80, 100, "77f8a61250866d81de7f32a9e276fd93d00f22fe80f8fbe81cf8fc93432a3ab0"},
+	{"444.avif", "*image.YCbCr", 17, 13, "eba82afe9fec92db4d0a59ba38a3a06997b87a4d58ceaeddef01a914d943bef3"},
+	{"alpha-422.avif", "*image.NYCbCrA", 128, 96, "972a25dd7c95568d8f1c183f89fab090bf795b9e3d4104bd467d99857f35a133"},
+	{"lossless-444.avif", "*image.NRGBA", 17, 13, "151729b027abd7a76d4b92e3ba9358b41d2332270e06eac1b9e1c3b7ff3356d2"},
+	{"alpha-12bit-444.avif", "*image.NRGBA64", 128, 96, "d8297399fc9936f431e8a75dc4beaa6c285d140c130a0610a02147aa87068d16"},
+	{"12bit-monochrome.avif", "*image.Gray16", 17, 13, "9608713de174fb42b37520903145c9a908516104b3749c0e5d0992e21d83ebdd"},
+	{"film-grain-12bit-422.avif", "*image.NRGBA64", 17, 13, "865f661e39435e234de4d39c19ebce2218cb1a8db881cbad096808e86ab863eb"},
+	{"rotate-422.avif", "*image.NYCbCrA", 96, 128, "15c10ea124738af7d43e39a1cae819e4650d7da647c6910ffd8a54d21194862c"},
+	{"grid-12bit-444.avif", "*image.NRGBA64", 256, 192, "556b32b7d31051e4677f9a4fc16cfc4c19833a96d4168f685f80a861ef1eb7cc"},
 }
 
 // hdrFixtures are the fixtures that test DecodeHDR, which avifenc wrote
@@ -215,8 +223,61 @@ func TestDecodeFixtures(t *testing.T) {
 			if got := pixelHash(m); got != fx.hash {
 				t.Errorf("pixel hash %s, want %s", got, fx.hash)
 			}
+			var ratio image.YCbCrSubsampleRatio
+			switch m := m.(type) {
+			case *image.YCbCr:
+				ratio = m.SubsampleRatio
+			case *image.NYCbCrA:
+				ratio = m.SubsampleRatio
+			default:
+				return
+			}
+			want, ok := fixtureRatios[fx.name]
+			if !ok {
+				want = image.YCbCrSubsampleRatio420
+			}
+			if ratio != want {
+				t.Errorf("subsample ratio %v, want %v", ratio, want)
+			}
 		})
 	}
+}
+
+// TestDecodeFixturesCorrupted checks that Decode, on each file under
+// testdata cut short at every sixteenth of its length or with a byte
+// inverted there, which in most of them falls in the AV1 data, returns
+// an image or one of the errors that it documents, without a panic. It
+// complements FuzzDecode, which the fixtures seed, with corruptions that
+// every run of the tests checks, in the 4:2:2, 4:4:4 and 12-bit files of
+// the High and Professional profiles as in the others.
+func TestDecodeFixturesCorrupted(t *testing.T) {
+	for _, fx := range fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			data := readFixture(t, fx.name)
+			for i := range 16 {
+				at := len(data) * i / 16
+				_, err := Decode(bytes.NewReader(data[:at]))
+				if err == nil {
+					t.Errorf("Decode of the first %d bytes: no error", at)
+				}
+				checkDecodeError(t, fmt.Sprintf("Decode of the first %d bytes", at), err)
+				corrupted := bytes.Clone(data)
+				corrupted[at] ^= 0xff
+				_, err = Decode(bytes.NewReader(corrupted))
+				checkDecodeError(t, fmt.Sprintf("Decode with byte %d inverted", at), err)
+			}
+		})
+	}
+}
+
+// fixtureRatios are the subsampling ratios of the fixtures that Decode
+// returns as an *image.YCbCr or *image.NYCbCrA but for 4:2:0. The 4:2:2
+// chroma of rotate-422.avif, rotated by 90 degrees, is subsampled
+// vertically.
+var fixtureRatios = map[string]image.YCbCrSubsampleRatio{
+	"444.avif":        image.YCbCrSubsampleRatio444,
+	"alpha-422.avif":  image.YCbCrSubsampleRatio422,
+	"rotate-422.avif": image.YCbCrSubsampleRatio440,
 }
 
 // TestDecodeHDRFixtures decodes each file of hdrFixtures with DecodeHDR

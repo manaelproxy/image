@@ -42,10 +42,11 @@
 // which Encode does not, as png.DecodeHDR, png.DecodeHDRConfig and
 // png.EncodeHDR read and write PNG images. Importing the
 // package registers the "avif" format with image.RegisterFormat, for a
-// file whose 'ftyp' box has the major brand 'avif'. The AV1 decoder conforms to the Main profile, which the
-// AOMedia Patent License requires of a decoder it covers: it decodes
-// every Main profile stream of the Argon conformance suite to its
-// reference output. See the repository README for the scope, limitations
+// file whose 'ftyp' box has the major brand 'avif'. The AV1 decoder
+// conforms to the Professional profile, and with it to the Main and High
+// profiles, which the AOMedia Patent License requires of a decoder it
+// covers: it decodes every Main, High and Professional profile stream of
+// the Argon conformance suite to its reference output. See the repository README for the scope, limitations
 // and API conventions, and PATENTS.md for the patent terms.
 //
 // A binary that includes the package carries the AOMedia Patent License
@@ -58,17 +59,20 @@
 // auxiliary image applied, as the standard library type that matches
 // the coded samples, converting them only when none does:
 //
-//   - 8-bit 4:2:0 samples by the BT.601 matrix, or an unspecified one, in
-//     the full range: an *image.YCbCr, or an *image.NYCbCrA with alpha,
-//     holding the samples as they are.
+//   - 8-bit 4:2:0, 4:2:2 or 4:4:4 samples by the BT.601 matrix, or an
+//     unspecified one, in the full range: an *image.YCbCr, or an
+//     *image.NYCbCrA with alpha, of the same subsampling ratio, holding
+//     the samples as they are.
 //   - 8-bit monochrome samples: an *image.Gray, converted from the
 //     limited range if they are coded in it.
-//   - 10-bit monochrome samples: an *image.Gray16.
-//   - Other 8-bit samples, by the BT.709 or BT.2020 matrix or in the
-//     limited range, or monochrome with alpha: an *image.NRGBA; other
-//     10-bit samples: an *image.NRGBA64.
+//   - 10-bit and 12-bit monochrome samples: an *image.Gray16.
+//   - Other 8-bit samples, by the BT.709 or BT.2020 matrix, by the
+//     identity matrix of 4:4:4 samples in G, B and R, which avifenc
+//     writes for a lossless image, or in the limited range, or
+//     monochrome with alpha: an *image.NRGBA; other 10-bit and 12-bit
+//     samples: an *image.NRGBA64.
 //   - Colour premultiplied by alpha, which a 'prem' reference signals:
-//     an *image.RGBA, or an *image.RGBA64 for 10-bit samples.
+//     an *image.RGBA, or an *image.RGBA64 for 10-bit and 12-bit samples.
 //
 // The primary item may be a grid derived image ('grid'), whose image is
 // its tiles, AV1 image items of one size and configuration, laid out row
@@ -85,10 +89,13 @@
 // association, as HEIF defines them, and its alpha image with it, whether
 // the alpha image carries the same properties, as libavif writes them, or
 // none, so that the image and the size that DecodeConfig reports are
-// those after them. The image keeps its type, but 4:2:0 samples whose
-// chroma cannot stay aligned with the transformed luma, as when the image
-// is rotated or mirrored across an odd width or height, are returned as
-// an *image.YCbCr or *image.NYCbCrA with 4:4:4 subsampling, each pixel
+// those after them. The image keeps its type, and its chroma stays
+// subsampled along the axes of the image that the subsampled axes of the
+// frame become, so that 4:2:2 samples rotated by 90 degrees are returned
+// with 4:4:0 subsampling. Subsampled samples whose chroma cannot stay
+// aligned with the transformed luma, as when the image is rotated or
+// mirrored across an odd width or height, are returned as an
+// *image.YCbCr or *image.NYCbCrA with 4:4:4 subsampling, each pixel
 // taking the chroma sample that covered it, so that every pixel keeps its
 // colour.
 //
@@ -116,9 +123,11 @@
 // only on its tiles, a layered image, a
 // 'clap' property whose size or edges are not whole pixels, an alpha
 // image with transformative properties other than the primary item's,
-// 12-bit, 4:4:4 and 4:2:2 samples, the PQ and HLG transfer
-// characteristics, whose images DecodeHDR returns, and matrices other
-// than BT.709, BT.601 and BT.2020 non-constant luminance. A file that breaks a requirement of AVIF that
+// the PQ and HLG transfer characteristics, whose images DecodeHDR
+// returns, matrices other than BT.709, BT.601, BT.2020 non-constant
+// luminance and the identity matrix, and the identity matrix for
+// subsampled chroma, which a 'colr' property can claim although AV1
+// allows it only for 4:4:4. A file that breaks a requirement of AVIF that
 // they check, such as an 'av1C' or 'ispe' property that does not match
 // the AV1 data, an alpha image in the limited range, a clean aperture
 // outside the image, or one not anchored at the top left of the image
@@ -310,13 +319,15 @@
 // that DecodeConfig reports, which a clean aperture can make as small as
 // one pixel, and so does DecodeHDR, the size of whose frame
 // DecodeHDRConfig reports. Decode allocates, besides the file and the copies of its
-// data, at most 64 bytes for each pixel of the frame with its sides
+// data, at most 88 bytes for each pixel of the frame with its sides
 // rounded up to multiples of 128, the largest AV1 superblock, and 5 MiB
-// more, whatever coding tools the file uses: of each pixel's 64 bytes, up
-// to 24 for the colour frame, 24 for the alpha frame, 8 for the
-// conversion to an *image.NRGBA64 or *image.RGBA64 at most, and 8 for the
-// copy that a rotation, a mirror or a crop at an odd origin of 4:2:0
-// samples makes, and of the 5 MiB, 512 KiB for each frame's tables and
+// more, whatever coding tools the file uses: of each pixel's 88 bytes, up
+// to 48 for the colour frame, of which a monochrome or 4:2:0 frame takes
+// no more than 24 and a 4:2:2 frame 32, 24 for the alpha frame, which is
+// monochrome, 8 for the conversion to an *image.NRGBA64 or
+// *image.RGBA64 at most, and 8 for the copy that a rotation, a mirror or
+// a crop at an odd origin of subsampled samples makes, so 64 for a file
+// without 4:2:2 or 4:4:4 samples, and of the 5 MiB, 512 KiB for each frame's tables and
 // buffers of a row or a column of superblocks and 4 MiB for the
 // container. Decoding the photograph of 750x562 pixels that avifenc writes
 // at quality 75 takes about 9 bytes per pixel for an 8-bit opaque image
@@ -326,7 +337,7 @@
 // space more, and the image is the same whatever their number.
 //
 // A file of a few hundred bytes can declare a frame of 2²⁶ luma
-// samples, which Decode would take up to 4.5 GiB to decode. A program
+// samples, which Decode would take up to 5.5 GiB to decode. A program
 // that decodes images from untrusted sources therefore bounds the work
 // itself, as the package example shows:
 //
@@ -335,8 +346,9 @@
 //     and counts that limit twice, for the file and the copies of its
 //     data.
 //   - It calls DecodeFrameConfig first and rejects a file whose frame,
-//     with its sides rounded up, exceeds its memory budget at 64 bytes
-//     per pixel and 5 MiB before calling Decode. DecodeFrameConfig reads
+//     with its sides rounded up, exceeds its memory budget at 88 bytes
+//     per pixel and 5 MiB before calling Decode, since DecodeFrameConfig
+//     does not report the subsampling. DecodeFrameConfig reads
 //     the file to its end, so the program keeps the bytes it reads and
 //     gives them to Decode, rather than reading the input twice. Before
 //     DecodeHDR, it calls DecodeHDRConfig in the same way, and checks the
@@ -360,14 +372,16 @@
 // for each frame. While it decodes, the decoder of the colour track and that
 // of the alpha track each keep up to eight reference frames, of at most
 // 4 bytes for each pixel of the frame with its sides rounded up to
-// multiples of 128 and 32 KiB each, and decoding the sample of each track
-// allocates what Decode allocates for one frame, at most 24 bytes per
-// such pixel and 512 KiB. What DecodeAll holds at once is therefore at
-// most 10 bytes per pixel of the frames and 512 bytes per frame, 112
-// bytes for each pixel of one frame rounded up, and 5.5 MiB with the
-// container, besides the file and the copies of its data. For a still
-// file, which Decode would decode in 64 bytes per rounded pixel and
-// 5 MiB, these rates hold too.
+// multiples of 128, 5 for 4:2:2 samples and 7 for 4:4:4 samples, and
+// 32 KiB each, and decoding the sample of each track allocates what
+// Decode allocates for one frame, at most 24 bytes per such pixel, 32 for
+// 4:2:2 samples and 48 for 4:4:4 samples, and 512 KiB. The alpha track
+// is monochrome. What DecodeAll holds at once is therefore at most 10
+// bytes per pixel of the frames and 512 bytes per frame, 160 bytes for
+// each pixel of one frame rounded up, or 112 without 4:2:2 or 4:4:4
+// samples, and 5.5 MiB with the container, besides the file and the
+// copies of its data. For a still file, which Decode would decode in 88
+// bytes per rounded pixel and 5 MiB, these rates hold too.
 //
 // DecodeAll reads the sample tables before it decodes a frame, checks
 // every sample against the file, and returns an UnsupportedError for more

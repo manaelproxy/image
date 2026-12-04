@@ -45,8 +45,9 @@ import (
 
 // avifDecodeVariants are the avifenc settings that TestAVIFDecodeAvifdec
 // encodes the corpus with besides ycbcrDecodeVariants: film grain, which
-// the output process adds to the decoded frame, and four tiles, which
-// avif.Decode decodes in as many goroutines.
+// the output process adds to the decoded frame, at 8, 10 and 12 bits and
+// in 4:2:0, 4:2:2 and 4:4:4, whose chroma grain differs, and four tiles,
+// which avif.Decode decodes in as many goroutines, in 4:2:0 and 4:4:4.
 var avifDecodeVariants = []struct {
 	name string
 	args []string
@@ -54,6 +55,10 @@ var avifDecodeVariants = []struct {
 	{"film-grain", []string{"-d", "8", "-y", "420", "-a", "film-grain-test=1"}},
 	{"10-bit-film-grain", []string{"-d", "10", "-y", "420", "-a", "film-grain-test=1"}},
 	{"tiles", []string{"-d", "8", "-y", "420", "--tilerowslog2", "1", "--tilecolslog2", "1"}},
+	{"12-bit-444-film-grain", []string{"-d", "12", "-y", "444", "-a", "film-grain-test=1"}},
+	{"10-bit-422-film-grain", []string{"-d", "10", "-y", "422", "-a", "film-grain-test=1"}},
+	{"12-bit-420-film-grain", []string{"-d", "12", "-y", "420", "-a", "film-grain-test=1"}},
+	{"8-bit-444-tiles", []string{"-d", "8", "-y", "444", "--tilerowslog2", "1", "--tilecolslog2", "1"}},
 }
 
 // TestAVIFDecodeAvifdec encodes the corpus with avifenc in each of
@@ -117,8 +122,9 @@ func TestAVIFDecodeFixtures(t *testing.T) {
 }
 
 // avifGridVariants are the avifenc settings that TestAVIFDecodeGrid
-// encodes the corpus with as grids: 4:2:0 at 8 and 10 bits, and
-// monochrome, with alpha where the image has it.
+// encodes the corpus with as grids: 4:2:0 at 8 and 10 bits, monochrome,
+// 4:2:2 at 8 bits and 4:4:4 at 12 bits, with alpha where the image has
+// it.
 var avifGridVariants = []struct {
 	name string
 	args []string
@@ -126,6 +132,8 @@ var avifGridVariants = []struct {
 	{"8-bit", []string{"-d", "8", "-y", "420"}},
 	{"10-bit", []string{"-d", "10", "-y", "420"}},
 	{"monochrome", []string{"-d", "8", "-y", "400"}},
+	{"8-bit-422", []string{"-d", "8", "-y", "422"}},
+	{"12-bit-444", []string{"-d", "12", "-y", "444"}},
 }
 
 // TestAVIFDecodeGrid encodes the corpus with avifenc in each of
@@ -231,7 +239,7 @@ func cropAVIFGrid(tb testing.TB, data []byte, f *heif.File, w, h int) []byte {
 // bits, as HDR images are coded, with a content light level, at 8 bits,
 // in monochrome and in the limited range, PQ with the BT.709 primaries,
 // and the Display P3 primaries with the sRGB transfer function at 10
-// bits in the limited range.
+// bits in the limited range, and PQ at 12 bits in 4:4:4 and 4:2:2.
 var avifHDRVariants = []struct {
 	name string
 	args []string
@@ -242,6 +250,8 @@ var avifHDRVariants = []struct {
 	{"hlg-10-bit-monochrome", []string{"-d", "10", "-y", "400", "--cicp", "9/18/9"}},
 	{"pq-10-bit-limited", []string{"-d", "10", "-y", "420", "--cicp", "9/16/9", "-r", "limited"}},
 	{"pq-bt709", []string{"-d", "10", "-y", "420", "--cicp", "1/16/1"}},
+	{"pq-12-bit-444", []string{"-d", "12", "-y", "444", "--cicp", "9/16/9"}},
+	{"pq-12-bit-422-limited", []string{"-d", "12", "-y", "422", "--cicp", "9/16/9", "-r", "limited"}},
 	{"display-p3-limited", []string{"-d", "10", "-y", "420", "--cicp", "12/13/1", "-r", "limited"}},
 }
 
@@ -368,8 +378,9 @@ func avifdecColorInfo(tb testing.TB, data []byte) avifColorInfo {
 // avifSequenceVariants are the avifenc settings that
 // TestAVIFDecodeAllSequences encodes the sequences of the corpus with: 8
 // bits with a key frame every two frames, repeated twice, in a timescale
-// of milliseconds; 10 bits premultiplied, repeated without end; and
-// monochrome, played once.
+// of milliseconds; 10 bits premultiplied, repeated without end;
+// monochrome, played once; 12 bits in 4:4:4 with a key frame every three
+// frames; and 8 bits in 4:2:2 premultiplied.
 var avifSequenceVariants = []struct {
 	name string
 	args []string
@@ -378,6 +389,8 @@ var avifSequenceVariants = []struct {
 	{"8-bit-keyframes", []string{"-d", "8", "-y", "420", "-k", "2", "--repetition-count", "2", "--timescale", "1000"}, true},
 	{"10-bit-premultiplied", []string{"-d", "10", "-y", "420", "--premultiply", "--fps", "25"}, false},
 	{"monochrome", []string{"-d", "8", "-y", "400", "--repetition-count", "0"}, false},
+	{"12-bit-444", []string{"-d", "12", "-y", "444", "-k", "3"}, false},
+	{"8-bit-422-premultiplied", []string{"-d", "8", "-y", "422", "--premultiply"}, false},
 }
 
 // TestAVIFDecodeAllSequences encodes the canvases of each sequence of the
@@ -685,7 +698,10 @@ func TestAVIFDecodeTransforms(t *testing.T) {
 		all  bool
 	}{
 		{"8-bit-420", []string{"-d", "8", "-y", "420"}, true},
+		{"8-bit-422", []string{"-d", "8", "-y", "422"}, true},
+		{"8-bit-444", []string{"-d", "8", "-y", "444"}, false},
 		{"10-bit-420", []string{"-d", "10", "-y", "420"}, false},
+		{"12-bit-422", []string{"-d", "12", "-y", "422"}, false},
 		{"8-bit-mono", []string{"-d", "8", "-y", "400"}, false},
 	}
 	for _, c := range imagetest.Corpus() {
@@ -725,8 +741,9 @@ func TestAVIFDecodeTransforms(t *testing.T) {
 // data, a file f with transformative properties, is want, the image
 // that ycbcr.ToImage converts avifdec's planes of the frame to,
 // transformed as avifTransformRef places it: of the type of want, with
-// its pixels, and for 4:2:0 Y′CbCr, still 4:2:0 exactly when each 2 × 2
-// block of the image comes from one 2 × 2 block of the frame and 4:4:4
+// its pixels, and for Y′CbCr, still subsampled exactly where each
+// block of pixels that one chroma sample covers comes from one chroma
+// sample of the frame, as avifTransform.checkRatio checks, and 4:4:4
 // otherwise. It first checks the model against avifdec, which applies
 // the properties when it writes a PNG file but not a Y4M file: the PNG
 // file avifdec writes for data must be the one it writes for f without
@@ -745,21 +762,17 @@ func checkAVIFTransforms(t *testing.T, data []byte, f *heif.File, got, want imag
 	if err := sameImage(rgba64(got), ref.apply(want)); err != nil {
 		t.Errorf("against avifdec: %v", err)
 	}
-	ratio := image.YCbCrSubsampleRatio444
-	if ref.subsampled() {
-		ratio = image.YCbCrSubsampleRatio420
-	}
-	var r image.YCbCrSubsampleRatio
+	var in, out image.YCbCrSubsampleRatio
 	switch m := got.(type) {
 	case *image.YCbCr:
-		r = m.SubsampleRatio
+		in, out = want.(*image.YCbCr).SubsampleRatio, m.SubsampleRatio
 	case *image.NYCbCrA:
-		r = m.SubsampleRatio
+		in, out = want.(*image.NYCbCrA).SubsampleRatio, m.SubsampleRatio
 	default:
 		return
 	}
-	if r != ratio {
-		t.Errorf("%T of %v, want %v", got, r, ratio)
+	if err := ref.checkRatio(in, out); err != nil {
+		t.Errorf("%T: %v", got, err)
 	}
 }
 
@@ -849,15 +862,18 @@ func (r avifTransform) apply(src image.Image) *image.RGBA64 {
 	return out
 }
 
-// subsampled reports whether the 2 × 2 blocks of the image, from the top
-// left, each come from one 2 × 2 block of the frame, by trying every
-// pixel.
-func (r avifTransform) subsampled() bool {
+// subsampled reports whether the pixels of the image that one chroma
+// sample of the ratio out covers, from the top left, all take their
+// chroma from one chroma sample of a frame of the ratio in, by trying
+// every pixel.
+func (r avifTransform) subsampled(in, out image.YCbCrSubsampleRatio) bool {
+	ix, iy := ratioShifts(in)
+	ox, oy := ratioShifts(out)
 	blocks := make(map[image.Point]image.Point)
 	for y := range r.h {
 		for x := range r.w {
 			sx, sy := r.at(x, y)
-			b, s := image.Pt(x/2, y/2), image.Pt(sx/2, sy/2)
+			b, s := image.Pt(x>>ox, y>>oy), image.Pt(sx>>ix, sy>>iy)
 			if c, ok := blocks[b]; ok && c != s {
 				return false
 			}
@@ -865,6 +881,49 @@ func (r avifTransform) subsampled() bool {
 		}
 	}
 	return true
+}
+
+// ratioShifts returns the shifts from a luma position to the chroma
+// sample that covers it, for the subsampling ratio r.
+func ratioShifts(r image.YCbCrSubsampleRatio) (x, y int) {
+	switch r {
+	case image.YCbCrSubsampleRatio420:
+		return 1, 1
+	case image.YCbCrSubsampleRatio422:
+		return 1, 0
+	case image.YCbCrSubsampleRatio440:
+		return 0, 1
+	}
+	return 0, 0
+}
+
+// checkRatio reports how out, the subsampling ratio of the image that
+// ref places from a frame of the ratio in, is not the one that keeps
+// the chroma as it is: out must keep the chroma aligned, subsample as
+// many axes as in does, and be 4:4:4 only when no ratio that does is
+// aligned, leaving out a ratio that subsamples an axis one pixel long,
+// which holds no fewer chroma samples than 4:4:4.
+func (r avifTransform) checkRatio(in, out image.YCbCrSubsampleRatio) error {
+	axes := func(r image.YCbCrSubsampleRatio) int { x, y := ratioShifts(r); return x + y }
+	if !r.subsampled(in, out) {
+		return fmt.Errorf("%v chroma is not aligned with the %v chroma of the frame", out, in)
+	}
+	if axes(out) == axes(in) {
+		return nil
+	}
+	if out != image.YCbCrSubsampleRatio444 {
+		return fmt.Errorf("%v from %v", out, in)
+	}
+	for _, c := range []image.YCbCrSubsampleRatio{image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio440} {
+		x, y := ratioShifts(c)
+		if x == 1 && r.w == 1 || y == 1 && r.h == 1 {
+			continue
+		}
+		if axes(c) == axes(in) && r.subsampled(in, c) {
+			return fmt.Errorf("4:4:4 where %v chroma stays aligned", c)
+		}
+	}
+	return nil
 }
 
 // rgba64 returns the 16-bit RGBA of the pixels of m as an

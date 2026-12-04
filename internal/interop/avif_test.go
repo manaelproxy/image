@@ -23,7 +23,6 @@
 package interop
 
 import (
-	"errors"
 	"testing"
 
 	"manael.org/x/image/avif"
@@ -43,10 +42,11 @@ var avifDecoders = []decoder{
 // TestAVIFReference round-trips the corpus through avifenc and avifdec, and
 // decodes avifenc's output with each Go decoder. Lossless output must
 // reproduce the source, except for colour under alpha 0, and lossy output
-// must pass checkLossyQuality. avifenc codes lossless output in 4:4:4,
-// which only the AV1 High profile codes, so each Go decoder must return
-// an UnsupportedError for it; lossy output is coded in 4:2:0, which each
-// must decode to avifdec's planes converted by ycbcr.ToImage.
+// must pass checkLossyQuality. avifenc codes lossless output in 4:4:4
+// with the identity matrix, which only the AV1 High profile codes, and
+// lossy output in 4:2:0; each Go decoder must decode both to avifdec's
+// planes converted by ycbcr.ToImage, which for lossless output is the
+// source itself.
 func TestAVIFReference(t *testing.T) {
 	for _, c := range imagetest.Corpus() {
 		t.Run(c.Name, func(t *testing.T) {
@@ -56,10 +56,16 @@ func TestAVIFReference(t *testing.T) {
 				if d, err := imagetest.Compare(ref, c.Image, imagetest.CompareOptions{IgnoreHiddenColor: true}); err != nil || d.Mismatched != 0 {
 					t.Fatalf("avifdec output against the source: %v %v", d, err)
 				}
+				want := avifdecToImage(t, data)
+				if d, err := imagetest.Compare(want, c.Image, imagetest.CompareOptions{IgnoreHiddenColor: true}); err != nil || d.Mismatched != 0 {
+					t.Fatalf("avifdec's planes converted by ycbcr.ToImage against the source: %v %v", d, err)
+				}
 				for _, dec := range avifDecoders {
-					var ue avif.UnsupportedError
-					if _, err := decodeSafely(dec, data); !errors.As(err, &ue) {
-						t.Errorf("%s: %v, want an UnsupportedError for 4:4:4", dec.name, err)
+					got, err := decodeSafely(dec, data)
+					if err != nil {
+						t.Errorf("%s: %v", dec.name, err)
+					} else if err := sameImage(got, want); err != nil {
+						t.Errorf("%s against avifdec: %v", dec.name, err)
 					}
 				}
 			})

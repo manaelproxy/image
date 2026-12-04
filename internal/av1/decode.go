@@ -44,11 +44,11 @@ type Image struct {
 //
 // It splits data as ParseTemporalUnit does, up to the end of the first
 // frame, and returns a FormatError for data without a sequence header
-// or a frame, or whose first frame is not a shown key frame. It also returns the UnsupportedError that
-// Image.Decode would return for a frame other than 8-bit or 10-bit
-// 4:2:0 or monochrome, or of more than maxFrameSamples luma samples, so
-// that a caller learns of it before anything is allocated for the
-// frame. The tiles alias data.
+// or a frame, or whose first frame is not a shown key frame. It also
+// returns the UnsupportedError that Image.Decode would return for a
+// frame of more than maxFrameSamples luma samples, so that a caller
+// learns of it before anything is allocated for the frame. The tiles
+// alias data.
 func ParseImage(data []byte) (*Image, error) {
 	var refs refState
 	tu, err := parseTemporalUnit(data, nil, &refs, true)
@@ -78,8 +78,9 @@ func ParseImage(data []byte) (*Image, error) {
 // it. The tiles are decoded in up to GOMAXPROCS goroutines, and the
 // samples are the same whatever their number.
 //
-// Decode allocates at most 24 bytes for each luma sample of the frame
-// with its sides rounded up to multiples of 128, the largest
+// Decode allocates at most 24 bytes for each luma sample of a
+// monochrome or 4:2:0 frame, 32 of a 4:2:2 frame and 48 of a 4:4:4
+// frame, with its sides rounded up to multiples of 128, the largest
 // superblock, and 512 KiB more, for tables and the buffers of a row or a
 // column of superblocks, whatever coding tools the frame uses, besides
 // the scratch space of each goroutine more than one that decodes tiles.
@@ -90,17 +91,18 @@ func (m *Image) Decode() (*ycbcr.Planes, error) {
 
 // Stream decodes the temporal units of an AV1 bitstream in order, as
 // the decoding process of Section 7 does, such as the samples of an AV1
-// track (AV1-ISOBMFF, Section 2.4): frames of the Main profile that Decode
-// decodes, intra or inter, shown or not, and frames shown again with
-// show_existing_frame, with the reference frames that the reference frame
-// update and loading processes of Sections 7.20 and 7.21 keep between
-// them. Its zero value decodes a stream from its start, which must be a
+// track (AV1-ISOBMFF, Section 2.4): frames of the Main, High and
+// Professional profiles that Decode decodes, intra or inter, shown or
+// not, and frames shown again with show_existing_frame, with the
+// reference frames that the reference frame update and loading
+// processes of Sections 7.20 and 7.21 keep between them. Its zero value decodes a stream from its start, which must be a
 // temporal unit with a sequence header and a key frame.
 //
 // It keeps up to eight reference frames, each of the samples of its
 // frame, two bytes for each, and what Section 7.20 saves with them, at
-// most 4 bytes for each luma sample of the frame with its sides rounded
-// up to multiples of 128 and 32 KiB more, and decodes each frame as
+// most 4 bytes for each luma sample of a monochrome or 4:2:0 frame, 5 of
+// a 4:2:2 frame and 7 of a 4:4:4 frame, with its sides rounded up to
+// multiples of 128, and 32 KiB more, and decodes each frame as
 // Decode does, allocating at most what Decode allocates for it.
 type Stream struct {
 	d streamDecoder
@@ -111,9 +113,9 @@ type Stream struct {
 // the output process of Section 7.18 outputs for it, in order, with film
 // grain added where their parameters apply it. The frames may share
 // their samples with the reference frames, and with frames that Decode
-// returned before, and must not be changed. A frame of a bit depth, a
-// subsampling or a size that Decode does not decode, or a tile list OBU,
-// returns an UnsupportedError that names it, and a stream that breaks a
+// returned before, and must not be changed. A frame of a size that
+// Decode does not decode, or a tile list OBU, returns an
+// UnsupportedError that names it, and a stream that breaks a
 // requirement of the reference frames a FormatError; after an error,
 // what s decodes is unspecified.
 func (s *Stream) Decode(data []byte) ([]*ycbcr.Planes, error) {
@@ -143,13 +145,11 @@ func (s *Stream) Sequence() *SequenceHeader {
 }
 
 // checkDecodable returns the UnsupportedError of a frame hdr of the
-// sequence seq that streamDecoder does not decode: one other than 8-bit
-// or 10-bit 4:2:0 or monochrome, or of more than samples luma samples.
+// sequence seq that streamDecoder does not decode: one of more than
+// samples luma samples. Every bit depth and subsampling that a sequence
+// header codes is decoded, those of the Main, High and Professional
+// profiles (Annex A.2).
 func checkDecodable(seq *SequenceHeader, hdr *FrameHeader, samples uint64) error {
-	cc := &seq.ColorConfig
-	if cc.BitDepth > 10 || !cc.MonoChrome && (!cc.SubsamplingX || !cc.SubsamplingY) {
-		return UnsupportedError("frame other than 8-bit or 10-bit 4:2:0 or monochrome")
-	}
 	if uint64(hdr.UpscaledWidth)*uint64(hdr.FrameHeight) > samples {
 		return UnsupportedError("frame of more luma samples than the decoder decodes")
 	}

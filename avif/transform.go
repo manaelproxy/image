@@ -154,27 +154,49 @@ func apertureEdge(offN int32, offD uint32, size, clean int64) (int64, bool) {
 // crop.
 func (p *placement) identity() bool { return p.xx == 1 && p.yy == 1 }
 
-// chroma returns the placement of the chroma samples of a frame with
-// 4:2:0 subsampling in those of the image, and whether there is one:
-// whether the pixels of each 2 × 2 block of the image, from the top
-// left, are those of one 2 × 2 block of the frame. The image is
-// otherwise one whose chroma cannot stay subsampled, such as one
-// cropped at an odd origin, or rotated or mirrored across an odd width
-// or height.
-func (p *placement) chroma() (placement, bool) {
-	c := *p
-	c.width, c.height = (p.width+1)/2, (p.height+1)/2
-	var okX, okY bool
-	c.x0, okX = p.chromaOrigin(p.x0, p.xx, p.xy)
-	c.y0, okY = p.chromaOrigin(p.y0, p.yx, p.yy)
-	return c, okX && okY
+// chroma returns the placement of the chroma samples of a frame whose
+// chroma is subsampled horizontally if sx is set and vertically if sy
+// is, in those of the image, whether the image's chroma is subsampled
+// horizontally and vertically, and whether there is such a placement:
+// whether the pixels of each block of the image that one chroma sample
+// would cover, two pixels along each subsampled axis from the top left,
+// are those that one chroma sample of the frame covers. A rotation by
+// 90 or 270 degrees moves the subsampling of the frame's x axis to the
+// image's y axis. The image is otherwise one whose chroma cannot stay
+// subsampled, such as one cropped at an odd origin, or rotated or
+// mirrored across an odd width or height.
+func (p *placement) chroma(sx, sy bool) (c placement, ix, iy, ok bool) {
+	c = *p
+	// The image's x axis runs along the frame's x axis if xx is not 0,
+	// and along its y axis otherwise; so does its y axis if xy is not 0.
+	ix, iy = sx, sy
+	if p.xx == 0 {
+		ix = sy
+	}
+	if p.xy != 0 {
+		iy = sx
+	}
+	if ix {
+		c.width = (p.width + 1) / 2
+	}
+	if iy {
+		c.height = (p.height + 1) / 2
+	}
+	okX, okY := true, true
+	if sx {
+		c.x0, okX = p.chromaOrigin(p.x0, p.xx, p.xy)
+	}
+	if sy {
+		c.y0, okY = p.chromaOrigin(p.y0, p.yx, p.yy)
+	}
+	return c, ix, iy, okX && okY
 }
 
-// chromaOrigin returns, for one axis of the frame, the chroma sample on
-// that axis of the image's block at (0, 0), and whether every block of
-// the image takes its pixels from one chroma sample on it. s0 is the
-// position on the axis of the image's pixel (0, 0), and dx and dy its
-// steps for a step in x and in y of the image, one of which is 0.
+// chromaOrigin returns, for one subsampled axis of the frame, the chroma
+// sample on that axis of the image's block at (0, 0), and whether every
+// block of the image takes its pixels from one chroma sample on it. s0
+// is the position on the axis of the image's pixel (0, 0), and dx and dy
+// its steps for a step in x and in y of the image, one of which is 0.
 //
 // Along the axis, the pixels of the k-th block of the image are the
 // adjacent pair of pixels of the frame at s0 + 2k·d and s0 + (2k + 1)·d,
@@ -196,9 +218,11 @@ func (p *placement) chromaOrigin(s0, dx, dy int) (int, bool) {
 
 // apply returns the image m, which ToImage returned for the frame,
 // transformed as p places it, with its bounds at the origin. It keeps
-// the type of m, and a 4:2:0 *image.YCbCr or *image.NYCbCrA whose chroma
-// cannot stay subsampled becomes 4:4:4, each pixel taking the chroma
-// sample that covered it, as image/color reads m. A crop alone shares
+// the type of m. The chroma of an *image.YCbCr or *image.NYCbCrA stays
+// subsampled along the axes of the image that the subsampled axes of
+// the frame become, so that a 4:2:2 image rotated by 90 degrees becomes
+// 4:4:0, and becomes 4:4:4 where it cannot stay subsampled, each pixel
+// taking the chroma sample that covered it, as image/color reads m. A crop alone shares
 // the pixels of m where the chroma stays subsampled; otherwise apply
 // allocates the pixels of the image.
 func (p *placement) apply(m image.Image) image.Image {
@@ -235,21 +259,32 @@ func (p *placement) apply(m image.Image) image.Image {
 	panic("avif: transform of an image of an unexpected type")
 }
 
-// ycbcr transforms a 4:2:0 *image.YCbCr at the origin, as ToImage returns
-// it.
+// ycbcr transforms a 4:2:0, 4:2:2 or 4:4:4 *image.YCbCr at the origin,
+// as ToImage returns it.
 func (p *placement) ycbcr(m *image.YCbCr) *image.YCbCr {
 	r := image.Rect(0, 0, p.width, p.height)
-	if c, ok := p.chroma(); ok {
-		out := &image.YCbCr{Rect: r, SubsampleRatio: image.YCbCrSubsampleRatio420}
+	sx := m.SubsampleRatio != image.YCbCrSubsampleRatio444
+	sy := m.SubsampleRatio == image.YCbCrSubsampleRatio420
+	if c, ix, iy, ok := p.chroma(sx, sy); ok {
+		ratio := image.YCbCrSubsampleRatio444
+		switch {
+		case ix && iy:
+			ratio = image.YCbCrSubsampleRatio420
+		case ix:
+			ratio = image.YCbCrSubsampleRatio422
+		case iy:
+			ratio = image.YCbCrSubsampleRatio440
+		}
+		out := &image.YCbCr{Rect: r, SubsampleRatio: ratio}
 		out.Y, out.YStride = p.pixels(m.Y, m.YStride, 1)
 		out.Cb, out.CStride = c.pixels(m.Cb, m.CStride, 1)
 		out.Cr, _ = c.pixels(m.Cr, m.CStride, 1)
 		return out
 	}
 	out := image.NewYCbCr(r, image.YCbCrSubsampleRatio444)
-	p.remap(out.Y, out.YStride, m.Y, m.YStride, 1, false)
-	p.remap(out.Cb, out.CStride, m.Cb, m.CStride, 1, true)
-	p.remap(out.Cr, out.CStride, m.Cr, m.CStride, 1, true)
+	p.remap(out.Y, out.YStride, m.Y, m.YStride, 1, false, false)
+	p.remap(out.Cb, out.CStride, m.Cb, m.CStride, 1, sx, sy)
+	p.remap(out.Cr, out.CStride, m.Cr, m.CStride, 1, sx, sy)
 	return out
 }
 
@@ -262,23 +297,27 @@ func (p *placement) pixels(src []byte, stride, n int) ([]byte, int) {
 		return src[p.y0*stride+p.x0*n:], stride
 	}
 	dst := make([]byte, p.width*p.height*n)
-	p.remap(dst, p.width*n, src, stride, n, false)
+	p.remap(dst, p.width*n, src, stride, n, false, false)
 	return dst, p.width * n
 }
 
 // remap writes to dst, a plane of the image of n-byte samples with the
 // given stride, the samples of src, a plane of the frame, that p places
-// there, or with half set, the samples of a plane of the frame that is
-// subsampled in both directions, which cover them.
-func (p *placement) remap(dst []byte, dstStride int, src []byte, srcStride, n int, half bool) {
+// there, or with sx or sy set, the samples of a plane of the frame that
+// is subsampled horizontally or vertically, which cover them.
+func (p *placement) remap(dst []byte, dstStride int, src []byte, srcStride, n int, sx, sy bool) {
+	var shX, shY uint
+	if sx {
+		shX = 1
+	}
+	if sy {
+		shY = 1
+	}
 	for y := range p.height {
 		row := dst[y*dstStride : y*dstStride+p.width*n]
 		sx, sy := p.x0+p.xy*y, p.y0+p.yy*y
 		for x := 0; x < len(row); x += n {
-			i := sy*srcStride + sx*n
-			if half {
-				i = sy/2*srcStride + sx/2*n
-			}
+			i := sy>>shY*srcStride + sx>>shX*n
 			copy(row[x:x+n], src[i:i+n])
 			sx += p.xx
 			sy += p.yx

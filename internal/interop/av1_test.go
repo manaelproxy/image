@@ -227,11 +227,48 @@ func argonKindOf(name string) argonKind {
 	return argonCoverage
 }
 
-// argonStreams returns the paths of the streams of the sets of kind
-// that argonManifest lists, relative to the suite's directory, each but
-// those of argonError with the md5_ref file that holds its reference
-// MD5.
-func argonStreams(tb testing.TB, kind argonKind) (streams, md5s []string) {
+// argonProfile is a profile of AV1 (Annex A.2), by the sets of the
+// suite whose streams a decoder of that profile decodes and one of a
+// lower profile need not: profile0_* for Main, profile1_* for High, and
+// profile2_* and profile_switching, whose streams change seq_profile
+// from one coded video sequence to the next, for Professional.
+type argonProfile int
+
+const (
+	argonMain argonProfile = iota
+	argonHigh
+	argonProfessional
+	// argonAll is every profile.
+	argonAll
+)
+
+// argonProfileOf returns the profile of the set of a stream of the
+// suite, by its path.
+func argonProfileOf(name string) argonProfile {
+	switch set := strings.SplitN(name, "/", 2)[0]; {
+	case strings.HasPrefix(set, "profile0_"):
+		return argonMain
+	case strings.HasPrefix(set, "profile1_"):
+		return argonHigh
+	}
+	return argonProfessional
+}
+
+// argonSeqProfile returns the seq_profile that the sequence headers of a
+// stream of the suite, by its path, code, or −1 for a set whose streams
+// change it.
+func argonSeqProfile(name string) int {
+	if strings.HasPrefix(name, "profile_switching/") {
+		return -1
+	}
+	return int(argonProfileOf(name))
+}
+
+// argonStreams returns the paths of the streams of the sets of kind and
+// of the profile p, or of every profile for argonAll, that argonManifest
+// lists, relative to the suite's directory, each but those of argonError
+// with the md5_ref file that holds its reference MD5.
+func argonStreams(tb testing.TB, kind argonKind, p argonProfile) (streams, md5s []string) {
 	tb.Helper()
 	data, err := os.ReadFile(argonManifest)
 	if err != nil {
@@ -244,7 +281,7 @@ func argonStreams(tb testing.TB, kind argonKind) (streams, md5s []string) {
 			tb.Fatalf("%s: %q is not a SHA-256, an offset, a length and a path", argonManifest, sc.Text())
 		}
 		name := fields[3]
-		if path.Base(path.Dir(name)) != "streams" || argonKindOf(name) != kind {
+		if path.Base(path.Dir(name)) != "streams" || argonKindOf(name) != kind || p != argonAll && argonProfileOf(name) != p {
 			continue
 		}
 		streams = append(streams, name)
@@ -253,7 +290,7 @@ func argonStreams(tb testing.TB, kind argonKind) (streams, md5s []string) {
 		}
 	}
 	if len(streams) == 0 {
-		tb.Fatalf("%s lists no streams of kind %d", argonManifest, kind)
+		tb.Fatalf("%s lists no streams of kind %d and profile %d", argonManifest, kind, p)
 	}
 	return streams, md5s
 }
@@ -273,13 +310,14 @@ func argonAnnexB(name string) bool {
 var argonMD5 = regexp.MustCompile(`^[0-9a-f]{32}  \S+\n?$`)
 
 // TestAV1HeadersArgon reads every stream of the sets of the Argon
-// conformance suite that cover the decoding process, of the AV1 Main
-// profile streams that scripts/install-argon-streams.sh installs, and
-// checks that it splits into OBUs, in the format of Annex B or of
-// Section 5 as its set says, that ParseSequenceHeader reads each of its
-// sequence headers as seq_profile 0, and that its reference MD5 is
-// there. It checks that those sets are installed in full, for the tests
-// that decode the streams.
+// conformance suite that cover the decoding process, of the AV1 Main,
+// High and Professional profile streams that
+// scripts/install-argon-streams.sh installs, and checks that it splits
+// into OBUs, in the format of Annex B or of Section 5 as its set says,
+// that ParseSequenceHeader reads each of its sequence headers as the
+// seq_profile of its set, and that its reference MD5 is there. It checks
+// that those sets are installed in full, for the tests that decode the
+// streams.
 //
 // It also parses every frame header of each stream with
 // av1.HeaderParser, which reads the headers of inter and switch frames
@@ -289,7 +327,7 @@ var argonMD5 = regexp.MustCompile(`^[0-9a-f]{32}  \S+\n?$`)
 // and switch frames that interHeaderUse counts.
 func TestAV1HeadersArgon(t *testing.T) {
 	dir := argonDir(t)
-	streams, md5s := argonStreams(t, argonCoverage)
+	streams, md5s := argonStreams(t, argonCoverage, argonAll)
 	var (
 		mu  sync.Mutex
 		use interHeaderUse
@@ -351,8 +389,9 @@ func checkInterHeaderUse(t *testing.T, u *interHeaderUse, all bool) {
 }
 
 // readArgonStream checks that the Argon stream name splits into OBUs
-// with sequence headers of seq_profile 0, and that its reference MD5,
-// in the file md5Name, is there, and returns the stream.
+// with sequence headers of the seq_profile of its set, or for
+// profile_switching of more than one seq_profile, and that its
+// reference MD5, in the file md5Name, is there, and returns the stream.
 func readArgonStream(t *testing.T, dir, name, md5Name string) []byte {
 	t.Helper()
 	md5, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(md5Name)))
@@ -379,6 +418,8 @@ func readArgonStream(t *testing.T, dir, name, md5Name string) []byte {
 		t.Fatal("the stream does not start with a temporal delimiter")
 	}
 	seqs := 0
+	want := argonSeqProfile(name)
+	profiles := map[uint8]bool{}
 	for _, o := range obus {
 		if o.Header.Type != av1.OBUSequenceHeader {
 			continue
@@ -388,12 +429,16 @@ func readArgonStream(t *testing.T, dir, name, md5Name string) []byte {
 		if err != nil {
 			t.Fatalf("sequence header %d: %v", seqs, err)
 		}
-		if seq.Profile != 0 {
-			t.Fatalf("sequence header %d: seq_profile %d, want 0", seqs, seq.Profile)
+		if want >= 0 && int(seq.Profile) != want {
+			t.Fatalf("sequence header %d: seq_profile %d, want %d", seqs, seq.Profile, want)
 		}
+		profiles[seq.Profile] = true
 	}
 	if seqs == 0 {
 		t.Error("no sequence header")
+	}
+	if want < 0 && len(profiles) < 2 {
+		t.Errorf("sequence headers of seq_profile %v alone, want more than one", profiles)
 	}
 	return data
 }

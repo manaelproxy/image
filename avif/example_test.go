@@ -109,7 +109,7 @@ func ExampleDecode() {
 // Decode allocates it. That size, rather than the size of the image
 // that DecodeConfig reports, bounds what Decode allocates, since Decode
 // decodes the whole frame before it crops it to a clean aperture.
-// Decode takes at most 64 bytes per pixel of the frame with its sides
+// Decode takes at most 88 bytes per pixel of the frame with its sides
 // rounded up to multiples of 128 and 5 MiB more, which the program
 // checks by division, so that the product cannot overflow an int of 32
 // bits, besides the file and the copies of its data, which add up to no
@@ -120,7 +120,7 @@ func Example_untrustedInput() {
 	const (
 		maxBytes  = 8 << 20   // 8 MiB of compressed data
 		maxMemory = 512 << 20 // 512 MiB for Decode besides 2 × maxBytes
-		perPixel  = 64        // the most Decode takes per rounded pixel
+		perPixel  = 88        // the most Decode takes per rounded pixel
 		fixed     = 5 << 20   // and what it takes besides
 	)
 	var upload bytes.Buffer // stands for a request body or a file
@@ -153,7 +153,7 @@ func Example_untrustedInput() {
 // sample of a few bytes can show a whole frame again. DecodeAll holds
 // every frame it returns, at most 10 bytes per pixel of the frames
 // together and 512 bytes for each frame, and while it decodes them at
-// most 112 bytes for each pixel of one frame with its sides rounded up to
+// most 160 bytes for each pixel of one frame with its sides rounded up to
 // multiples of 128, for the reference frames and the decoding of a
 // frame of each track, and 5.5 MiB more, besides the file and the copies
 // of its data, so twice the bytes it reads. The frames of a sequence are
@@ -170,7 +170,7 @@ func Example_untrustedSequence() {
 		maxMemory  = 512 << 20 // 512 MiB for DecodeAll besides 2 × maxBytes
 		perPixel   = 10        // the most DecodeAll holds per pixel of every frame
 		perFrame   = 512       // and per frame
-		perRounded = 112       // and per rounded pixel of one frame
+		perRounded = 160       // and per rounded pixel of one frame
 		fixed      = 11 << 19  // and besides, 5.5 MiB
 	)
 	file, err := os.ReadFile("testdata/sequence-alpha.avif")

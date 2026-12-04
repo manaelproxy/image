@@ -26,10 +26,16 @@ concurrency:
 
 env:
   CGO_ENABLED: 0
+  # The sets of the Argon conformance suite in each of the two parts that
+  # are cached apart, as scripts/install-argon-streams.sh selects them.
+  ARGON_SETS: "^profile(_switching|[0-2]_(core|core_special|not_annexb|not_annexb_special|error))$"
+  ARGON_STRESS_SETS: "^profile[0-2]_stress$"
 
 jobs:
   # Decides what the run tests. A pull request runs the shards that
-  # scripts/interop-shards.sh finds its changes can affect. A scheduled run
+  # scripts/interop-shards.sh finds its changes can affect, but not the
+  # stress streams of the AV1 High and Professional profiles, which take
+  # more than twice as long as every other shard together. A scheduled run
   # tests everything, unless the last scheduled run that finished tested
   # the same commit; a manual run always tests everything.
   changes:
@@ -42,6 +48,7 @@ jobs:
     outputs:
       run: ${{ steps.changes.outputs.run }}
       av1: ${{ steps.changes.outputs.av1 }}
+      stress: ${{ steps.changes.outputs.stress }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,6 +70,7 @@ jobs:
             gh api --paginate "repos/$REPO/pulls/$PR/files" \
               --jq '.[] | .filename, (.previous_filename // empty)' |
               scripts/interop-shards.sh | tee -a "$GITHUB_OUTPUT"
+            echo stress=false | tee -a "$GITHUB_OUTPUT"
             ;;
           schedule)
             # The run itself is listed too, but has not finished.
@@ -71,13 +79,13 @@ jobs:
               --jq 'map(select(.conclusion == "success" or .conclusion == "failure"))[0].headSha // ""')
             if [ "$last" = "$SHA" ]; then
               echo "The last scheduled run tested $SHA already."
-              printf 'run=false\nav1=false\n' | tee -a "$GITHUB_OUTPUT"
+              printf 'run=false\nav1=false\nstress=false\n' | tee -a "$GITHUB_OUTPUT"
             else
-              printf 'run=true\nav1=true\n' | tee -a "$GITHUB_OUTPUT"
+              printf 'run=true\nav1=true\nstress=true\n' | tee -a "$GITHUB_OUTPUT"
             fi
             ;;
           *)
-            printf 'run=true\nav1=true\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'run=true\nav1=true\nstress=true\n' | tee -a "$GITHUB_OUTPUT"
             ;;
           esac
 
@@ -86,16 +94,19 @@ jobs:
   # version and checksum, and the runner image that ultrahdr_app and ffmpeg
   # are compiled on, so a change to either builds them again. The Argon
   # streams are cached on their own, under a key of their install script
-  # and list alone, so that a new runner image does not download their
-  # 1.4 GB again.
+  # and of their lines of the list, so that a new runner image does not
+  # download their 6.3 GB again. They are cached in two parts, of which
+  # no shard needs both: the stress sets, about 3.5 GB, which only the
+  # stress shards decode, and the other sets, about 2.7 GB.
   #
-  # The streams are installed into .argon rather than .tools/share/argon,
-  # where the install scripts put them by default, and the shards point
-  # the tests at them with ARGON. actions/cache archives each directory
-  # that a path matches with all its contents, so an exclusion such as
-  # !.tools/share/argon cannot keep a directory out of the archive of
-  # .tools; only disjoint directories keep the streams out of the cache of
-  # the reference codecs, which every shard restores.
+  # The streams are installed into .argon and .argon-stress rather than
+  # .tools/share/argon, where the install scripts put them by default,
+  # and the shards point the tests at them with ARGON. actions/cache
+  # archives each directory that a path matches with all its contents, so
+  # an exclusion such as !.tools/share/argon cannot keep a directory out of
+  # the archive of .tools; only disjoint directories keep the streams out
+  # of the cache of the reference codecs, which every shard restores, and
+  # the two parts apart.
   reference-codecs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
@@ -107,6 +118,7 @@ jobs:
     outputs:
       cache-key: ${{ steps.key.outputs.key }}
       argon-key: ${{ steps.key.outputs.argon }}
+      argon-stress-key: ${{ steps.key.outputs.argon-stress }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,10 +127,12 @@ jobs:
         id: key
         env:
           SCRIPT_HASH: ${{ hashFiles('scripts/install-reference-codecs.sh') }}
-          ARGON_HASH: ${{ hashFiles('scripts/install-argon-streams.sh', 'scripts/argon-streams.txt') }}
+          ARGON_SCRIPT_HASH: ${{ hashFiles('scripts/install-argon-streams.sh') }}
         run: |
           echo "key=reference-codecs-$ImageOS-$ImageVersion-$(uname -m)-$SCRIPT_HASH" >> "$GITHUB_OUTPUT"
-          echo "argon=argon-$ARGON_HASH" >> "$GITHUB_OUTPUT"
+          list() { awk -v sets="$1" '{ split($4, p, "/") } p[1] ~ sets' scripts/argon-streams.txt | sha256sum | cut -d ' ' -f 1; }
+          echo "argon=argon-$ARGON_SCRIPT_HASH-$(list "$ARGON_SETS")" >> "$GITHUB_OUTPUT"
+          echo "argon-stress=argon-stress-$ARGON_SCRIPT_HASH-$(list "$ARGON_STRESS_SETS")" >> "$GITHUB_OUTPUT"
 
       - name: Look up cached reference codecs
         id: cache
@@ -134,6 +148,14 @@ jobs:
         with:
           path: .argon
           key: ${{ steps.key.outputs.argon }}
+          lookup-only: true
+
+      - name: Look up cached Argon stress streams
+        id: argon-stress
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .argon-stress
+          key: ${{ steps.key.outputs.argon-stress }}
           lookup-only: true
 
       # libjxl's prebuilt tools are compressed with lzip.
@@ -153,24 +175,36 @@ jobs:
         if: steps.argon.outputs.cache-hit != 'true' && needs.changes.outputs.av1 == 'true'
         run: scripts/install-argon-streams.sh .argon
 
-  # The tests run in disjoint shards, in two jobs: test-av1 runs the AV1
-  # shards, which a run can skip, and test the others. Each shard selects
-  # top-level tests with -run and -skip, so that the shards partition the
-  # package by construction: av1-b takes every AV1 test that av1-a and the
-  # stress shards do not name, jxl every JPEG XL test, and other everything
-  # else, so a new test always lands in one of them. The coverage job
-  # checks the partition against go test -list after the shards have run.
+      - name: Install Argon stress streams
+        if: steps.argon-stress.outputs.cache-hit != 'true' && needs.changes.outputs.av1 == 'true'
+        env:
+          ARGON_SETS: ${{ env.ARGON_STRESS_SETS }}
+        run: scripts/install-argon-streams.sh .argon-stress
+
+  # The tests run in disjoint shards, in three jobs: test-av1 runs the AV1
+  # shards, which a run can skip, test-av1-stress the shards of the stress
+  # streams of the AV1 High and Professional profiles, which a pull request
+  # skips, and test the others. Each shard selects top-level tests with
+  # -run and -skip, so that the shards partition the package by
+  # construction: av1-b takes every AV1 test that the other AV1 shards do
+  # not name, jxl every JPEG XL test, and other everything else, so a new
+  # test always lands in one of them. The coverage job checks the
+  # partition against go test -list after the shards have run.
   #
-  # av1-a names the slowest AV1 tests, chosen by their durations in the
-  # shard logs so that the two AV1 shards take about as long; move a test
-  # between them when one grows much longer than the other. av1-b skips
-  # the tests that av1-a names and TestAV1DecodeArgonStress, and lists
-  # them again because YAML cannot join an alias to another string.
+  # av1-a names the slowest AV1 tests that use no Argon stream, chosen by
+  # their durations in the shard logs so that av1-a and av1-b take about
+  # as long; move a test between them when one grows much longer than the
+  # other. The Argon tests that take longer than that run in shards of
+  # their own. av1-b skips the tests that the other AV1 shards name, and
+  # lists them again because YAML cannot join an alias to another string.
   #
-  # TestAV1DecodeArgonStress, which decodes the Argon stress streams in
-  # hours of processor time, alone runs in four shards, each decoding the
-  # streams that ARGON_STRESS_SHARD selects; the coverage job counts it
-  # once.
+  # TestAV1DecodeArgonStress and its variants for the High and
+  # Professional profiles, which decode the Argon stress streams in hours
+  # of processor time, each run in several shards, about 17 minutes each,
+  # each decoding the streams that ARGON_STRESS_SHARD selects; the
+  # coverage job counts each once. The stress shards restore only the
+  # stress sets, in .argon-stress, and the other Argon shards the other
+  # sets, in .argon.
   test-av1:
     name: test (${{ matrix.shard }})
     needs: [changes, reference-codecs]
@@ -184,28 +218,39 @@ jobs:
       matrix:
         include:
           - shard: av1-a
-            run: "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$|^TestAV1HeadersArgon$"
-            argon: true
+            run: "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$"
           - shard: av1-b
             run: "^TestAV1"
-            skip: "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$|^TestAV1HeadersArgon$|^TestAV1DecodeArgonStress$"
-            argon: true
+            skip: "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$|^TestAV1HeadersArgon$|^TestAV1DecodeArgon(High|Professional|Memory)$|^TestAV1DecodeArgonStress"
+            argon: .argon
+          - shard: argon-headers
+            run: "^TestAV1HeadersArgon$"
+            argon: .argon
+          - shard: argon-high
+            run: "^TestAV1DecodeArgonHigh$"
+            argon: .argon
+          - shard: argon-professional
+            run: "^TestAV1DecodeArgonProfessional$"
+            argon: .argon
+          - shard: argon-memory
+            run: "^TestAV1DecodeArgonMemory$"
+            argon: .argon
           - shard: stress-1
             run: &stress "^TestAV1DecodeArgonStress$"
             stress: 1/4
-            argon: true
+            argon: .argon-stress
           - shard: stress-2
             run: *stress
             stress: 2/4
-            argon: true
+            argon: .argon-stress
           - shard: stress-3
             run: *stress
             stress: 3/4
-            argon: true
+            argon: .argon-stress
           - shard: stress-4
             run: *stress
             stress: 4/4
-            argon: true
+            argon: .argon-stress
 
     # The test job runs the same steps.
     steps: &shard-steps
@@ -221,13 +266,15 @@ jobs:
           path: .tools
           key: ${{ needs.reference-codecs.outputs.cache-key }}
           fail-on-cache-miss: true
-      # Only the shards that run the Argon tests restore the streams.
+      # Only the shards that run the Argon tests restore the streams: the
+      # stress shards the stress sets, in .argon-stress, and the others
+      # the rest, in .argon.
       - name: Restore Argon streams
         if: matrix.argon
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .argon
-          key: ${{ needs.reference-codecs.outputs.argon-key }}
+          path: ${{ matrix.argon }}
+          key: ${{ matrix.argon == '.argon-stress' && needs.reference-codecs.outputs.argon-stress-key || needs.reference-codecs.outputs.argon-key }}
           fail-on-cache-miss: true
       - name: Add reference codecs to PATH
         run: echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
@@ -242,7 +289,7 @@ jobs:
           RUN: ${{ matrix.run }}
           SKIP: ${{ matrix.skip }}
           SHARD: ${{ matrix.shard }}
-          ARGON: ${{ github.workspace }}/.argon
+          ARGON: ${{ github.workspace }}/${{ matrix.argon }}
           ARGON_STRESS_SHARD: ${{ matrix.stress }}
         run: |
           mkdir -p "$RUNNER_TEMP/shard"
@@ -266,6 +313,65 @@ jobs:
           path: ${{ runner.temp }}/shard/${{ matrix.shard }}.txt
           retention-days: 7
 
+
+  test-av1-stress:
+    name: test (${{ matrix.shard }})
+    needs: [changes, reference-codecs]
+    if: needs.changes.outputs.stress == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: stress-high-1
+            run: &stress-high "^TestAV1DecodeArgonStressHigh$"
+            stress: 1/5
+            argon: .argon-stress
+          - shard: stress-high-2
+            run: *stress-high
+            stress: 2/5
+            argon: .argon-stress
+          - shard: stress-high-3
+            run: *stress-high
+            stress: 3/5
+            argon: .argon-stress
+          - shard: stress-high-4
+            run: *stress-high
+            stress: 4/5
+            argon: .argon-stress
+          - shard: stress-high-5
+            run: *stress-high
+            stress: 5/5
+            argon: .argon-stress
+          - shard: stress-professional-1
+            run: &stress-professional "^TestAV1DecodeArgonStressProfessional$"
+            stress: 1/6
+            argon: .argon-stress
+          - shard: stress-professional-2
+            run: *stress-professional
+            stress: 2/6
+            argon: .argon-stress
+          - shard: stress-professional-3
+            run: *stress-professional
+            stress: 3/6
+            argon: .argon-stress
+          - shard: stress-professional-4
+            run: *stress-professional
+            stress: 4/6
+            argon: .argon-stress
+          - shard: stress-professional-5
+            run: *stress-professional
+            stress: 5/6
+            argon: .argon-stress
+          - shard: stress-professional-6
+            run: *stress-professional
+            stress: 6/6
+            argon: .argon-stress
+
+    steps: *shard-steps
   test:
     name: test (${{ matrix.shard }})
     needs: reference-codecs
@@ -290,9 +396,10 @@ jobs:
   # Fails when a top-level test ran in no shard, for instance because a
   # shard stopped early, or in more than one, as
   # scripts/interop-check-shards.sh checks. When the AV1 shards were
-  # skipped, the AV1 tests, which they alone run, are left out.
+  # skipped, the AV1 tests, which they alone run, are left out, and when
+  # the shards of test-av1-stress were, the tests that they alone run.
   coverage:
-    needs: [changes, test, test-av1]
+    needs: [changes, test, test-av1, test-av1-stress]
     if: ${{ !cancelled() && needs.test.result != 'skipped' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -316,4 +423,5 @@ jobs:
       - name: Check the shards
         env:
           AV1: ${{ needs.changes.outputs.av1 }}
-        run: scripts/interop-check-shards.sh "$RUNNER_TEMP/shards" "$AV1"
+          STRESS: ${{ needs.changes.outputs.stress }}
+        run: scripts/interop-check-shards.sh "$RUNNER_TEMP/shards" "$AV1" "$STRESS"

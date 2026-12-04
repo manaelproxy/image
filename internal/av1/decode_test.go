@@ -115,11 +115,6 @@ func TestParseImageFrames(t *testing.T) {
 		{"sequence header alone", build(seqOnly), FormatError("")},
 		{"hidden key frame", build(a.frame(seq, frameOpts{typ: KeyFrame, showable: true, refresh: 0x01})), FormatError("")},
 		{"intra-only frame", build(a.frame(seq, frameOpts{typ: IntraOnlyFrame, show: true, refresh: 0x01})), FormatError("")},
-		{"12 bits", build(func(u *unitBuilder) {
-			s := *seq
-			s.Profile, s.ColorConfig.BitDepth = 2, 12
-			a.frame(&s, frameOpts{typ: KeyFrame, show: true})(u)
-		}), UnsupportedError("")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, err := ParseImage(tc.data)
@@ -195,10 +190,13 @@ func TestCheckDecodable(t *testing.T) {
 }
 
 // maxDecodeBytes is the most that Image.Decode allocates in one
-// goroutine for each luma sample of a frame whose sides are rounded up
-// to multiples of 128, and maxDecodeFixed what it allocates besides,
-// for tables and buffers of a row or a column of superblocks that small
-// frames do not amortise, as its documentation states.
+// goroutine for each luma sample of a monochrome or 4:2:0 frame whose
+// sides are rounded up to multiples of 128, and maxDecodeFixed what it
+// allocates besides, for tables and buffers of a row or a column of
+// superblocks that small frames do not amortise, as its documentation
+// states. The encoder writes neither 4:2:2 nor 4:4:4 frames, whose
+// bounds TestAV1DecodeArgonMemory in internal/interop checks on the
+// Argon conformance streams.
 const (
 	maxDecodeBytes = 24
 	maxDecodeFixed = 512 << 10
@@ -304,10 +302,14 @@ func TestDecodeMemory(t *testing.T) {
 // maxRefBytes is the most that each reference frame that Stream keeps
 // holds for each luma sample of its frame whose sides are rounded up to
 // multiples of 128, and maxRefFixed what it holds besides, as the
-// documentation of Stream states: two bytes for each sample of the frame,
-// three for each luma sample at 4:2:0, the motion vectors that Section
-// 7.20 saves of each 8 × 8 block and the segment ids of each 4 × 4 block,
-// and the CDFs and the frame header.
+// documentation of Stream states for a 4:2:0 or monochrome frame: two
+// bytes for each sample of the frame, three for each luma sample at
+// 4:2:0, the motion vectors that Section 7.20 saves of each 8 × 8 block
+// and the segment ids of each 4 × 4 block, and the CDFs and the frame
+// header. A 4:2:2 or 4:4:4 frame adds to the samples the 1 or 3 bytes
+// for each luma sample of its larger chroma planes, and nothing to the
+// rest, which does not depend on the subsampling, so the 5 and 7 bytes
+// that Stream states for them follow from this bound.
 const (
 	maxRefBytes = 4
 	maxRefFixed = 32 << 10

@@ -205,17 +205,13 @@ func (u *intraToolUse) exported() IntraToolUse {
 	}
 }
 
-// DecodeFrame decodes the tiles of the frame hdr, 8-bit or 10-bit, 4:2:0
-// or monochrome, with the tile syntax of this package, applies the loop
+// DecodeFrame decodes the tiles of the frame hdr, of any bit depth and
+// subsampling, with the tile syntax of this package, applies the loop
 // filter and CDEF, upscales a frame that uses superres, applies loop
 // restoration, and returns the samples of the frame at its bit depth and
 // its upscaled width, with film grain added if the frame applies it. It
 // is built only with the interop build tag.
 func DecodeFrame(seq *SequenceHeader, hdr *FrameHeader, tiles []Tile) (*ycbcr.Planes, IntraToolUse, error) {
-	cc := &seq.ColorConfig
-	if cc.BitDepth > 10 || !cc.MonoChrome && (!cc.SubsamplingX || !cc.SubsamplingY) {
-		return nil, IntraToolUse{}, UnsupportedError("frame other than 8-bit or 10-bit 4:2:0 or monochrome")
-	}
 	var u intraToolUse
 	f, err := decodeFrame(seq, hdr, tiles, decodeParams{uses: &u})
 	if err != nil {

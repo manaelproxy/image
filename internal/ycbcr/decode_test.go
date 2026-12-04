@@ -38,11 +38,36 @@ var decodeMatrices = []uint16{BT709, Unspecified, BT470BG, BT601, BT2020NCL}
 // monochrome, with strides wider than the rows so that a conversion that
 // ignores them reads the wrong samples.
 func newPlanes(w, h, bitDepth int, mono bool) *Planes {
-	p := &Planes{Width: w, Height: h, BitDepth: bitDepth, Monochrome: mono, SubsamplingX: true, SubsamplingY: true}
+	return newLayoutPlanes(w, h, bitDepth, mono, layout420)
+}
+
+// layout is a chroma subsampling of planes that are not monochrome.
+type layout struct {
+	name         string
+	ssX, ssY     bool
+	subsampleRat image.YCbCrSubsampleRatio
+}
+
+var (
+	layout420 = layout{"4:2:0", true, true, image.YCbCrSubsampleRatio420}
+	layout422 = layout{"4:2:2", true, false, image.YCbCrSubsampleRatio422}
+	layout444 = layout{"4:4:4", false, false, image.YCbCrSubsampleRatio444}
+	// layouts are the subsamplings that the AV1 decoding process
+	// outputs.
+	layouts = []layout{layout420, layout422, layout444}
+)
+
+// newLayoutPlanes returns planes as newPlanes does, with the chroma
+// subsampling l unless they are monochrome.
+func newLayoutPlanes(w, h, bitDepth int, mono bool, l layout) *Planes {
+	if mono {
+		l = layout420
+	}
+	p := &Planes{Width: w, Height: h, BitDepth: bitDepth, Monochrome: mono, SubsamplingX: l.ssX, SubsamplingY: l.ssY}
 	p.YStride = w + 3
 	p.Y = make([]uint16, (h-1)*p.YStride+w)
 	if !mono {
-		cw, ch := (w+1)/2, (h+1)/2
+		cw, ch := p.chromaSize()
 		p.CStride = cw + 1
 		p.Cb = make([]uint16, (ch-1)*p.CStride+cw)
 		p.Cr = make([]uint16, (ch-1)*p.CStride+cw)
@@ -63,12 +88,37 @@ func randomPlanes(p *Planes, rng *rand.Rand) *Planes {
 	return p
 }
 
+// chromaIndex returns the index in the chroma planes of p of the
+// sample that covers the luma sample (x, y).
+func chromaIndex(p *Planes, x, y int) int {
+	if p.SubsamplingX {
+		x /= 2
+	}
+	if p.SubsamplingY {
+		y /= 2
+	}
+	return y*p.CStride + x
+}
+
 // inverseReference evaluates the inverse of equations 30 to 32, or 36 to
 // 38, and of equations 45 to 47 of H.273, Section 8.3, in floating point
 // for one luma sample and the chroma samples that cover it, and returns
-// E′R, E′G and E′B clipped to the range from 0 to 1 and scaled by q.
+// E′R, E′G and E′B clipped to the range from 0 to 1 and scaled by q. For
+// the identity matrix it evaluates the inverse of equations 27 to 29, or
+// 33 to 35, with Cr, Y and Cb as R, G and B (equations 48 to 50).
 func inverseReference(d Description, bitDepth int, y, cb, cr uint16, q float64) [3]float64 {
 	mc := d.MatrixCoefficients
+	if mc == Identity {
+		var out [3]float64
+		for i, v := range [3]uint16{cr, y, cb} {
+			e := (float64(v) - 16*math.Ldexp(1, bitDepth-8)) / (219 * math.Ldexp(1, bitDepth-8))
+			if d.FullRange {
+				e = float64(v) / (math.Ldexp(1, bitDepth) - 1)
+			}
+			out[i] = math.Min(math.Max(e, 0), 1) * q
+		}
+		return out
+	}
 	if mc == Unspecified {
 		mc = BT601
 	}
@@ -127,48 +177,62 @@ func rgbaAt(m image.Image, x, y int) [4]int {
 
 // TestToImageReference checks every pixel that ToImage converts against
 // a floating-point evaluation of H.273, for random samples over the
-// whole range of each bit depth, every matrix and range, and odd and
-// even sizes, so that the last chroma sample of a row or column covers
-// one luma sample or two.
+// whole range of each bit depth, every subsampling, matrix and range,
+// the identity matrix for 4:4:4, and odd and even sizes, so that the
+// last chroma sample of a row or column covers one luma sample or two.
 func TestToImageReference(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
-	for _, depth := range []int{8, 10} {
-		for _, mc := range decodeMatrices {
-			for _, full := range []bool{true, false} {
-				for _, size := range [][2]int{{1, 1}, {33, 17}, {64, 48}} {
-					d := Description{ColourPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: mc, FullRange: full}
-					t.Run(fmt.Sprintf("%d-bit/mc%d-full%t/%dx%d", depth, mc, full, size[0], size[1]), func(t *testing.T) {
-						p := randomPlanes(newPlanes(size[0], size[1], depth, false), rng)
-						// Premultiplied with an opaque alpha image, so that
-						// every combination returns RGB.
-						a := newPlanes(size[0], size[1], depth, true)
-						for i := range a.Y {
-							a.Y[i] = uint16(1<<depth - 1)
-						}
-						m, err := ToImage(p, d, a, true)
-						if err != nil {
-							t.Fatal(err)
-						}
-						q := 255.0
-						if depth > 8 {
-							q = 65535
-						}
-						for y := range p.Height {
-							for x := range p.Width {
-								want := inverseReference(d, depth, p.Y[y*p.YStride+x], p.Cb[y/2*p.CStride+x/2], p.Cr[y/2*p.CStride+x/2], q)
-								got := rgbaAt(m, x, y)
-								for i := range 3 {
-									if !near(got[i], want[i]) {
-										t.Fatalf("(%d, %d) channel %d = %d, want %.4f", x, y, i, got[i], want[i])
-									}
-								}
-								if got[3] != int(q) {
-									t.Fatalf("(%d, %d) alpha = %d, want %d", x, y, got[3], int(q))
-								}
-							}
-						}
-					})
+	for _, depth := range []int{8, 10, 12} {
+		for _, l := range layouts {
+			matrices := decodeMatrices
+			if l == layout444 {
+				matrices = append([]uint16{Identity}, matrices...)
+			}
+			for _, mc := range matrices {
+				for _, full := range []bool{true, false} {
+					for _, size := range [][2]int{{1, 1}, {33, 17}, {64, 48}} {
+						d := Description{ColourPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: mc, FullRange: full}
+						t.Run(fmt.Sprintf("%d-bit/%s/mc%d-full%t/%dx%d", depth, l.name, mc, full, size[0], size[1]), func(t *testing.T) {
+							testToImageReference(t, randomPlanes(newLayoutPlanes(size[0], size[1], depth, false, l), rng), d)
+						})
+					}
 				}
+			}
+		}
+	}
+}
+
+// testToImageReference checks every pixel that ToImage converts p to,
+// with d, against inverseReference.
+func testToImageReference(t *testing.T, p *Planes, d Description) {
+	depth := p.BitDepth
+	t.Helper()
+	// Premultiplied with an opaque alpha image, so that every
+	// combination returns RGB.
+	a := newPlanes(p.Width, p.Height, depth, true)
+	for i := range a.Y {
+		a.Y[i] = uint16(1<<depth - 1)
+	}
+	m, err := ToImage(p, d, a, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := 255.0
+	if depth > 8 {
+		q = 65535
+	}
+	for y := range p.Height {
+		for x := range p.Width {
+			c := chromaIndex(p, x, y)
+			want := inverseReference(d, depth, p.Y[y*p.YStride+x], p.Cb[c], p.Cr[c], q)
+			got := rgbaAt(m, x, y)
+			for i := range 3 {
+				if !near(got[i], want[i]) {
+					t.Fatalf("(%d, %d) channel %d = %d, want %.4f", x, y, i, got[i], want[i])
+				}
+			}
+			if got[3] != int(q) {
+				t.Fatalf("(%d, %d) alpha = %d, want %d", x, y, got[3], int(q))
 			}
 		}
 	}
@@ -226,6 +290,7 @@ func TestToImageTypes(t *testing.T) {
 	bt470 := Description{MatrixCoefficients: BT470BG, FullRange: true}
 	limited := Description{MatrixCoefficients: BT601}
 	bt709 := Description{MatrixCoefficients: BT709, FullRange: true}
+	identity := Description{MatrixCoefficients: Identity, FullRange: true}
 	const none, straight, prem = 0, 1, 2
 	for _, tc := range []struct {
 		depth int
@@ -233,44 +298,70 @@ func TestToImageTypes(t *testing.T) {
 		d     Description
 		alpha int
 		want  string
+		l     layout
 	}{
-		{8, false, jfif, none, "*image.YCbCr"},
-		{8, false, unspec, none, "*image.YCbCr"},
-		{8, false, bt470, none, "*image.YCbCr"},
-		{8, false, jfif, straight, "*image.NYCbCrA"},
-		{8, false, jfif, prem, "*image.RGBA"},
-		{8, false, limited, none, "*image.NRGBA"},
-		{8, false, bt709, none, "*image.NRGBA"},
-		{8, false, bt709, straight, "*image.NRGBA"},
-		{8, false, bt709, prem, "*image.RGBA"},
-		{8, true, jfif, none, "*image.Gray"},
-		{8, true, limited, none, "*image.Gray"},
-		{8, true, bt709, straight, "*image.NRGBA"},
-		{8, true, bt709, prem, "*image.RGBA"},
-		{10, false, jfif, none, "*image.NRGBA64"},
-		{10, false, jfif, straight, "*image.NRGBA64"},
-		{10, false, bt709, prem, "*image.RGBA64"},
-		{10, true, limited, none, "*image.Gray16"},
-		{10, true, jfif, straight, "*image.NRGBA64"},
-		{10, true, jfif, prem, "*image.RGBA64"},
+		{8, false, jfif, none, "*image.YCbCr", layout420},
+		{8, false, unspec, none, "*image.YCbCr", layout420},
+		{8, false, bt470, none, "*image.YCbCr", layout420},
+		{8, false, jfif, straight, "*image.NYCbCrA", layout420},
+		{8, false, jfif, prem, "*image.RGBA", layout420},
+		{8, false, limited, none, "*image.NRGBA", layout420},
+		{8, false, bt709, none, "*image.NRGBA", layout420},
+		{8, false, bt709, straight, "*image.NRGBA", layout420},
+		{8, false, bt709, prem, "*image.RGBA", layout420},
+		{8, true, jfif, none, "*image.Gray", layout420},
+		{8, true, limited, none, "*image.Gray", layout420},
+		{8, true, bt709, straight, "*image.NRGBA", layout420},
+		{8, true, bt709, prem, "*image.RGBA", layout420},
+		{10, false, jfif, none, "*image.NRGBA64", layout420},
+		{10, false, jfif, straight, "*image.NRGBA64", layout420},
+		{10, false, bt709, prem, "*image.RGBA64", layout420},
+		{10, true, limited, none, "*image.Gray16", layout420},
+		{10, true, jfif, straight, "*image.NRGBA64", layout420},
+		{10, true, jfif, prem, "*image.RGBA64", layout420},
+		{12, false, jfif, none, "*image.NRGBA64", layout420},
+		{12, false, bt709, prem, "*image.RGBA64", layout420},
+		{12, true, limited, none, "*image.Gray16", layout420},
+		{12, true, jfif, straight, "*image.NRGBA64", layout420},
+		{8, false, jfif, none, "*image.YCbCr", layout422},
+		{8, false, jfif, straight, "*image.NYCbCrA", layout422},
+		{8, false, limited, none, "*image.NRGBA", layout422},
+		{8, false, jfif, none, "*image.YCbCr", layout444},
+		{8, false, jfif, straight, "*image.NYCbCrA", layout444},
+		{8, false, jfif, prem, "*image.RGBA", layout444},
+		{8, false, identity, none, "*image.NRGBA", layout444},
+		{8, false, identity, prem, "*image.RGBA", layout444},
+		{10, false, identity, none, "*image.NRGBA64", layout444},
+		{12, false, jfif, none, "*image.NRGBA64", layout422},
+		{12, false, identity, straight, "*image.NRGBA64", layout444},
 	} {
-		name := fmt.Sprintf("%d-bit/mono%t/mc%d-full%t/alpha%d", tc.depth, tc.mono, tc.d.MatrixCoefficients, tc.d.FullRange, tc.alpha)
+		name := fmt.Sprintf("%d-bit/%s/mono%t/mc%d-full%t/alpha%d", tc.depth, tc.l.name, tc.mono, tc.d.MatrixCoefficients, tc.d.FullRange, tc.alpha)
 		t.Run(name, func(t *testing.T) {
 			var a *Planes
 			if tc.alpha != none {
 				a = newPlanes(3, 3, tc.depth, true)
 			}
-			m, err := ToImage(newPlanes(3, 3, tc.depth, tc.mono), tc.d, a, tc.alpha == prem)
+			m, err := ToImage(newLayoutPlanes(3, 3, tc.depth, tc.mono, tc.l), tc.d, a, tc.alpha == prem)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got := fmt.Sprintf("%T", m); got != tc.want {
 				t.Errorf("got %s, want %s", got, tc.want)
 			}
+			var ycc *image.YCbCr
+			switch m := m.(type) {
+			case *image.YCbCr:
+				ycc = m
+			case *image.NYCbCrA:
+				ycc = &m.YCbCr
+			}
+			if ycc != nil && ycc.SubsampleRatio != tc.l.subsampleRat {
+				t.Errorf("subsample ratio %v, want %v", ycc.SubsampleRatio, tc.l.subsampleRat)
+			}
 			if m.Bounds() != image.Rect(0, 0, 3, 3) {
 				t.Errorf("bounds %v, want (0,0)-(3,3)", m.Bounds())
 			}
-			p := newPlanes(3, 3, tc.depth, tc.mono)
+			p := newLayoutPlanes(3, 3, tc.depth, tc.mono, tc.l)
 			p.Y, p.Cb, p.Cr = nil, nil, nil
 			if a != nil {
 				a.Y = nil
@@ -292,8 +383,16 @@ func TestToImageTypes(t *testing.T) {
 // RGB conversion is in fixed point, so within 1.
 func TestToImageJFIF(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))
-	p := randomPlanes(newPlanes(37, 21, 8, false), rng)
-	a := randomPlanes(newPlanes(37, 21, 8, true), rng)
+	for _, l := range layouts {
+		t.Run(l.name, func(t *testing.T) {
+			testToImageJFIF(t, randomPlanes(newLayoutPlanes(37, 21, 8, false, l), rng), randomPlanes(newPlanes(37, 21, 8, true), rng))
+		})
+	}
+}
+
+// testToImageJFIF checks the *image.NYCbCrA that ToImage returns for p
+// with the alpha planes a, as TestToImageJFIF describes.
+func testToImageJFIF(t *testing.T, p, a *Planes) {
 	for _, mc := range []uint16{Unspecified, BT470BG, BT601} {
 		d := Description{MatrixCoefficients: mc, FullRange: true}
 		m, err := ToImage(p, d, a, false)
@@ -308,7 +407,8 @@ func TestToImageJFIF(t *testing.T) {
 		for y := range p.Height {
 			for x := range p.Width {
 				c := n.NYCbCrAAt(x, y)
-				if uint16(c.Y) != p.Y[y*p.YStride+x] || uint16(c.Cb) != p.Cb[y/2*p.CStride+x/2] || uint16(c.Cr) != p.Cr[y/2*p.CStride+x/2] || uint16(c.A) != a.Y[y*a.YStride+x] {
+				ci := chromaIndex(p, x, y)
+				if uint16(c.Y) != p.Y[y*p.YStride+x] || uint16(c.Cb) != p.Cb[ci] || uint16(c.Cr) != p.Cr[ci] || uint16(c.A) != a.Y[y*a.YStride+x] {
 					t.Fatalf("(%d, %d) = %v, not the samples", x, y, c)
 				}
 				r, g, b := color.YCbCrToRGB(c.Y, c.Cb, c.Cr)
@@ -343,6 +443,8 @@ func TestToImageGray(t *testing.T) {
 		{8, false, []uint16{0, 16, 17, 126, 235, 255}, []int{0, 0, 1, 128, 255, 255}},
 		{10, true, []uint16{0, 1, 512, 1023}, []int{0, 64, 32800, 65535}},
 		{10, false, []uint16{0, 64, 65, 940, 1023}, []int{0, 0, 75, 65535, 65535}},
+		{12, true, []uint16{0, 1, 2048, 4095}, []int{0, 16, 32776, 65535}},
+		{12, false, []uint16{0, 256, 257, 3760, 4095}, []int{0, 0, 19, 65535, 65535}},
 	} {
 		t.Run(fmt.Sprintf("%d-bit/full%t", tc.depth, tc.full), func(t *testing.T) {
 			p := newPlanes(len(tc.in), 1, tc.depth, true)
@@ -372,7 +474,7 @@ func TestToImageGray(t *testing.T) {
 // left it above.
 func TestToImageAlpha(t *testing.T) {
 	d := Description{MatrixCoefficients: BT709, FullRange: true}
-	for _, depth := range []int{8, 10} {
+	for _, depth := range []int{8, 10, 12} {
 		maxv := uint16(1<<depth - 1)
 		p := newPlanes(4, 2, depth, false)
 		a := newPlanes(4, 2, depth, true)
@@ -496,13 +598,12 @@ func TestToImageErrors(t *testing.T) {
 		{"ICtCp", good(), Description{MatrixCoefficients: 14}, nil, true},
 		{"matrix above 8 bits", good(), Description{MatrixCoefficients: 0x101}, nil, true},
 		{"monochrome YCgCo", newPlanes(4, 4, 8, true), Description{MatrixCoefficients: 8}, nil, true},
-		{"12-bit", newPlanes(4, 4, 12, false), d, nil, true},
-		{"4:4:4", func() *Planes { p := good(); p.SubsamplingX, p.SubsamplingY = false, false; return p }(), d, nil, true},
-		{"4:2:2", func() *Planes { p := good(); p.SubsamplingY = false; return p }(), d, nil, true},
+		{"identity for 4:2:2", newLayoutPlanes(4, 4, 8, false, layout422), Description{MatrixCoefficients: Identity}, nil, true},
+		{"monochrome identity", newPlanes(4, 4, 8, true), Description{MatrixCoefficients: Identity}, nil, true},
 		{"too wide", &Planes{Width: MaxSize + 1, Height: 1, BitDepth: 8, SubsamplingX: true, SubsamplingY: true}, d, nil, true},
 		{"alpha of another size", good(), d, newPlanes(4, 3, 8, true), true},
 		{"alpha of another bit depth", good(), d, newPlanes(4, 4, 10, true), true},
-		{"12-bit alpha", newPlanes(4, 4, 12, false), d, newPlanes(4, 4, 12, true), true},
+		{"12-bit alpha of 10-bit samples", newPlanes(4, 4, 10, false), d, newPlanes(4, 4, 12, true), true},
 		{"empty", &Planes{BitDepth: 8, SubsamplingX: true, SubsamplingY: true}, d, nil, true},
 		{"bit depth 9", newPlanes(4, 4, 9, false), d, nil, false},
 		{"short luma", func() *Planes { p := good(); p.Y = p.Y[:len(p.Y)-1]; return p }(), d, nil, false},
@@ -510,6 +611,8 @@ func TestToImageErrors(t *testing.T) {
 		{"narrow stride", func() *Planes { p := good(); p.YStride = 3; return p }(), d, nil, false},
 		{"short alpha", good(), d, func() *Planes { p := newPlanes(4, 4, 8, true); p.Y = p.Y[:3]; return p }(), false},
 		{"monochrome not subsampled", func() *Planes { p := newPlanes(4, 4, 8, true); p.SubsamplingX = false; return p }(), d, nil, false},
+		{"4:4:0", func() *Planes { p := newLayoutPlanes(4, 4, 8, false, layout444); p.SubsamplingY = true; return p }(), d, nil, false},
+		{"short 4:4:4 chroma", func() *Planes { p := newLayoutPlanes(4, 4, 8, false, layout444); p.Cb = p.Cb[:len(p.Cb)-1]; return p }(), d, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, err := ToImage(tc.p, tc.d, tc.alpha, false)
@@ -565,6 +668,7 @@ func TestToHDRImage(t *testing.T) {
 		{"10-bit BT.2020 limited range", 10, false, false, false, Description{MatrixCoefficients: BT2020NCL}},
 		{"10-bit BT.2020 full range premultiplied", 10, false, true, true, Description{MatrixCoefficients: BT2020NCL, FullRange: true}},
 		{"10-bit monochrome", 10, true, false, false, Description{MatrixCoefficients: BT2020NCL, FullRange: true}},
+		{"12-bit BT.2020 limited range", 12, false, false, false, Description{MatrixCoefficients: BT2020NCL}},
 	} {
 		for _, tf := range []uint16{PQ, HLG} {
 			t.Run(fmt.Sprintf("%s TC %d", tc.name, tf), func(t *testing.T) {

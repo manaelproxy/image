@@ -36,6 +36,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -285,7 +286,10 @@ func TestAV1DecodeVariedScreenContentAvifdec(t *testing.T) {
 // av1DecodeFormats are the formats that the tests of av1.DecodeFrame
 // have avifenc write each image in, by the arguments of its -y and -d
 // options: 4:2:0 and monochrome, at 8 and 10 bits, the formats of the
-// Main profile.
+// Main profile. The decoder decodes the formats of the High and
+// Professional profiles with the same processes, which the Argon streams
+// of those profiles check, and the AVIF tests decode files that avifenc
+// writes in them.
 var av1DecodeFormats = []struct{ name, yuv, depth string }{
 	{"420", "420", "8"}, {"400", "400", "8"}, {"420p10", "420", "10"}, {"400p10", "400", "10"},
 }
@@ -1617,8 +1621,27 @@ func imageSamples(m image.Image) *ycbcr.Planes {
 // MD5: every stream must match. It logs how many of them use the inter
 // prediction tools that argonUse counts.
 func TestAV1DecodeArgon(t *testing.T) {
+	testAV1DecodeArgon(t, argonMain)
+}
+
+// TestAV1DecodeArgonHigh is TestAV1DecodeArgon on the sets of the AV1
+// High profile, of 8-bit and 10-bit 4:4:4 streams.
+func TestAV1DecodeArgonHigh(t *testing.T) {
+	testAV1DecodeArgon(t, argonHigh)
+}
+
+// TestAV1DecodeArgonProfessional is TestAV1DecodeArgon on the sets of
+// the AV1 Professional profile, of 12-bit streams and 4:2:2 streams, and
+// on the streams that change seq_profile.
+func TestAV1DecodeArgonProfessional(t *testing.T) {
+	testAV1DecodeArgon(t, argonProfessional)
+}
+
+// testAV1DecodeArgon decodes the streams of the sets of profile p that
+// cover the decoding process, as TestAV1DecodeArgon describes.
+func testAV1DecodeArgon(t *testing.T, p argonProfile) {
 	dir := argonDir(t)
-	streams, md5s := argonStreams(t, argonCoverage)
+	streams, md5s := argonStreams(t, argonCoverage, p)
 	var use argonUse
 	t.Cleanup(func() { t.Log(use.String()) })
 	for i, name := range streams {
@@ -1630,18 +1653,37 @@ func TestAV1DecodeArgon(t *testing.T) {
 }
 
 // TestAV1DecodeArgonStress is TestAV1DecodeArgon on the streams of the
-// suite's stress sets, which reach the limits of the levels from 5.0 to
-// 6.3 with frames of up to 8192 × 4352 samples. The decoder of such a
-// stream holds up to about 2 GB while it decodes, so no more than
-// argonStressStreams of them decode at once, which leaves room on a CI
-// runner of 16 GB.
+// stress set of the Main profile, which reach the limits of the levels
+// from 5.0 to 6.3 with frames of up to 8192 × 4352 samples. The decoder
+// of such a stream holds up to about 1.4 GB while it decodes a 4:2:0
+// stream and 2.6 GB a 4:4:4 one, so no more than argonStressStreams of
+// them decode at once, which leaves room on a CI runner of 16 GB.
 //
 // The streams take hours of processor time, so ARGON_STRESS_SHARD, set
 // to i/n, decodes only the i-th of every n of them, counting from 1, for
 // n jobs to share them; unset, it decodes all of them.
 func TestAV1DecodeArgonStress(t *testing.T) {
+	testAV1DecodeArgonStress(t, argonMain)
+}
+
+// TestAV1DecodeArgonStressHigh is TestAV1DecodeArgonStress on the stress
+// set of the High profile.
+func TestAV1DecodeArgonStressHigh(t *testing.T) {
+	testAV1DecodeArgonStress(t, argonHigh)
+}
+
+// TestAV1DecodeArgonStressProfessional is TestAV1DecodeArgonStress on the
+// stress set of the Professional profile.
+func TestAV1DecodeArgonStressProfessional(t *testing.T) {
+	testAV1DecodeArgonStress(t, argonProfessional)
+}
+
+// testAV1DecodeArgonStress decodes the streams of the stress set of
+// profile p that ARGON_STRESS_SHARD selects, as TestAV1DecodeArgonStress
+// describes.
+func testAV1DecodeArgonStress(t *testing.T, p argonProfile) {
 	dir := argonDir(t)
-	streams, md5s := argonStreams(t, argonStress)
+	streams, md5s := argonStreams(t, argonStress, p)
 	shard, shards := 1, 1
 	if v := os.Getenv("ARGON_STRESS_SHARD"); v != "" {
 		if _, err := fmt.Sscanf(v, "%d/%d", &shard, &shards); err != nil || shards < 1 || shard < 1 || shard > shards {
@@ -1664,8 +1706,8 @@ func TestAV1DecodeArgonStress(t *testing.T) {
 	}
 }
 
-// argonStressStreams is how many streams TestAV1DecodeArgonStress
-// decodes at once.
+// argonStressStreams is how many streams TestAV1DecodeArgonStress and
+// its variants for the other profiles decode at once.
 const argonStressStreams = 4
 
 // decodeArgonMD5 decodes the stream name of the suite in dir, temporal
@@ -1707,6 +1749,79 @@ func decodeArgonMD5(t *testing.T, dir, name, md5Name string, use *argonUse) {
 		return
 	}
 	use.add(d.Use())
+}
+
+// argonDecodeBytes returns the most that av1.Image.Decode allocates in
+// one goroutine for each luma sample of a frame of the colour
+// configuration cc whose sides are rounded up to multiples of 128, as its
+// documentation states: 24 bytes for a monochrome or 4:2:0 frame, 32 for
+// a 4:2:2 frame and 48 for a 4:4:4 frame. TestDecodeMemory in
+// internal/av1 checks the first on frames that its encoder writes with
+// every tool that keeps a copy of the frame, and TestAV1DecodeArgonMemory
+// all three on the Argon streams.
+func argonDecodeBytes(cc *av1.ColorConfig) uint64 {
+	switch {
+	case cc.MonoChrome || cc.SubsamplingX && cc.SubsamplingY:
+		return 24
+	case cc.SubsamplingX:
+		return 32
+	}
+	return 48
+}
+
+// argonDecodeFixed is what av1.Image.Decode allocates besides, for
+// tables and the buffers of a row or a column of superblocks.
+const argonDecodeFixed = 512 << 10
+
+// TestAV1DecodeArgonMemory checks argonDecodeBytes and argonDecodeFixed
+// on the first temporal unit of each stream of the sets of the Argon
+// conformance suite that cover the decoding process and that starts with
+// a shown key frame, which av1.ParseImage parses as it parses the AV1
+// data of an AVIF image item, of every profile: frames of 8, 10 and 12
+// bits, of each subsampling, of up to 16640 samples across, and of the
+// tools that keep a copy of the frame, superres, loop restoration, CDEF
+// and film grain. The allocations of one decode are measured while
+// nothing else runs, so the frames are decoded in turn, in one goroutine,
+// as the bound counts them.
+func TestAV1DecodeArgonMemory(t *testing.T) {
+	dir := argonDir(t)
+	streams, _ := argonStreams(t, argonCoverage, argonAll)
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	formats := map[string]int{}
+	for _, name := range streams {
+		data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		units, err := argonTemporalUnits(name, data)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		m, err := av1.ParseImage(units[0])
+		if err != nil {
+			// The stream does not start with a shown key frame.
+			continue
+		}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err = m.Decode()
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		cc := &m.Sequence.ColorConfig
+		perSample := argonDecodeBytes(cc)
+		formats[fmt.Sprintf("%d bytes", perSample)]++
+		samples := uint64((m.Header.UpscaledWidth+127)&^127) * uint64((m.Header.FrameHeight+127)&^127)
+		if n := after.TotalAlloc - before.TotalAlloc; n > perSample*samples+argonDecodeFixed {
+			t.Errorf("%s: Decode allocated %d bytes for %d samples of the frame rounded up to superblocks, want at most %d per sample and %d more", name, n, samples, perSample, argonDecodeFixed)
+		}
+	}
+	t.Logf("first frames by bound: %v", formats)
+	if len(formats) != 3 {
+		t.Errorf("first frames of %d bounds, want 3", len(formats))
+	}
 }
 
 // argonUse counts the streams that match their MD5 and how many of them
@@ -1762,7 +1877,7 @@ func (a *argonUse) String() string {
 // UnsupportedError. It logs how many of the streams it rejects.
 func TestAV1DecodeArgonError(t *testing.T) {
 	dir := argonDir(t)
-	streams, _ := argonStreams(t, argonError)
+	streams, _ := argonStreams(t, argonError, argonAll)
 	var (
 		mu       sync.Mutex
 		rejected int
@@ -1898,7 +2013,13 @@ func hashRawVideo(w hash.Hash, p *ycbcr.Planes) {
 	if p.Monochrome {
 		return
 	}
-	cw, ch := (p.Width+1)>>1, (p.Height+1)>>1
+	cw, ch := p.Width, p.Height
+	if p.SubsamplingX {
+		cw = (cw + 1) >> 1
+	}
+	if p.SubsamplingY {
+		ch = (ch + 1) >> 1
+	}
 	plane(p.Cb, p.CStride, cw, ch)
 	plane(p.Cr, p.CStride, cw, ch)
 }
