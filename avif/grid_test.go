@@ -210,3 +210,26 @@ func TestGridErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestGridAlphaFrameSize checks that the frame size of a file whose
+// alpha grid has tiles that are together larger than the colour image,
+// cropped to its size, is that of the alpha tiles, which Decode decodes,
+// so that a budget checked against it covers them.
+func TestGridAlphaFrameSize(t *testing.T) {
+	color := gridTile(t, colourTile(32, 24)(0, 0))
+	alpha := gridOf(t, 1, 1, 48, 40, 32, 24, grayTile(48, 40))
+	f, err := parse(&heif.File{Primary: color, Alpha: alpha}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w, h := f.frameSize(); w != 48 || h != 40 {
+		t.Errorf("frameSize %d × %d, want the 48 × 40 of the alpha tiles", w, h)
+	}
+	m, err := decode(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := m.Bounds(); b.Dx() != 32 || b.Dy() != 24 {
+		t.Errorf("image of %v, want 32 × 24", b)
+	}
+}

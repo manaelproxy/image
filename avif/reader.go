@@ -105,7 +105,10 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 // DecodeFrameConfig returns the colour model and dimensions of the
 // coded frame of an AVIF image, before its transformative properties,
 // without decoding it, or for a grid those of its tiles together, before
-// they are cropped to its output size. Decode decodes and converts the whole frame
+// they are cropped to its output size. Where the tiles of an alpha grid
+// are together larger in either direction, cropped to the same output
+// size, it reports their size in that direction, so that the size covers
+// both frames that Decode decodes. Decode decodes and converts the whole frame
 // before it crops, rotates or mirrors it, so the time and memory that
 // Decode takes follow this size, not the size that DecodeConfig
 // reports, which a clean aperture can make far smaller than the frame.
@@ -120,7 +123,7 @@ func DecodeFrameConfig(r io.Reader) (image.Config, error) {
 	if err != nil {
 		return image.Config{}, err
 	}
-	w, h := f.color.frameSize()
+	w, h := f.frameSize()
 	return image.Config{ColorModel: f.model, Width: w, Height: h}, nil
 }
 
@@ -169,7 +172,7 @@ func DecodeHDRConfig(r io.Reader) (HDRConfig, error) {
 	if err != nil {
 		return HDRConfig{}, err
 	}
-	w, h := f.color.frameSize()
+	w, h := f.frameSize()
 	return HDRConfig{Config: f.config(), FrameWidth: w, FrameHeight: h, Color: f.hdrColor()}, nil
 }
 
@@ -290,7 +293,7 @@ func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 	if err != nil {
 		return AnimationConfig{}, err
 	}
-	fw, fh := f.color.frameSize()
+	fw, fh := f.frameSize()
 	return AnimationConfig{Config: f.config(), Frames: 1, FramePixels: fw * fh}, nil
 }
 
@@ -550,6 +553,20 @@ type file struct {
 	hdr               bool
 }
 
+// frameSize returns the size of what Decode decodes: the frame of the
+// colour image, or for a grid its tiles together, and where an alpha
+// image decodes more in either direction, as the tiles of an alpha grid
+// cropped to the same output size may, that of the alpha image, so that
+// a caller's budget covers both.
+func (f *file) frameSize() (int, int) {
+	w, h := f.color.frameSize()
+	if f.alpha != nil {
+		aw, ah := f.alpha.frameSize()
+		w, h = max(w, aw), max(h, ah)
+	}
+	return w, h
+}
+
 // hdrColor returns the colour description of the colour image, as an
 // HDRImage holds it.
 func (f *file) hdrColor() Color {
@@ -614,6 +631,13 @@ func parse(h *heif.File, hdr bool) (*file, error) {
 		// frame 'ispe', so only the range is left to check.
 		if !f.alpha.first().Sequence.ColorConfig.ColorRange {
 			return nil, FormatError("alpha image in the limited range")
+		}
+		// The tiles of an alpha grid may together be larger than those of
+		// the colour image, cropped to the same output size, and frameSize
+		// reports the larger of the two in each direction, whose pixels
+		// must still be counted in an int as those of either are.
+		if w, h := f.frameSize(); uint64(w)*uint64(h) > math.MaxInt/8 {
+			return nil, UnsupportedError("grid of more pixels than an int counts")
 		}
 		// The alpha image is transformed as the colour image is, so
 		// that each alpha sample stays with its pixel. libavif

@@ -77,7 +77,8 @@
 // AV1 image item. Decode decodes the tiles one at a time into the image,
 // so that it holds besides the image what decoding one tile allocates,
 // and DecodeFrameConfig reports the size of the tiles together, before
-// they are cropped.
+// they are cropped, or in a direction in which the tiles of an alpha
+// grid are together larger, theirs.
 //
 // The transformative properties of the primary item, 'clap', 'irot' and
 // 'imir', crop, rotate and mirror the image in their order of
