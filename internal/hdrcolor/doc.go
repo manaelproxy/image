@@ -24,7 +24,7 @@
 // transfer functions, conversion between primaries, and tone mapping to
 // SDR. It is internal, for the codecs of the module: internal/gainmap
 // applies and generates gain maps on its images, and the ultrahdr and
-// hdrpng packages expose them as their LinearImage. It knows no file
+// png packages expose them as their LinearImage. It knows no file
 // format; a codec converts its own colour description, such as an ICC
 // profile or the code points of ITU-T H.273, into Primaries and a
 // transfer function.

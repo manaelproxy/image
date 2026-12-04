@@ -31,11 +31,11 @@ import (
 	"reflect"
 	"testing"
 
-	"manael.org/x/image/hdrpng"
+	"manael.org/x/image/png"
 )
 
 // hdrpngPixFmt returns the FFmpeg rawvideo pixel format of the samples of
-// m, as hdrpng.Decode returns them, which FFmpeg's png decoder also
+// m, as png.DecodeHDR returns them, which FFmpeg's png decoder also
 // decodes the file to.
 func hdrpngPixFmt(tb testing.TB, m image.Image) string {
 	tb.Helper()
@@ -57,15 +57,15 @@ func hdrpngPixFmt(tb testing.TB, m image.Image) string {
 	return ""
 }
 
-// TestHDRPNGEncodeToFFmpeg checks the files that hdrpng.Encode writes
+// TestHDRPNGEncodeToFFmpeg checks the files that png.EncodeHDR writes
 // against FFmpeg's png decoder, for the corpus images as greyscale and
 // truecolour, at 8 and 16 bits, and with each colour description of
 // hdrColors and a cLLI chunk: FFmpeg must decode the samples that
-// hdrpng.Decode returns, and the file that FFmpeg writes from what it
+// png.DecodeHDR returns, and the file that FFmpeg writes from what it
 // read must carry the same cICP or sRGB chunk and light levels, as
 // TestHDRPNGFromFFmpeg checks the other way.
 func TestHDRPNGEncodeToFFmpeg(t *testing.T) {
-	clli := &hdrpng.ContentLightLevel{MaxCLL: 1000 * 10000, MaxFALL: 400 * 10000}
+	clli := &png.ContentLightLevel{MaxCLL: 1000 * 10000, MaxFALL: 400 * 10000}
 	for _, c := range hdrpngImages(t) {
 		b := c.Image.Bounds()
 		for name, dst := range map[string]draw.Image{
@@ -75,9 +75,9 @@ func TestHDRPNGEncodeToFFmpeg(t *testing.T) {
 			draw.Draw(dst, b, c.Image, b.Min, draw.Src)
 			for _, hc := range hdrColors {
 				t.Run(c.Name+"/"+name+"/"+hc.name, func(t *testing.T) {
-					m := &hdrpng.Image{Pixels: dst, Color: hdrpng.Color{CICP: hc.cicp}}
+					m := &png.HDRImage{Pixels: dst, Color: png.Color{CICP: hc.cicp}}
 					if hc.srgb {
-						ri := hdrpng.Perceptual
+						ri := png.Perceptual
 						m.Color.SRGB = &ri
 					} else {
 						m.Color.ContentLightLevel = clli
@@ -89,16 +89,16 @@ func TestHDRPNGEncodeToFFmpeg(t *testing.T) {
 	}
 }
 
-// checkFFmpegReads writes m with hdrpng.Encode and checks that FFmpeg
-// decodes the samples that hdrpng.Decode returns, and writes back the
+// checkFFmpegReads writes m with png.EncodeHDR and checks that FFmpeg
+// decodes the samples that png.DecodeHDR returns, and writes back the
 // cICP, sRGB and cLLI chunks of m from what it read.
-func checkFFmpegReads(t *testing.T, m *hdrpng.Image) {
+func checkFFmpegReads(t *testing.T, m *png.HDRImage) {
 	t.Helper()
 	var buf bytes.Buffer
-	if err := hdrpng.Encode(&buf, m, nil); err != nil {
+	if err := png.EncodeHDR(&buf, m, nil); err != nil {
 		t.Fatal(err)
 	}
-	got, err := hdrpng.Decode(bytes.NewReader(buf.Bytes()))
+	got, err := png.DecodeHDR(bytes.NewReader(buf.Bytes()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,10 +107,10 @@ func checkFFmpegReads(t *testing.T, m *hdrpng.Image) {
 	pixFmt := hdrpngPixFmt(t, got.Pixels)
 	ffmpeg.run(t, dir, "-hide_banner", "-loglevel", "error", "-i", "in.png", "-f", "rawvideo", "-pix_fmt", pixFmt, "dec.raw")
 	if !bytes.Equal(readFile(t, filepath.Join(dir, "dec.raw")), rawFrame(got.Pixels, pixFmt)) {
-		t.Errorf("FFmpeg decodes other samples than hdrpng.Decode's %T", got.Pixels)
+		t.Errorf("FFmpeg decodes other samples than png.DecodeHDR's %T", got.Pixels)
 	}
 	ffmpeg.run(t, dir, "-hide_banner", "-loglevel", "error", "-i", "in.png", "-frames:v", "1", "out.png")
-	out, err := hdrpng.Decode(bytes.NewReader(readFile(t, filepath.Join(dir, "out.png"))))
+	out, err := png.DecodeHDR(bytes.NewReader(readFile(t, filepath.Join(dir, "out.png"))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,11 +130,11 @@ func TestHDRPNGEncodeLinear(t *testing.T) {
 		b := c.Image.Bounds()
 		src := image.NewNRGBA(b)
 		draw.Draw(src, b, c.Image, b.Min, draw.Src)
-		for _, p := range []hdrpng.Primaries{hdrpng.BT709, hdrpng.DisplayP3, hdrpng.BT2100} {
-			for _, tf := range []hdrpng.Transfer{hdrpng.TransferPQ, hdrpng.TransferHLG} {
+		for _, p := range []png.Primaries{png.BT709, png.DisplayP3, png.BT2100} {
+			for _, tf := range []png.Transfer{png.TransferPQ, png.TransferHLG} {
 				t.Run(c.Name+"/"+p.String()+"/"+tf.String(), func(t *testing.T) {
-					sdr := &hdrpng.Image{Pixels: src}
-					l, err := sdr.Linear(hdrpng.ReferenceWhite, hdrpng.DefaultHLGPeak)
+					sdr := &png.HDRImage{Pixels: src}
+					l, err := sdr.Linear(png.ReferenceWhite, png.DefaultHLGPeak)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -144,11 +144,11 @@ func TestHDRPNGEncodeLinear(t *testing.T) {
 					if err := l.ConvertPrimaries(p); err != nil {
 						t.Fatal(err)
 					}
-					var m *hdrpng.Image
-					if tf == hdrpng.TransferPQ {
-						m, _, err = l.PQImage(hdrpng.ReferenceWhite)
+					var m *png.HDRImage
+					if tf == png.TransferPQ {
+						m, _, err = l.PQImage(png.ReferenceWhite)
 					} else {
-						m, _, err = l.HLGImage(hdrpng.ReferenceWhite, hdrpng.DefaultHLGPeak)
+						m, _, err = l.HLGImage(png.ReferenceWhite, png.DefaultHLGPeak)
 					}
 					if err != nil {
 						t.Fatal(err)
@@ -170,10 +170,10 @@ func TestHDRPNGEncodeLinear(t *testing.T) {
 // read the Exif and XMP, as webpmux extracts them from the WebP file that
 // it writes; libpng checks the header of an ICC profile, which the test
 // profile does not have, so cwebp is not given it. FFmpeg must decode the
-// samples that hdrpng.Decode returns and read back the colour chunks, as
+// samples that png.DecodeHDR returns and read back the colour chunks, as
 // checkFFmpegReads checks.
 func TestHDRPNGEncodeMetadata(t *testing.T) {
-	pq := &hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}
+	pq := &png.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}
 	for _, c := range hdrpngImages(t) {
 		b := c.Image.Bounds()
 		for name, dst := range map[string]draw.Image{
@@ -181,15 +181,15 @@ func TestHDRPNGEncodeMetadata(t *testing.T) {
 			"nrgba": image.NewNRGBA(b), "nrgba64": image.NewNRGBA64(b),
 		} {
 			draw.Draw(dst, b, c.Image, b.Min, draw.Src)
-			for _, cicp := range []*hdrpng.CICP{nil, pq} {
+			for _, cicp := range []*png.CICP{nil, pq} {
 				for _, mc := range webpMetadataCases {
 					t.Run(fmt.Sprintf("%s/%s/cicp=%v/%s", c.Name, name, cicp != nil, mc.name), func(t *testing.T) {
-						m := &hdrpng.Image{Pixels: dst, Color: hdrpng.Color{CICP: cicp}, Exif: mc.exif, XMP: mc.xmp}
+						m := &png.HDRImage{Pixels: dst, Color: png.Color{CICP: cicp}, Exif: mc.exif, XMP: mc.xmp}
 						if mc.icc != nil {
 							m.Color.ICCProfileName, m.Color.ICCProfile = "ICC profile", mc.icc
 						}
 						var buf bytes.Buffer
-						if err := hdrpng.Encode(&buf, m, nil); err != nil {
+						if err := png.EncodeHDR(&buf, m, nil); err != nil {
 							t.Fatal(err)
 						}
 						data := buf.Bytes()

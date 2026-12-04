@@ -32,10 +32,10 @@ import (
 	"runtime"
 	"testing"
 
-	"manael.org/x/image/hdrpng"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/jpegxl"
+	"manael.org/x/image/png"
 )
 
 // jpegxlSamples returns the samples of the pixel at (x, y) of m, an image
@@ -296,7 +296,7 @@ func jpegxlProfiles(tb testing.TB) map[string][]byte {
 			continue
 		}
 		var buf bytes.Buffer
-		if err := hdrpng.Encode(&buf, &hdrpng.Image{Pixels: imagetest.Corpus()[1].Image, Color: cc.color}, nil); err != nil {
+		if err := png.EncodeHDR(&buf, &png.HDRImage{Pixels: imagetest.Corpus()[1].Image, Color: cc.color}, nil); err != nil {
 			tb.Fatal(err)
 		}
 		profiles[cc.name] = djxlProfile(tb, cjxlEncode(tb, tb.TempDir(), buf.Bytes(), "-d", "1"))

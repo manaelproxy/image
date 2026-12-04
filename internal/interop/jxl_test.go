@@ -40,10 +40,10 @@ import (
 	"strings"
 	"testing"
 
-	"manael.org/x/image/hdrpng"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/internal/jxlcontainer"
+	"manael.org/x/image/png"
 )
 
 // jxlConformanceCommit is the pinned commit of the libjxl conformance
@@ -576,15 +576,15 @@ func TestJXLCjxl(t *testing.T) {
 // no enumerated value, each in 8 and 16 bits.
 var jxlColorCases = []struct {
 	name  string
-	color hdrpng.Color
+	color png.Color
 }{
-	{"pq", hdrpng.Color{CICP: &hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}}},
-	{"hlg", hdrpng.Color{CICP: &hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 18, FullRange: true}}},
-	{"display-p3", hdrpng.Color{CICP: &hdrpng.CICP{ColorPrimaries: 12, TransferFunction: 13, FullRange: true}}},
-	{"linear", hdrpng.Color{CICP: &hdrpng.CICP{ColorPrimaries: 1, TransferFunction: 8, FullRange: true}}},
-	{"gamma-chromaticities", hdrpng.Color{
+	{"pq", png.Color{CICP: &png.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}}},
+	{"hlg", png.Color{CICP: &png.CICP{ColorPrimaries: 9, TransferFunction: 18, FullRange: true}}},
+	{"display-p3", png.Color{CICP: &png.CICP{ColorPrimaries: 12, TransferFunction: 13, FullRange: true}}},
+	{"linear", png.Color{CICP: &png.CICP{ColorPrimaries: 1, TransferFunction: 8, FullRange: true}}},
+	{"gamma-chromaticities", png.Color{
 		Gamma: 55556,
-		Chromaticities: &hdrpng.Chromaticities{
+		Chromaticities: &png.Chromaticities{
 			WhitePoint: [2]uint32{34567, 35851},
 			Red:        [2]uint32{64000, 33000},
 			Green:      [2]uint32{21000, 71000},
@@ -608,7 +608,7 @@ func TestJXLCjxlColor(t *testing.T) {
 				}
 				draw.Draw(px, px.Bounds(), src, b.Min, draw.Src)
 				var buf bytes.Buffer
-				if err := hdrpng.Encode(&buf, &hdrpng.Image{Pixels: px, Color: cc.color}, nil); err != nil {
+				if err := png.EncodeHDR(&buf, &png.HDRImage{Pixels: px, Color: cc.color}, nil); err != nil {
 					t.Fatal(err)
 				}
 				for _, opts := range [][]string{{"-d", "0"}, {"-d", "1"}} {
@@ -650,7 +650,7 @@ func TestJXLCjxlICC(t *testing.T) {
 	for _, cc := range jxlColorCases {
 		t.Run(cc.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			if err := hdrpng.Encode(&buf, &hdrpng.Image{Pixels: src, Color: cc.color}, nil); err != nil {
+			if err := png.EncodeHDR(&buf, &png.HDRImage{Pixels: src, Color: cc.color}, nil); err != nil {
 				t.Fatal(err)
 			}
 			dir := t.TempDir()
@@ -935,7 +935,7 @@ func TestJXLEntropyEncodeDjxl(t *testing.T) {
 		for _, cc := range jxlColorCases {
 			t.Run(cc.name, func(t *testing.T) {
 				var buf bytes.Buffer
-				if err := hdrpng.Encode(&buf, &hdrpng.Image{Pixels: src, Color: cc.color}, nil); err != nil {
+				if err := png.EncodeHDR(&buf, &png.HDRImage{Pixels: src, Color: cc.color}, nil); err != nil {
 					t.Fatal(err)
 				}
 				dir := t.TempDir()
