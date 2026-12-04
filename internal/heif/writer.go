@@ -135,7 +135,8 @@ func layout(f *File) *items {
 // metadata items that a 'cdsc' reference links to the primary item,
 // after the image items. It checks f before writing anything, and
 // returns a FormatError or UnsupportedError for a File that Read would
-// not return, or whose image items have no data. An error from w is
+// not return, or whose image items have no data, and an UnsupportedError
+// for a grid, which Write does not write. An error from w is
 // returned as is, and no further writes are made after it.
 //
 // A File with a Sequence is written as a sequence file, with a 'moov'
@@ -148,6 +149,9 @@ func layout(f *File) *items {
 // when the Sequence is. The ICC profile is written in the sample entry
 // of the colour track too, where Read takes it from.
 func Write(w io.Writer, f *File) error {
+	if f.Primary.Grid != nil || f.Alpha != nil && f.Alpha.Grid != nil {
+		return UnsupportedError("grid derived image")
+	}
 	if err := checkFile(f); err != nil {
 		return err
 	}

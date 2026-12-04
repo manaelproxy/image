@@ -62,13 +62,13 @@ func Decode(r io.Reader) (image.Image, error) {
 
 // decode decodes the image of a file that read has read.
 func decode(f *file) (image.Image, error) {
-	p, err := f.color.Decode()
+	p, err := f.color.decode()
 	if err != nil {
 		return nil, convertError(err)
 	}
 	var a *ycbcr.Planes
 	if f.alpha != nil {
-		if a, err = f.alpha.Decode(); err != nil {
+		if a, err = f.alpha.decode(); err != nil {
 			return nil, convertError(err)
 		}
 	}
@@ -104,7 +104,11 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 
 // DecodeFrameConfig returns the colour model and dimensions of the
 // coded frame of an AVIF image, before its transformative properties,
-// without decoding it. Decode decodes and converts the whole frame
+// without decoding it, or for a grid those of its tiles together, before
+// they are cropped to its output size. Where the tiles of an alpha grid
+// are together larger in either direction, cropped to the same output
+// size, it reports their size in that direction, so that the size covers
+// both frames that Decode decodes. Decode decodes and converts the whole frame
 // before it crops, rotates or mirrors it, so the time and memory that
 // Decode takes follow this size, not the size that DecodeConfig
 // reports, which a clean aperture can make far smaller than the frame.
@@ -119,7 +123,8 @@ func DecodeFrameConfig(r io.Reader) (image.Config, error) {
 	if err != nil {
 		return image.Config{}, err
 	}
-	return image.Config{ColorModel: f.model, Width: f.color.Header.UpscaledWidth, Height: f.color.Header.FrameHeight}, nil
+	w, h := f.frameSize()
+	return image.Config{ColorModel: f.model, Width: w, Height: h}, nil
 }
 
 // DecodeHDR reads a still AVIF image from r and returns its pixels with
@@ -167,11 +172,8 @@ func DecodeHDRConfig(r io.Reader) (HDRConfig, error) {
 	if err != nil {
 		return HDRConfig{}, err
 	}
-	return HDRConfig{
-		Config:     f.config(),
-		FrameWidth: f.color.Header.UpscaledWidth, FrameHeight: f.color.Header.FrameHeight,
-		Color: f.hdrColor(),
-	}, nil
+	w, h := f.frameSize()
+	return HDRConfig{Config: f.config(), FrameWidth: w, FrameHeight: h, Color: f.hdrColor()}, nil
 }
 
 // DecodeAll reads an AVIF file from r and returns it as an Animation:
@@ -291,7 +293,8 @@ func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 	if err != nil {
 		return AnimationConfig{}, err
 	}
-	return AnimationConfig{Config: f.config(), Frames: 1, FramePixels: f.color.Header.UpscaledWidth * f.color.Header.FrameHeight}, nil
+	fw, fh := f.frameSize()
+	return AnimationConfig{Config: f.config(), Frames: 1, FramePixels: fw * fh}, nil
 }
 
 // sequence is what openSequence makes of an image sequence before any of
@@ -538,7 +541,7 @@ func (t *track) next(i int) (*ycbcr.Planes, error) {
 // colour image and the metadata when read is told to read it, and
 // whether the file is read for DecodeHDR.
 type file struct {
-	color, alpha      *av1.Image
+	color, alpha      *imageItem
 	description       ycbcr.Description
 	premultiplied     bool
 	placement         placement
@@ -548,6 +551,20 @@ type file struct {
 	contentLightLevel *heif.ContentLightLevel
 	metadata          heif.Metadata
 	hdr               bool
+}
+
+// frameSize returns the size of what Decode decodes: the frame of the
+// colour image, or for a grid its tiles together, and where an alpha
+// image decodes more in either direction, as the tiles of an alpha grid
+// cropped to the same output size may, that of the alpha image, so that
+// a caller's budget covers both.
+func (f *file) frameSize() (int, int) {
+	w, h := f.color.frameSize()
+	if f.alpha != nil {
+		aw, ah := f.alpha.frameSize()
+		w, h = max(w, aw), max(h, ah)
+	}
+	return w, h
 }
 
 // hdrColor returns the colour description of the colour image, as an
@@ -598,12 +615,12 @@ func parse(h *heif.File, hdr bool) (*file, error) {
 		premultiplied: h.Premultiplied, metadata: h.Metadata, hdr: hdr,
 		masteringDisplay: h.Primary.MasteringDisplay, contentLightLevel: h.Primary.ContentLightLevel,
 	}
-	if f.color, err = parseItem(&h.Primary); err != nil {
+	if f.color, err = parseImage(&h.Primary); err != nil {
 		return nil, err
 	}
-	cc := &f.color.Sequence.ColorConfig
+	cc := &f.color.first().Sequence.ColorConfig
 	if h.Alpha != nil {
-		if f.alpha, err = parseItem(h.Alpha); err != nil {
+		if f.alpha, err = parseImage(h.Alpha); err != nil {
 			return nil, err
 		}
 		// AVIF Section 4.1 requires the alpha image to be monochrome, in
@@ -612,8 +629,15 @@ func parse(h *heif.File, hdr bool) (*file, error) {
 		// depth and that its 'ispe' is the colour image's size, and
 		// parseItem that the sequence header matches 'av1C' and the
 		// frame 'ispe', so only the range is left to check.
-		if !f.alpha.Sequence.ColorConfig.ColorRange {
+		if !f.alpha.first().Sequence.ColorConfig.ColorRange {
 			return nil, FormatError("alpha image in the limited range")
+		}
+		// The tiles of an alpha grid may together be larger than those of
+		// the colour image, cropped to the same output size, and frameSize
+		// reports the larger of the two in each direction, whose pixels
+		// must still be counted in an int as those of either are.
+		if w, h := f.frameSize(); uint64(w)*uint64(h) > math.MaxInt/8 {
+			return nil, UnsupportedError("grid of more pixels than an int counts")
 		}
 		// The alpha image is transformed as the colour image is, so
 		// that each alpha sample stays with its pixel. libavif
@@ -639,7 +663,7 @@ func parse(h *heif.File, hdr bool) (*file, error) {
 		MatrixCoefficients:      uint16(cc.MatrixCoefficients),
 		FullRange:               cc.ColorRange,
 	}, colr)
-	if f.placement, err = place(f.color.Header.UpscaledWidth, f.color.Header.FrameHeight, h.Primary.Transforms, h.Uncropped); err != nil {
+	if f.placement, err = place(f.color.width, f.color.height, h.Primary.Transforms, h.Uncropped); err != nil {
 		return nil, err
 	}
 	f.width, f.height = f.placement.width, f.placement.height
@@ -647,7 +671,7 @@ func parse(h *heif.File, hdr bool) (*file, error) {
 	if hdr {
 		colorModel = ycbcr.HDRColorModel
 	}
-	if f.model, err = colorModel(format(f.color), f.description, format(f.alpha), f.premultiplied); err != nil {
+	if f.model, err = colorModel(f.color.format(), f.description, f.alpha.format(), f.premultiplied); err != nil {
 		return nil, convertError(err)
 	}
 	return f, nil

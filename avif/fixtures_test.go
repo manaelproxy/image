@@ -62,6 +62,11 @@ var fixtures = []struct {
 	{"hlg.avif", "", 0, 0, ""},
 	{"pq-alpha-clli.avif", "", 0, 0, ""},
 	{"p3-10bit-limited.avif", "*image.NRGBA64", 17, 13, "01a9ee3769329e71696b7b67eb336f780ee58c3b98533a77cb671f58cfc99eb1"},
+	{"grid-420.avif", "*image.YCbCr", 256, 192, "f2e48be4aba43a60ec33fb9f561fcfdeb1fe9681a7baee2b2f477e84b6f2f6e5"},
+	{"grid-10bit.avif", "*image.NRGBA64", 256, 192, "5a5f76936a7c716402a87024147dba32c286d2d256fd60f31466aa829e385dec"},
+	{"grid-alpha.avif", "*image.NYCbCrA", 128, 96, "5644d250e8cea005f449c081ff0414a4f1a8f17452b4a3103060e3d2974fbebc"},
+	{"grid-monochrome-odd.avif", "*image.Gray", 387, 67, "05d5b5c6c005d8707af6a67b65f90fe6d95b9ca00e3ec9c0eb5c51f76e693944"},
+	{"grid-transforms.avif", "*image.NYCbCrA", 80, 100, "77f8a61250866d81de7f32a9e276fd93d00f22fe80f8fbe81cf8fc93432a3ab0"},
 }
 
 // hdrFixtures are the fixtures that test DecodeHDR, which avifenc wrote

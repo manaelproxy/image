@@ -205,8 +205,38 @@ type Image struct {
 	// their association, which is the order they are applied in.
 	Transforms []Transform
 	// Data is the AV1 image item data, or nil when Read was told not to
-	// read it.
+	// read it. It is nil for a grid.
 	Data []byte
+	// Grid is the grid of a 'grid' derived image item, and nil for an AV1
+	// image item. Width and Height are then the output_width and
+	// output_height of the grid, which its 'ispe' property must match,
+	// Config is the configuration that its tiles share, and Color,
+	// MasteringDisplay, ContentLightLevel and Transforms are the grid
+	// item's own, which apply to the image the tiles make up.
+	Grid *Grid
+}
+
+// MaxGridSize is the largest output_width and output_height of a grid that
+// Read returns, the largest image that the public codecs convert. A grid
+// larger in either direction returns an UnsupportedError.
+const MaxGridSize = 1 << 16
+
+// Grid is the ImageGrid of a 'grid' derived image item (ISO/IEC 23008-12,
+// Section 6.6.2.3), which AVIF Section 4.2.1 allows: its input images,
+// the tiles, are laid out row by row from the top left without gap or
+// overlap, and the image they make up is cropped on the right and at the
+// bottom to the output size of the grid.
+type Grid struct {
+	// Rows and Columns are the numbers of rows and columns of tiles, 1 to
+	// 256 each, or 0 with HeadersOnly when the ImageGrid is not in the
+	// 'idat' box, which Read then does not read.
+	Rows, Columns int
+	// Tiles are the input images, AV1 image items, in the order of the
+	// grid item's 'dimg' reference, which is row by row: Rows × Columns
+	// of them, of one size and one Config but for its ConfigOBUs, each
+	// without Transforms or a Grid. They cover the output of the grid,
+	// whose last row and column they overlap.
+	Tiles []Image
 }
 
 // AV1Config is an AV1CodecConfigurationRecord (AV1-ISOBMFF, Section 2.3),

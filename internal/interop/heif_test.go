@@ -182,10 +182,6 @@ func checkHEIFImage(t *testing.T, what string, m *heif.Image, w, h, depth, plane
 // still-image scope is rejected rather than read as a still image.
 func TestHEIFAvifencUnsupported(t *testing.T) {
 	m := imagetest.Corpus()[1].Image // photo-rgba, 256x192
-	t.Run("grid", func(t *testing.T) {
-		data := avifencEncode(t, m, "-s", "8", "--grid", "2x2")
-		checkUnsupported(t, data)
-	})
 	t.Run("sequence", func(t *testing.T) {
 		dir := t.TempDir()
 		writeInputPNG(t, dir, "a.png", m)

@@ -177,7 +177,7 @@ func readAVIFDescription(tb testing.TB, data []byte) (*heif.File, ycbcr.Descript
 	if err != nil {
 		tb.Fatal(err)
 	}
-	seq := sequenceHeader(tb, f.Primary.Data)
+	seq := sequenceHeader(tb, itemData(&f.Primary))
 	cc := seq.ColorConfig
 	var colr *ycbcr.Description
 	if n := f.Primary.Color; n != nil {
@@ -189,10 +189,20 @@ func readAVIFDescription(tb testing.TB, data []byte) (*heif.File, ycbcr.Descript
 		MatrixCoefficients:      uint16(cc.MatrixCoefficients),
 		FullRange:               cc.ColorRange,
 	}, colr)
-	if f.Alpha != nil && !sequenceHeader(tb, f.Alpha.Data).ColorConfig.ColorRange {
+	if f.Alpha != nil && !sequenceHeader(tb, itemData(f.Alpha)).ColorConfig.ColorRange {
 		tb.Fatal("alpha image in the limited range")
 	}
 	return f, d
+}
+
+// itemData returns the AV1 data of the image item m, or of the first
+// tile of a grid, whose sequence header every tile shares the colour
+// configuration of.
+func itemData(m *heif.Image) []byte {
+	if m.Grid != nil {
+		return m.Grid.Tiles[0].Data
+	}
+	return m.Data
 }
 
 // sequenceHeader returns the sequence header in the OBUs of an AV1
@@ -256,13 +266,48 @@ func planesTo(tb testing.TB, toImage func(*ycbcr.Planes, ycbcr.Description, *ycb
 	}
 	var alpha *ycbcr.Planes
 	if f.Alpha != nil {
-		var buf bytes.Buffer
-		if err := heif.Write(&buf, &heif.File{Primary: *f.Alpha}); err != nil {
-			tb.Fatal(err)
-		}
-		alpha = avifdecPlanes(tb, buf.Bytes())
+		alpha = avifdecItemPlanes(tb, f.Alpha)
 	}
 	return toImage(p, d, alpha, f.Premultiplied)
+}
+
+// avifdecItemPlanes returns the planes that avifdec writes as Y4M for a
+// file whose primary item is the image item m. For a grid, which
+// heif.Write does not write, they are those of each tile, laid out row by
+// row and cropped to the output size of the grid (ISO/IEC 23008-12,
+// Section 6.6.2.3); TestAVIFDecodeGrid checks that layout, which
+// avif.Decode shares between the colour and the alpha image, against
+// avifdec's own for the colour image.
+func avifdecItemPlanes(tb testing.TB, m *heif.Image) *ycbcr.Planes {
+	tb.Helper()
+	if m.Grid == nil {
+		var buf bytes.Buffer
+		if err := heif.Write(&buf, &heif.File{Primary: *m}); err != nil {
+			tb.Fatal(err)
+		}
+		return avifdecPlanes(tb, buf.Bytes())
+	}
+	var out *ycbcr.Planes
+	for i := range m.Grid.Tiles {
+		p := avifdecItemPlanes(tb, &m.Grid.Tiles[i])
+		if out == nil {
+			if !p.Monochrome {
+				tb.Fatal("a grid alpha image that is not monochrome")
+			}
+			w, h := int(m.Width), int(m.Height)
+			out = &ycbcr.Planes{
+				Width: w, Height: h, BitDepth: p.BitDepth, Monochrome: true, SubsamplingX: true, SubsamplingY: true,
+				Y: make([]uint16, w*h), YStride: w,
+			}
+		}
+		x0, y0 := i%m.Grid.Columns*p.Width, i/m.Grid.Columns*p.Height
+		for y := y0; y < min(y0+p.Height, out.Height); y++ {
+			for x := x0; x < min(x0+p.Width, out.Width); x++ {
+				out.Y[y*out.YStride+x] = p.Y[(y-y0)*p.YStride+x-x0]
+			}
+		}
+	}
+	return out
 }
 
 // avifdecPlanes returns the planes that avifdec writes for data as Y4M.

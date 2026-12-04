@@ -27,6 +27,7 @@ import (
 	"math"
 	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -259,7 +260,7 @@ func TestReadErrors(t *testing.T) {
 		{"primary item not in 'iinf'", func(t *testing.T, tr *testTree) { tr.find(t, "meta", "pitm").data = cat(fullBox(0, 0), u16(3)) }, "format", ""},
 		{"hidden primary item", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 2, 1, 0, "av01") }, "format", ""},
 		{"protected primary item", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 2, 0, 1, "av01") }, "unsupported", ""},
-		{"grid primary item", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 2, 0, 0, "grid") }, "unsupported", ""},
+		{"overlay primary item", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 2, 0, 0, "iovl") }, "unsupported", ""},
 		{"primary 'infe' version 1", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 1, 0, 0, "") }, "unsupported", ""},
 		{"primary 'infe' version 4", func(t *testing.T, tr *testTree) { tr.setInfe(t, 1, 4, 0, 0, "av01") }, "unsupported", ""},
 		{"'infe' too short", func(t *testing.T, tr *testTree) {
@@ -491,7 +492,7 @@ func TestReadErrors(t *testing.T) {
 			ipma.data = cat(ipma.data, u16(3), []byte{1, 7})
 			binary.BigEndian.PutUint32(ipma.data[4:], 3)
 		}, "format", ""},
-		{"alpha image of another type", func(t *testing.T, tr *testTree) { tr.setInfe(t, 2, 2, 0, 0, "grid") }, "unsupported", ""},
+		{"alpha image of another type", func(t *testing.T, tr *testTree) { tr.setInfe(t, 2, 2, 0, 0, "iovl") }, "unsupported", ""},
 		{"alpha image not in 'iinf'", func(t *testing.T, tr *testTree) {
 			iinf := tr.find(t, "meta", "iinf")
 			iinf.prefix = cat(fullBox(0, 0), u16(1))
@@ -1904,5 +1905,276 @@ func TestReadSequenceTruncated(t *testing.T) {
 		if errorKind(err) != "eof" {
 			t.Errorf("Read of %d bytes = %v", n, err)
 		}
+	}
+}
+
+// smallGrid is a grid of 2 rows of 3 tiles of 16x8 whose output, 45x15,
+// crops the last column and row.
+func smallGrid() testGrid {
+	return testGrid{rows: 2, cols: 3, width: 45, height: 15, tileW: 16, tileH: 8}
+}
+
+// checkGrid checks that m is the grid g writes at item ID id, with the
+// tiles' data if data is set.
+func checkGrid(t *testing.T, what string, m *Image, g *testGrid, id uint16, cfg AV1Config, data, layout bool) {
+	t.Helper()
+	if m.Grid == nil {
+		t.Fatalf("%s is not a grid", what)
+	}
+	if m.Width != g.width || m.Height != g.height || m.Data != nil {
+		t.Errorf("%s: %dx%d with %d bytes of data, want %dx%d without", what, m.Width, m.Height, len(m.Data), g.width, g.height)
+	}
+	if !sameConfig(&m.Config, &cfg) {
+		t.Errorf("%s: Config %+v, want %+v", what, m.Config, cfg)
+	}
+	rows, cols := g.rows, g.cols
+	if !layout {
+		rows, cols = 0, 0
+	}
+	if m.Grid.Rows != rows || m.Grid.Columns != cols || len(m.Grid.Tiles) != g.tiles() {
+		t.Fatalf("%s: %d rows and %d columns of %d tiles, want %d, %d and %d", what, m.Grid.Rows, m.Grid.Columns, len(m.Grid.Tiles), rows, cols, g.tiles())
+	}
+	for i := range m.Grid.Tiles {
+		tile := &m.Grid.Tiles[i]
+		tid := id + 1 + uint16(i)
+		var want []byte
+		if data {
+			want = g.tileOf(id, tid)
+		}
+		if tile.Width != g.tileW || tile.Height != g.tileH || !bytes.Equal(tile.Data, want) || tile.Grid != nil || tile.Transforms != nil {
+			t.Errorf("%s: tile %d is %dx%d with data %x, a grid %v and transforms %v, want %dx%d with %x", what, i, tile.Width, tile.Height, tile.Data, tile.Grid != nil, tile.Transforms, g.tileW, g.tileH, want)
+		}
+	}
+}
+
+func TestReadGrid(t *testing.T) {
+	irot := testBox("irot", []byte{1})
+	for _, tc := range []struct {
+		name string
+		g    testGrid
+	}{
+		{"cropped", smallGrid()},
+		{"exact", testGrid{rows: 2, cols: 2, width: 32, height: 16, tileW: 16, tileH: 8}},
+		{"one tile", testGrid{rows: 1, cols: 1, width: 3, height: 5, tileW: 16, tileH: 8}},
+		{"alpha", func() testGrid { g := smallGrid(); g.alpha = true; return g }()},
+		{"32-bit fields", func() testGrid { g := smallGrid(); g.wide = true; return g }()},
+		{"in 'idat'", func() testGrid { g := smallGrid(); g.idat, g.alpha = true, true; return g }()},
+		{"shared data", func() testGrid { g := smallGrid(); g.shared, g.alpha = true, true; return g }()},
+		{"256 columns", testGrid{rows: 1, cols: 256, width: 256*2 - 1, height: 2, tileW: 2, tileH: 2}},
+		{"'av1C' on the grid", func() testGrid {
+			g := smallGrid()
+			g.props = map[uint16][]byte{1: {1, 3, 4, 5}}
+			return g
+		}()},
+		{"tiles with the grid's transforms", func() testGrid {
+			g := smallGrid()
+			g.extra = [][]byte{irot}
+			g.props = map[uint16][]byte{1: {1, 4, 5, 0x89}}
+			for i := range g.tiles() {
+				g.props[uint16(2+i)] = []byte{2, 0x83, 4, 5, 0x89}
+			}
+			return g
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := tc.g.file(t)
+			full, errFull, head, errHead := readBoth(b)
+			if errFull != nil || errHead != nil {
+				t.Fatalf("Read: %v, without data: %v", errFull, errHead)
+			}
+			checkGrid(t, "primary item", &full.Primary, &tc.g, 1, opaque420, true, true)
+			checkGrid(t, "primary item without data", &head.Primary, &tc.g, 1, opaque420, false, tc.g.idat)
+			if c := full.Primary.Color; c == nil || *c != (NCLX{1, 13, 6, true}) {
+				t.Errorf("colour %+v, want the grid's", c)
+			}
+			if tc.g.alpha != (full.Alpha != nil) {
+				t.Fatalf("alpha image %v, want %v", full.Alpha != nil, tc.g.alpha)
+			}
+			if tc.g.alpha {
+				checkGrid(t, "alpha image", full.Alpha, &tc.g, tc.g.alphaID(), mono8, true, true)
+				checkGrid(t, "alpha image without data", head.Alpha, &tc.g, tc.g.alphaID(), mono8, false, tc.g.idat)
+			}
+			if tc.g.extra != nil && !slices.Equal(full.Primary.Transforms, []Transform{{Kind: RotationTransform, Angle: 1}}) {
+				t.Errorf("transforms %v, want the grid's rotation", full.Primary.Transforms)
+			}
+		})
+	}
+}
+
+func TestReadGridSingleAlpha(t *testing.T) {
+	// A colour grid whose alpha image is an AV1 image item of the grid's
+	// size: the alpha grid of the test file made an 'av01' item with an
+	// 'av1C' property, whose data is that of the ImageGrid.
+	g := smallGrid()
+	g.alpha = true
+	g.props = map[uint16][]byte{g.alphaID(): {1, 6, 0x87, 8}}
+	tr := g.tree(t)
+	tr.setInfe(t, g.alphaID(), 2, 0, 0, "av01")
+	f, err := Read(bytes.NewReader(tr.bytes(t)), WithData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Alpha == nil || f.Alpha.Grid != nil || f.Alpha.Width != g.width || !bytes.Equal(f.Alpha.Data, g.imageGrid()) {
+		t.Fatalf("alpha image %+v, want an AV1 image item of the grid's size", f.Alpha)
+	}
+}
+
+func TestReadGridErrors(t *testing.T) {
+	type edit func(t *testing.T, g *testGrid, tr *testTree)
+	mdat := func(t *testing.T, tr *testTree) []byte {
+		n := tr.find(t, "mdat")
+		n.data = bytes.Clone(n.data)
+		return n.data
+	}
+	dimg := func(t *testing.T, tr *testTree) *node { return tr.find(t, "meta", "iref", "dimg") }
+	for _, tc := range []struct {
+		name string
+		g    testGrid
+		edit edit
+		want string
+	}{
+		{"ImageGrid version", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) { mdat(t, tr)[0] = 1 }, "unsupported"},
+		{"ImageGrid of an AV1 image item's data", testGrid{}, nil, "format"},
+		{"output size other than 'ispe'", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) { mdat(t, tr)[5]++ }, "format"},
+		{"zero output width", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) {
+			tr.find(t, "meta", "iprp", "ipco", "ispe").data = cat(fullBox(0, 0), u32(0), u32(15))
+			mdat(t, tr)[5] = 0
+		}, "format"},
+		{"more rows than tiles", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) { mdat(t, tr)[2] = 2 }, "format"},
+		{"fewer columns than tiles", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) { mdat(t, tr)[3] = 1 }, "format"},
+		{"tiles narrower than the output", testGrid{rows: 1, cols: 2, width: 33, height: 8, tileW: 16, tileH: 8}, nil, "format"},
+		{"tiles lower than the output", testGrid{rows: 2, cols: 1, width: 16, height: 17, tileW: 16, tileH: 8}, nil, "format"},
+		{"column past the output", testGrid{rows: 1, cols: 3, width: 32, height: 8, tileW: 16, tileH: 8}, nil, "format"},
+		{"row past the output", testGrid{rows: 3, cols: 1, width: 16, height: 16, tileW: 16, tileH: 8}, nil, "format"},
+		{"larger than MaxGridSize", testGrid{rows: 1, cols: 2, width: MaxGridSize + 1, height: 8, tileW: MaxGridSize/2 + 1, tileH: 8, wide: true}, nil, "unsupported"},
+		{"no 'dimg' reference", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) {
+			iref := tr.find(t, "meta", "iref")
+			iref.kids = iref.kids[1:]
+			iref.kids = append(iref.kids, leaf("cdsc", u16(1), u16(1), u16(2)))
+		}, "format"},
+		{"two 'dimg' references", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) {
+			iref := tr.find(t, "meta", "iref")
+			iref.kids = append(iref.kids, iref.kids[0])
+		}, "format"},
+		{"tile listed twice", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) {
+			d := dimg(t, tr)
+			d.data = bytes.Clone(d.data)
+			copy(d.data[6:], d.data[4:6])
+		}, "format"},
+		{"undeclared tile", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) {
+			d := dimg(t, tr)
+			d.data = bytes.Clone(d.data)
+			copy(d.data[4:], u16(99))
+		}, "format"},
+		{"grid of grids", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) { tr.setInfe(t, 2, 2, 1, 0, "grid") }, "unsupported"},
+		{"protected tile", smallGrid(), func(t *testing.T, g *testGrid, tr *testTree) { tr.setInfe(t, 3, 2, 1, 1, "av01") }, "unsupported"},
+		{"grid without 'ispe'", func() testGrid { g := smallGrid(); g.props = map[uint16][]byte{1: {4, 5}}; return g }(), nil, "format"},
+		{"tile without 'av1C'", func() testGrid { g := smallGrid(); g.props = map[uint16][]byte{4: {2, 4, 5}}; return g }(), nil, "format"},
+		{"tiles of different sizes", func() testGrid {
+			g := smallGrid()
+			g.extra = [][]byte{testBox("ispe", fullBox(0, 0), u32(16), u32(9))}
+			g.props = map[uint16][]byte{7: {9, 0x83, 4, 5}}
+			return g
+		}(), nil, "format"},
+		{"tiles of different 'av1C'", func() testGrid {
+			g := smallGrid()
+			cfg := opaque420
+			cfg.SeqLevelIdx0++
+			g.extra = [][]byte{testBox("av1C", appendAV1Config(nil, &cfg))}
+			g.props = map[uint16][]byte{7: {2, 0x89, 4, 5}}
+			return g
+		}(), nil, "format"},
+		{"grid 'av1C' other than its tiles'", func() testGrid {
+			g := smallGrid()
+			g.props = map[uint16][]byte{1: {1, 7, 4}}
+			return g
+		}(), nil, "format"},
+		{"grid 'pixi' other than its tiles'", func() testGrid {
+			g := smallGrid()
+			g.props = map[uint16][]byte{1: {1, 4, 8}}
+			return g
+		}(), nil, "format"},
+		{"tile with transforms of its own", func() testGrid {
+			g := smallGrid()
+			g.extra = [][]byte{testBox("irot", []byte{1})}
+			g.props = map[uint16][]byte{3: {2, 0x83, 4, 5, 0x89}}
+			return g
+		}(), nil, "unsupported"},
+		{"colour tile that is an auxiliary image", func() testGrid {
+			g := smallGrid()
+			g.props = map[uint16][]byte{3: {2, 0x83, 6}}
+			return g
+		}(), nil, "format"},
+		{"essential property of a tile", func() testGrid {
+			g := smallGrid()
+			g.extra = [][]byte{testBox("a1op", []byte{0})}
+			g.props = map[uint16][]byte{3: {2, 0x83, 4, 5, 0x89}}
+			return g
+		}(), nil, "unsupported"},
+		{"alpha images of the tiles", func() testGrid { g := smallGrid(); g.alpha = true; return g }(), func(t *testing.T, g *testGrid, tr *testTree) {
+			auxl := tr.find(t, "meta", "iref", "auxl")
+			auxl.data = cat(u16(g.alphaID()), u16(1), u16(2))
+		}, "unsupported"},
+		{"alpha grid of another size", func() testGrid {
+			g := smallGrid()
+			g.alpha = true
+			g.extra = [][]byte{testBox("ispe", fullBox(0, 0), u32(44), u32(15))}
+			g.props = map[uint16][]byte{g.alphaID(): {9, 6, 8}}
+			return g
+		}(), func(t *testing.T, g *testGrid, tr *testTree) { mdat(t, tr)[g.imageGridOffset(g.alphaID())+5]-- }, "unsupported"},
+		{"colour tile of the alpha grid", func() testGrid { g := smallGrid(); g.alpha = true; return g }(), func(t *testing.T, g *testGrid, tr *testTree) {
+			d := tr.find(t, "meta", "iref").kids[1]
+			d.data = bytes.Clone(d.data)
+			copy(d.data[4:], u16(2))
+		}, "format"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b []byte
+			if tc.g.rows == 0 {
+				tr := newTree(t, testFile(false))
+				tr.setInfe(t, 1, 2, 0, 0, "grid")
+				b = tr.bytes(t)
+			} else {
+				tr := tc.g.tree(t)
+				if tc.edit != nil {
+					tc.edit(t, &tc.g, tr)
+				}
+				b = tr.bytes(t)
+			}
+			_, err := Read(bytes.NewReader(b), WithData)
+			if got := errorKind(err); got != tc.want {
+				t.Errorf("Read returned %v (%s), want %s", err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseImageGrid(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		b          []byte
+		rows, cols int
+		w, h       uint32
+		want       string
+	}{
+		{"16-bit", []byte{0, 0, 1, 2, 0, 45, 0, 15}, 2, 3, 45, 15, "nil"},
+		{"32-bit", []byte{0, 1, 255, 0, 0, 1, 0, 0, 0, 0, 0, 7}, 256, 1, 65536, 7, "nil"},
+		{"other flags", []byte{0, 0xfe, 0, 0, 0, 1, 0, 1}, 1, 1, 1, 1, "nil"},
+		{"version", []byte{1, 0, 0, 0, 0, 1, 0, 1}, 0, 0, 0, 0, "unsupported"},
+		{"short header", []byte{0, 0, 0}, 0, 0, 0, 0, "format"},
+		{"short fields", []byte{0, 1, 0, 0, 0, 0, 0, 1}, 0, 0, 0, 0, "format"},
+		{"trailing bytes", []byte{0, 0, 0, 0, 0, 1, 0, 1, 0}, 0, 0, 0, 0, "format"},
+		{"zero width", []byte{0, 0, 0, 0, 0, 0, 0, 1}, 0, 0, 0, 0, "format"},
+		{"zero height", []byte{0, 0, 0, 0, 0, 1, 0, 0}, 0, 0, 0, 0, "format"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, cols, w, h, err := parseImageGrid(tc.b)
+			if got := errorKind(err); got != tc.want {
+				t.Fatalf("parseImageGrid returned %v (%s), want %s", err, got, tc.want)
+			}
+			if rows != tc.rows || cols != tc.cols || w != tc.w || h != tc.h {
+				t.Errorf("parseImageGrid returned %d rows, %d columns, %dx%d, want %d, %d, %dx%d", rows, cols, w, h, tc.rows, tc.cols, tc.w, tc.h)
+			}
+		})
 	}
 }

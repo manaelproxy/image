@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"strings"
@@ -51,13 +52,27 @@ func checkRoundTrip(t *testing.T, f *File) []byte {
 // withoutData returns a copy of f with no item data.
 func withoutData(f *File) *File {
 	g := *f
-	g.Primary.Data = nil
+	g.Primary = imageWithoutData(f.Primary)
 	if f.Alpha != nil {
-		a := *f.Alpha
-		a.Data = nil
+		a := imageWithoutData(*f.Alpha)
 		g.Alpha = &a
 	}
 	return &g
+}
+
+// imageWithoutData returns m without its data, or the data of the tiles
+// of a grid.
+func imageWithoutData(m Image) Image {
+	m.Data = nil
+	if m.Grid != nil {
+		g := *m.Grid
+		g.Tiles = make([]Image, len(m.Grid.Tiles))
+		for i, t := range m.Grid.Tiles {
+			g.Tiles[i] = imageWithoutData(t)
+		}
+		m.Grid = &g
+	}
+	return m
 }
 
 func TestWriteRoundTrip(t *testing.T) {
@@ -794,5 +809,15 @@ func TestWriteSequenceErrors(t *testing.T) {
 				t.Errorf("Write wrote %d bytes before failing", buf.Len())
 			}
 		})
+	}
+}
+
+func TestWriteGrid(t *testing.T) {
+	f, err := Read(bytes.NewReader(func() []byte { g := smallGrid(); return g.file(t) }()), WithData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(io.Discard, f); errorKind(err) != "unsupported" {
+		t.Errorf("Write returned %v, want an UnsupportedError", err)
 	}
 }

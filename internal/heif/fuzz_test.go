@@ -49,6 +49,10 @@ func FuzzRead(f *testing.F) {
 	tr.addMetadataItem(f, 3, "Exif", []byte{0}, exifItem("Exif\x00\x00", "MM\x00*exif"), 1)
 	tr.addMetadataItem(f, 4, "mime", xmpInfe, []byte("<x:xmpmeta/>"), 1)
 	f.Add(tr.bytes(f))
+	// Grids, with an alpha grid and with the ImageGrid in 'idat'.
+	for _, g := range []testGrid{smallGrid(), {rows: 2, cols: 2, width: 32, height: 16, tileW: 16, tileH: 8, alpha: true, idat: true}} {
+		f.Add(g.file(f))
+	}
 	for _, fx := range fixtures {
 		b, err := readFixture(fx.name)
 		if err != nil {
@@ -82,6 +86,9 @@ func FuzzRead(f *testing.F) {
 		if errFull != nil {
 			return
 		}
+		if errHead == nil {
+			gridLayout(head, full)
+		}
 		if errHead != nil || !reflect.DeepEqual(head, withoutData(full)) {
 			t.Fatalf("Read without data returned %+v, %v; with data %+v", head, errHead, full)
 		}
@@ -112,6 +119,10 @@ func FuzzRead(f *testing.F) {
 		if errMeta == nil {
 			src = md
 		}
+		if src.Primary.Grid != nil || src.Alpha != nil && src.Alpha.Grid != nil {
+			// Write does not write grids.
+			return
+		}
 		var buf bytes.Buffer
 		if err := Write(&buf, src); err != nil {
 			t.Fatalf("Write: %v", err)
@@ -129,6 +140,20 @@ func FuzzRead(f *testing.F) {
 			t.Fatalf("Read of Write's output returned\n%+v\nwant\n%+v", again, &want)
 		}
 	})
+}
+
+// gridLayout sets the Rows and Columns of the grids of head, which Read
+// returned with HeadersOnly, to those of full, which it returned with
+// data, where head has none because the ImageGrid is outside the 'idat'
+// box.
+func gridLayout(head, full *File) {
+	for _, p := range [][2]*Image{{&head.Primary, &full.Primary}, {head.Alpha, full.Alpha}} {
+		h, f := p[0], p[1]
+		if h == nil || f == nil || h.Grid == nil || f.Grid == nil || h.Grid.Rows != 0 || h.Grid.Columns != 0 {
+			continue
+		}
+		h.Grid.Rows, h.Grid.Columns = f.Grid.Rows, f.Grid.Columns
+	}
 }
 
 // checkFuzzedSequence checks a Sequence that Read returned against the
