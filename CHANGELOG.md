@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.6](https://github.com/manaelproxy/image/compare/v0.1.5...v0.1.6) (2026-12-04)
+
+
+### Features
+
+* **av1:** encode 10-bit frames ([#390](https://github.com/manaelproxy/image/issues/390)) ([2b1c1b8](https://github.com/manaelproxy/image/commit/2b1c1b887b305994d51b80de3fc32238c84b5752)), closes [#386](https://github.com/manaelproxy/image/issues/386)
+* **avif:** decode AVIF image sequences ([#391](https://github.com/manaelproxy/image/issues/391)) ([a4b435b](https://github.com/manaelproxy/image/commit/a4b435bd6959c9bb8b1111970b24b8fce65459b9)), closes [#383](https://github.com/manaelproxy/image/issues/383)
+* **avif:** decode HDR AVIF images ([#402](https://github.com/manaelproxy/image/issues/402)) ([43c237a](https://github.com/manaelproxy/image/commit/43c237a4d4d415823986533330bc4b5e5d018d91)), closes [#388](https://github.com/manaelproxy/image/issues/388)
+* **avif:** encode 16-bit images as 10-bit AVIF images ([#397](https://github.com/manaelproxy/image/issues/397)) ([fcd2529](https://github.com/manaelproxy/image/commit/fcd25294bda663cd65ec1ffbb34d8fcbc6e16e92)), closes [#387](https://github.com/manaelproxy/image/issues/387)
+* **avif:** encode HDR AVIF images ([#406](https://github.com/manaelproxy/image/issues/406)) ([7d4c4e0](https://github.com/manaelproxy/image/commit/7d4c4e02d1a100f9fd20f86276d2bcb72f4a2776)), closes [#389](https://github.com/manaelproxy/image/issues/389)
+* **avif:** encode image sequences with EncodeAll ([#408](https://github.com/manaelproxy/image/issues/408)) ([e243709](https://github.com/manaelproxy/image/commit/e2437090f494008a5e8e5152c6cbb242d555cba4)), closes [#385](https://github.com/manaelproxy/image/issues/385)
+* **avif:** let callers bound image sequence decoding by their budget ([#399](https://github.com/manaelproxy/image/issues/399)) ([bec4120](https://github.com/manaelproxy/image/commit/bec4120e9ffed21a57466564d78d87dbecbab960)), closes [#384](https://github.com/manaelproxy/image/issues/384)
+* **jpegxl:** add the public JPEG XL package ([#401](https://github.com/manaelproxy/image/issues/401)) ([79fe797](https://github.com/manaelproxy/image/commit/79fe79788b479f58a4e05c922984ec3dc633e2ee)), closes [#28](https://github.com/manaelproxy/image/issues/28)
+* **jxl:** add fixed MA trees with the left and top predictors ([#392](https://github.com/manaelproxy/image/issues/392)) ([6aec6ad](https://github.com/manaelproxy/image/commit/6aec6ad605c7a73751abf329aae83cd22b35e08f)), closes [#361](https://github.com/manaelproxy/image/issues/361)
+
+
+### Bug Fixes
+
+* **jpegxl:** bound what decoding does by the size of the image ([#411](https://github.com/manaelproxy/image/issues/411)) ([01fd71c](https://github.com/manaelproxy/image/commit/01fd71c5bbf43370a8dc067c67f0f77f5bd1d847)), closes [#81](https://github.com/manaelproxy/image/issues/81)
+* **jpegxl:** return the 32-bit sample limit of Decode from DecodeConfig ([#409](https://github.com/manaelproxy/image/issues/409)) ([815cf80](https://github.com/manaelproxy/image/commit/815cf80a3cb74d8b6161bff288b2782e885fe2ca)), closes [#407](https://github.com/manaelproxy/image/issues/407)
+
 ## [0.1.5](https://github.com/manaelproxy/image/compare/v0.1.4...v0.1.5) (2026-12-03)
 
 
