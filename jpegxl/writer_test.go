@@ -26,12 +26,16 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"io"
 	"math"
+	"runtime"
+	"slices"
 	"strconv"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/jpegdata"
 	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/internal/jxlcontainer"
 )
@@ -408,6 +412,151 @@ func TestEncodeICCGray(t *testing.T) {
 		}
 		if cs := h.Metadata.Color.ColorSpace; cs != c.want || !h.Metadata.Color.WantICC {
 			t.Errorf("%T coded in colour space %d, want %d with an ICC profile", c.m, cs, c.want)
+		}
+	}
+}
+
+// testJPEG returns the JPEG file that image/jpeg writes of m at quality
+// 90.
+func testJPEG(tb testing.TB, m image.Image) []byte {
+	tb.Helper()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, m, &jpeg.Options{Quality: 90}); err != nil {
+		tb.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// TestRecompressJPEG recompresses the JPEG files that image/jpeg writes
+// of the corpus images. RecompressJPEG must write what jxl.RecompressJPEG
+// writes, which the tests of internal/jxl check that a decoder writes the
+// JPEG file again from, and Decode must decode it to an image of the size
+// of the JPEG file, except that a file of a greyscale image, which holds
+// a quantisation table that no component uses, returns an
+// UnsupportedError without anything written.
+func TestRecompressJPEG(t *testing.T) {
+	for _, c := range testCorpus() {
+		t.Run(c.Name, func(t *testing.T) {
+			data := testJPEG(t, c.Image)
+			var buf bytes.Buffer
+			err := RecompressJPEG(&buf, bytes.NewReader(data))
+			if c.Image.ColorModel() == color.GrayModel {
+				var ue UnsupportedError
+				if !errors.As(err, &ue) || buf.Len() != 0 {
+					t.Fatalf("RecompressJPEG of a greyscale image: %v, %d bytes written", err, buf.Len())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			j, err := jpegdata.Decode(data, maxJPEGBlocks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want bytes.Buffer
+			if err := jxl.RecompressJPEG(&want, j); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf.Bytes(), want.Bytes()) {
+				t.Fatal("RecompressJPEG wrote another file than jxl.RecompressJPEG")
+			}
+			m, err := Decode(&buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b := m.Bounds(); b.Dx() != c.Image.Bounds().Dx() || b.Dy() != c.Image.Bounds().Dy() {
+				t.Errorf("Decode returned an image of %v, want the size of %v", b, c.Image.Bounds())
+			}
+		})
+	}
+}
+
+// jpegSegment returns a JPEG segment of the given marker code and payload.
+func jpegSegment(marker byte, payload []byte) []byte {
+	n := len(payload) + 2
+	return append([]byte{0xff, marker, byte(n >> 8), byte(n)}, payload...)
+}
+
+// TestRecompressJPEGMetadata checks that DecodeAll returns the Exif and
+// the XMP of the APP1 segments of a recompressed JPEG file, and that
+// Decode turns the image by the orientation of the Exif, 6.
+func TestRecompressJPEGMetadata(t *testing.T) {
+	exif := []byte{'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0}
+	xmp := []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"/>`)
+	jpg := testJPEG(t, corpusImage(t, "odd-17x13"))
+	data := slices.Concat(jpg[:2],
+		jpegSegment(0xe1, append([]byte("Exif\x00\x00"), exif...)),
+		jpegSegment(0xe1, append([]byte("http://ns.adobe.com/xap/1.0/\x00"), xmp...)),
+		jpg[2:])
+	var buf bytes.Buffer
+	if err := RecompressJPEG(&buf, bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	a, err := DecodeAll(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.ICCProfile != nil || !bytes.Equal(a.Exif, exif) || !bytes.Equal(a.XMP, xmp) {
+		t.Errorf("DecodeAll returned an ICC profile of %d bytes, Exif %q and XMP %q, want none, %q and %q", len(a.ICCProfile), a.Exif, a.XMP, exif, xmp)
+	}
+	if b := a.Frames[0].Image.Bounds(); b.Dx() != 13 || b.Dy() != 17 {
+		t.Errorf("image of %v, want 13 × 17, turned by the orientation", b)
+	}
+}
+
+// TestRecompressJPEGErrors checks the errors that RecompressJPEG returns
+// for a file that it does not recompress, without writing anything, and
+// that it rejects a frame header of more than 2^28 pixels before it
+// allocates the coefficients.
+func TestRecompressJPEGErrors(t *testing.T) {
+	jpg := testJPEG(t, corpusImage(t, "odd-17x13"))
+	// A frame header of one component of 65535 × 4097 samples, 2^28 + 61439
+	// pixels, which no scan follows.
+	large := []byte{0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0x10, 0x01, 0xff, 0xff, 1, 1, 0x11, 0}
+	for _, c := range []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{"empty", nil, FormatError("missing SOI marker")},
+		{"not-jpeg", []byte("\x89PNG\r\n\x1a\n"), FormatError("missing SOI marker")},
+		{"truncated", jpg[:len(jpg)/2], io.ErrUnexpectedEOF},
+		{"gray", testJPEG(t, corpusImage(t, "photo-gray")), UnsupportedError("JPEG quantisation table that no component uses")},
+		{"pixels", large, UnsupportedError("JPEG image of 65535x4097 pixels, more than 2^28")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			var w countWriter
+			err := RecompressJPEG(&w, bytes.NewReader(c.data))
+			runtime.ReadMemStats(&after)
+			if err != c.want {
+				t.Errorf("RecompressJPEG: %v, want %v", err, c.want)
+			}
+			if w.written != 0 {
+				t.Errorf("RecompressJPEG wrote %d bytes", w.written)
+			}
+			// The coefficients of the large frame would take 512 MiB.
+			if n := after.TotalAlloc - before.TotalAlloc; c.name == "pixels" && n > 1<<20 {
+				t.Errorf("RecompressJPEG allocated %d bytes", n)
+			}
+		})
+	}
+}
+
+// TestRecompressJPEGReadWriteError checks that RecompressJPEG returns an
+// error of the reader or of the writer as it is.
+func TestRecompressJPEGReadWriteError(t *testing.T) {
+	data := testJPEG(t, corpusImage(t, "odd-17x13"))
+	want := errors.New("reader error")
+	if err := RecompressJPEG(io.Discard, &errReader{r: bytes.NewReader(data), err: want}); err != want {
+		t.Errorf("RecompressJPEG with a reader error: %v", err)
+	}
+	want = errors.New("writer error")
+	for _, n := range []int{0, 10} {
+		if err := RecompressJPEG(&countWriter{n: n, err: want}, bytes.NewReader(data)); err != want {
+			t.Errorf("RecompressJPEG with a writer error after %d bytes: %v", n, err)
 		}
 	}
 }

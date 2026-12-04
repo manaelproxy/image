@@ -57,18 +57,26 @@ func fuzzSeeds(f *testing.F) [][]byte {
 }
 
 // FuzzDecode checks that Decode returns a documented error or a JPEG
-// that Encode writes as the file it parsed.
+// that Encode writes as the file it parsed, and that FrameSize returns a
+// documented error or the size of the frame of the JPEG.
 func FuzzDecode(f *testing.F) {
 	for _, s := range fuzzSeeds(f) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
+		w, h, ferr := FrameSize(data)
+		if ferr != nil && !documented(ferr) {
+			t.Fatalf("FrameSize: undocumented error %v", ferr)
+		}
 		j, err := Decode(data, fuzzMaxBlocks)
 		if err != nil {
 			if !documented(err) {
 				t.Fatalf("Decode: undocumented error %v", err)
 			}
 			return
+		}
+		if ferr != nil || w != j.Width || h != j.Height {
+			t.Fatalf("FrameSize = %d, %d, %v, for a frame of %d × %d", w, h, ferr, j.Width, j.Height)
 		}
 		var buf bytes.Buffer
 		if err := Encode(&buf, j); err != nil {

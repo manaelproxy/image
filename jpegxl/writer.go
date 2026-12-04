@@ -26,6 +26,7 @@ import (
 	"image"
 	"io"
 
+	"manael.org/x/image/internal/jpegdata"
 	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/internal/jxlcontainer"
 )
@@ -40,6 +41,22 @@ const DefaultQuality = jxl.DefaultQuality
 const (
 	maxDimension = 1 << 18
 	maxPixels    = 1 << 28
+)
+
+// The bounds of the JPEG files that RecompressJPEG reads.
+const (
+	// maxJPEGFileSize is the most bytes of a JPEG file that it reads, 1
+	// GiB, 4 bytes for each pixel of an image of maxPixels pixels, about
+	// four times what the photograph of the test corpus takes at quality
+	// 100 without chroma subsampling.
+	maxJPEGFileSize = 1 << 30
+	// maxJPEGBlocks bounds the blocks of 8 × 8 coefficients of the
+	// components of a JPEG file that jpegdata.Decode allocates. A file of
+	// three components and at most maxPixels pixels has at most 3 ×
+	// 2^22 blocks and those of the padding of its MCUs, at most 32
+	// samples on each side, so that only a file of four components,
+	// which RecompressJPEG rejects, takes more.
+	maxJPEGBlocks = 1 << 24
 )
 
 // Options are the encoding parameters.
@@ -200,4 +217,50 @@ func Encode(w io.Writer, m image.Image, o *Options) error {
 		level = 0
 	}
 	return convertError(jxlcontainer.Write(w, codestream, &jxlcontainer.WriteOptions{Level: level, Boxes: boxes}))
+}
+
+// RecompressJPEG reads a JPEG file from r and writes to w a JPEG XL file
+// that holds it losslessly, from which a decoder such as djxl writes the
+// JPEG file again byte for byte, and which Decode decodes. Unlike
+// Encode, it does not decode the pixels: it codes the quantised DCT
+// coefficients of the JPEG file as one VarDCT frame, in the colour space
+// and the chroma subsampling of the file, and keeps the rest of the file
+// in a 'jbrd' box, as the package documentation describes. The ICC
+// profile of the JPEG file is the colour encoding of the image, its
+// first Exif and XMP are written in 'Exif' and 'xml ' boxes, which
+// DecodeAll returns, and the orientation of the Exif is that of the
+// image.
+//
+// It reads a JPEG file of at most 1 GiB, of an image of at most 2^28
+// pixels, and returns an UnsupportedError for a larger file or image
+// before it allocates the coefficients. A file that is not a JPEG file
+// returns a FormatError, one that ends early io.ErrUnexpectedEOF, and one
+// that it does not recompress, which the package documentation lists, an
+// UnsupportedError. Nothing is written to w before the file is known to
+// recompress. An error from r or w is returned as is.
+func RecompressJPEG(w io.Writer, r io.Reader) error {
+	data, err := io.ReadAll(io.LimitReader(r, maxJPEGFileSize+1))
+	if err != nil {
+		return err
+	}
+	return recompressJPEG(w, data, maxJPEGBlocks)
+}
+
+// recompressJPEG recompresses the JPEG file data, of a frame of at most
+// maxBlocks blocks of 8 × 8 coefficients, as RecompressJPEG does.
+func recompressJPEG(w io.Writer, data []byte, maxBlocks int) error {
+	if len(data) > maxJPEGFileSize {
+		return UnsupportedError("JPEG file of more than 1 GiB")
+	}
+	// The size is checked before jpegdata.Decode allocates the
+	// coefficients; the errors of a file that FrameSize cannot read are
+	// those of Decode.
+	if wd, ht, err := jpegdata.FrameSize(data); err == nil && uint64(wd)*uint64(ht) > maxPixels {
+		return UnsupportedError(fmt.Sprintf("JPEG image of %dx%d pixels, more than 2^28", wd, ht))
+	}
+	j, err := jpegdata.Decode(data, maxBlocks)
+	if err != nil {
+		return convertError(err)
+	}
+	return convertError(jxl.RecompressJPEG(w, j))
 }

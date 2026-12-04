@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strconv"
 	"testing"
 
@@ -195,6 +196,47 @@ func TestDecodeLimit(t *testing.T) {
 	var ue UnsupportedError
 	if _, err := Decode(seq, n-1); !errors.As(err, &ue) {
 		t.Errorf("Decode with a limit of %d blocks returned %v", n-1, err)
+	}
+}
+
+// TestFrameSize checks that FrameSize returns the size of the frame that
+// Decode parses, and the size of a frame header of 65535 × 65535 samples
+// in three components, which no file follows, without allocating its
+// coefficients.
+func TestFrameSize(t *testing.T) {
+	seq, prog := testFiles(t)
+	for name, data := range map[string][]byte{"sequential": seq, "progressive": prog} {
+		j, err := Decode(data, testMaxBlocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w, h, err := FrameSize(data); err != nil || w != j.Width || h != j.Height {
+			t.Errorf("%s: FrameSize = %d, %d, %v, want %d, %d", name, w, h, err, j.Width, j.Height)
+		}
+	}
+	data := []byte{
+		0xff, markerSOI,
+		0xff, markerSOF0, 0, 17, 8, 0xff, 0xff, 0xff, 0xff, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	w, h, err := FrameSize(data)
+	runtime.ReadMemStats(&after)
+	if err != nil || w != 65535 || h != 65535 {
+		t.Errorf("FrameSize = %d, %d, %v, want 65535, 65535", w, h, err)
+	}
+	// The coefficients would take 3 × 8192 × 8192 × 128 bytes.
+	if n := after.TotalAlloc - before.TotalAlloc; n > 1<<16 {
+		t.Errorf("FrameSize allocated %d bytes", n)
+	}
+	var ue UnsupportedError
+	if _, err := Decode(data, testMaxBlocks); !errors.As(err, &ue) {
+		t.Errorf("Decode returned %v", err)
+	}
+	for i := range len(data) {
+		if _, _, err := FrameSize(data[:i]); err == nil || !documented(err) {
+			t.Errorf("FrameSize of %d bytes returned %v", i, err)
+		}
 	}
 }
 

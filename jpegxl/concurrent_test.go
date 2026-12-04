@@ -33,21 +33,22 @@ import (
 	"manael.org/x/image/internal/imagetest"
 )
 
-// TestConcurrentUse runs Encode, Decode, DecodeConfig and DecodeAll from
-// several goroutines at once on the same images and files, and checks
-// that each call gives the result that a call on its own gives. The
-// files are those that Encode writes of a greyscale image losslessly, of
-// an RGB one lossily and losslessly, and of a translucent one of 16 bits
-// lossily with Exif and XMP, which the container holds at level 10, so
-// that both the bare codestream and the container are read, and VarDCT
-// and Modular frames are decoded. The images are small because the
+// TestConcurrentUse runs Encode, Decode, DecodeConfig, DecodeAll and
+// RecompressJPEG from several goroutines at once on the same images and
+// files, and checks that each call gives the result that a call on its
+// own gives. The files are those that Encode writes of a greyscale image
+// losslessly, of an RGB one lossily and losslessly, and of a translucent
+// one of 16 bits lossily with Exif and XMP, which the container holds at
+// level 10, so that both the bare codestream and the container are read,
+// and VarDCT and Modular frames are decoded; and the JPEG file that
+// image/jpeg writes of the RGB image is recompressed. The images are small because the
 // encoders are slow under the race detector. The package keeps no
 // mutable state between calls, which `go test -race` checks here.
 func TestConcurrentUse(t *testing.T) {
 	rgb := corpusImage(t, "odd-17x13")
 	jobs := []useJob{
 		{src: corpusImage(t, "gradient-gray-vertical"), o: &Options{Lossless: true}},
-		{src: rgb},
+		{src: rgb, jpeg: testJPEG(t, rgb)},
 		{src: rgb, o: &Options{Lossless: true}},
 		{src: translucentImage(rgb), o: &Options{Exif: append(slices.Clip(exifLittleEndian), 0, 0, 0, 0), XMP: []byte("<x:xmpmeta/>")}},
 	}
@@ -67,6 +68,13 @@ func TestConcurrentUse(t *testing.T) {
 		}
 		if j.all, err = DecodeAll(bytes.NewReader(j.data)); err != nil {
 			t.Fatal(err)
+		}
+		if j.jpeg != nil {
+			var out bytes.Buffer
+			if err := RecompressJPEG(&out, bytes.NewReader(j.jpeg)); err != nil {
+				t.Fatal(err)
+			}
+			j.recompressed = out.Bytes()
 		}
 	}
 
@@ -121,7 +129,8 @@ func translucentImage(m image.Image) *image.NRGBA64 {
 
 // useJob is an image that TestConcurrentUse encodes with options o, the
 // file data that Encode writes of it, and what a call on its own gives
-// for that file.
+// for that file; and a JPEG file, if not nil, and the file that
+// RecompressJPEG writes of it.
 type useJob struct {
 	src     image.Image
 	o       *Options
@@ -129,11 +138,13 @@ type useJob struct {
 	decoded image.Image
 	config  image.Config
 	all     *Animation
+
+	jpeg, recompressed []byte
 }
 
-// check runs Encode on src and Decode, DecodeConfig and DecodeAll on
-// data, and reports the first call whose result differs from the one
-// recorded.
+// check runs Encode on src, Decode, DecodeConfig and DecodeAll on data
+// and RecompressJPEG on jpeg, and reports the first call whose result
+// differs from the one recorded.
 func (j *useJob) check() error {
 	var buf bytes.Buffer
 	if err := Encode(&buf, j.src, j.o); err != nil {
@@ -162,6 +173,15 @@ func (j *useJob) check() error {
 	}
 	if err := sameAnimation(a, j.all); err != nil {
 		return fmt.Errorf("concurrent DecodeAll: %v", err)
+	}
+	if j.jpeg != nil {
+		buf.Reset()
+		if err := RecompressJPEG(&buf, bytes.NewReader(j.jpeg)); err != nil {
+			return err
+		}
+		if !bytes.Equal(buf.Bytes(), j.recompressed) {
+			return errors.New("concurrent RecompressJPEG wrote a different file")
+		}
 	}
 	return nil
 }

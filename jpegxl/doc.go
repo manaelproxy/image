@@ -33,6 +33,8 @@
 // Decode, DecodeConfig and Encode follow image/jpeg and image/png, and
 // DecodeAll returns a file as an Animation of one frame, with its ICC
 // profile, Exif and XMP, as webp.DecodeAll and avif.DecodeAll do.
+// RecompressJPEG writes a JPEG file as a JPEG XL file that holds it
+// losslessly, beside Encode, which encodes pixels.
 // Importing the package registers the "jxl" format with
 // image.RegisterFormat, for a naked codestream and for a file in the
 // container format, by their signatures (Sneyers et al. 2025, Section
@@ -184,8 +186,60 @@
 // of any image of 16 bits per sample, which a 'jxll' box then declares
 // (Section 2.4.6). Images larger than level 5 allows, 2^18 pixels on a
 // side and 2^28 in all, are not encoded. Nor are animations, previews,
-// progressive passes, high bit depth and HDR images, or JPEG
-// recompression.
+// progressive passes, and high bit depth and HDR images.
+//
+// # JPEG recompression
+//
+// RecompressJPEG recompresses a JPEG file losslessly (Sneyers et al.
+// 2025, Sections 1.1.13 and 2.4.3): it does not decode the pixels, but
+// codes the quantised DCT coefficients of the JPEG file as one VarDCT
+// frame, and what else the file holds in a 'jbrd' box of reconstruction
+// data, from which a decoder such as djxl writes the JPEG file again
+// byte for byte. Decode decodes the file as it decodes any VarDCT frame,
+// to the samples that djxl decodes. The JPEG file is parsed from ITU-T
+// T.81 (1992), and the frame and the reconstruction data are laid out as
+// libjxl's encoder lays them out, so that its decoder writes the JPEG
+// file again:
+//
+//   - The frame is in the colour space of the JPEG file, YCbCr, RGB or
+//     greyscale, without XYB, with the chroma subsampling of the file, and
+//     every block a DCT of 8 × 8 coded with the quantisation tables of the
+//     file, so that its coefficients are those of the JPEG file. It
+//     neither predicts the chroma from luma nor has restoration filters.
+//   - The ICC profile of the APP2 segments of the JPEG file is the colour
+//     encoding of the image, which is otherwise sRGB. The first Exif and
+//     the first XMP of APP1 segments go in an 'Exif' and an 'xml ' box,
+//     uncompressed, so that DecodeAll returns them, and the orientation of
+//     the Exif is that of the image header, so that Decode turns the
+//     image by it.
+//   - The reconstruction data hold the Huffman tables and the scans, and
+//     the other segments and the bytes between segments and after EOI,
+//     which are not compressed.
+//
+// The files are about 86% of the size of the JPEG files, a little larger
+// than those of cjxl --lossless_jpeg=1, which chooses more of the coding
+// from the statistics of the file, such as the prediction of the chroma
+// from luma; README.md gives the figures measured on the JPEG files of
+// the tests.
+//
+// RecompressJPEG returns a FormatError for a file that is not a JPEG
+// file, io.ErrUnexpectedEOF for one that ends early, and an
+// UnsupportedError for one that it does not recompress, which JPEG XL
+// cannot hold or libjxl's encoder rejects:
+//
+//   - A lossless, hierarchical or arithmetic-coded JPEG file, samples of
+//     12 bits, a DNL marker, and a second DRI segment.
+//   - Other than 1 or 3 components, such as CMYK, sampling factors that no
+//     chroma subsampling of JPEG XL gives, such as 4:1:1, and an RGB file
+//     of subsampled components.
+//   - A quantisation table that no component uses, which a file that
+//     image/jpeg writes of a greyscale image holds, a ratio of the
+//     quantisation of luma to that of chroma of 256 or more, and DC
+//     coefficients beyond ±2047.
+//   - An ICC profile in chunks out of order, empty, or of a colour space
+//     other than RGB and greyscale.
+//   - A file that is not written again byte for byte from what the
+//     reconstruction data hold, or beyond the limits of their fields.
 //
 // # Untrusted input
 //
@@ -241,10 +295,23 @@
 //     reading the file, before it decodes anything, and not once it is
 //     decoding.
 //
-// The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll
-// and Encode may be called from any number of goroutines at once, each
-// with its own reader or writer, and each runs in the goroutine that
-// calls it.
+// RecompressJPEG takes untrusted input too. It reads a JPEG file of at
+// most 1 GiB, of an image of at most 2^28 pixels, the size that level 5
+// allows, and returns an UnsupportedError for a larger file once it has
+// read 1 GiB of it, and for a larger image once it has read the frame
+// header, before it allocates the coefficients. It keeps the file in
+// memory; recompressing a JPEG file of the photograph of the corpus tiled
+// to 3000 × 2248 pixels holds at most about 22 bytes per pixel at once
+// besides the file, without chroma subsampling, and allocates in all up
+// to about 350, most of it short-lived. A program that recompresses JPEG
+// files from untrusted sources limits the bytes it reads and checks the
+// size that image/jpeg.DecodeConfig reports against its memory budget,
+// as the example of RecompressJPEG shows.
+//
+// The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll,
+// Encode and RecompressJPEG may be called from any number of goroutines
+// at once, each with its own reader or writer, and each runs in the
+// goroutine that calls it.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and runs to its end once called.

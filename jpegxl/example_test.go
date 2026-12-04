@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"io"
 	"log"
 
@@ -113,6 +114,59 @@ func Example_untrustedInput() {
 	}
 	fmt.Printf("%T %v\n", m, m.Bounds())
 	// Output: *image.Gray (0,0)-(40,30)
+}
+
+// RecompressJPEG writes a JPEG file as a JPEG XL file that holds it
+// losslessly, smaller, and that Decode decodes. A program that
+// recompresses JPEG files from untrusted sources limits the bytes it
+// reads and checks the size of the image that image/jpeg.DecodeConfig
+// reports against its memory budget first, since RecompressJPEG reads
+// images of up to 2^28 pixels and takes about 22 bytes per pixel besides
+// the file.
+func ExampleRecompressJPEG() {
+	const (
+		maxBytes  = 8 << 20  // 8 MiB of JPEG file
+		maxPixels = 16 << 20 // about 350 MiB for RecompressJPEG
+	)
+	m := image.NewRGBA(image.Rect(0, 0, 160, 120))
+	for y := range 120 {
+		for x := range 160 {
+			m.SetRGBA(x, y, color.RGBA{R: uint8(x * y), G: uint8(2 * x), B: uint8(y ^ x), A: 0xff})
+		}
+	}
+	var upload bytes.Buffer // stands for a request body or a file
+	if err := jpeg.Encode(&upload, m, &jpeg.Options{Quality: 90}); err != nil {
+		log.Fatal(err)
+	}
+	jpegSize := upload.Len()
+
+	data, err := io.ReadAll(io.LimitReader(&upload, maxBytes+1))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(data) > maxBytes {
+		log.Fatal("JPEG file over the limit")
+	}
+	c, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if c.Width > maxPixels/c.Height {
+		log.Fatalf("image of %dx%d pixels is over the limit", c.Width, c.Height)
+	}
+	var out bytes.Buffer
+	if err := jpegxl.RecompressJPEG(&out, bytes.NewReader(data)); err != nil {
+		log.Fatal(err)
+	}
+
+	smaller := out.Len() < jpegSize
+
+	got, err := jpegxl.Decode(&out)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%T %v %t\n", got, got.Bounds(), smaller)
+	// Output: *image.RGBA (0,0)-(160,120) true
 }
 
 // Importing the package registers the "jxl" format, so image.Decode
