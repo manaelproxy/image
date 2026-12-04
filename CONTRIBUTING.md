@@ -255,7 +255,9 @@ The tests take more than ten minutes, `go test`'s default limit, because they de
 
 Prebuilt releases exist for Linux on x86-64, and of libwebp and libjxl on arm64; on another platform, build the pinned versions and point `CWEBP`, `DWEBP`, `IMG2WEBP`, `WEBPMUX`, `ANIM_DUMP`, `AVIFENC`, `AVIFDEC`, `CJXL`, `DJXL`, `JXLINFO`, `ULTRAHDR_APP` and `FFMPEG` at them.
 
-The [Interop workflow](.github/workflows/interop.yml) runs the same tests on every pull request, as an informative check. It splits them by `-run` and `-skip` into shards that run side by side, and fails when a test ran in no shard or in more than one; a shard is run locally by passing the same flags.
+The [Interop workflow](.github/workflows/interop.yml) runs the same tests on pull requests, as an informative check. It splits them by `-run` and `-skip` into shards that run side by side, and fails when a test ran in no shard or in more than one; a shard is run locally by passing the same flags.
+
+A pull request runs only the shards its changes can affect: one that changes only Markdown runs none, and one that changes nothing the AV1 tests depend on skips the AV1 shards, which take most of the workflow's time. [`scripts/interop-shards.sh`](scripts/interop-shards.sh) lists those paths, and run as `git diff --name-only origin/main... | scripts/interop-shards.sh` tells which shards a branch runs; a new file in `internal/interop` that is not another format's test counts as the AV1 tests' until it is named there. `main` runs every shard every three hours, when it has changed since the last scheduled run, rather than after each merge, and the workflow can be run on any branch by hand.
 
 ### Benchmarks
 

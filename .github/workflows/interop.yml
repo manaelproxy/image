@@ -4,18 +4,83 @@ name: Interop
 # separate from CI because it runs external executables, which the module's
 # own build and tests never do; it is informative and is not a required
 # check.
+#
+# A pull request runs the shards that its changes can affect, and main runs
+# every shard on a schedule rather than after each merge: merges come more
+# often than the tests can keep up with, and a scheduled run tests the
+# merges since the last one together.
 
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
+  schedule:
+    - cron: "17 */3 * * *"
   workflow_dispatch:
+
+# A new push to a pull request cancels the run of the commit it replaces.
+# Runs on main are not cancelled; a scheduled run that starts while
+# another is running waits for it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CGO_ENABLED: 0
 
 jobs:
+  # Decides what the run tests. A pull request runs the shards that
+  # scripts/interop-shards.sh finds its changes can affect. A scheduled run
+  # tests everything, unless the last scheduled run that finished tested
+  # the same commit; a manual run always tests everything.
+  changes:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.changes.outputs.run }}
+      av1: ${{ steps.changes.outputs.av1 }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The files of a pull request are listed with their former names, so
+      # that a file moved out of a path still counts for it.
+      - name: List the changes
+        id: changes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          case $EVENT in
+          pull_request)
+            gh api --paginate "repos/$REPO/pulls/$PR/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)' |
+              scripts/interop-shards.sh | tee -a "$GITHUB_OUTPUT"
+            ;;
+          schedule)
+            # The run itself is listed too, but has not finished.
+            last=$(gh run list --repo "$REPO" --workflow interop.yml --event schedule \
+              --branch main --limit 20 --json headSha,conclusion \
+              --jq 'map(select(.conclusion == "success" or .conclusion == "failure"))[0].headSha // ""')
+            if [ "$last" = "$SHA" ]; then
+              echo "The last scheduled run tested $SHA already."
+              printf 'run=false\nav1=false\n' | tee -a "$GITHUB_OUTPUT"
+            else
+              printf 'run=true\nav1=true\n' | tee -a "$GITHUB_OUTPUT"
+            fi
+            ;;
+          *)
+            printf 'run=true\nav1=true\n' | tee -a "$GITHUB_OUTPUT"
+            ;;
+          esac
+
   # Builds the reference codecs once, for every shard of this run and of
   # later runs. The cache key is the install script, which pins each
   # version and checksum, and the runner image that ultrahdr_app and ffmpeg
@@ -32,6 +97,8 @@ jobs:
   # .tools; only disjoint directories keep the streams out of the cache of
   # the reference codecs, which every shard restores.
   reference-codecs:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     # The pinned libavif release has prebuilt binaries for x86-64 only.
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -80,16 +147,19 @@ jobs:
           SKIP_ARGON: 1
         run: scripts/install-reference-codecs.sh
 
+      # Only the AV1 shards read the streams, so a run without them leaves
+      # the download to the next run that has them.
       - name: Install Argon streams
-        if: steps.argon.outputs.cache-hit != 'true'
+        if: steps.argon.outputs.cache-hit != 'true' && needs.changes.outputs.av1 == 'true'
         run: scripts/install-argon-streams.sh .argon
 
-  # The tests run in disjoint shards. Each shard selects top-level tests
-  # with -run and -skip, so that the shards partition the package by
-  # construction: av1-b takes every AV1 test that av1-a and the stress
-  # shards do not name, jxl every JPEG XL test, and other everything else,
-  # so a new test always lands in one of them. The coverage job checks the
-  # partition against go test -list after the shards have run.
+  # The tests run in disjoint shards, in two jobs: test-av1 runs the AV1
+  # shards, which a run can skip, and test the others. Each shard selects
+  # top-level tests with -run and -skip, so that the shards partition the
+  # package by construction: av1-b takes every AV1 test that av1-a and the
+  # stress shards do not name, jxl every JPEG XL test, and other everything
+  # else, so a new test always lands in one of them. The coverage job
+  # checks the partition against go test -list after the shards have run.
   #
   # av1-a names the slowest AV1 tests, chosen by their durations in the
   # shard logs so that the two AV1 shards take about as long; move a test
@@ -101,9 +171,10 @@ jobs:
   # hours of processor time, alone runs in four shards, each decoding the
   # streams that ARGON_STRESS_SHARD selects; the coverage job counts it
   # once.
-  test:
+  test-av1:
     name: test (${{ matrix.shard }})
-    needs: reference-codecs
+    needs: [changes, reference-codecs]
+    if: needs.changes.outputs.av1 == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     permissions:
@@ -135,15 +206,9 @@ jobs:
             run: *stress
             stress: 4/4
             argon: true
-          - shard: jxl
-            run: "^TestJXL"
-          # One iteration of each benchmark, to keep them working; the
-          # figures from a shared runner are not meant for comparison.
-          - shard: other
-            skip: "^Test(AV1|JXL)"
-            bench: true
 
-    steps:
+    # The test job runs the same steps.
+    steps: &shard-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -201,10 +266,32 @@ jobs:
           path: ${{ runner.temp }}/shard/${{ matrix.shard }}.txt
           retention-days: 7
 
+  test:
+    name: test (${{ matrix.shard }})
+    needs: reference-codecs
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: jxl
+            run: "^TestJXL"
+          # One iteration of each benchmark, to keep them working; the
+          # figures from a shared runner are not meant for comparison.
+          - shard: other
+            skip: "^Test(AV1|JXL)"
+            bench: true
+
+    steps: *shard-steps
+
   # Fails when a top-level test ran in no shard, for instance because a
-  # shard stopped early, or in more than one.
+  # shard stopped early, or in more than one. When the AV1 shards were
+  # skipped, the AV1 tests, which they alone run, are left out.
   coverage:
-    needs: test
+    needs: [changes, test, test-av1]
     if: ${{ !cancelled() && needs.test.result != 'skipped' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -230,13 +317,17 @@ jobs:
       # with -bench in a single shard and are left out.
       - name: Check the shards
         shell: bash
+        env:
+          AV1: ${{ needs.changes.outputs.av1 }}
         run: |
           go test -tags interop -list . ./internal/interop/ |
-            grep -E '^(Test|Fuzz|Example)' | sort > "$RUNNER_TEMP/all.txt"
+            grep -E '^(Test|Fuzz|Example)' |
+            if [ "$AV1" = true ]; then cat; else grep -v '^TestAV1'; fi |
+            sort > "$RUNNER_TEMP/all.txt"
           # The stress shards share one test, which counts once.
           {
             find "$RUNNER_TEMP/shards" -name '*.txt' ! -name 'stress-*' -exec cat {} +
-            cat "$RUNNER_TEMP"/shards/stress-*.txt | sort -u
+            find "$RUNNER_TEMP/shards" -name 'stress-*.txt' -exec cat {} + | sort -u
           } | sort > "$RUNNER_TEMP/ran.txt"
           echo "$(wc -l < "$RUNNER_TEMP/all.txt") tests in the package, $(wc -l < "$RUNNER_TEMP/ran.txt") run:"
           wc -l "$RUNNER_TEMP"/shards/*.txt
