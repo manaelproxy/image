@@ -360,6 +360,39 @@ func TestAlpha(t *testing.T) {
 	}
 }
 
+// TestNYCbCrA checks that the conversions take the colour of an
+// *image.NYCbCrA, which is not premultiplied, as that of its
+// *image.YCbCr, whatever its alpha, transparent pixels included.
+func TestNYCbCrA(t *testing.T) {
+	m := image.NewNYCbCrA(image.Rect(1, 2, 4, 4), image.YCbCrSubsampleRatio420)
+	for i := range m.Y {
+		m.Y[i] = uint8(40 + 60*i)
+	}
+	for i := range m.Cb {
+		m.Cb[i], m.Cr[i] = uint8(90+50*i), uint8(200-70*i)
+	}
+	for i := range m.A {
+		m.A[i] = []uint8{0xff, 0x80, 0, 1}[i%4]
+	}
+	for name, f := range map[string]func(image.Image) (*Image, error){
+		"FromSRGB": func(m image.Image) (*Image, error) { return FromSRGB(m, BT709) },
+		"FromPQ":   func(m image.Image) (*Image, error) { return FromPQ(m, BT2100, ReferenceWhite) },
+		"FromHLG":  func(m image.Image) (*Image, error) { return FromHLG(m, BT2100, ReferenceWhite, 1000) },
+	} {
+		got, err := f(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := f(&m.YCbCr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got.Pix, want.Pix) || got.Rect != want.Rect {
+			t.Errorf("%s of an *image.NYCbCrA = %v, want %v", name, got.Pix, want.Pix)
+		}
+	}
+}
+
 // TestConvertAllocs checks that the conversions allocate only their
 // result.
 func TestConvertAllocs(t *testing.T) {

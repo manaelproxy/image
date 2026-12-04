@@ -29,6 +29,7 @@ import (
 	"image"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -58,6 +59,50 @@ var fixtures = []struct {
 	{"alpha-transforms.avif", "*image.NYCbCrA", 80, 100, "6b0dbd5a6630ef7ffd45df508e006b3c44cc238ae811d76ad90c7999aeeccd65"},
 	{"pq.avif", "", 0, 0, ""},
 	{"metadata.avif", "*image.YCbCr", 17, 13, "fe6d37dde07085cd4f5adcd22a96f2dc09247b065b70b482d3c49dfa2d35535e"},
+	{"hlg.avif", "", 0, 0, ""},
+	{"pq-alpha-clli.avif", "", 0, 0, ""},
+	{"p3-10bit-limited.avif", "*image.NRGBA64", 17, 13, "01a9ee3769329e71696b7b67eb336f780ee58c3b98533a77cb671f58cfc99eb1"},
+}
+
+// hdrFixtures are the fixtures that test DecodeHDR, which avifenc wrote
+// as THIRD_PARTY.md records, with the type, size and pixel hash of the
+// Pixels that DecodeHDR returns for each, its colour description, and
+// the primaries and transfer function that Color.Space returns, 0 for an
+// UnsupportedError. TestAVIFDecodeFixtures in internal/interop checks
+// the pixels and the colour description against avifdec. DecodeHDR
+// returns the image that Decode returns for every other fixture, with
+// the colour description that the file codes.
+var hdrFixtures = []struct {
+	name          string
+	typ           string
+	width, height int
+	hash          string
+	color         Color
+	primaries     Primaries
+	transfer      Transfer
+}{
+	{"pq.avif", "*image.NRGBA64", 17, 13, "878760f2b2ecbfc8237227df271eeebb2ade66cafe563ff844703b0b1b14c87c",
+		Color{CICP: CICP{ColorPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true}}, BT2100, TransferPQ},
+	// avifenc writes the same samples for HLG as for PQ, from the same
+	// PNG, whose values it takes as the signal of either.
+	{"hlg.avif", "*image.NRGBA64", 17, 13, "878760f2b2ecbfc8237227df271eeebb2ade66cafe563ff844703b0b1b14c87c",
+		Color{CICP: CICP{ColorPrimaries: 9, TransferCharacteristics: 18, MatrixCoefficients: 9, FullRange: true}}, BT2100, TransferHLG},
+	{"pq-alpha-clli.avif", "*image.NRGBA64", 128, 96, "604d2a523a3fda1b4fb7e01e248f8e0dd2d6fbf80f2cd78b502d38dbe6f6daa4",
+		Color{
+			CICP:              CICP{ColorPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true},
+			ContentLightLevel: &ContentLightLevel{MaxCLL: 1000, MaxFALL: 400},
+		}, BT2100, TransferPQ},
+	{"p3-10bit-limited.avif", "*image.NRGBA64", 17, 13, "01a9ee3769329e71696b7b67eb336f780ee58c3b98533a77cb671f58cfc99eb1",
+		Color{CICP: CICP{ColorPrimaries: 12, TransferCharacteristics: 13, MatrixCoefficients: 1}}, DisplayP3, TransferSRGB},
+	{"opaque-420.avif", "*image.YCbCr", 17, 13, "fe6d37dde07085cd4f5adcd22a96f2dc09247b065b70b482d3c49dfa2d35535e",
+		Color{CICP: CICP{ColorPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: 6, FullRange: true}}, BT709, TransferSRGB},
+	{"bt709-limited.avif", "*image.NRGBA", 17, 13, "723dc651aed449f385c95fc2f12e7de77c4ca32c58f585c7b28b7fa879c04a50",
+		Color{CICP: CICP{ColorPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: 1}}, BT709, TransferSRGB},
+	// avifenc writes unspecified primaries and transfer characteristics
+	// with an ICC profile, and Space returns an UnsupportedError for the
+	// profile.
+	{"metadata.avif", "*image.YCbCr", 17, 13, "fe6d37dde07085cd4f5adcd22a96f2dc09247b065b70b482d3c49dfa2d35535e",
+		Color{CICP: CICP{ColorPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: 6, FullRange: true}, ICCProfile: testMetadata.ICCProfile}, 0, 0},
 }
 
 // fixtureMetadata is the metadata that avifenc wrote in the fixtures that
@@ -167,6 +212,88 @@ func TestDecodeFixtures(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDecodeHDRFixtures decodes each file of hdrFixtures with DecodeHDR
+// and checks the type, size and pixels of the image, its colour
+// description, the colour space that Color.Space returns for it, and
+// that DecodeHDRConfig agrees, and that DecodeHDR returns the image that
+// Decode returns for every fixture that Decode reads, and the Exif and
+// XMP that DecodeAll returns.
+func TestDecodeHDRFixtures(t *testing.T) {
+	for _, fx := range hdrFixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			data := readFixture(t, fx.name)
+			m, err := DecodeHDR(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("DecodeHDR: %v", err)
+			}
+			if got := fmt.Sprintf("%T", m.Pixels); got != fx.typ {
+				t.Errorf("type %s, want %s", got, fx.typ)
+			}
+			if b := m.Pixels.Bounds(); b != image.Rect(0, 0, fx.width, fx.height) {
+				t.Errorf("bounds %v, want %d × %d at the origin", b, fx.width, fx.height)
+			}
+			if got := pixelHash(m.Pixels); got != fx.hash {
+				t.Errorf("pixel hash %s, want %s", got, fx.hash)
+			}
+			if !reflect.DeepEqual(m.Color, fx.color) {
+				t.Errorf("Color %s, want %s", describeColor(m.Color), describeColor(fx.color))
+			}
+			c, err := DecodeHDRConfig(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("DecodeHDRConfig: %v", err)
+			}
+			if c.Config != (image.Config{ColorModel: m.Pixels.ColorModel(), Width: fx.width, Height: fx.height}) ||
+				c.FrameWidth != fx.width || c.FrameHeight != fx.height || !reflect.DeepEqual(c.Color, fx.color) {
+				t.Errorf("DecodeHDRConfig returned %+v, frame %d × %d and %s", c.Config, c.FrameWidth, c.FrameHeight, describeColor(c.Color))
+			}
+			p, tf, err := m.Color.Space()
+			if fx.primaries == 0 {
+				var ue UnsupportedError
+				if !errors.As(err, &ue) {
+					t.Errorf("Space: %v, %v, %v; want an UnsupportedError", p, tf, err)
+				}
+				return
+			}
+			if err != nil || p != fx.primaries || tf != fx.transfer {
+				t.Errorf("Space: %v, %v, %v; want %v, %v", p, tf, err, fx.primaries, fx.transfer)
+			}
+		})
+	}
+	for _, fx := range fixtures {
+		if fx.typ == "" {
+			continue
+		}
+		t.Run(fx.name+" as Decode", func(t *testing.T) {
+			data := readFixture(t, fx.name)
+			m, err := DecodeHDR(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("DecodeHDR: %v", err)
+			}
+			if got := fmt.Sprintf("%T", m.Pixels); got != fx.typ || pixelHash(m.Pixels) != fx.hash {
+				t.Errorf("DecodeHDR returned a %s that is not the %s of Decode", got, fx.typ)
+			}
+			want := fixtureMetadata[fx.name]
+			if !bytes.Equal(m.Color.ICCProfile, want.ICCProfile) || !bytes.Equal(m.Exif, want.Exif) || !bytes.Equal(m.XMP, want.XMP) {
+				t.Errorf("DecodeHDR returned the ICC profile %q, Exif %q and XMP %q, want %q, %q and %q",
+					m.Color.ICCProfile, m.Exif, m.XMP, want.ICCProfile, want.Exif, want.XMP)
+			}
+		})
+	}
+}
+
+// describeColor returns c with the values of its pointers, for an error
+// message.
+func describeColor(c Color) string {
+	s := fmt.Sprintf("{CICP:%+v", c.CICP)
+	if c.MasteringDisplay != nil {
+		s += fmt.Sprintf(" MasteringDisplay:%+v", *c.MasteringDisplay)
+	}
+	if c.ContentLightLevel != nil {
+		s += fmt.Sprintf(" ContentLightLevel:%+v", *c.ContentLightLevel)
+	}
+	return s + fmt.Sprintf(" ICCProfile:%q}", c.ICCProfile)
 }
 
 // TestDecodeAllSequences decodes each image sequence under testdata and

@@ -451,6 +451,24 @@ func TestReadErrors(t *testing.T) {
 		{"'pasp' 2:1", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, false, leaf("pasp", u32(2), u32(1))) }, "format", ""},
 		{"'pasp' 0:0", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, false, leaf("pasp", u32(0), u32(0))) }, "format", ""},
 		{"'pasp' too short", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, false, leaf("pasp", u32(1))) }, "format", ""},
+		{"'mdcv' too short", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("mdcv", testMDCVPayload[:mdcvSize-1]))
+		}, "format", ""},
+		{"'mdcv' too long", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("mdcv", testMDCVPayload, []byte{0}))
+		}, "format", ""},
+		{"two 'mdcv' properties", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("mdcv", testMDCVPayload))
+			tr.addProperty(t, 1, true, leaf("mdcv", make([]byte, mdcvSize)))
+		}, "format", ""},
+		{"'clli' too short", func(t *testing.T, tr *testTree) { tr.addProperty(t, 1, false, leaf("clli", u16(1))) }, "format", ""},
+		{"'clli' as a FullBox", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, false, leaf("clli", fullBox(0, 0), u16(1000), u16(400)))
+		}, "format", ""},
+		{"two 'clli' properties", func(t *testing.T, tr *testTree) {
+			tr.addProperty(t, 1, true, leaf("clli", u16(1000), u16(400)))
+			tr.addProperty(t, 1, false, leaf("clli", u16(1000), u16(400)))
+		}, "format", ""},
 		{"'clap' zero denominator", func(t *testing.T, tr *testTree) {
 			tr.addProperty(t, 1, true, leaf("clap", u32(1), u32(1), u32(1), u32(0), u32(0), u32(1), u32(0), u32(1)))
 		}, "format", ""},
@@ -644,7 +662,7 @@ func TestReadVariants(t *testing.T) {
 		}, nil},
 		{"properties Read skips", func(t *testing.T, tr *testTree) {
 			tr.addProperty(t, 1, false, leaf("abcd"))
-			tr.addProperty(t, 1, true, leaf("clli", u16(1000), u16(400)))
+			tr.addProperty(t, 1, true, leaf("cclv", []byte{0}))
 			tr.addProperty(t, 1, false, leaf("pasp", u32(1), u32(1)))
 			tr.addProperty(t, 1, false, leaf("a1lx", []byte{0, 0, 1, 0, 2, 0, 3}))
 			tr.addProperty(t, 1, false, leaf("ispe", fullBox(1, 0)))
@@ -652,6 +670,19 @@ func TestReadVariants(t *testing.T) {
 			tr.addProperty(t, 1, false, leaf("colr", []byte("nclc")))
 			tr.addProperty(t, 2, false, leaf("colr", []byte("garbage")))
 		}, nil},
+		{"HDR metadata", func(t *testing.T, tr *testTree) {
+			// Read understands 'mdcv' and 'clli' whether essential or
+			// not, and ignores those of the alpha image, whatever they
+			// hold.
+			tr.addProperty(t, 1, true, leaf("mdcv", testMDCVPayload))
+			tr.addProperty(t, 1, false, leaf("clli", u16(1000), u16(400)))
+			tr.addProperty(t, 2, true, leaf("mdcv", []byte{1}))
+			tr.addProperty(t, 2, false, leaf("clli"))
+			tr.addProperty(t, 2, false, leaf("clli"))
+		}, func(f *File) {
+			f.Primary.MasteringDisplay = &testMDCV
+			f.Primary.ContentLightLevel = &ContentLightLevel{MaxCLL: 1000, MaxFALL: 400}
+		}},
 		{"no 'pixi'", func(t *testing.T, tr *testTree) {
 			for _, n := range tr.find(t, "meta", "iprp", "ipco").kids {
 				if n.typ == "pixi" {

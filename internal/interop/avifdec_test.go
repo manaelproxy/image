@@ -30,6 +30,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -110,8 +111,149 @@ func TestAVIFDecodeFixtures(t *testing.T) {
 				return
 			}
 			checkAVIFDecode(t, data)
+			checkAVIFDecodeHDR(t, data)
 		})
 	}
+}
+
+// avifHDRVariants are the avifenc settings that TestAVIFDecodeHDR encodes
+// the corpus with: the PQ and HLG transfer characteristics with the
+// BT.2100 primaries and the BT.2020 non-constant luminance matrix at 10
+// bits, as HDR images are coded, with a content light level, at 8 bits,
+// in monochrome and in the limited range, PQ with the BT.709 primaries,
+// and the Display P3 primaries with the sRGB transfer function at 10
+// bits in the limited range.
+var avifHDRVariants = []struct {
+	name string
+	args []string
+}{
+	{"pq-10-bit-clli", []string{"-d", "10", "-y", "420", "--cicp", "9/16/9", "--clli", "1000,400"}},
+	{"hlg-10-bit", []string{"-d", "10", "-y", "420", "--cicp", "9/18/9"}},
+	{"pq-8-bit", []string{"-d", "8", "-y", "420", "--cicp", "9/16/9"}},
+	{"hlg-10-bit-monochrome", []string{"-d", "10", "-y", "400", "--cicp", "9/18/9"}},
+	{"pq-10-bit-limited", []string{"-d", "10", "-y", "420", "--cicp", "9/16/9", "-r", "limited"}},
+	{"pq-bt709", []string{"-d", "10", "-y", "420", "--cicp", "1/16/1"}},
+	{"display-p3-limited", []string{"-d", "10", "-y", "420", "--cicp", "12/13/1", "-r", "limited"}},
+}
+
+// TestAVIFDecodeHDR encodes the corpus with avifenc in each of
+// avifHDRVariants, with alpha where the image has it, and checks each
+// file as checkAVIFDecodeHDR does.
+func TestAVIFDecodeHDR(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		for _, v := range avifHDRVariants {
+			t.Run(c.Name+"/"+v.name, func(t *testing.T) {
+				data := avifencEncode(t, c.Image, append([]string{"-q", "75", "--qalpha", "75", "-s", "10"}, v.args...)...)
+				checkAVIFDecodeHDR(t, data)
+			})
+		}
+	}
+}
+
+// checkAVIFDecodeHDR checks that avif.DecodeHDR returns for data the
+// samples that avifdec decodes, and the colour description that avifdec
+// --info reports, and that avif.DecodeHDRConfig agrees. The samples are
+// those of the image that ycbcr.ToHDRImage converts avifdec's planes to,
+// or for a file that avif.Decode reads, which checkAVIFDecode checks
+// against avifdec, transformative properties included, the image that
+// Decode returns. Decode must return an UnsupportedError for PQ and HLG.
+func checkAVIFDecodeHDR(t *testing.T, data []byte) {
+	t.Helper()
+	got, err := avif.DecodeHDR(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("DecodeHDR: %v", err)
+	}
+	sdr, sdrErr := avif.Decode(bytes.NewReader(data))
+	switch tc := got.Color.CICP.TransferCharacteristics; {
+	case tc == ycbcr.PQ || tc == ycbcr.HLG:
+		var ue avif.UnsupportedError
+		if !errors.As(sdrErr, &ue) {
+			t.Errorf("Decode of transfer characteristics %d: %v, want an UnsupportedError", tc, sdrErr)
+		}
+		f, d := readAVIFDescription(t, data)
+		if len(f.Primary.Transforms) > 0 {
+			t.Fatal("an HDR file with transformative properties, which the test does not place")
+		}
+		want, err := planesTo(t, ycbcr.ToHDRImage, data, d, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sameImage(got.Pixels, want); err != nil {
+			t.Errorf("against avifdec: %v", err)
+		}
+	case sdrErr != nil:
+		t.Fatalf("Decode: %v", sdrErr)
+	default:
+		if err := sameImage(got.Pixels, sdr); err != nil {
+			t.Errorf("against Decode: %v", err)
+		}
+	}
+	info := avifdecColorInfo(t, data)
+	c := got.Color
+	if info.cicp != c.CICP || info.clli != fmt.Sprint(c.ContentLightLevel) || info.icc != len(c.ICCProfile) {
+		t.Errorf("DecodeHDR returned %+v, content light level %v and an ICC profile of %d bytes; avifdec --info reports %+v, %s and %d",
+			c.CICP, c.ContentLightLevel, len(c.ICCProfile), info.cicp, info.clli, info.icc)
+	}
+	cfg, err := avif.DecodeHDRConfig(bytes.NewReader(data))
+	b := got.Pixels.Bounds()
+	if err != nil || cfg.Width != b.Dx() || cfg.Height != b.Dy() || cfg.ColorModel != got.Pixels.ColorModel() || !reflect.DeepEqual(cfg.Color, c) {
+		t.Errorf("DecodeHDRConfig %+v, %v; want the size, model and colour of the HDRImage", cfg, err)
+	}
+}
+
+// avifColorInfo is the colour description that avifdec --info reports
+// of a still image: its code points and range, its content light level,
+// as fmt prints an *avif.ContentLightLevel, and the size of its ICC
+// profile, 0 for none.
+type avifColorInfo struct {
+	cicp avif.CICP
+	clli string
+	icc  int
+}
+
+// avifdecColorInfo runs avifdec --info on the still image data.
+func avifdecColorInfo(tb testing.TB, data []byte) avifColorInfo {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeFile(tb, dir, "in.avif", data)
+	out := string(avifdec.run(tb, dir, "--info", "in.avif"))
+	info := avifColorInfo{clli: fmt.Sprint((*avif.ContentLightLevel)(nil))}
+	field := func(name string) (string, bool) {
+		for _, line := range strings.Split(out, "\n") {
+			if k, v, ok := strings.Cut(strings.TrimSpace(line), ":"); ok && strings.TrimSpace(strings.TrimPrefix(k, "*")) == name {
+				return strings.TrimSpace(v), true
+			}
+		}
+		return "", false
+	}
+	code := func(name string) uint16 {
+		v, ok := field(name)
+		n, err := strconv.ParseUint(v, 10, 16)
+		if !ok || err != nil {
+			tb.Fatalf("avifdec --info reports no %s:\n%s", name, out)
+		}
+		return uint16(n)
+	}
+	info.cicp = avif.CICP{
+		ColorPrimaries:          code("Color Primaries"),
+		TransferCharacteristics: code("Transfer Char."),
+		MatrixCoefficients:      code("Matrix Coeffs."),
+	}
+	r, _ := field("Range")
+	info.cicp.FullRange = r == "Full"
+	if v, ok := field("CLLI"); ok {
+		var l avif.ContentLightLevel
+		if _, err := fmt.Sscanf(v, "%d, %d", &l.MaxCLL, &l.MaxFALL); err != nil {
+			tb.Fatalf("avifdec --info reports the CLLI %q: %v", v, err)
+		}
+		info.clli = fmt.Sprint(&l)
+	}
+	if v, _ := field("ICC Profile"); v != "Absent" {
+		if _, err := fmt.Sscanf(v, "Present (%d bytes)", &info.icc); err != nil {
+			tb.Fatalf("avifdec --info reports the ICC profile %q: %v", v, err)
+		}
+	}
+	return info
 }
 
 // avifSequenceVariants are the avifenc settings that

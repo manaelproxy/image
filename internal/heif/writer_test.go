@@ -106,6 +106,22 @@ func TestWriteRoundTrip(t *testing.T) {
 			f.Alpha.Transforms = []Transform{{Kind: MirrorTransform, Axis: 0}, {Kind: RotationTransform, Angle: 1}}
 			return f
 		}},
+		{"HDR metadata", func() *File {
+			f := testFile(true)
+			f.Primary.MasteringDisplay = &testMDCV
+			f.Primary.ContentLightLevel = &ContentLightLevel{MaxCLL: 1000, MaxFALL: 400}
+			return f
+		}},
+		{"largest HDR metadata", func() *File {
+			f := testFile(false)
+			f.Primary.MasteringDisplay = &MasteringDisplay{
+				Primaries:    [3][2]uint16{{0xffff, 0xffff}, {0xffff, 0xffff}, {0xffff, 0xffff}},
+				WhitePoint:   [2]uint16{0xffff, 0xffff},
+				MaxLuminance: 0xffffffff, MinLuminance: 0xffffffff,
+			}
+			f.Primary.ContentLightLevel = &ContentLightLevel{MaxCLL: 0xffff, MaxFALL: 0xffff}
+			return f
+		}},
 		{"largest size", func() *File {
 			f := testFile(true)
 			f.Primary.Width, f.Primary.Height = 1<<32-1, 1<<32-1
@@ -361,6 +377,8 @@ func TestWriteErrors(t *testing.T) {
 		}, "format"},
 		{"alpha not monochrome", func(f *File) { f.Alpha.Config = opaque420 }, "format"},
 		{"alpha with colour information", func(f *File) { f.Alpha.Color = &NCLX{} }, "format"},
+		{"alpha with a mastering display", func(f *File) { f.Alpha.MasteringDisplay = &testMDCV }, "format"},
+		{"alpha with a content light level", func(f *File) { f.Alpha.ContentLightLevel = &ContentLightLevel{} }, "format"},
 		{"alpha bit depth", func(f *File) { f.Alpha.Config.HighBitdepth = true }, "format"},
 		{"alpha size", func(f *File) { f.Alpha.Width++ }, "unsupported"},
 		{"premultiplied without alpha", func(f *File) {

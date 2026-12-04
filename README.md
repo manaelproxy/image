@@ -5,7 +5,7 @@
 
 Pure Go image codecs for WebP, AVIF, JPEG XL, animated PNG, HDR PNG and Ultra HDR JPEG, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, the `ultrahdr` package decodes and encodes Ultra HDR JPEG images, the `avif` package decodes and encodes still AVIF images, and the `jpegxl` package decodes and encodes still JPEG XL images. Nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, the `ultrahdr` package decodes and encodes Ultra HDR JPEG images, the `avif` package decodes and encodes still AVIF images and decodes HDR AVIF images, and the `jpegxl` package decodes and encodes still JPEG XL images. Nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
@@ -82,7 +82,7 @@ The encoders also run in one goroutine, as `cwebp` runs on one thread without `-
 
 ### AVIF
 
-The decoder is an AV1 Main profile decoder, because the AOMedia Patent License covers only a decoder that conforms to every non-optional part of the AV1 specification; see [PATENTS.md](PATENTS.md). The package exposes `Decode`, `DecodeConfig`, `DecodeFrameConfig` and `DecodeAll` on that basis, and registers `"avif"` with `image.RegisterFormat`.
+The decoder is an AV1 Main profile decoder, because the AOMedia Patent License covers only a decoder that conforms to every non-optional part of the AV1 specification; see [PATENTS.md](PATENTS.md). The package exposes `Decode`, `DecodeConfig`, `DecodeFrameConfig`, `DecodeAll`, `DecodeHDR` and `DecodeHDRConfig` on that basis, and registers `"avif"` with `image.RegisterFormat`.
 
 The decoder is judged conformant on the AV1 Main profile streams of the [Argon conformance suite](https://aomedia.org/av1-video-decoder-verification-tool/), version 2.1.1: it decodes all 977 streams of its `profile0_core`, `profile0_core_special`, `profile0_not_annexb`, `profile0_not_annexb_special` and `profile0_stress` sets to the reference MD5 of each. It does not implement large scale tile decoding, which the specification makes optional, so the suite's `profile0_large_scale_tile` sets are not run; PATENTS.md records this evidence and the sets left out.
 
@@ -92,7 +92,9 @@ The decoder is judged conformant on the AV1 Main profile streams of the [Argon c
 | Film grain synthesis                                     | Supported                 | Not in scope                                               |
 | Alpha auxiliary image                                    | Straight or premultiplied | Supported, lossless                                        |
 | Colour description (`colr` of type `nclx`)               | BT.709, BT.601, BT.2020   | sRGB or ICC profile, BT.601, full range                    |
-| HDR transfer functions (PQ, HLG)                         | Later                     | Later                                                      |
+| HDR transfer functions (PQ, HLG)                         | Supported, `DecodeHDR`    | Later                                                      |
+| HDR metadata (`mdcv`, `clli`)                            | Returned, `DecodeHDR`     | Later                                                      |
+| Linear light from sRGB, PQ or HLG                        | Supported, `Linear`       | —                                                          |
 | AV1 High profile (4:4:4), Professional profile (12-bit)  | Later                     | Not in scope                                               |
 | Grid (`grid`) derived images                             | Later                     | Not in scope                                               |
 | Transformative properties (`clap`, `irot`, `imir`)       | Supported                 | Not written                                                |
@@ -108,6 +110,8 @@ The decoder is judged conformant on the AV1 Main profile streams of the [Argon c
 `avif.Decode` returns exactly the image that `ycbcr.ToImage` converts the planes that `avifdec` decodes to, for the files that `avifenc` writes from the corpus at 8 and 10 bits, in 4:2:0 and monochrome, with each matrix, range and alpha, with film grain and with tiles, and with `--crop`, `--irot` and `--imir`, transformed as `avifdec` transforms the PNG files it writes, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
 `avif.DecodeAll` decodes an image sequence (AVIF Section 3) from its colour track, the first track of the handler type `pict` with AV1 samples, and the auxiliary track of the alpha type that refers to it (Section 4.1). Each sample is a temporal unit (AV1-ISOBMFF Section 2.4), decoded with the reference frames that the samples before it leave, and its one frame is returned as `avif.Decode` would return a still image of its samples, with the duration of the sample; the loop count comes from the edit list of the colour track, as `avifenc` writes it. It returns an `UnsupportedError` for a sequence it would otherwise misread, such as one of more than 65536 samples, with a `clap`, `irot` or `imir` box in the sample entry or a track matrix other than the identity, which no reference encoder writes, with a frame of another size than the sample entry, or with an alpha track whose samples differ from the colour track's in number or in duration, or whose edit list does; an edit list must present the whole media from its start at the normal rate, once or repeated. A track that breaks what AV1-ISOBMFF requires, such as a first sample that is not a sync sample, a sync sample without a sequence header and a shown key frame, a sequence header that changes, or a sample that outputs no frame, returns a `FormatError`.
+
+`avif.DecodeHDR` reads a still image of any transfer characteristics, the PQ and HLG of HDR among them, which `avif.Decode` rejects, and returns its pixels with the colour description and HDR metadata that describe them, as [HDR AVIF](#hdr-avif) describes. The `mdcv` and `clli` properties of the primary item are read and checked whatever function reads the file: each must be a box of the size of its fields, 24 and 4 bytes, as AVIF Section 9.1.2 gives them no version, and an item may have at most one of each, or the file returns a `FormatError`; an essential one is understood, and those of an alpha image are ignored, as its colour information is.
 
 `avif.DecodeAll` returns the frames, durations and loop count that `avifdec` decodes and reports for the files that `avifenc` writes from the sequences of the corpus, at 8 and 10 bits, in 4:2:0 and monochrome, with alpha, premultiplied or not, with several key frames, and with finite and infinite repetition, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
@@ -343,7 +347,7 @@ The colour description that applies is that of the `colr` property of the image 
 
 The conversion inverts the equations of ITU-T H.273, Section 8.3, for BT.709, BT.601 and BT.2020 non-constant luminance in either range, and each pixel takes the chroma sample that covers it, as `image/color` reads `*image.YCbCr`. The colour primaries and transfer characteristics are not converted, so the values are those that the file codes.
 
-`Decode` returns an `UnsupportedError` rather than colours it would misread: the PQ and HLG transfer characteristics, other matrices such as YCgCo, ICtCp and the constant luminance ones, and 12-bit, 4:4:4 and 4:2:2 samples.
+`Decode` returns an `UnsupportedError` rather than colours it would misread: the PQ and HLG transfer characteristics, which `avif.DecodeHDR` returns in the same types, other matrices such as YCgCo, ICtCp and the constant luminance ones, and 12-bit, 4:4:4 and 4:2:2 samples.
 
 `avif.Encode` chooses the bit depth from the type of the image, as `image/png` does, so that `Decode` gives back the type of image it was given: `*image.Gray16`, `*image.NRGBA64` and `*image.RGBA64` are coded at 10 bits and returned as `*image.Gray16` and `*image.NRGBA64`, the colour of an `*image.RGBA64` divided by its alpha, and every other type at 8 bits.
 
@@ -547,16 +551,35 @@ A 16-bit image is not taken for an HDR one. `Color.Space` returns the primaries 
 
 `PQImage` and `HLGImage` encode a `LinearImage` as `PQ` and `HLG` do and return it as an `Image` with the `cICP` chunk of its primaries and transfer function, in full range, with the number of samples they clipped; a caller that knows the mastering display or the light levels of the content adds `mDCV` or `cLLI` to it.
 
+### HDR AVIF
+
+The `avif` package reads HDR images through functions of its own besides `Decode`, as `hdrpng` does, since an HDR image is its samples and the colour description that says how to read them, and `Decode` rejects the PQ and HLG transfer characteristics rather than return signal values that a caller would take for SDR pixels:
+
+```go
+func DecodeHDR(r io.Reader) (*HDRImage, error)
+func DecodeHDRConfig(r io.Reader) (HDRConfig, error)
+func (c *Color) Space() (Primaries, Transfer, error)
+func (m *HDRImage) Linear(white, peak float64) (*LinearImage, error)
+```
+
+`HDRImage.Pixels` is the image that `avif.Decode` returns for the samples, of the types under [Image types](#image-types), with the alpha auxiliary image and the transformative properties applied: the non-linear signal converted from Y′CbCr to R′G′B′ in the full range, at 10 bits in an `*image.NRGBA64`, `*image.RGBA64` or `*image.Gray16` for a 10-bit image. `HDRImage.Color` holds the colour description as the file codes it: `CICP`, the code points of the `nclx` `colr` property, or of the sequence header when there is none, as `Decode` takes them; `MasteringDisplay` and `ContentLightLevel`, the `mdcv` and `clli` properties, in the units of their fields, those of the SEI messages of ITU-T H.265, so that nothing is rounded, with the primaries of `mdcv` in the order coded; and the ICC profile. `Exif` and `XMP` are those that `avif.DecodeAll` returns. `HDRConfig` is the colour model and size of the `Pixels`, the size of the frame, which bounds what `DecodeHDR` allocates as `DecodeFrameConfig` reports it for `Decode`, and the same `Color`.
+
+A 10-bit image is not taken for an HDR one. `Color.Space` returns BT.709, Display P3 or BT.2100 primaries (colour primaries 1, 12 and 9 of ITU-T H.273) with the sRGB, PQ or HLG transfer function (transfer characteristics 13, 16 and 18), and `Transfer.HDR` reports whether that is PQ or HLG. An ICC profile, and any other code point, the unspecified 2 and the BT.709 and BT.2020 transfer characteristics among them, return an `UnsupportedError` rather than being taken for sRGB. The matrix coefficients and range describe the coding of the samples, which `DecodeHDR` undoes, so samples of the limited range are converted as those of the full range are.
+
+`HDRImage.Linear` converts the `Pixels` to a `LinearImage`, whose methods, `ConvertPrimaries`, `ToneMap`, `SRGB`, `PQ` and `HLG`, are those of `hdrpng.LinearImage`, under [HDR colour](#hdr-colour). The `mdcv` and `clli` metadata are returned, not applied; a caller that tone-maps can take its headroom from them. Writing HDR AVIF images is [#389](https://github.com/manaelproxy/image/issues/389).
+
+`avif.DecodeHDR` returns exactly the samples and the colour description that `avifdec` decodes, for the files that `avifenc` writes from the corpus with the PQ, HLG and sRGB transfer characteristics, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
+
 ### HDR colour
 
-The colour handling that HDR renditions share, whatever format holds them, is in `internal/hdrcolor`, which `ultrahdr.LinearImage` and `hdrpng.LinearImage` expose and which every native HDR codec is meant to use. It is written from ITU-R BT.2100, BT.709 and Report ITU-R BT.2408, CSS Color Module Level 4, ITU-T T.871 and, for its tone curve, Reinhard et al. (2002), as CONTRIBUTING.md lists under "HDR colour". A `LinearImage` has these semantics:
+The colour handling that HDR renditions share, whatever format holds them, is in `internal/hdrcolor`, which `ultrahdr.LinearImage`, `hdrpng.LinearImage` and `avif.LinearImage` expose and which every native HDR codec is meant to use. It is written from ITU-R BT.2100, BT.709 and Report ITU-R BT.2408, CSS Color Module Level 4, ITU-T T.871 and, for its tone curve, Reinhard et al. (2002), as CONTRIBUTING.md lists under "HDR colour". A `LinearImage` has these semantics:
 
 - Samples are linear light, relative to SDR white, which is 1.0, and to one of three sets of primaries, BT.709, Display P3 and BT.2100, all with the D65 white point. Other primaries are rejected with an error. PQ and HLG carry absolute luminance, so `PQ`, `HLG`, `FromPQ` and `FromHLG` take the luminance of SDR white, usually `ReferenceWhite`, 203 cd/m², the HDR Reference White of BT.2100 and BT.2408; `HLG` and `FromHLG` also take the nominal peak of the display that the HLG OOTF renders for, usually 1000 cd/m².
 - Nothing happens implicitly. `ConvertPrimaries` converts the gamut by a matrix in linear light and keeps colours outside the new gamut as samples below 0 or above white; `ToneMap` compresses luminance into the range of SDR without clipping; `SRGB`, `PQ` and `HLG` clip to what their signal carries and return how many samples they clipped. The SDR rendition of an HDR image is `ToneMap`, then `ConvertPrimaries` to the SDR primaries, then `SRGB`.
 - `ToneMap(headroom)` applies the global operator of Reinhard et al. (2002) to the luminance of each pixel, `Y·(1 + Y/headroom²)/(1 + Y)`, and scales its channels with it, which keeps its chromaticity; the peak, `headroom` times SDR white, becomes white. The curve is the same for every image and adapts to no display or metadata. libultrahdr applies the same curve to the greatest channel instead, which PATENTS.md explains this package does not.
 - A sample that is NaN or infinite is an error, not a colour. `ConvertPrimaries` and `ToneMap` check every sample, and every result, before changing any, so that an error leaves the image as it was.
 - Samples are computed in float64 and stored as float32; the encoders quantise to 16 bits, and `FromPQ` and `FromHLG` invert them to within that.
-- A `LinearImage` has no alpha. `FromPQ`, `FromHLG` and the conversion of an SDR image take the colour of each pixel without its alpha, the stored colour of an `*image.NRGBA` or `*image.NRGBA64` and the colour divided out of a premultiplied image otherwise, and the encoders return opaque images.
+- A `LinearImage` has no alpha. `FromPQ`, `FromHLG` and the conversion of an SDR image take the colour of each pixel without its alpha, the stored colour of an `*image.NRGBA`, `*image.NRGBA64` or `*image.NYCbCrA` and the colour divided out of a premultiplied image otherwise, and the encoders return opaque images.
 
 ### Resource limits
 
@@ -615,6 +638,8 @@ The tests check the 24 bytes and the 512 KiB on frames that use superres, loop r
 A file of a few hundred bytes can declare a frame of 2<sup>26</sup> luma samples, which `avif.Decode` would take up to 4.5 GiB to decode. A caller decoding untrusted input therefore limits the bytes it reads, counting that limit twice, for the file and the copies of its data, and checks the size of the frame from `DecodeFrameConfig`, rounded up, against its budget at 64 bytes per pixel and 5 MiB before calling `Decode`, giving it the bytes that `DecodeFrameConfig` read, as the package example shows.
 
 `avif.DecodeAll` reads, checks and allocates what `avif.Decode` does for a still file, with the same limits, and copies besides the ICC profile, Exif and XMP of the file, each of which it checks against the bound of 16 MiB before it allocates anything for it. These copies count among those that add up to no more than the file, so a caller budgets `DecodeAll` of a still file as it budgets `Decode`.
+
+`avif.DecodeHDR` reads, checks and allocates what `avif.DecodeAll` does for a still file, and `avif.DecodeHDRConfig` what `DecodeFrameConfig` does with the copy of the ICC profile, so a caller budgets `DecodeHDR` by the frame that `DecodeHDRConfig` reports as it budgets `Decode` by that of `DecodeFrameConfig`, which returns an `UnsupportedError` for PQ and HLG. `HDRImage.Linear` allocates 12 bytes for each pixel of the image, the size after the transformative properties that `DecodeHDRConfig` also reports, and nothing else in proportion to it, and returns an `UnsupportedError` before it reads a pixel for an image whose samples would take more bytes than an `int` counts.
 
 For an image sequence, `avif.DecodeAll` reads and checks the sample tables before it decodes a frame: it returns an `UnsupportedError` for more than 65536 samples, and a `FormatError` for samples that lie outside the file or overlap, so that the same bytes are not decoded twice. It then decodes the frames one by one and holds every frame it returns, besides what `avif.Decode` allocates for one frame and up to eight reference frames for the colour track and the alpha track each. A sample of a few bytes can show a frame again, so a small file can still make it return many frames of the size of its sample entry, and `avif.DecodeFrameConfig` returns an `UnsupportedError` for a sequence, so a caller has, until [#384](https://github.com/manaelproxy/image/issues/384), no way to bound that work before it calls `DecodeAll`.
 

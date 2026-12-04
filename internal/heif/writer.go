@@ -241,6 +241,13 @@ func itemProperties(f *File) (props [][]byte, assocs [][]itemAssociation) {
 		if icc := f.Metadata.ICCProfile; !alpha && len(icc) != 0 {
 			as = add(as, appendBox(nil, "colr", []byte("prof"), icc), false)
 		}
+		if d := m.MasteringDisplay; d != nil {
+			as = add(as, appendBox(nil, "mdcv", appendMDCV(nil, d)), false)
+		}
+		if l := m.ContentLightLevel; l != nil {
+			p := binary.BigEndian.AppendUint16(nil, l.MaxCLL)
+			as = add(as, appendBox(nil, "clli", binary.BigEndian.AppendUint16(p, l.MaxFALL)), false)
+		}
 		if alpha {
 			auxC := append(fullBox(0, 0), AlphaAuxType+"\x00"...)
 			as = add(as, appendBox(nil, "auxC", auxC), false)
@@ -286,6 +293,19 @@ func appendNCLX(dst []byte, n *NCLX) []byte {
 		return append(dst, 0x80)
 	}
 	return append(dst, 0)
+}
+
+// appendMDCV appends the payload of an 'mdcv' property (ISO/IEC
+// 14496-12, MasteringDisplayColourVolumeBox).
+func appendMDCV(dst []byte, m *MasteringDisplay) []byte {
+	for _, p := range m.Primaries {
+		dst = binary.BigEndian.AppendUint16(dst, p[0])
+		dst = binary.BigEndian.AppendUint16(dst, p[1])
+	}
+	dst = binary.BigEndian.AppendUint16(dst, m.WhitePoint[0])
+	dst = binary.BigEndian.AppendUint16(dst, m.WhitePoint[1])
+	dst = binary.BigEndian.AppendUint32(dst, m.MaxLuminance)
+	return binary.BigEndian.AppendUint32(dst, m.MinLuminance)
 }
 
 // appendTransform appends a 'clap', 'irot' or 'imir' property.

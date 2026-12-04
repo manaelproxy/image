@@ -27,6 +27,7 @@ import (
 	"image/color"
 	"io"
 	"log"
+	"os"
 
 	"manael.org/x/image/avif"
 )
@@ -115,6 +116,57 @@ func Example_untrustedInput() {
 	}
 	fmt.Printf("%T %v\n", m, m.Bounds())
 	// Output: *image.Gray (0,0)-(40,30)
+}
+
+// DecodeHDR reads an image of the PQ or HLG transfer characteristics,
+// which Decode rejects, with its colour description and HDR metadata.
+// DecodeHDRConfig reports the size of the frame first, which a program
+// checks against its budget as it checks that of DecodeFrameConfig
+// before Decode. The SDR rendition is made step by step: Linear converts
+// the signal to linear light, ToneMap compresses it from the peak that
+// the content light level gives, ConvertPrimaries takes it to the
+// primaries of sRGB, and SRGB encodes it, clipping what remains outside
+// the gamut.
+func ExampleDecodeHDR() {
+	data, err := os.ReadFile("testdata/pq-alpha-clli.avif")
+	if err != nil {
+		log.Fatal(err)
+	}
+	c, err := avif.DecodeHDRConfig(bytes.NewReader(data))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if c.FrameWidth*c.FrameHeight > 4096*4096 {
+		log.Fatalf("frame of %dx%d pixels is over the limit", c.FrameWidth, c.FrameHeight)
+	}
+	m, err := avif.DecodeHDR(bytes.NewReader(data))
+	if err != nil {
+		log.Fatal(err)
+	}
+	p, tf, err := m.Color.Space()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%T %v, %v %v, HDR %t, MaxCLL %d cd/m²\n", m.Pixels, m.Pixels.Bounds(), p, tf, tf.HDR(), m.Color.ContentLightLevel.MaxCLL)
+
+	l, err := m.Linear(avif.ReferenceWhite, avif.DefaultHLGPeak)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := l.ToneMap(float64(m.Color.ContentLightLevel.MaxCLL) / avif.ReferenceWhite); err != nil {
+		log.Fatal(err)
+	}
+	if err := l.ConvertPrimaries(avif.BT709); err != nil {
+		log.Fatal(err)
+	}
+	sdr, _, err := l.SRGB()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%T %v\n", sdr, sdr.Bounds())
+	// Output:
+	// *image.NRGBA64 (0,0)-(128,96), BT.2100 PQ, HDR true, MaxCLL 1000 cd/m²
+	// *image.RGBA64 (0,0)-(128,96)
 }
 
 // Importing the package registers the "avif" format, so image.Decode

@@ -91,10 +91,14 @@ func YCbCrToRGB(y, cb, cr uint8) (r, g, b float64) {
 // and so do FromPQ and FromHLG.
 //
 // A *image.YCbCr, as image/jpeg returns, is converted to RGB without
-// rounding to 8 bits first; see YCbCrToRGB.
+// rounding to 8 bits first; see YCbCrToRGB. So is the colour of an
+// *image.NYCbCrA, which is not premultiplied.
 func FromSRGB(src image.Image, p Primaries) (*Image, error) {
 	if src == nil || src.Bounds().Empty() {
 		return nil, errors.New("hdrcolor: empty image")
+	}
+	if s, ok := src.(*image.NYCbCrA); ok {
+		src = &s.YCbCr
 	}
 	if !p.Valid() {
 		return nil, fmt.Errorf("hdrcolor: unknown primaries %d", p)
@@ -171,12 +175,16 @@ func CheckNits(name string, v float64) error {
 }
 
 // straight returns the colour of the pixel at (x, y) of src without its
-// alpha: the stored colour of an *image.NRGBA or *image.NRGBA64, whose
-// colour is not premultiplied, and otherwise the colour that
-// color.NRGBA64Model divides out of the premultiplied one, which a
-// transparent pixel has none of.
+// alpha: the stored colour of an *image.NRGBA, *image.NRGBA64 or
+// *image.NYCbCrA, whose colour is not premultiplied, and otherwise the
+// colour that color.NRGBA64Model divides out of the premultiplied one,
+// which a transparent pixel has none of.
 func straight(src image.Image, x, y int) color.NRGBA64 {
 	switch s := src.(type) {
+	case *image.NYCbCrA:
+		c := s.NYCbCrAAt(x, y)
+		r, g, b, _ := c.YCbCr.RGBA()
+		return color.NRGBA64{uint16(r), uint16(g), uint16(b), uint16(c.A) * 0x101}
 	case *image.NRGBA:
 		c := s.NRGBAAt(x, y)
 		return color.NRGBA64{uint16(c.R) * 0x101, uint16(c.G) * 0x101, uint16(c.B) * 0x101, uint16(c.A) * 0x101}

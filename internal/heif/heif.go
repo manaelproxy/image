@@ -194,6 +194,12 @@ type Image struct {
 	// Color is the 'nclx' colour information, or nil if there is none.
 	// It is always nil for an alpha image.
 	Color *NCLX
+	// MasteringDisplay is the 'mdcv' property and ContentLightLevel the
+	// 'clli' property, each nil if there is none. Both are always nil for
+	// an alpha image, whose HDR metadata Read ignores as it ignores its
+	// colour information.
+	MasteringDisplay  *MasteringDisplay
+	ContentLightLevel *ContentLightLevel
 	// Transforms are the transformative properties in the order of
 	// their association, which is the order they are applied in.
 	Transforms []Transform
@@ -304,6 +310,39 @@ type NCLX struct {
 	FullRange               bool
 }
 
+// MasteringDisplay is the payload of an 'mdcv' property (ISO/IEC
+// 14496-12, MasteringDisplayColourVolumeBox): the colour volume of the
+// display that the content was mastered on, in the fields and units of
+// the mastering display colour volume SEI message of ITU-T H.265, Annex
+// D, from SMPTE ST 2086.
+type MasteringDisplay struct {
+	// Primaries are display_primaries_x and display_primaries_y of each
+	// primary, in the order coded, in units of 0.00002.
+	Primaries [3][2]uint16
+	// WhitePoint is white_point_x and white_point_y, in units of
+	// 0.00002.
+	WhitePoint [2]uint16
+	// MaxLuminance and MinLuminance are
+	// max_display_mastering_luminance and
+	// min_display_mastering_luminance, in units of 0.0001 cd/m².
+	MaxLuminance, MinLuminance uint32
+}
+
+// mdcvSize is the size of the payload of an 'mdcv' property.
+const mdcvSize = 3*2*2 + 2*2 + 2*4
+
+// ContentLightLevel is the payload of a 'clli' property (ISO/IEC
+// 14496-12, ContentLightLevelBox), in the fields and units of the
+// content light level information SEI message of ITU-T H.265, Annex D.
+type ContentLightLevel struct {
+	// MaxCLL is max_content_light_level and MaxFALL
+	// max_pic_average_light_level, in cd/m².
+	MaxCLL, MaxFALL uint16
+}
+
+// clliSize is the size of the payload of a 'clli' property.
+const clliSize = 2 * 2
+
 // TransformKind identifies a transformative property.
 type TransformKind uint8
 
@@ -405,6 +444,9 @@ func checkImage(m *Image, alpha bool) error {
 		}
 		if m.Color != nil {
 			return FormatError("alpha image with colour information")
+		}
+		if m.MasteringDisplay != nil || m.ContentLightLevel != nil {
+			return FormatError("alpha image with HDR metadata")
 		}
 	}
 	return nil
