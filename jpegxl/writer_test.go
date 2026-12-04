@@ -28,6 +28,7 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"strconv"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -324,12 +325,13 @@ func (w *countWriter) Write(p []byte) (int, error) {
 // anything.
 func TestEncodeErrors(t *testing.T) {
 	small := image.NewGray(image.Rect(0, 0, 2, 2))
-	for _, c := range []struct {
+	type errorCase struct {
 		name string
 		m    image.Image
 		o    *Options
 		want error
-	}{
+	}
+	cases := []errorCase{
 		{"nil", nil, nil, FormatError("nil image")},
 		{"empty", image.NewRGBA(image.Rect(3, 3, 3, 9)), nil, FormatError("image of no pixels")},
 		{"wide", hugeImage{image.Rect(0, 0, maxDimension+1, 1)}, nil, UnsupportedError("image size 262145x1 beyond the size that level 5 allows")},
@@ -341,7 +343,15 @@ func TestEncodeErrors(t *testing.T) {
 		{"icc-large", small, &Options{Lossless: true, ICCProfile: make([]byte, maxMetadataSize+1)}, UnsupportedError("ICC profile of 16777217 bytes, more than 16 MiB")},
 		{"exif-large", small, &Options{Exif: append([]byte("II*\x00"), make([]byte, maxMetadataSize-3)...)}, UnsupportedError("Exif of 16777217 bytes, more than 16 MiB")},
 		{"xmp-large", small, &Options{XMP: make([]byte, maxMetadataSize+1)}, UnsupportedError("XMP of 16777217 bytes, more than 16 MiB")},
-	} {
+	}
+	if strconv.IntSize == 32 {
+		// An image within level 5 of more samples than an int of 32 bits
+		// counts the bytes of, rejected before a pixel is read.
+		big := hugeImage{image.Rect(0, 0, 1<<14, 1<<13)}
+		want := UnsupportedError("image too large for the address space")
+		cases = append(cases, errorCase{"address-space-lossy", big, nil, want}, errorCase{"address-space-lossless", big, &Options{Lossless: true}, want})
+	}
+	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			var w countWriter
 			if err := Encode(&w, c.m, c.o); err != c.want {

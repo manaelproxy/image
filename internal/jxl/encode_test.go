@@ -29,6 +29,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -299,6 +300,16 @@ func (m bigImage) ColorModel() color.Model { return color.RGBAModel }
 func (m bigImage) Bounds() image.Rectangle { return m.r }
 func (m bigImage) At(x, y int) color.Color { panic("pixel read") }
 
+// addressSpaceImage is within the size that level 5 allows, but has more
+// samples than maxImageSamples, which only an int of 32 bits reaches, so
+// that EncodeImage and EncodeLossyImage return errAddressSpace before
+// they read a pixel: 2^27 pixels of four samples of 4 bytes.
+var addressSpaceImage = bigImage{image.Rect(0, 0, 1<<14, 1<<13)}
+
+// errAddressSpace is the error for an image of more samples than
+// maxImageSamples.
+var errAddressSpace = UnsupportedError("image too large for the address space")
+
 // failingWriter fails every write.
 type failingWriter struct{}
 
@@ -308,12 +319,13 @@ func (failingWriter) Write([]byte) (int, error) { return 0, errWrite }
 
 func TestEncodeImageErrors(t *testing.T) {
 	px := image.NewNRGBA(image.Rect(0, 0, 3, 2))
-	cases := []struct {
+	type errorCase struct {
 		name string
 		m    image.Image
 		opts *ModularOptions
 		want error
-	}{
+	}
+	cases := []errorCase{
 		{name: "nil", m: nil, want: errEmptyImage},
 		{name: "empty", m: image.NewNRGBA(image.Rect(4, 4, 4, 9)), want: errEmptyImage},
 		{name: "inverted", m: bigImage{image.Rectangle{image.Pt(5, 5), image.Pt(1, 9)}}, want: errEmptyImage},
@@ -322,6 +334,9 @@ func TestEncodeImageErrors(t *testing.T) {
 		{name: "too-many-pixels", m: bigImage{image.Rect(0, 0, 1<<14+1, 1<<14)}, want: errBeyondLevel5},
 		{name: "uniform", m: image.NewUniform(color.White), want: errBeyondLevel5},
 		{name: "group-size", m: px, opts: &ModularOptions{GroupDim: 64}},
+	}
+	if strconv.IntSize == 32 {
+		cases = append(cases, errorCase{name: "address-space", m: addressSpaceImage, want: errAddressSpace})
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -634,11 +649,12 @@ func TestEncodeLossyImageQuality(t *testing.T) {
 }
 
 func TestEncodeLossyImageErrors(t *testing.T) {
-	cases := []struct {
+	type errorCase struct {
 		name string
 		m    image.Image
 		want error
-	}{
+	}
+	cases := []errorCase{
 		{name: "nil", m: nil, want: errEmptyImage},
 		{name: "empty", m: image.NewNRGBA(image.Rect(4, 4, 4, 9)), want: errEmptyImage},
 		{name: "inverted", m: bigImage{image.Rectangle{image.Pt(5, 5), image.Pt(1, 9)}}, want: errEmptyImage},
@@ -646,6 +662,9 @@ func TestEncodeLossyImageErrors(t *testing.T) {
 		{name: "too-high", m: bigImage{image.Rect(-1, -1, 0, 1<<18)}, want: errBeyondLevel5},
 		{name: "too-many-pixels", m: bigImage{image.Rect(0, 0, 1<<14+1, 1<<14)}, want: errBeyondLevel5},
 		{name: "uniform", m: image.NewUniform(color.White), want: errBeyondLevel5},
+	}
+	if strconv.IntSize == 32 {
+		cases = append(cases, errorCase{name: "address-space", m: addressSpaceImage, want: errAddressSpace})
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

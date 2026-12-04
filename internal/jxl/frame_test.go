@@ -783,6 +783,55 @@ func TestFrameSectionsPastEnd(t *testing.T) {
 	}
 }
 
+// TestFrameSectionsPast32Bits checks five sections, each of one byte in
+// the codestream, whose sizes add up to more than 2^31 or 2^32 bytes,
+// which an int of 32 bits would turn negative or truncate: twice the
+// largest size, four times it, and sums of 2^31 + 5 and 2^32 + 5, the
+// latter of which a sum truncated to 32 bits takes for the 5 bytes that
+// are there. Sizes of 1 each, which the codestream holds, are read.
+func TestFrameSectionsPast32Bits(t *testing.T) {
+	g := gray()
+	f := defaultFrameHeader(&g.Metadata, g.Size)
+	f.Encoding = Modular
+	f.GroupSizeShift = 0
+	f.CustomSizeOrOrigin = true
+	f.Width, f.Height = 256, 1
+	if d := f.dimensions(); tocEntries(&d, f.Passes.NumPasses) != 5 {
+		t.Fatalf("%d sections, want 5", tocEntries(&d, f.Passes.NumPasses))
+	}
+	head := encodeHeaders(g)
+	h, err := ParseHeaders(head, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const most = maxSectionSize
+	for _, sizes := range [][]uint32{
+		{1, 1, 1, 1, 1},
+		{most, most, 1, 1, 1},
+		{most, most, most, most, 1},
+		{1, most, 1<<31 + 2 - most, 1, 1},
+		{1, most, most, most, 1<<32 + 4 - 3*most},
+	} {
+		var w bitWriter
+		w.frameHeader(&f, &h.Metadata, g.Size)
+		w.toc(sizes...)
+		in := append(append(slices.Clip(head), w.b...), 0, 1, 2, 3, 4)
+		var sum uint64
+		for _, s := range sizes {
+			sum += uint64(s)
+		}
+		fr, err := ParseFrame(in, h.Len, h, 5)
+		switch {
+		case sum == 5 && err != nil:
+			t.Errorf("sections of 1 byte: %v", err)
+		case sum == 5 && fr.End != len(in):
+			t.Errorf("sections of 1 byte end at %d, want %d", fr.End, len(in))
+		case sum != 5 && err != io.ErrUnexpectedEOF:
+			t.Errorf("sections of %v bytes, %d in all: %v", sizes, sum, err)
+		}
+	}
+}
+
 func TestFramePadding(t *testing.T) {
 	g := gray()
 	f := defaultFrameHeader(&g.Metadata, g.Size)
