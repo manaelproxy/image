@@ -6,6 +6,13 @@ on:
   push:
     branches: [main]
 
+# A new push to a pull request cancels the run of the commit it replaces.
+# Each push to main has a group of its own, so that no run on main is
+# cancelled, or left pending behind another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Production code is portable Go, so every job builds without cgo.
   CGO_ENABLED: 0
