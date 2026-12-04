@@ -32,7 +32,8 @@
 // 'idat', and resolves from them the primary item and the alpha auxiliary
 // image that refers to it (Section 4.1). It returns, for each, the
 // dimensions from 'ispe', the AV1 configuration from 'av1C', the colour
-// description from an 'nclx' 'colr' box, the transformative properties
+// description from an 'nclx' 'colr' box, the HDR metadata of the 'mdcv'
+// and 'clli' properties, the transformative properties
 // 'clap', 'irot' and 'imir' in their order of association, and the item
 // data, which is the AV1 image item data of Section 2.1.
 //
@@ -55,11 +56,16 @@
 // them essential, in which case it returns an UnsupportedError, as HEIF
 // requires of a reader that does not understand an essential property.
 // Descriptive properties that AVIF Section 9.1.2 lists and that change no
-// pixel, such as the HDR metadata 'clli' and 'mdcv', are understood to
-// need no processing, and are skipped even when essential. A colour
-// description of the alpha image is ignored, as Section 4.1 requires. A
-// 'pixi' property, which Section 9.1.1 requires but earlier writers
-// omitted, is checked against 'av1C' when it is present.
+// pixel, such as 'cclv' and 'amve', are understood to need no processing,
+// and are skipped even when essential. The 'mdcv' and 'clli' properties
+// are read, whether essential or not: Section 9.1.2 gives them no
+// version, so each must be a plain box of the size of its fields, 24 and
+// 4 bytes, and an item may have at most one of each, as of every other
+// property it reads. A colour description of the alpha image is
+// ignored, as Section 4.1 requires, and so are its 'mdcv' and 'clli'
+// properties, which describe a colour that it does not have. A 'pixi'
+// property, which Section 9.1.1 requires but earlier writers omitted, is
+// checked against 'av1C' when it is present.
 //
 // Read does not apply the transformative properties, does not check the
 // AV1 configuration against the sequence header in the item data, and
@@ -147,7 +153,8 @@
 //
 // Write writes a File as a single primary AV1 image item and an optional
 // alpha auxiliary image, with the minimum set of boxes of Section 9.1.1
-// and a 'colr' box when the File has a colour description. The metadata
+// and a 'colr' box when the File has a colour description, and 'mdcv'
+// and 'clli' properties when it has HDR metadata. The metadata
 // of the File is written where Read finds it: the ICC profile in a 'colr'
 // box of colour_type 'prof' of the primary item, and the Exif and XMP in
 // an 'Exif' item with an exif_tiff_header_offset of 0 and a 'mime' item

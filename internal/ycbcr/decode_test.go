@@ -27,6 +27,7 @@ import (
 	"image/color"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"testing"
 )
 
@@ -527,7 +528,72 @@ func TestToImageErrors(t *testing.T) {
 			case cmErr != err:
 				t.Errorf("ColorModel: %v, %v; want the error %v", cm, cmErr, err)
 			}
+			// ToHDRImage converts PQ and HLG, and returns the error of
+			// ToImage for the rest.
+			hm, hErr := ToHDRImage(tc.p, tc.d, tc.alpha, false)
+			switch tc.d.TransferCharacteristics {
+			case PQ, HLG:
+				if hErr != nil {
+					t.Errorf("ToHDRImage: %v", hErr)
+				}
+			default:
+				if hErr != err {
+					t.Errorf("ToHDRImage: %T, %v; want the error %v", hm, hErr, err)
+				}
+			}
 		})
+	}
+}
+
+// TestToHDRImage checks that ToHDRImage converts the samples of PQ and
+// HLG, of every kind of image, as ToImage converts the same samples
+// described as sRGB, and that HDRColorModel returns the model of the
+// image.
+func TestToHDRImage(t *testing.T) {
+	rng := rand.New(rand.NewPCG(5, 6))
+	for _, tc := range []struct {
+		name          string
+		bitDepth      int
+		mono          bool
+		alpha         bool
+		premultiplied bool
+		d             Description
+	}{
+		{"8-bit BT.601 full range", 8, false, false, false, Description{MatrixCoefficients: BT601, FullRange: true}},
+		{"8-bit BT.601 full range with alpha", 8, false, true, false, Description{MatrixCoefficients: BT601, FullRange: true}},
+		{"8-bit monochrome", 8, true, false, false, Description{MatrixCoefficients: BT2020NCL}},
+		{"10-bit BT.2020 limited range", 10, false, false, false, Description{MatrixCoefficients: BT2020NCL}},
+		{"10-bit BT.2020 full range premultiplied", 10, false, true, true, Description{MatrixCoefficients: BT2020NCL, FullRange: true}},
+		{"10-bit monochrome", 10, true, false, false, Description{MatrixCoefficients: BT2020NCL, FullRange: true}},
+	} {
+		for _, tf := range []uint16{PQ, HLG} {
+			t.Run(fmt.Sprintf("%s TC %d", tc.name, tf), func(t *testing.T) {
+				p := randomPlanes(newPlanes(9, 7, tc.bitDepth, tc.mono), rng)
+				var a *Planes
+				if tc.alpha {
+					a = randomPlanes(newPlanes(9, 7, tc.bitDepth, true), rng)
+				}
+				d := tc.d
+				d.ColourPrimaries, d.TransferCharacteristics = 9, tf
+				got, err := ToHDRImage(p, d, a, tc.premultiplied)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sdr := d
+				sdr.ColourPrimaries, sdr.TransferCharacteristics = 1, 13
+				want, err := ToImage(p, sdr, a, tc.premultiplied)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("ToHDRImage returned a %T that differs from the %T of ToImage", got, want)
+				}
+				m, err := HDRColorModel(p, d, a, tc.premultiplied)
+				if err != nil || m != got.ColorModel() {
+					t.Errorf("HDRColorModel: %v, %v; want %v", m, err, got.ColorModel())
+				}
+			})
+		}
 	}
 }
 

@@ -140,6 +140,21 @@ var opaque420 = AV1Config{SeqLevelIdx0: 4, ChromaSubsamplingX: true, ChromaSubsa
 // mono8 is the configuration of its alpha image.
 var mono8 = AV1Config{SeqLevelIdx0: 4, Monochrome: true, ChromaSubsamplingX: true, ChromaSubsamplingY: true}
 
+// testMDCV is the mastering display of BT.2020 primaries, coded in the
+// order green, blue, red that ITU-T H.265 recommends, with the D65 white
+// point and a luminance from 0.005 to 1000 cd/m², and testMDCVPayload
+// the payload of its 'mdcv' property.
+var (
+	testMDCV = MasteringDisplay{
+		Primaries:    [3][2]uint16{{8500, 39850}, {6550, 2300}, {35400, 14600}},
+		WhitePoint:   [2]uint16{15635, 16450},
+		MaxLuminance: 10000000,
+		MinLuminance: 50,
+	}
+	testMDCVPayload = cat(u16(8500), u16(39850), u16(6550), u16(2300), u16(35400), u16(14600),
+		u16(15635), u16(16450), u32(10000000), u32(50))
+)
+
 // testFile returns a File with a primary item and, if alpha is set, an
 // alpha image.
 func testFile(alpha bool) *File {

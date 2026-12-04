@@ -27,6 +27,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"reflect"
 	"testing"
 
 	"manael.org/x/image/internal/heif"
@@ -461,6 +462,80 @@ func FuzzDecodeAll(f *testing.F) {
 		for i, fr := range a.Frames {
 			if fr.Image.Bounds() != image.Rect(0, 0, a.Config.Width, a.Config.Height) || fr.Image.ColorModel() != a.Config.ColorModel || fr.Duration < 0 {
 				t.Fatalf("frame %d of bounds %v with %v and duration %v, for the Config %+v", i, fr.Image.Bounds(), fr.Image.ColorModel(), fr.Duration, a.Config)
+			}
+		}
+	})
+}
+
+// FuzzDecodeHDR decodes arbitrary bytes, starting from the fixtures, the
+// files that Encode writes, and one with an HDR colour description and
+// metadata, and checks that DecodeHDRConfig and DecodeHDR return without
+// a panic, only a FormatError, an UnsupportedError or
+// io.ErrUnexpectedEOF, the same error for what DecodeHDRConfig reads,
+// and for an image that both accept, its colour model, size and colour
+// description, with bounds at the origin, from a frame of at least as
+// many pixels, and metadata that is nil or of 1 byte to 16 MiB. Where
+// Decode returns an image, DecodeHDR must return the same one or fail on
+// the metadata alone. Linear must convert any image whose colour space
+// Color.Space returns.
+func FuzzDecodeHDR(f *testing.F) {
+	addDecodeSeeds(f)
+	h, err := heif.Read(bytes.NewReader(encodeBytes(f, image.NewNRGBA64(image.Rect(0, 0, 6, 4)), &Options{Quality: 60})), heif.WithData)
+	if err != nil {
+		f.Fatal(err)
+	}
+	h.Primary.Color = &heif.NCLX{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true}
+	h.Primary.MasteringDisplay = &heif.MasteringDisplay{Primaries: [3][2]uint16{{1, 2}, {3, 4}, {5, 6}}, WhitePoint: [2]uint16{7, 8}, MaxLuminance: 9, MinLuminance: 10}
+	h.Primary.ContentLightLevel = &heif.ContentLightLevel{MaxCLL: 11, MaxFALL: 12}
+	var buf bytes.Buffer
+	if err := heif.Write(&buf, h); err != nil {
+		f.Fatal(err)
+	}
+	f.Add(buf.Bytes())
+	f.Fuzz(func(t *testing.T, data []byte) {
+		c, cfgErr := DecodeHDRConfig(bytes.NewReader(data))
+		checkDecodeError(t, "DecodeHDRConfig", cfgErr)
+		if cfgErr == nil && c.FrameWidth*c.FrameHeight < c.Width*c.Height {
+			t.Fatalf("frame of %d × %d for an image of %d × %d", c.FrameWidth, c.FrameHeight, c.Width, c.Height)
+		}
+		if cfgErr == nil && c.FrameWidth*c.FrameHeight > maxFuzzPixels {
+			return
+		}
+		m, err := DecodeHDR(bytes.NewReader(data))
+		checkDecodeError(t, "DecodeHDR", err)
+		if cfgErr != nil {
+			if err == nil || err.Error() != cfgErr.Error() {
+				t.Fatalf("DecodeHDR: %v, but DecodeHDRConfig: %v", err, cfgErr)
+			}
+			return
+		}
+		sdr, sdrErr := Decode(bytes.NewReader(data))
+		if err != nil {
+			var ue UnsupportedError
+			if sdrErr == nil && !errors.As(err, &ue) {
+				t.Fatalf("Decode succeeded, but DecodeHDR: %v", err)
+			}
+			return
+		}
+		if b := m.Pixels.Bounds(); b.Min != (image.Point{}) || b.Dx() != c.Width || b.Dy() != c.Height || m.Pixels.ColorModel() != c.ColorModel {
+			t.Fatalf("%T of bounds %v, but DecodeHDRConfig %d × %d with %v", m.Pixels, b, c.Width, c.Height, c.ColorModel)
+		}
+		if !reflect.DeepEqual(m.Color, c.Color) {
+			t.Fatalf("DecodeHDR returned the colour %+v, but DecodeHDRConfig %+v", m.Color, c.Color)
+		}
+		for _, md := range [][]byte{m.Color.ICCProfile, m.Exif, m.XMP} {
+			if md != nil && (len(md) == 0 || len(md) > 1<<24) {
+				t.Fatalf("DecodeHDR returned metadata of %d bytes", len(md))
+			}
+		}
+		if sdrErr == nil {
+			if err := sameImage(m.Pixels, sdr); err != nil {
+				t.Fatalf("DecodeHDR: %v", err)
+			}
+		}
+		if _, _, err := m.Color.Space(); err == nil {
+			if _, err := m.Linear(ReferenceWhite, DefaultHLGPeak); err != nil {
+				t.Fatalf("Linear: %v", err)
 			}
 		}
 	})

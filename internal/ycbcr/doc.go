@@ -40,7 +40,10 @@
 // otherwise misread, such as those of an HDR transfer function.
 // ColorModel returns the colour model of the image that ToImage would
 // return, or its error, from the format of the planes alone, which
-// avif.DecodeConfig reports before any sample is decoded.
+// avif.DecodeConfig reports before any sample is decoded. ToHDRImage and
+// HDRColorModel do the same for the PQ and HLG transfer functions too,
+// for avif.DecodeHDR, which returns the image with the transfer function
+// it is in, so that the caller does not take its signal for SDR.
 //
 // The arithmetic is in integers, and evaluates the equations of H.273
 // exactly before rounding them as H.273 does, so the results are the

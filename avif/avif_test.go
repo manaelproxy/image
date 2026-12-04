@@ -151,3 +151,61 @@ func TestConvertError(t *testing.T) {
 		}
 	}
 }
+
+// TestSpace checks the colour spaces that Color.Space recognises, and
+// that it returns an UnsupportedError for an ICC profile and for every
+// other code point rather than take it for sRGB, whatever the matrix
+// coefficients and range, which it does not read.
+func TestSpace(t *testing.T) {
+	tests := []struct {
+		name  string
+		color Color
+		p     Primaries
+		t     Transfer
+	}{
+		{"BT.2100 PQ", Color{CICP: CICP{9, 16, 9, true}}, BT2100, TransferPQ},
+		{"BT.2100 HLG", Color{CICP: CICP{9, 18, 9, false}}, BT2100, TransferHLG},
+		{"BT.709 PQ", Color{CICP: CICP{1, 16, 1, true}}, BT709, TransferPQ},
+		{"Display P3 HLG", Color{CICP: CICP{12, 18, 6, true}}, DisplayP3, TransferHLG},
+		{"Display P3", Color{CICP: CICP{12, 13, 1, false}}, DisplayP3, TransferSRGB},
+		{"sRGB", Color{CICP: CICP{1, 13, 6, true}}, BT709, TransferSRGB},
+		{"sRGB with HDR metadata", Color{CICP: CICP{1, 13, 6, true}, MasteringDisplay: &MasteringDisplay{}, ContentLightLevel: &ContentLightLevel{}}, BT709, TransferSRGB},
+		{"sRGB with an empty ICC profile", Color{CICP: CICP{1, 13, 6, true}, ICCProfile: []byte{}}, BT709, TransferSRGB},
+		{"ICC profile", Color{CICP: CICP{9, 16, 9, true}, ICCProfile: []byte("icc")}, 0, 0},
+		{"unspecified", Color{CICP: CICP{2, 2, 2, true}}, 0, 0},
+		{"unspecified primaries", Color{CICP: CICP{2, 16, 9, true}}, 0, 0},
+		{"unspecified transfer", Color{CICP: CICP{9, 2, 9, true}}, 0, 0},
+		{"BT.709 transfer", Color{CICP: CICP{1, 1, 1, true}}, 0, 0},
+		{"BT.2020 10-bit transfer", Color{CICP: CICP{9, 14, 9, true}}, 0, 0},
+		{"linear", Color{CICP: CICP{1, 8, 1, true}}, 0, 0},
+		{"BT.470 primaries", Color{CICP: CICP{5, 13, 6, true}}, 0, 0},
+		{"code points above 8 bits", Color{CICP: CICP{0x109, 0x110, 9, true}}, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, tf, err := tt.color.Space()
+			var ue UnsupportedError
+			if p != tt.p || tf != tt.t || (tt.p == 0) != errors.As(err, &ue) || tt.p != 0 && err != nil {
+				t.Errorf("Space() = %v, %v, %v, want %v, %v", p, tf, err, tt.p, tt.t)
+			}
+		})
+	}
+}
+
+// TestTransfer checks the names of the transfer functions and
+// primaries, and which transfer functions are HDR.
+func TestTransfer(t *testing.T) {
+	for tf, want := range map[Transfer]string{TransferSRGB: "sRGB", TransferPQ: "PQ", TransferHLG: "HLG", 0: "unknown", 4: "unknown"} {
+		if got := tf.String(); got != want {
+			t.Errorf("Transfer(%d).String() = %q, want %q", tf, got, want)
+		}
+		if got := tf.HDR(); got != (tf == TransferPQ || tf == TransferHLG) {
+			t.Errorf("Transfer(%d).HDR() = %t", tf, got)
+		}
+	}
+	for p, want := range map[Primaries]string{BT709: "BT.709", DisplayP3: "Display P3", BT2100: "BT.2100", 0: "unknown"} {
+		if got := p.String(); got != want {
+			t.Errorf("Primaries(%d).String() = %q, want %q", p, got, want)
+		}
+	}
+}

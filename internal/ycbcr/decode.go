@@ -35,7 +35,7 @@ const (
 )
 
 // Values of TransferCharacteristics, H.273 Table 3, that ToImage does
-// not convert from.
+// not convert from, and ToHDRImage does.
 const (
 	PQ  = 16 // SMPTE ST 2084, TC_SMPTE2084 in AV1
 	HLG = 18 // ARIB STD-B67, TC_HLG in AV1
@@ -194,13 +194,27 @@ func planeFits(s []uint16, stride, w, h int) bool {
 // so that the image is a valid premultiplied image.
 //
 // ToImage returns an UnsupportedError for what it does not convert:
-// the transfer characteristics PQ and HLG (#21), matrix coefficients
+// the transfer characteristics PQ and HLG, which ToHDRImage converts,
+// matrix coefficients
 // other than BT709, BT470BG, BT601, BT2020NCL and Unspecified, such as
 // MC_IDENTITY, YCgCo, ICtCp and the constant luminance matrices, 12-bit
 // samples and 4:4:4 and 4:2:2 chroma subsampling (#58), an alpha image of
 // another size or bit depth, and an image larger than an int can count
 // the bytes of.
 func ToImage(p *Planes, d Description, alpha *Planes, premultiplied bool) (image.Image, error) {
+	if err := checkTransfer(d); err != nil {
+		return nil, err
+	}
+	return ToHDRImage(p, d, alpha, premultiplied)
+}
+
+// ToHDRImage converts p as ToImage does, and to the same image, but for
+// any transfer characteristics, PQ and HLG among them: the image holds
+// the non-linear signal E′R, E′G and E′B, or E′Y, as ToImage does for
+// SDR, which a caller that knows the transfer characteristics converts
+// to light. It returns the errors of ToImage but for the transfer
+// characteristics.
+func ToHDRImage(p *Planes, d Description, alpha *Planes, premultiplied bool) (image.Image, error) {
 	k, c, err := plan(p, d, alpha, premultiplied)
 	if err != nil {
 		return nil, err
@@ -241,6 +255,15 @@ func ToImage(p *Planes, d Description, alpha *Planes, premultiplied bool) (image
 // samples, which may be nil, so that a caller learns the type of the
 // image, or that it cannot be converted, before decoding the samples.
 func ColorModel(p *Planes, d Description, alpha *Planes, premultiplied bool) (color.Model, error) {
+	if err := checkTransfer(d); err != nil {
+		return nil, err
+	}
+	return HDRColorModel(p, d, alpha, premultiplied)
+}
+
+// HDRColorModel returns the colour model of the image that ToHDRImage
+// returns, as ColorModel does for ToImage, and the errors of ToHDRImage.
+func HDRColorModel(p *Planes, d Description, alpha *Planes, premultiplied bool) (color.Model, error) {
 	k, _, err := plan(p, d, alpha, premultiplied)
 	if err != nil {
 		return nil, err
@@ -272,19 +295,26 @@ func (k kind) model() color.Model {
 	}[k]
 }
 
+// checkTransfer returns the UnsupportedError of ToImage for the transfer
+// characteristics of d that it does not convert from: PQ and HLG, whose
+// signal would be read as SDR.
+func checkTransfer(d Description) error {
+	switch d.TransferCharacteristics {
+	case PQ:
+		return UnsupportedError("PQ transfer characteristics")
+	case HLG:
+		return UnsupportedError("HLG transfer characteristics")
+	}
+	return nil
+}
+
 // plan checks the format of p and alpha and the colour description d as
-// ToImage does, without reading the samples, and returns the kind of
-// image that ToImage converts them to with the inverse that it
+// ToHDRImage does, without reading the samples, and returns the kind of
+// image that ToHDRImage converts them to with the inverse that it
 // converts with.
 func plan(p *Planes, d Description, alpha *Planes, premultiplied bool) (kind, *inverse, error) {
 	if err := p.checkFormat("image"); err != nil {
 		return 0, nil, err
-	}
-	switch d.TransferCharacteristics {
-	case PQ:
-		return 0, nil, UnsupportedError("PQ transfer characteristics")
-	case HLG:
-		return 0, nil, UnsupportedError("HLG transfer characteristics")
 	}
 	mc := d.MatrixCoefficients
 	if mc == Unspecified {

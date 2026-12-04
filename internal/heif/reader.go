@@ -1024,8 +1024,8 @@ func (m *meta) auxType(id uint32, cache map[uint16]string) (string, error) {
 
 // properties collects the properties of an item as image reads them.
 type properties struct {
-	ispe, av1C, pixi, nclx, icc, auxC bool
-	bits                              []byte
+	ispe, av1C, pixi, nclx, icc, auxC, mdcv, clli bool
+	bits                                          []byte
 }
 
 // image returns the Image of an AV1 image item, from its properties
@@ -1200,7 +1200,41 @@ func (img *Image) property(p *properties, bx box, alpha bool) (bool, error) {
 		if h != v || h == 0 {
 			return false, FormatError("'pasp' pixel aspect ratio other than 1:1")
 		}
-	case cc("clli"), cc("cclv"), cc("mdcv"), cc("amve"), cc("reve"), cc("ndwt"), cc("cmin"), cc("cmex"), cc("a1lx"):
+	case cc("mdcv"), cc("clli"):
+		// ISO/IEC 14496-12, MasteringDisplayColourVolumeBox and
+		// ContentLightLevelBox, which AVIF Section 9.1.2 lists without a
+		// version: plain boxes of a fixed size, whose payloads are those
+		// of the SEI messages of ITU-T H.265, Annex D. Those of an alpha
+		// image are ignored, as its 'colr' is (Section 4.1), since they
+		// describe a colour that it does not have.
+		if alpha {
+			return true, nil
+		}
+		if bx.typ == cc("mdcv") {
+			if len(bx.payload) != mdcvSize {
+				return false, FormatError(fmt.Sprintf("'mdcv' property of %d bytes, not %d", len(bx.payload), mdcvSize))
+			}
+			var m MasteringDisplay
+			for i := range m.Primaries {
+				m.Primaries[i] = [2]uint16{c.u16(), c.u16()}
+			}
+			m.WhitePoint = [2]uint16{c.u16(), c.u16()}
+			m.MaxLuminance, m.MinLuminance = c.u32(), c.u32()
+			if err := once(&p.mdcv); err != nil {
+				return false, err
+			}
+			img.MasteringDisplay = &m
+			break
+		}
+		if len(bx.payload) != clliSize {
+			return false, FormatError(fmt.Sprintf("'clli' property of %d bytes, not %d", len(bx.payload), clliSize))
+		}
+		l := ContentLightLevel{MaxCLL: c.u16(), MaxFALL: c.u16()}
+		if err := once(&p.clli); err != nil {
+			return false, err
+		}
+		img.ContentLightLevel = &l
+	case cc("cclv"), cc("amve"), cc("reve"), cc("ndwt"), cc("cmin"), cc("cmex"), cc("a1lx"):
 		// Descriptive properties that AVIF Section 9.1.2 lists and
 		// that do not change the decoded pixels.
 	default:

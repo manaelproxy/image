@@ -33,7 +33,10 @@
 // DecodeFrameConfig besides, which reports the size of the frame that
 // Decode decodes, and DecodeAll, which returns the frames of an image
 // sequence, or a still file as an Animation of one frame, with the ICC
-// profile, Exif and XMP metadata, as webp.DecodeAll does. Importing the
+// profile, Exif and XMP metadata, as webp.DecodeAll does. DecodeHDR and
+// DecodeHDRConfig read images of the PQ and HLG transfer functions of
+// HDR, which Decode rejects, with their colour description, as
+// hdrpng.Decode and hdrpng.DecodeConfig read PNG images. Importing the
 // package registers the "avif" format with image.RegisterFormat, for a
 // file whose 'ftyp' box has the major brand 'avif'. The AV1 decoder conforms to the Main profile, which the
 // AOMedia Patent License requires of a decoder it covers: it decodes
@@ -97,8 +100,8 @@
 // 'clap' property whose size or edges are not whole pixels, an alpha
 // image with transformative properties other than the primary item's,
 // 12-bit, 4:4:4 and 4:2:2 samples, the PQ and HLG transfer
-// characteristics, and matrices other than BT.709, BT.601 and BT.2020
-// non-constant luminance. A file that breaks a requirement of AVIF that
+// characteristics, whose images DecodeHDR returns, and matrices other
+// than BT.709, BT.601 and BT.2020 non-constant luminance. A file that breaks a requirement of AVIF that
 // they check, such as an 'av1C' or 'ispe' property that does not match
 // the AV1 data, an alpha image in the limited range, a clean aperture
 // outside the image, or one not anchored at the top left of the image
@@ -109,6 +112,40 @@
 // a shown key frame, and the image is that frame, with film grain added
 // if it applies it. The OBUs after that frame and its tiles, which
 // cannot change it, are not read.
+//
+// # HDR and linear light
+//
+// A 10-bit image is not an HDR one: what makes an image HDR is its
+// transfer function. Decode returns an UnsupportedError for the PQ and
+// HLG transfer characteristics, rather than signal values that a caller
+// would read as SDR pixels. DecodeHDR returns their images, and those of
+// any other transfer characteristics, as an HDRImage: the Pixels that
+// Decode would return for the samples, the non-linear signal converted
+// from Y′CbCr to R′G′B′ at its bit depth, with the alpha auxiliary image
+// and the transformative properties applied, and in Color the colour
+// description that applies to them, CICP, the 'mdcv' and 'clli'
+// properties of the primary item, MasteringDisplay and
+// ContentLightLevel, kept in the units that the file codes them in, and
+// its ICC profile. DecodeHDRConfig returns the size of the Pixels and of
+// the frame, and the Color, without decoding the image.
+//
+// Color.Space returns the colour space of the samples, and Transfer.HDR
+// reports whether it is PQ or HLG. HDRImage.Linear converts the Pixels to
+// a LinearImage of linear light, relative to SDR white, from sRGB, PQ or
+// HLG with the BT.709, Display P3 or BT.2100 primaries; an ICC profile,
+// and any other primaries or transfer characteristics, the unspecified
+// ones among them, are an UnsupportedError rather than taken for sRGB.
+// The samples of the limited range are converted to the full range by
+// DecodeHDR, as Decode converts them, so Linear converts both. Nothing is
+// clipped or tone-mapped implicitly: LinearImage.ToneMap,
+// ConvertPrimaries and SRGB make the SDR rendition of an HDR image, step
+// by step, and PQ and HLG encode it again. The colour handling is that of
+// the hdrpng and ultrahdr packages, and is written from ITU-R BT.2100,
+// BT.709, Report ITU-R BT.2408, CSS Color Module Level 4 and, for the
+// tone curve, Reinhard et al. (2002). The package does not apply the
+// 'mdcv' and 'clli' metadata: it returns them, and a caller that
+// tone-maps can take the headroom from them, such as the MaxCLL of
+// ContentLightLevel divided by the luminance of SDR white.
 //
 // # Image sequences
 //
@@ -180,18 +217,20 @@
 //
 // # Untrusted input
 //
-// Decode, DecodeConfig, DecodeFrameConfig and DecodeAll are written to
-// be fed arbitrary bytes: malformed input returns an error rather than a
-// panic, and no allocation is sized from a field of the file before the
-// bytes it describes have been read. All four read the file to its end
-// and keep it in memory. DecodeConfig and DecodeFrameConfig parse the
-// container and the headers of the AV1 data but decode no tile, so they
-// allocate in proportion to the file, whatever the size of the image.
-// DecodeAll allocates what Decode does for a still file, and copies the
-// metadata, each item of which it checks against a bound of 16 MiB
-// before it allocates anything for it.
+// Decode, DecodeConfig, DecodeFrameConfig, DecodeAll, DecodeHDR and
+// DecodeHDRConfig are written to be fed arbitrary bytes: malformed input
+// returns an error rather than a panic, and no allocation is sized from a
+// field of the file before the bytes it describes have been read. All of
+// them read the file to its end and keep it in memory. DecodeConfig,
+// DecodeFrameConfig and DecodeHDRConfig parse the container and the
+// headers of the AV1 data but decode no tile, so they allocate in
+// proportion to the file, whatever the size of the image. DecodeAll
+// and DecodeHDR allocate what Decode does for a still file, and copy the
+// metadata, each item of which they check against a bound of 16 MiB
+// before they allocate anything for it, as DecodeHDRConfig does. The
+// 'mdcv' and 'clli' properties are of a fixed size.
 //
-// All four copy the data of an image item that the file splits into
+// All of them copy the data of an image item that the file splits into
 // several extents into one, and DecodeAll copies the metadata out of
 // the file. The data of the items they read, and the ICC profile, may not
 // overlap, so that the copies add up to no more than the file, and a
@@ -214,7 +253,8 @@
 // transformative properties, so what it allocates follows the size of
 // the frame that DecodeFrameConfig reports, not the size of the image
 // that DecodeConfig reports, which a clean aperture can make as small as
-// one pixel. Decode allocates, besides the file and the copies of its
+// one pixel, and so does DecodeHDR, the size of whose frame
+// DecodeHDRConfig reports. Decode allocates, besides the file and the copies of its
 // data, at most 64 bytes for each pixel of the frame with its sides
 // rounded up to multiples of 128, the largest AV1 superblock, and 5 MiB
 // more, whatever coding tools the file uses: of each pixel's 64 bytes, up
@@ -243,7 +283,14 @@
 //     with its sides rounded up, exceeds its memory budget at 64 bytes
 //     per pixel and 5 MiB before calling Decode. DecodeFrameConfig reads
 //     the file to its end, so the program keeps the bytes it reads and
-//     gives them to Decode, rather than reading the input twice.
+//     gives them to Decode, rather than reading the input twice. Before
+//     DecodeHDR, it calls DecodeHDRConfig in the same way, and checks the
+//     frame that it reports by the same bound, which DecodeHDR keeps, the
+//     copies of its ICC profile, Exif and XMP counting among those that
+//     add up to no more than the file; and before HDRImage.Linear, the 12
+//     bytes per pixel of the image that DecodeHDRConfig reports, which
+//     Linear allocates for the LinearImage and checks against what an
+//     int counts before it reads a pixel.
 //   - It bounds how many decodes run at once. Like image/jpeg and
 //     image/png, Decode takes no context: a reader that returns an error,
 //     such as one that checks a context, stops Decode only while it is
@@ -267,8 +314,10 @@
 // check the number of their frames before DecodeAll decodes them.
 //
 // The package keeps no mutable state, so Decode, DecodeConfig,
-// DecodeFrameConfig, DecodeAll and Encode may be called from any number
-// of goroutines at once, each with its own reader or writer.
+// DecodeFrameConfig, DecodeAll, DecodeHDR, DecodeHDRConfig and Encode
+// may be called from any number of goroutines at once, each with its own
+// reader or writer, and the methods of HDRImage and LinearImage on
+// different images.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and like Decode runs to its end

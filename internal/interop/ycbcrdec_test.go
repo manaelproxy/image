@@ -241,6 +241,14 @@ func decodeWithToImage(tb testing.TB, data []byte, d ycbcr.Description, f *heif.
 // item is the alpha image, and returns the error of ToImage.
 func planesToImage(tb testing.TB, data []byte, d ycbcr.Description, f *heif.File) (image.Image, error) {
 	tb.Helper()
+	return planesTo(tb, ycbcr.ToImage, data, d, f)
+}
+
+// planesTo converts the planes that avifdec writes for data, with those
+// of the alpha image of f, as planesToImage does, by toImage, which is
+// ycbcr.ToImage or ycbcr.ToHDRImage.
+func planesTo(tb testing.TB, toImage func(*ycbcr.Planes, ycbcr.Description, *ycbcr.Planes, bool) (image.Image, error), data []byte, d ycbcr.Description, f *heif.File) (image.Image, error) {
+	tb.Helper()
 	depth := f.Primary.Config.BitDepth()
 	p := avifdecPlanes(tb, data)
 	if p.BitDepth != depth {
@@ -254,7 +262,7 @@ func planesToImage(tb testing.TB, data []byte, d ycbcr.Description, f *heif.File
 		}
 		alpha = avifdecPlanes(tb, buf.Bytes())
 	}
-	return ycbcr.ToImage(p, d, alpha, f.Premultiplied)
+	return toImage(p, d, alpha, f.Premultiplied)
 }
 
 // avifdecPlanes returns the planes that avifdec writes for data as Y4M.

@@ -52,7 +52,7 @@ func init() {
 // uses a feature outside the package's scope, an image sequence among
 // them, an UnsupportedError. An error from r is returned as is.
 func Decode(r io.Reader) (image.Image, error) {
-	f, err := read(r, heif.WithData)
+	f, err := read(r, heif.WithData, false)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +71,11 @@ func decode(f *file) (image.Image, error) {
 			return nil, convertError(err)
 		}
 	}
-	m, err := ycbcr.ToImage(p, f.description, a, f.premultiplied)
+	toImage := ycbcr.ToImage
+	if f.hdr {
+		toImage = ycbcr.ToHDRImage
+	}
+	m, err := toImage(p, f.description, a, f.premultiplied)
 	if err != nil {
 		return nil, convertError(err)
 	}
@@ -90,7 +94,7 @@ func decode(f *file) (image.Image, error) {
 // for a colour description or a format that the package does not
 // convert.
 func DecodeConfig(r io.Reader) (image.Config, error) {
-	f, err := read(r, heif.WithData)
+	f, err := read(r, heif.WithData, false)
 	if err != nil {
 		return image.Config{}, err
 	}
@@ -110,11 +114,63 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 // DecodeConfig returns, for the same files. The colour model is that of
 // the image that Decode returns.
 func DecodeFrameConfig(r io.Reader) (image.Config, error) {
-	f, err := read(r, heif.WithData)
+	f, err := read(r, heif.WithData, false)
 	if err != nil {
 		return image.Config{}, err
 	}
 	return image.Config{ColorModel: f.model, Width: f.color.Header.UpscaledWidth, Height: f.color.Header.FrameHeight}, nil
+}
+
+// DecodeHDR reads a still AVIF image from r and returns its pixels with
+// the colour description and HDR metadata that describe them, whatever
+// its transfer characteristics: an image of the PQ or HLG transfer
+// characteristics of HDR, which Decode returns an UnsupportedError for
+// rather than signal values that would be read as SDR pixels, or of any
+// other. The Pixels are those that Decode would return for the samples,
+// and HDRImage.Linear converts them to linear light. The Color holds the
+// colour description that applies, as Decode takes it, the 'mdcv' and
+// 'clli' properties of the primary item, and its ICC profile; the Exif
+// and XMP are those that DecodeAll returns.
+//
+// DecodeHDR returns the errors of Decode, but for the transfer
+// characteristics, and those of DecodeAll for the metadata, so that it
+// may fail on a file that Decode reads: an 'mdcv' or 'clli' property
+// other than the 24 or 4 bytes of its fields, or more than one of either
+// for an item, returns a FormatError, as it does for Decode. It returns
+// an UnsupportedError for an image sequence, whose frames DecodeAll
+// returns.
+func DecodeHDR(r io.Reader) (*HDRImage, error) {
+	f, err := read(r, heif.WithMetadata, true)
+	if err != nil {
+		return nil, err
+	}
+	m, err := decode(f)
+	if err != nil {
+		return nil, err
+	}
+	// heif.Read returns the metadata as copies, so that the HDRImage
+	// does not keep the whole file in memory.
+	return &HDRImage{Pixels: m, Color: f.hdrColor(), Exif: f.metadata.Exif, XMP: f.metadata.XMP}, nil
+}
+
+// DecodeHDRConfig returns the colour model and size of the Pixels that
+// DecodeHDR returns, the size of the frame that it decodes, and the
+// colour description, without decoding the image, as DecodeConfig and
+// DecodeFrameConfig do for Decode. It reads r to its end and returns the
+// errors that DecodeHDR returns but for those of decoding the tiles, so
+// a caller that decodes untrusted input checks the frame size against
+// its budget before calling DecodeHDR, as it checks that of
+// DecodeFrameConfig before calling Decode.
+func DecodeHDRConfig(r io.Reader) (HDRConfig, error) {
+	f, err := read(r, heif.WithMetadata, true)
+	if err != nil {
+		return HDRConfig{}, err
+	}
+	return HDRConfig{
+		Config:     f.config(),
+		FrameWidth: f.color.Header.UpscaledWidth, FrameHeight: f.color.Header.FrameHeight,
+		Color: f.hdrColor(),
+	}, nil
 }
 
 // DecodeAll reads an AVIF file from r and returns it as an Animation:
@@ -170,7 +226,7 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 	if h.Sequence != nil {
 		return decodeSequence(h)
 	}
-	f, err := parse(h)
+	f, err := parse(h, false)
 	if err != nil {
 		return nil, err
 	}
@@ -388,16 +444,42 @@ func (t *track) next(i int) (*ycbcr.Planes, error) {
 // colour image and of its alpha image, nil when it has none, the colour
 // description that applies, whether the colour is premultiplied by
 // alpha, the placement of the decoded frame in the image that Decode
-// returns, that image's colour model and size, and the metadata when read
-// is told to read it.
+// returns, that image's colour model and size, the HDR metadata of the
+// colour image and the metadata when read is told to read it, and
+// whether the file is read for DecodeHDR.
 type file struct {
-	color, alpha  *av1.Image
-	description   ycbcr.Description
-	premultiplied bool
-	placement     placement
-	model         color.Model
-	width, height int
-	metadata      heif.Metadata
+	color, alpha      *av1.Image
+	description       ycbcr.Description
+	premultiplied     bool
+	placement         placement
+	model             color.Model
+	width, height     int
+	masteringDisplay  *heif.MasteringDisplay
+	contentLightLevel *heif.ContentLightLevel
+	metadata          heif.Metadata
+	hdr               bool
+}
+
+// hdrColor returns the colour description of the colour image, as an
+// HDRImage holds it.
+func (f *file) hdrColor() Color {
+	d := &f.description
+	c := Color{
+		CICP: CICP{
+			ColorPrimaries:          d.ColourPrimaries,
+			TransferCharacteristics: d.TransferCharacteristics,
+			MatrixCoefficients:      d.MatrixCoefficients,
+			FullRange:               d.FullRange,
+		},
+		ICCProfile: f.metadata.ICCProfile,
+	}
+	if m := f.masteringDisplay; m != nil {
+		c.MasteringDisplay = &MasteringDisplay{Primaries: m.Primaries, WhitePoint: m.WhitePoint, MaxLuminance: m.MaxLuminance, MinLuminance: m.MinLuminance}
+	}
+	if l := f.contentLightLevel; l != nil {
+		c.ContentLightLevel = &ContentLightLevel{MaxCLL: l.MaxCLL, MaxFALL: l.MaxFALL}
+	}
+	return c
 }
 
 // config returns the colour model and size of the image that Decode
@@ -408,20 +490,24 @@ func (f *file) config() image.Config {
 
 // read reads the container from r, as much of it as d says, and parses
 // the headers of the AV1 data of its items, checking everything that
-// Decode checks before it decodes a tile.
-func read(r io.Reader, d heif.Detail) (*file, error) {
+// Decode, or DecodeHDR if hdr is set, checks before it decodes a tile.
+func read(r io.Reader, d heif.Detail, hdr bool) (*file, error) {
 	h, err := heif.Read(r, d)
 	if err != nil {
 		return nil, convertError(err)
 	}
-	return parse(h)
+	return parse(h, hdr)
 }
 
 // parse parses the headers of the AV1 data of the items of a still file
-// that heif.Read has read, as read does.
-func parse(h *heif.File) (*file, error) {
+// that heif.Read has read, as read does, for DecodeHDR if hdr is set,
+// which takes any transfer characteristics, and for Decode otherwise.
+func parse(h *heif.File, hdr bool) (*file, error) {
 	var err error
-	f := &file{premultiplied: h.Premultiplied, metadata: h.Metadata}
+	f := &file{
+		premultiplied: h.Premultiplied, metadata: h.Metadata, hdr: hdr,
+		masteringDisplay: h.Primary.MasteringDisplay, contentLightLevel: h.Primary.ContentLightLevel,
+	}
 	if f.color, err = parseItem(&h.Primary); err != nil {
 		return nil, err
 	}
@@ -467,7 +553,11 @@ func parse(h *heif.File) (*file, error) {
 		return nil, err
 	}
 	f.width, f.height = f.placement.width, f.placement.height
-	if f.model, err = ycbcr.ColorModel(format(f.color), f.description, format(f.alpha), f.premultiplied); err != nil {
+	colorModel := ycbcr.ColorModel
+	if hdr {
+		colorModel = ycbcr.HDRColorModel
+	}
+	if f.model, err = colorModel(format(f.color), f.description, format(f.alpha), f.premultiplied); err != nil {
 		return nil, convertError(err)
 	}
 	return f, nil

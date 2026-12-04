@@ -986,3 +986,205 @@ func TestDecodeAllSequenceTruncated(t *testing.T) {
 		}
 	}
 }
+
+// testMasteringDisplay is a mastering display of BT.2020 primaries in
+// the order green, blue, red that ITU-T H.265 recommends, with the D65
+// white point and a luminance from 0.005 to 1000 cd/m².
+var testMasteringDisplay = heif.MasteringDisplay{
+	Primaries:    [3][2]uint16{{8500, 39850}, {6550, 2300}, {35400, 14600}},
+	WhitePoint:   [2]uint16{15635, 16450},
+	MaxLuminance: 10000000,
+	MinLuminance: 50,
+}
+
+// hdrFile returns the file that Encode writes for a translucent 10-bit
+// image, with an 'nclx' property of the transfer characteristics tc, and
+// the HDR metadata of the 'mdcv' and 'clli' properties if hdr is set.
+func hdrFile(t *testing.T, tc uint16, hdr bool) []byte {
+	t.Helper()
+	m := image.NewNRGBA64(image.Rect(0, 0, 19, 11))
+	for y := range 11 {
+		for x := range 19 {
+			m.SetNRGBA64(x, y, color.NRGBA64{uint16(3000 * x), uint16(5000 * y), 0x9000, uint16(0xffff - 2000*x)})
+		}
+	}
+	f := encodedFile(t, m)
+	f.Primary.Color = &heif.NCLX{ColourPrimaries: 9, TransferCharacteristics: tc, MatrixCoefficients: 9, FullRange: true}
+	if hdr {
+		md := testMasteringDisplay
+		f.Primary.MasteringDisplay = &md
+		f.Primary.ContentLightLevel = &heif.ContentLightLevel{MaxCLL: 1000, MaxFALL: 400}
+	}
+	return writeFile(t, f)
+}
+
+// TestDecodeHDR checks that DecodeHDR returns, for the PQ and HLG
+// transfer characteristics, the image that Decode returns for the same
+// samples described as sRGB, with the colour description and HDR
+// metadata of the file, and that Decode, DecodeConfig and
+// DecodeFrameConfig still return an UnsupportedError for them.
+func TestDecodeHDR(t *testing.T) {
+	want, err := Decode(bytes.NewReader(hdrFile(t, 13, false)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []uint16{16, 18} {
+		t.Run(fmt.Sprint("transfer characteristics ", tc), func(t *testing.T) {
+			data := hdrFile(t, tc, true)
+			m, err := DecodeHDR(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("DecodeHDR: %v", err)
+			}
+			if err := sameImage(m.Pixels, want); err != nil {
+				t.Errorf("DecodeHDR: %v", err)
+			}
+			wantColor := Color{
+				CICP:              CICP{ColorPrimaries: 9, TransferCharacteristics: tc, MatrixCoefficients: 9, FullRange: true},
+				MasteringDisplay:  (*MasteringDisplay)(&testMasteringDisplay),
+				ContentLightLevel: &ContentLightLevel{MaxCLL: 1000, MaxFALL: 400},
+			}
+			if !reflect.DeepEqual(m.Color, wantColor) {
+				t.Errorf("Color %s, want %s", describeColor(m.Color), describeColor(wantColor))
+			}
+			if m.Exif != nil || m.XMP != nil {
+				t.Errorf("Exif %q and XMP %q, want none", m.Exif, m.XMP)
+			}
+			c, err := DecodeHDRConfig(bytes.NewReader(data))
+			if err != nil || c.Config != (image.Config{ColorModel: want.ColorModel(), Width: 19, Height: 11}) ||
+				c.FrameWidth != 19 || c.FrameHeight != 11 || !reflect.DeepEqual(c.Color, wantColor) {
+				t.Errorf("DecodeHDRConfig: %+v, %v", c, err)
+			}
+			var ue UnsupportedError
+			for _, d := range []struct {
+				name string
+				err  error
+			}{
+				{"Decode", second(Decode(bytes.NewReader(data)))},
+				{"DecodeConfig", second(DecodeConfig(bytes.NewReader(data)))},
+				{"DecodeFrameConfig", second(DecodeFrameConfig(bytes.NewReader(data)))},
+			} {
+				if !errors.As(d.err, &ue) {
+					t.Errorf("%s: %v, want an UnsupportedError", d.name, d.err)
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeHDRSequenceHeader checks that DecodeHDR takes the colour
+// description of the sequence header when the item has no 'nclx'
+// property, and that of the property when it has one.
+func TestDecodeHDRSequenceHeader(t *testing.T) {
+	m := image.NewYCbCr(image.Rect(0, 0, 9, 5), image.YCbCrSubsampleRatio420)
+	for i := range m.Y {
+		m.Y[i] = uint8(29 * i)
+	}
+	e, err := av1.Encode(m, &av1.Options{Quality: 80, Color: &av1.Color{ColorPrimaries: 9, TransferCharacteristics: 18, MatrixCoefficients: 9}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &heif.File{Primary: item(e)}
+	hlg := CICP{ColorPrimaries: 9, TransferCharacteristics: 18, MatrixCoefficients: 9}
+	if got, err := DecodeHDR(bytes.NewReader(writeFile(t, f))); err != nil || got.Color.CICP != hlg {
+		t.Errorf("DecodeHDR without 'nclx': %+v, %v; want %+v", got.Color.CICP, err, hlg)
+	}
+	f.Primary.Color = &heif.NCLX{ColourPrimaries: 12, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true}
+	pq := CICP{ColorPrimaries: 12, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true}
+	if got, err := DecodeHDR(bytes.NewReader(writeFile(t, f))); err != nil || got.Color.CICP != pq {
+		t.Errorf("DecodeHDR with 'nclx': %+v, %v; want %+v", got.Color.CICP, err, pq)
+	}
+}
+
+// TestDecodeHDRConfigTransforms checks that DecodeHDRConfig reports the
+// size of the image after its transformative properties, as
+// DecodeConfig does, and that of the frame before them, as
+// DecodeFrameConfig does.
+func TestDecodeHDRConfigTransforms(t *testing.T) {
+	for _, name := range []string{"crop-420.avif", "rotate-mirror-420.avif", "alpha-transforms.avif"} {
+		t.Run(name, func(t *testing.T) {
+			data := readFixture(t, name)
+			c, err := DecodeHDRConfig(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, _ := DecodeConfig(bytes.NewReader(data))
+			frame, _ := DecodeFrameConfig(bytes.NewReader(data))
+			if c.Config != want || c.FrameWidth != frame.Width || c.FrameHeight != frame.Height {
+				t.Errorf("DecodeHDRConfig: %+v and frame %d × %d, want %+v and %d × %d", c.Config, c.FrameWidth, c.FrameHeight, want, frame.Width, frame.Height)
+			}
+			m, err := DecodeHDR(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b := m.Pixels.Bounds(); b.Dx() != want.Width || b.Dy() != want.Height {
+				t.Errorf("DecodeHDR returned %v", b)
+			}
+		})
+	}
+}
+
+// TestDecodeHDRErrors checks that DecodeHDR and DecodeHDRConfig return
+// the errors of Decode for a malformed 'mdcv' or 'clli' property, which
+// Decode and DecodeConfig return too, and for what Decode does not
+// convert but the transfer characteristics, and an UnsupportedError for
+// an image sequence.
+func TestDecodeHDRErrors(t *testing.T) {
+	// rename returns data with the first box of type from renamed to.
+	rename := func(data []byte, from, to string) []byte {
+		out := bytes.Clone(data)
+		i := bytes.Index(out, []byte(from))
+		if i < 0 {
+			t.Fatalf("no %q box", from)
+		}
+		copy(out[i:], to)
+		return out
+	}
+	hdr := hdrFile(t, 16, true)
+	identity := encodedFile(t, image.NewGray(image.Rect(0, 0, 4, 4)))
+	identity.Primary.Color = &heif.NCLX{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 0, FullRange: true}
+	tests := []struct {
+		name string
+		data []byte
+		kind string // "format", "unsupported" or "eof"
+		sdr  bool   // whether Decode returns the same error
+	}{
+		// An 'mdcv' property of the 4 bytes of 'clli' after the first.
+		{"'mdcv' of 4 bytes", rename(hdr, "clli", "mdcv"), "format", true},
+		{"'clli' of 24 bytes", rename(hdr, "mdcv", "clli"), "format", true},
+		{"matrix coefficients 0", writeFile(t, identity), "unsupported", false},
+		{"image sequence", readFixture(t, "sequence-alpha.avif"), "unsupported", true},
+		{"truncated", hdr[:len(hdr)-1], "eof", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var fe FormatError
+			var ue UnsupportedError
+			check := func(what string, err error) {
+				t.Helper()
+				var ok bool
+				switch tt.kind {
+				case "format":
+					ok = errors.As(err, &fe)
+				case "unsupported":
+					ok = errors.As(err, &ue)
+				case "eof":
+					ok = err == io.ErrUnexpectedEOF
+				}
+				if !ok {
+					t.Errorf("%s: %v, want a %s error", what, err, tt.kind)
+				}
+			}
+			_, err := DecodeHDR(bytes.NewReader(tt.data))
+			check("DecodeHDR", err)
+			_, cfgErr := DecodeHDRConfig(bytes.NewReader(tt.data))
+			check("DecodeHDRConfig", cfgErr)
+			if fmt.Sprint(err) != fmt.Sprint(cfgErr) {
+				t.Errorf("DecodeHDR: %v, but DecodeHDRConfig: %v", err, cfgErr)
+			}
+			if tt.sdr {
+				check("Decode", second(Decode(bytes.NewReader(tt.data))))
+				check("DecodeConfig", second(DecodeConfig(bytes.NewReader(tt.data))))
+			}
+		})
+	}
+}

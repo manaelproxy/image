@@ -101,8 +101,8 @@
 // An Image has no alpha channel. FromSRGB, FromPQ and FromHLG take the
 // colour of each pixel without its alpha and drop the alpha, so that a
 // translucent pixel converts to the colour it would have if it were
-// opaque: the stored colour of an *image.NRGBA or *image.NRGBA64, whose
-// colour is not premultiplied, and for other images the colour that
+// opaque: the stored colour of an *image.NRGBA, *image.NRGBA64 or
+// *image.NYCbCrA, whose colour is not premultiplied, and for other images the colour that
 // color.NRGBA64Model divides out of the premultiplied one, which keeps
 // less precision where alpha is small and none where it is 0, so that a
 // transparent pixel converts to black. The images that Image.SRGB,
