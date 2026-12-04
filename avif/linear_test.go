@@ -23,8 +23,10 @@ package avif
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"reflect"
 	"testing"
 
@@ -211,5 +213,89 @@ func TestPublicError(t *testing.T) {
 		if got := publicError(tc.in); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("publicError(%v) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
+// testLinear returns a LinearImage of 18 × 10 pixels in the primaries p,
+// of colours in the gamut of p from black to twice SDR white, which
+// HLG at DefaultHLGPeak carries unclipped, each the same over two by two
+// pixels, so that 4:2:0 subsampling keeps it.
+func testLinear(p Primaries) *LinearImage {
+	m := &LinearImage{Pix: make([]float32, 18*10*3), Stride: 18 * 3, Rect: image.Rect(0, 0, 18, 10), Primaries: p}
+	for y := range 10 {
+		for x := range 18 {
+			bx, by := float32(x/2), float32(y/2)
+			i := y*m.Stride + x*3
+			m.Pix[i], m.Pix[i+1], m.Pix[i+2] = bx/4, by*by/8, (bx+by)/12
+		}
+	}
+	return m
+}
+
+// TestPQImageHLGImage checks that PQImage and HLGImage return the signal
+// of PQ and HLG with the colour description that EncodeHDR writes for it,
+// and that the linear light of a LinearImage goes through EncodeHDR and
+// DecodeHDR, losslessly coded, and comes back from Linear within the
+// rounding of 10-bit samples.
+func TestPQImageHLGImage(t *testing.T) {
+	for _, p := range []Primaries{BT709, DisplayP3, BT2100} {
+		for _, tf := range []Transfer{TransferPQ, TransferHLG} {
+			t.Run(fmt.Sprintf("%v/%v", p, tf), func(t *testing.T) {
+				l := testLinear(p)
+				var (
+					m      *HDRImage
+					signal *image.RGBA64
+					n      int
+					err    error
+				)
+				if tf == TransferPQ {
+					m, n, err = l.PQImage(ReferenceWhite)
+					signal, _, _ = l.PQ(ReferenceWhite)
+				} else {
+					m, n, err = l.HLGImage(ReferenceWhite, DefaultHLGPeak)
+					signal, _, _ = l.HLG(ReferenceWhite, DefaultHLGPeak)
+				}
+				if err != nil || n != 0 {
+					t.Fatalf("%d samples clipped, %v", n, err)
+				}
+				if !reflect.DeepEqual(m.Pixels, signal) {
+					t.Error("Pixels differ from the signal")
+				}
+				if gp, gt, err := m.Color.Space(); gp != p || gt != tf || err != nil {
+					t.Errorf("Space() = %v, %v, %v", gp, gt, err)
+				}
+				if c := m.Color.CICP; !c.FullRange || (c.MatrixCoefficients == 9) != (p == BT2100) || c.MatrixCoefficients != 9 && c.MatrixCoefficients != 6 {
+					t.Errorf("CICP %+v", c)
+				}
+				var buf bytes.Buffer
+				if err := EncodeHDR(&buf, m, &Options{Quality: 100}); err != nil {
+					t.Fatal(err)
+				}
+				got, err := DecodeHDR(bytes.NewReader(buf.Bytes()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got.Color, m.Color) {
+					t.Errorf("DecodeHDR returned %s, want %s", describeColor(got.Color), describeColor(m.Color))
+				}
+				back, err := got.Linear(ReferenceWhite, DefaultHLGPeak)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i, want := range l.Pix {
+					if d := math.Abs(float64(back.Pix[i] - want)); d > 0.002+0.03*float64(want) {
+						t.Fatalf("sample %d is %g, want %g", i, back.Pix[i], want)
+					}
+				}
+			})
+		}
+	}
+
+	var bad LinearImage
+	if _, _, err := bad.PQImage(ReferenceWhite); err == nil {
+		t.Error("PQImage of an empty image succeeded")
+	}
+	if _, _, err := testLinear(BT2100).HLGImage(ReferenceWhite, 0); err == nil {
+		t.Error("HLGImage with a peak of 0 succeeded")
 	}
 }

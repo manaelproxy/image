@@ -120,6 +120,21 @@ func testCases() []imagetest.Case {
 // frames converted back to RGB.
 func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Image {
 	t.Helper()
+	// The colour description says sRGB, or with an ICC profile leaves
+	// the colour space to it.
+	n := itemColor
+	if len(e.file.Metadata.ICCProfile) != 0 {
+		n.ColourPrimaries, n.TransferCharacteristics = 2, 2
+	}
+	return checkFileColor(t, data, src, e, bitDepth(src), n)
+}
+
+// checkFileColor checks data as checkFile does, for a colour image of
+// depth bits whose colour description is n, alike in the 'colr' property
+// and the sequence header, and returns its frames converted back to RGB
+// by n, whatever its transfer characteristics.
+func checkFileColor(t *testing.T, data []byte, src image.Image, e *encoded, depth int, n heif.NCLX) image.Image {
+	t.Helper()
 	f, err := heif.Read(bytes.NewReader(data), heif.WithMetadata)
 	if err != nil {
 		t.Fatalf("heif.Read: %v", err)
@@ -137,7 +152,6 @@ func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Ima
 	// The alpha image holds the image's alpha rounded to the bit depth
 	// of the frames, and is left out when that is the maximum
 	// everywhere.
-	depth := bitDepth(src)
 	maxSample := uint32(1)<<depth - 1
 	alphaSample := func(x, y int) uint32 {
 		_, _, _, a := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
@@ -156,14 +170,7 @@ func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Ima
 	if d := f.Primary.Config.BitDepth(); d != depth {
 		t.Fatalf("%d-bit colour image for %T, want %d bits", d, src, depth)
 	}
-	// The colour description says sRGB, or with an ICC profile leaves
-	// the colour space to it, and gives the matrix and range alike in
-	// the 'colr' property and the sequence header.
-	n, d := itemColor, ycbcr.Description{ColourPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: ycbcr.BT601, FullRange: true}
-	if md.ICCProfile != nil {
-		n.ColourPrimaries, n.TransferCharacteristics = 2, 2
-		d.ColourPrimaries, d.TransferCharacteristics = 2, 2
-	}
+	d := ycbcr.Description(n)
 	if f.Primary.Color == nil || *f.Primary.Color != n {
 		t.Fatalf("colour description %+v, want %+v", f.Primary.Color, n)
 	}
@@ -187,9 +194,9 @@ func checkFile(t *testing.T, data []byte, src image.Image, e *encoded) image.Ima
 		}
 		alpha = framePlanes(e.alpha)
 	}
-	got, err := ycbcr.ToImage(framePlanes(e.color), d, alpha, false)
+	got, err := ycbcr.ToHDRImage(framePlanes(e.color), d, alpha, false)
 	if err != nil {
-		t.Fatalf("ycbcr.ToImage: %v", err)
+		t.Fatalf("ycbcr.ToHDRImage: %v", err)
 	}
 	for y := range b.Dy() {
 		for x := range b.Dx() {
@@ -445,6 +452,10 @@ func doubled(m image.Image, n int) image.Image {
 	}
 	return out
 }
+
+// sampleFormat is the format of the samples that Encode codes, which
+// its colour description declares.
+var sampleFormat = ycbcr.Format{MatrixCoefficients: sequenceColor.MatrixCoefficients, FullRange: sequenceColor.FullRange}
 
 // convertedPlanes returns the samples that Encode converts m to, and
 // those of its alpha image, nil for none: those of ycbcr.FromImage for
@@ -708,3 +719,214 @@ func TestEncodeErrors(t *testing.T) {
 type failingWriter struct{ err error }
 
 func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// hdrColors are colour descriptions that EncodeHDR writes, with the
+// 'nclx' property that it writes for each: the code points of the
+// primaries and transfer characteristics as they are given, and the
+// matrix coefficients and range of its own conversion, whatever the
+// CICP says, with HDR metadata, values for which ITU-T H.265 specifies no
+// meaning among them, and an ICC profile.
+var hdrColors = []struct {
+	name  string
+	color Color
+	want  heif.NCLX
+}{
+	{"bt2100-pq-mdcv-clli", Color{
+		CICP:              CICP{ColorPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true},
+		MasteringDisplay:  (*MasteringDisplay)(&testMasteringDisplay),
+		ContentLightLevel: &ContentLightLevel{MaxCLL: 1000, MaxFALL: 400},
+	}, heif.NCLX{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true}},
+	{"bt2100-hlg-limited", Color{
+		CICP: CICP{ColorPrimaries: 9, TransferCharacteristics: 18, MatrixCoefficients: 1},
+	}, heif.NCLX{ColourPrimaries: 9, TransferCharacteristics: 18, MatrixCoefficients: 9, FullRange: true}},
+	{"bt709-pq-unknown-mdcv", Color{
+		CICP:              CICP{ColorPrimaries: 1, TransferCharacteristics: 16, MatrixCoefficients: 0, FullRange: true},
+		MasteringDisplay:  &MasteringDisplay{MaxLuminance: 50000},
+		ContentLightLevel: &ContentLightLevel{},
+	}, heif.NCLX{ColourPrimaries: 1, TransferCharacteristics: 16, MatrixCoefficients: 6, FullRange: true}},
+	{"p3-srgb-icc", Color{
+		CICP:       CICP{ColorPrimaries: 12, TransferCharacteristics: 13, MatrixCoefficients: 9},
+		ICCProfile: testICCProfile,
+	}, heif.NCLX{ColourPrimaries: 12, TransferCharacteristics: 13, MatrixCoefficients: 6, FullRange: true}},
+	{"p3-hlg", Color{
+		CICP: CICP{ColorPrimaries: 12, TransferCharacteristics: 18, MatrixCoefficients: 6, FullRange: true},
+	}, heif.NCLX{ColourPrimaries: 12, TransferCharacteristics: 18, MatrixCoefficients: 6, FullRange: true}},
+}
+
+// hdrSources returns images that TestEncodeHDR encodes: a translucent
+// gradient of 16-bit samples, of odd size and bounds away from the
+// origin, the same at 8 bits, which EncodeHDR codes at 10 bits all the
+// same, a grey one, and but under the race detector, where they would add
+// seconds, the first image of at most 128 × 128 pixels of each kind of
+// the corpus.
+func hdrSources() []imagetest.Case {
+	m := image.NewNRGBA64(image.Rect(3, -2, 22, 9))
+	g := image.NewGray16(image.Rect(-5, 1, 12, 14))
+	for y := range 11 {
+		for x := range 19 {
+			m.SetNRGBA64(3+x, y-2, color.NRGBA64{uint16(3000 * x), uint16(5000 * y), 0x9000, uint16(0xffff - 2000*x)})
+		}
+	}
+	for y := range 13 {
+		for x := range 17 {
+			g.SetGray16(x-5, y+1, color.Gray16{uint16(3851*x + 97*y)})
+		}
+	}
+	m8 := image.NewNRGBA(m.Rect)
+	draw.Draw(m8, m8.Rect, m, m.Rect.Min, draw.Src)
+	cs := []imagetest.Case{{Name: "gradient", Image: m}, {Name: "gradient-8-bit", Image: m8}, {Name: "gray16", Image: g}}
+	if raceEnabled {
+		return cs
+	}
+	seen := map[imagetest.Kind]bool{}
+	for _, c := range imagetest.Corpus() {
+		if b := c.Image.Bounds(); b.Dx()*b.Dy() <= 128*128 && !seen[c.Kind] {
+			seen[c.Kind] = true
+			cs = append(cs, c)
+		}
+	}
+	return cs
+}
+
+// TestEncodeHDR encodes images in each of hdrColors with EncodeHDR, at
+// DefaultQuality and losslessly, and checks the file as checkFile does,
+// with 10-bit frames and the 'nclx' property that hdrColors gives, and
+// with the 'mdcv' and 'clli' properties of the colour, field for field;
+// DecodeHDR must return the frames converted back to R′G′B′, the same
+// colour description and the metadata, and at quality 100 the frames
+// must hold exactly the samples that ycbcr.ToPlanes converts the image
+// to at 10 bits.
+func TestEncodeHDR(t *testing.T) {
+	for _, c := range hdrSources() {
+		for _, hc := range hdrColors {
+			for _, q := range []int{DefaultQuality, 100} {
+				t.Run(fmt.Sprintf("%s/%s/q%d", c.Name, hc.name, q), func(t *testing.T) {
+					src := &HDRImage{Pixels: c.Image, Color: hc.color, Exif: testExif, XMP: testXMP}
+					o := &Options{Quality: q}
+					var buf bytes.Buffer
+					if err := EncodeHDR(&buf, src, o); err != nil {
+						t.Fatal(err)
+					}
+					e, err := encodeHDR(src, o)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := checkFileColor(t, buf.Bytes(), c.Image, e, 10, hc.want)
+					f, err := heif.Read(bytes.NewReader(buf.Bytes()), heif.HeadersOnly)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(f.Primary.MasteringDisplay, (*heif.MasteringDisplay)(hc.color.MasteringDisplay)) ||
+						!reflect.DeepEqual(f.Primary.ContentLightLevel, (*heif.ContentLightLevel)(hc.color.ContentLightLevel)) {
+						t.Errorf("'mdcv' %+v and 'clli' %+v, want %+v and %+v", f.Primary.MasteringDisplay, f.Primary.ContentLightLevel,
+							hc.color.MasteringDisplay, hc.color.ContentLightLevel)
+					}
+					got, err := DecodeHDR(bytes.NewReader(buf.Bytes()))
+					if err != nil {
+						t.Fatalf("DecodeHDR: %v", err)
+					}
+					if err := sameImage(got.Pixels, want); err != nil {
+						t.Errorf("DecodeHDR against the reconstruction: %v", err)
+					}
+					wantColor := hc.color
+					wantColor.CICP = CICP{ColorPrimaries: hc.want.ColourPrimaries, TransferCharacteristics: hc.want.TransferCharacteristics, MatrixCoefficients: hc.want.MatrixCoefficients, FullRange: hc.want.FullRange}
+					if !reflect.DeepEqual(got.Color, wantColor) || !bytes.Equal(got.Exif, testExif) || !bytes.Equal(got.XMP, testXMP) {
+						t.Errorf("DecodeHDR returned %s, Exif %q and XMP %q; want %s and the metadata given",
+							describeColor(got.Color), got.Exif, got.XMP, describeColor(wantColor))
+					}
+					if q < 100 {
+						return
+					}
+					planes, alpha, err := ycbcr.ToPlanes(c.Image, ycbcr.Format{MatrixCoefficients: uint8(hc.want.MatrixCoefficients), FullRange: true}, 10)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !samePixels(framePlanes(e.color), planes) || alpha != nil && !samePixels(framePlanes(e.alpha), alpha) {
+						t.Error("lossless frames differ from the samples of ycbcr.ToPlanes")
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestEncodeHDRDecoded checks that what DecodeHDR returns for the HDR
+// fixtures, which avifenc wrote, EncodeHDR writes again with the same
+// colour description and metadata, but for the matrix coefficients and
+// range, which are those of its own conversion, and that DecodeHDR reads
+// that file back.
+func TestEncodeHDRDecoded(t *testing.T) {
+	for _, name := range []string{"pq-alpha-clli.avif", "hlg.avif", "p3-10bit-limited.avif"} {
+		t.Run(name, func(t *testing.T) {
+			m := decodeHDRFixture(t, name)
+			var buf bytes.Buffer
+			if err := EncodeHDR(&buf, m, nil); err != nil {
+				t.Fatal(err)
+			}
+			got, err := DecodeHDR(bytes.NewReader(buf.Bytes()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := m.Color
+			want.CICP.MatrixCoefficients, want.CICP.FullRange = ycbcr.BT601, true
+			if want.CICP.ColorPrimaries == cicpBT2020 {
+				want.CICP.MatrixCoefficients = ycbcr.BT2020NCL
+			}
+			if !reflect.DeepEqual(got.Color, want) || !bytes.Equal(got.Exif, m.Exif) || !bytes.Equal(got.XMP, m.XMP) {
+				t.Errorf("DecodeHDR returned %s, want %s", describeColor(got.Color), describeColor(want))
+			}
+			if got.Pixels.Bounds() != m.Pixels.Bounds() || got.Pixels.ColorModel() != m.Pixels.ColorModel() {
+				t.Errorf("DecodeHDR returned %T of %v, want %T of %v", got.Pixels, got.Pixels.Bounds(), m.Pixels, m.Pixels.Bounds())
+			}
+		})
+	}
+}
+
+// TestEncodeHDRErrors checks that EncodeHDR returns a FormatError or an
+// UnsupportedError, as it documents, before writing anything, and the
+// writer's error as it is.
+func TestEncodeHDRErrors(t *testing.T) {
+	px := image.NewNRGBA64(image.Rect(0, 0, 4, 4))
+	pq := CICP{ColorPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true}
+	hdr := func(c Color) *HDRImage { return &HDRImage{Pixels: px, Color: c} }
+	large := make([]byte, 1<<24+1)
+	for _, tc := range []struct {
+		name string
+		m    *HDRImage
+		o    *Options
+		want error
+	}{
+		{"nil image", nil, nil, FormatError("")},
+		{"nil pixels", &HDRImage{Color: Color{CICP: pq}}, nil, FormatError("")},
+		{"empty pixels", &HDRImage{Pixels: image.NewNRGBA64(image.Rectangle{}), Color: Color{CICP: pq}}, nil, FormatError("")},
+		{"too wide", &HDRImage{Pixels: sized(image.Rect(0, 0, 65537, 1)), Color: Color{CICP: pq}}, nil, FormatError("")},
+		{"unspecified primaries", hdr(Color{CICP: CICP{ColorPrimaries: 2, TransferCharacteristics: 16}}), nil, UnsupportedError("")},
+		{"primaries 4", hdr(Color{CICP: CICP{ColorPrimaries: 4, TransferCharacteristics: 16}}), nil, UnsupportedError("")},
+		{"primaries 265", hdr(Color{CICP: CICP{ColorPrimaries: 265, TransferCharacteristics: 16}}), nil, UnsupportedError("")},
+		{"unspecified transfer", hdr(Color{CICP: CICP{ColorPrimaries: 9, TransferCharacteristics: 2}}), nil, UnsupportedError("")},
+		{"BT.709 transfer", hdr(Color{CICP: CICP{ColorPrimaries: 1, TransferCharacteristics: 1}}), nil, UnsupportedError("")},
+		{"BT.2020 transfer", hdr(Color{CICP: CICP{ColorPrimaries: 9, TransferCharacteristics: 14}}), nil, UnsupportedError("")},
+		{"transfer 272", hdr(Color{CICP: CICP{ColorPrimaries: 9, TransferCharacteristics: 272}}), nil, UnsupportedError("")},
+		{"unspecified with an ICC profile", hdr(Color{CICP: CICP{ColorPrimaries: 2, TransferCharacteristics: 2}, ICCProfile: testICCProfile}), nil, UnsupportedError("")},
+		{"mastering display of 5 cd/m² only", hdr(Color{CICP: pq, MasteringDisplay: &MasteringDisplay{MaxLuminance: 50000, MinLuminance: 50000}}), nil, FormatError("")},
+		{"ICC profile in the options", hdr(Color{CICP: pq}), &Options{ICCProfile: testICCProfile}, FormatError("")},
+		{"Exif in the options", hdr(Color{CICP: pq}), &Options{Exif: testExif}, FormatError("")},
+		{"XMP in the options", hdr(Color{CICP: pq}), &Options{XMP: testXMP}, FormatError("")},
+		{"Exif with JPEG's identifier", &HDRImage{Pixels: px, Color: Color{CICP: pq}, Exif: append([]byte("Exif\x00\x00"), testExif...)}, nil, FormatError("")},
+		{"large ICC profile", hdr(Color{CICP: pq, ICCProfile: large}), nil, UnsupportedError("")},
+		{"large XMP", &HDRImage{Pixels: px, Color: Color{CICP: pq}, XMP: large}, nil, UnsupportedError("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			err := EncodeHDR(&buf, tc.m, tc.o)
+			if reflect.TypeOf(err) != reflect.TypeOf(tc.want) || buf.Len() != 0 {
+				t.Errorf("EncodeHDR: %v (%T), %d bytes written; want a %T and none", err, err, buf.Len(), tc.want)
+			}
+		})
+	}
+
+	errWrite := errors.New("write failed")
+	if err := EncodeHDR(failingWriter{errWrite}, hdr(Color{CICP: pq}), nil); err != errWrite {
+		t.Errorf("EncodeHDR to a failing writer: %v, want %v", err, errWrite)
+	}
+}

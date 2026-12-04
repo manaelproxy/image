@@ -28,6 +28,7 @@ import (
 	"image"
 	"image/color"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -163,6 +164,81 @@ func TestAVIFEncode10BitAvifdec(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// avifEncodeHDRColors are the colour descriptions that TestAVIFEncodeHDR
+// writes images in, each with the matrix coefficients and range that
+// avif.EncodeHDR codes the samples by: BT.2100 PQ with a mastering
+// display and a content light level, BT.2100 HLG, PQ with the BT.709
+// primaries, and Display P3 with the sRGB transfer characteristics.
+var avifEncodeHDRColors = []struct {
+	name  string
+	color avif.Color
+}{
+	{"bt2100-pq-mdcv-clli", avif.Color{
+		CICP: avif.CICP{ColorPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true},
+		MasteringDisplay: &avif.MasteringDisplay{
+			Primaries:  [3][2]uint16{{8500, 39850}, {6550, 2300}, {35400, 14600}},
+			WhitePoint: [2]uint16{15635, 16450}, MaxLuminance: 10000000, MinLuminance: 50,
+		},
+		ContentLightLevel: &avif.ContentLightLevel{MaxCLL: 1000, MaxFALL: 400},
+	}},
+	{"bt2100-hlg", avif.Color{CICP: avif.CICP{ColorPrimaries: 9, TransferCharacteristics: 18, MatrixCoefficients: 9, FullRange: true}}},
+	{"bt709-pq", avif.Color{CICP: avif.CICP{ColorPrimaries: 1, TransferCharacteristics: 16, MatrixCoefficients: 6, FullRange: true}}},
+	{"display-p3", avif.Color{CICP: avif.CICP{ColorPrimaries: 12, TransferCharacteristics: 13, MatrixCoefficients: 6, FullRange: true}}},
+}
+
+// TestAVIFEncodeHDR writes the 16-bit version of every corpus image, as
+// imagetest.Deep makes it, with avif.EncodeHDR in each of
+// avifEncodeHDRColors, and decodes the files with the pinned avifdec,
+// as checkAVIFDecodeHDR does: avifdec must report the colour description
+// and content light level of the file, and avif.DecodeHDR return the
+// planes that avifdec writes, converted by ycbcr.ToHDRImage. DecodeHDR
+// must return the colour description given, with the mastering display,
+// which avifdec does not report. At quality 100 the frames are lossless,
+// so avifdec's planes must be those that ycbcr.ToPlanes converts the
+// image to at 10 bits by the matrix coefficients of the colour.
+func TestAVIFEncodeHDR(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		src := imagetest.Deep(c.Image)
+		for _, hc := range avifEncodeHDRColors {
+			for _, q := range []int{75, 100} {
+				t.Run(fmt.Sprintf("%s/%s/q%d", c.Name, hc.name, q), func(t *testing.T) {
+					var buf bytes.Buffer
+					if err := avif.EncodeHDR(&buf, &avif.HDRImage{Pixels: src, Color: hc.color}, &avif.Options{Quality: q}); err != nil {
+						t.Fatal(err)
+					}
+					data := buf.Bytes()
+					checkAVIFDecodeHDR(t, data)
+					got, err := avif.DecodeHDR(bytes.NewReader(data))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(got.Color, hc.color) {
+						t.Errorf("DecodeHDR returned the colour %+v, want %+v", got.Color, hc.color)
+					}
+					f, d := readAVIFDescription(t, data)
+					want, err := planesTo(t, ycbcr.ToHDRImage, data, d, f)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := sameImage(got.Pixels, want); err != nil {
+						t.Errorf("DecodeHDR against the planes of avifdec: %v", err)
+					}
+					if q < 100 {
+						return
+					}
+					planes, _, err := ycbcr.ToPlanes(src, ycbcr.Format{MatrixCoefficients: uint8(hc.color.CICP.MatrixCoefficients), FullRange: true}, 10)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !samePlanes(avifdecPlanes(t, data), planes) {
+						t.Error("avifdec planes differ from those of ycbcr.ToPlanes")
+					}
+				})
+			}
 		}
 	}
 }

@@ -51,9 +51,10 @@ type Options struct {
 
 	// ICCProfile, Exif and XMP are the metadata that Encode writes with
 	// the image, which an image.Image cannot carry, each nil or empty for
-	// none, as in webp.Options. They are written as they are given and
-	// not parsed, so a caller that rotates the pixels passes Exif and XMP
-	// whose orientation it has reset, or none.
+	// none, as in webp.Options. EncodeHDR takes them from the HDRImage
+	// instead, and rejects Options that set them. They are written as
+	// they are given and not parsed, so a caller that rotates the pixels
+	// passes Exif and XMP whose orientation it has reset, or none.
 	//
 	// ICCProfile is an ICC profile, written in a 'colr' property of
 	// colour_type 'prof' of the colour image, beside the 'nclx' property
@@ -182,6 +183,124 @@ func Encode(w io.Writer, m image.Image, o *Options) error {
 	return convertError(heif.Write(w, e.file))
 }
 
+// EncodeHDR writes the image m to w in AVIF format with the colour
+// description of m.Color, so that DecodeHDR returns its Pixels, within
+// the error of their coding, with the same Color, Exif and XMP. It is the
+// way to write an image of the PQ or HLG transfer characteristics, which
+// Encode, whose colour values are sRGB, does not. A nil o encodes at
+// DefaultQuality.
+//
+// m.Pixels is converted to Y′CbCr samples of 10 bits, whatever its type,
+// since PQ and HLG at 8 bits band visibly, with 4:2:0 chroma subsampling
+// in the full range, and coded as Encode codes them, as a monochrome
+// frame for a greyscale image and with its alpha as Encode keeps it. The
+// matrix coefficients are those of the BT.2020 non-constant luminance
+// matrix (9 in ITU-T H.273, Table 4) for the BT.2100 primaries, which
+// ITU-R BT.2100, Table 6, specifies for them, and of the BT.601 matrix (6)
+// for the others. They and the range describe the encoder's own
+// conversion to Y′CbCr, so EncodeHDR writes them whatever m.Color.CICP
+// says, and takes only its colour primaries and transfer characteristics,
+// which it writes in the sequence header and in a 'colr' property of
+// colour_type 'nclx'. The colour values of m.Pixels are taken to be the
+// signal that they describe, and are not converted: LinearImage.PQImage
+// and LinearImage.HLGImage make such an image from linear light, with the
+// matrix coefficients that EncodeHDR writes, so that the Color that
+// DecodeHDR returns for the file is the one they give.
+//
+// m.Color.MasteringDisplay and m.Color.ContentLightLevel are written in
+// 'mdcv' and 'clli' properties of the colour image, field for field, and
+// m.Color.ICCProfile, m.Exif and m.XMP where Encode writes the metadata
+// of Options, beside the 'nclx' property, whose colour primaries and
+// transfer characteristics stay those of m.Color.CICP. The ICCProfile,
+// Exif and XMP of o must be empty, since m carries them, and only the
+// Quality and MaxGoroutines of o are read.
+//
+// EncodeHDR checks m before anything is written, and returns the errors
+// of Encode for m.Pixels and the metadata, a FormatError for a nil m,
+// and:
+//
+//   - an UnsupportedError for colour primaries or transfer
+//     characteristics other than those that Color.Space converts, the
+//     colour primaries 1, 9 and 12 and the transfer characteristics 13,
+//     16 and 18 of ITU-T H.273, so that the file describes samples that
+//     Linear converts, and an ICC profile does not stand in for them;
+//   - a FormatError for a MaxLuminance and MinLuminance of the mastering
+//     display that are both 50 000, which ITU-T H.265, Section D.3.28,
+//     forbids, and for ICCProfile, Exif or XMP set in o.
+//
+// The other values of MasteringDisplay and ContentLightLevel are written
+// as they are given, since every value of their fields is allowed: one
+// outside the ranges for which Section D.3.28 specifies a meaning, such
+// as 0, says that the value is unknown, and a ContentLightLevel of 0 that
+// no bound is given (Section D.3.35). An error from w is returned as is.
+func EncodeHDR(w io.Writer, m *HDRImage, o *Options) error {
+	e, err := encodeHDR(m, o)
+	if err != nil {
+		return err
+	}
+	return convertError(heif.Write(w, e.file))
+}
+
+// encodeHDR checks m and o, as EncodeHDR documents, and codes m.
+func encodeHDR(m *HDRImage, o *Options) (*encoded, error) {
+	if m == nil {
+		return nil, FormatError("nil image")
+	}
+	if err := checkImage(m.Pixels); err != nil {
+		return nil, err
+	}
+	if o != nil && (len(o.ICCProfile) != 0 || len(o.Exif) != 0 || len(o.XMP) != 0) {
+		return nil, FormatError("Options with an ICC profile, Exif or XMP, which EncodeHDR takes from the HDRImage")
+	}
+	md, err := (&Options{ICCProfile: m.Color.ICCProfile, Exif: m.Exif, XMP: m.XMP}).metadata()
+	if err != nil {
+		return nil, err
+	}
+	t, err := m.Color.target()
+	if err != nil {
+		return nil, err
+	}
+	t.metadata = md
+	return encodeImage(m.Pixels, o, t)
+}
+
+// target checks c as EncodeHDR documents, and returns how EncodeHDR codes
+// an image of its colour description: at 10 bits, in the full range, by
+// the matrix coefficients that codePoints gives for its primaries.
+func (c *Color) target() (*target, error) {
+	p, _, err := c.CICP.space()
+	if err != nil {
+		return nil, err
+	}
+	cp, mc := codePoints(p)
+	tc := c.CICP.TransferCharacteristics
+	t := &target{
+		// space has checked that the code points fit in the 8 bits of
+		// the sequence header.
+		sequence: av1.Color{ColorPrimaries: uint8(cp), TransferCharacteristics: uint8(tc), MatrixCoefficients: uint8(mc), FullRange: true},
+		item:     heif.NCLX{ColourPrimaries: cp, TransferCharacteristics: tc, MatrixCoefficients: mc, FullRange: true},
+		bitDepth: 10,
+	}
+	if d := c.MasteringDisplay; d != nil {
+		// ITU-T H.265, Section D.3.28: when
+		// max_display_mastering_luminance is 50 000,
+		// min_display_mastering_luminance shall not be 50 000.
+		if d.MaxLuminance == mdcvLuminanceBound && d.MinLuminance == mdcvLuminanceBound {
+			return nil, FormatError(fmt.Sprintf("mastering display of maximum and minimum luminance %d", mdcvLuminanceBound))
+		}
+		t.masteringDisplay = &heif.MasteringDisplay{Primaries: d.Primaries, WhitePoint: d.WhitePoint, MaxLuminance: d.MaxLuminance, MinLuminance: d.MinLuminance}
+	}
+	if l := c.ContentLightLevel; l != nil {
+		t.lightLevel = &heif.ContentLightLevel{MaxCLL: l.MaxCLL, MaxFALL: l.MaxFALL}
+	}
+	return t, nil
+}
+
+// mdcvLuminanceBound is 5 cd/m² in the units of 0.0001 cd/m² of a
+// MasteringDisplay: the lowest maximum luminance and the highest minimum
+// luminance for which ITU-T H.265, Section D.3.28, specifies a meaning.
+const mdcvLuminanceBound = 50000
+
 // encoded is what encode makes of an image: the file, and the AV1
 // frames of its colour image and of its alpha image, which is nil for
 // an opaque image.
@@ -190,53 +309,93 @@ type encoded struct {
 	color, alpha *av1.Encoded
 }
 
-// encode checks m's size and the metadata of o, converts m to Y′CbCr
-// samples and its alpha image, codes both and lays out the items of the
-// file.
+// target is how encodeImage codes an image and what it writes with it:
+// the colour description of the sequence header and of the 'nclx'
+// property, whose matrix coefficients and range are the format of the
+// samples, the HDR metadata and other metadata of the colour image, and
+// the bit depth, 0 for the one that bitDepth gives.
+type target struct {
+	sequence         av1.Color
+	item             heif.NCLX
+	metadata         heif.Metadata
+	masteringDisplay *heif.MasteringDisplay
+	lightLevel       *heif.ContentLightLevel
+	bitDepth         int
+}
+
+// encode checks m's size and the metadata of o, and codes m as Encode
+// does.
 func encode(m image.Image, o *Options) (*encoded, error) {
-	if m == nil {
-		return nil, FormatError("nil image")
-	}
-	b := m.Bounds()
-	if b.Dx() < 1 || b.Dy() < 1 || b.Dx() > maxDimension || b.Dy() > maxDimension {
-		return nil, FormatError(fmt.Sprintf("image size %dx%d is outside 1x1 to %dx%d", b.Dx(), b.Dy(), maxDimension, maxDimension))
-	}
-	// The colour image and the alpha image are frames of the same
-	// size, so one check covers both before anything is allocated.
-	if err := av1.CheckSize(b.Dx(), b.Dy()); err != nil {
-		return nil, convertError(err)
+	if err := checkImage(m); err != nil {
+		return nil, err
 	}
 	md, err := o.metadata()
 	if err != nil {
 		return nil, err
 	}
+	t := &target{sequence: sequenceColor, item: itemColor, metadata: md}
+	if len(md.ICCProfile) != 0 {
+		t.sequence, t.item = profileSequenceColor, profileItemColor
+	}
+	return encodeImage(m, o, t)
+}
+
+// checkImage returns a FormatError for a nil image or one of a size that
+// an AV1 frame cannot have, and the error of av1.CheckSize for one too
+// large for its memory to be counted.
+func checkImage(m image.Image) error {
+	if m == nil {
+		return FormatError("nil image")
+	}
+	b := m.Bounds()
+	if b.Dx() < 1 || b.Dy() < 1 || b.Dx() > maxDimension || b.Dy() > maxDimension {
+		return FormatError(fmt.Sprintf("image size %dx%d is outside 1x1 to %dx%d", b.Dx(), b.Dy(), maxDimension, maxDimension))
+	}
+	// The colour image and the alpha image are frames of the same
+	// size, so one check covers both before anything is allocated.
+	return convertError(av1.CheckSize(b.Dx(), b.Dy()))
+}
+
+// encodeImage converts m, which checkImage has checked, to Y′CbCr
+// samples and its alpha image as t describes, codes both at the quality
+// of o and lays out the items of the file.
+func encodeImage(m image.Image, o *Options, t *target) (*encoded, error) {
 	quality, goroutines := DefaultQuality, 0
 	if o != nil {
 		quality = min(max(o.Quality, av1.MinQuality), av1.MaxQuality)
 		goroutines = o.MaxGoroutines
 	}
-	c, n := sequenceColor, itemColor
-	if len(md.ICCProfile) != 0 {
-		c, n = profileSequenceColor, profileItemColor
+	f := ycbcr.Format{MatrixCoefficients: t.sequence.MatrixCoefficients, FullRange: t.sequence.FullRange}
+	depth := t.bitDepth
+	if depth == 0 {
+		depth = bitDepth(m)
 	}
 
 	// The alpha image is monochrome, of the bit depth of the colour
 	// image and in the full range, which AVIF Section 4.1 requires and
 	// the AV1 encoder codes when it is given no colour description. It
-	// has no 'colr' property, which Section 4.1 says should be omitted.
+	// has no 'colr' property, which Section 4.1 says should be omitted,
+	// nor HDR metadata.
+	c := t.sequence
 	co := &av1.Options{Quality: quality, Color: &c, MaxGoroutines: goroutines}
 	ao := &av1.Options{Quality: av1.MaxQuality, MaxGoroutines: goroutines}
-	var ce, ae *av1.Encoded
-	if bitDepth(m) == 10 {
-		ce, ae, err = encode10(m, co, ao)
+	var (
+		ce, ae *av1.Encoded
+		err    error
+	)
+	if depth == 10 {
+		ce, ae, err = encode10(m, f, co, ao)
 	} else {
-		ce, ae, err = encode8(m, co, ao)
+		ce, ae, err = encode8(m, f, co, ao)
 	}
 	if err != nil {
 		return nil, convertError(err)
 	}
-	e := &encoded{file: &heif.File{Primary: item(ce), Metadata: md}, color: ce}
+	e := &encoded{file: &heif.File{Primary: item(ce), Metadata: t.metadata}, color: ce}
+	n := t.item
 	e.file.Primary.Color = &n
+	e.file.Primary.MasteringDisplay = t.masteringDisplay
+	e.file.Primary.ContentLightLevel = t.lightLevel
 	if ae != nil {
 		a := item(ae)
 		e.file.Alpha, e.alpha = &a, ae
@@ -257,14 +416,11 @@ func bitDepth(m image.Image) int {
 	return 8
 }
 
-// sampleFormat is the format of the samples that Encode codes: the BT.601
-// matrix in the full range, which the colour description declares.
-var sampleFormat = ycbcr.Format{MatrixCoefficients: ycbcr.BT601, FullRange: true}
-
-// encode8 converts m to 8-bit samples and codes its colour image with
-// the options co and its alpha image, if it has one, with ao.
-func encode8(m image.Image, co, ao *av1.Options) (ce, ae *av1.Encoded, err error) {
-	planes, alpha, err := ycbcr.FromImage(m, sampleFormat)
+// encode8 converts m to 8-bit samples of the format f and codes its
+// colour image with the options co and its alpha image, if it has one,
+// with ao.
+func encode8(m image.Image, f ycbcr.Format, co, ao *av1.Options) (ce, ae *av1.Encoded, err error) {
+	planes, alpha, err := ycbcr.FromImage(m, f)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -279,10 +435,10 @@ func encode8(m image.Image, co, ao *av1.Options) (ce, ae *av1.Encoded, err error
 	return ce, ae, nil
 }
 
-// encode10 converts m to 10-bit samples, each rounded once from the
-// 16-bit colour values, and codes them as encode8 does.
-func encode10(m image.Image, co, ao *av1.Options) (ce, ae *av1.Encoded, err error) {
-	planes, alpha, err := ycbcr.ToPlanes(m, sampleFormat, 10)
+// encode10 converts m to 10-bit samples of the format f, each rounded
+// once from the 16-bit colour values, and codes them as encode8 does.
+func encode10(m image.Image, f ycbcr.Format, co, ao *av1.Options) (ce, ae *av1.Encoded, err error) {
+	planes, alpha, err := ycbcr.ToPlanes(m, f, 10)
 	if err != nil {
 		return nil, nil, err
 	}
