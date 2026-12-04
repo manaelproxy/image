@@ -26,24 +26,26 @@ import (
 )
 
 // encodeHF returns the HfGlobal section and the section of each group, in
-// that order, of the one pass of an XYB VarDCT frame of layout d whose
-// groups, with their varblocks and quantised HF coefficients, quantizeHF
-// gives: what DecodeHF reads after the sections of encodeLF. The
-// coefficients are coded in the orders that permuteOrders gives, and
-// hfSymbols gives their symbols, which one entropy code that HfGlobal
-// holds codes in every group. The sections are not padded.
+// that order, of the one pass of a VarDCT frame of layout d and chroma
+// subsampling cs whose groups, with their varblocks and quantised HF
+// coefficients, are groups, and whose block context map is bc, which
+// has no thresholds: what DecodeHF reads after the sections of encodeLF.
+// HfGlobal codes the RAW quantisation table raw for DCT8, or the default
+// tables if raw is nil. The coefficients are coded in the orders that
+// permuteOrders gives, and hfSymbols gives their symbols, which one
+// entropy code that HfGlobal holds codes in every group. The sections
+// are not padded.
 //
 // It allocates the symbols of one group at a time, at most 8 bytes for
 // each of its coefficients, which it makes twice: once to count them and
 // once to write them.
-func encodeHF(groups []HFGroup, d *FrameDimensions) ([]*bitWriter, error) {
-	perms := permuteOrders(groups)
+func encodeHF(groups []HFGroup, d *FrameDimensions, cs ChromaSubsampling, bc *blockContextMap, raw *rawQuantTable) ([]*bitWriter, error) {
+	perms := permuteOrders(groups, cs)
 	orders := perms.orders()
-	bc := defaultBlockContexts()
 	numContexts := bc.numContexts * (numNonZeroContexts + numCoeffContexts)
 	bins := make([]*valueBins, numContexts)
 	for i := range groups {
-		for _, s := range hfSymbols(&groups[i], &bc, orders) {
+		for _, s := range hfSymbols(&groups[i], bc, orders, cs) {
 			if bins[s.ctx] == nil {
 				bins[s.ctx] = new(valueBins)
 			}
@@ -53,11 +55,11 @@ func encodeHF(groups []HFGroup, d *FrameDimensions) ([]*bitWriter, error) {
 	code := newSharedCode(numContexts, bins)
 
 	global := new(bitWriter)
-	writeHFGlobal(global, d, perms, code)
+	writeHFGlobal(global, d, raw, perms, code)
 	sections := []*bitWriter{global}
 	for i := range groups {
 		w := new(bitWriter)
-		if !code.write(w, hfSymbols(&groups[i], &bc, orders)) {
+		if !code.write(w, hfSymbols(&groups[i], bc, orders, cs)) {
 			return nil, errors.New("jxl: HF coefficient that the entropy code of the frame cannot code")
 		}
 		sections = append(sections, w)
@@ -65,14 +67,23 @@ func encodeHF(groups []HFGroup, d *FrameDimensions) ([]*bitWriter, error) {
 	return sections, nil
 }
 
-// writeHFGlobal writes HfGlobal of an XYB VarDCT frame of layout d and
-// one pass as readHFGlobal reads it: the default quantisation tables of
-// every transform type, one set of histograms, in as many bits as the
-// number of groups less 1 needs, the coefficient orders that perms
-// permutes, and code, the entropy code of the HF coefficients of every
-// group.
-func writeHFGlobal(w *bitWriter, d *FrameDimensions, perms *orderPermutations, code *sharedCode) {
-	w.bool(true) // the default quantisation tables
+// writeHFGlobal writes HfGlobal of a VarDCT frame of layout d and one
+// pass as readHFGlobal reads it: the quantisation tables, the default
+// tables of every transform type or, if raw is not nil, raw for DCT8 and
+// the default tables of the others; one set of histograms, in as many
+// bits as the number of groups less 1 needs; the coefficient orders that
+// perms permutes; and code, the entropy code of the HF coefficients of
+// every group.
+func writeHFGlobal(w *bitWriter, d *FrameDimensions, raw *rawQuantTable, perms *orderPermutations, code *sharedCode) {
+	if raw == nil {
+		w.bool(true) // the default quantisation tables
+	} else {
+		w.bool(false)
+		raw.write(w, d)
+		for range numQuantTables - 1 {
+			w.u(3, quantLibrary)
+		}
+	}
 	w.u(uint(bits.Len64(d.NumGroups()-1)), 0)
 	writeCoeffOrders(w, perms)
 	w.append(code.code)

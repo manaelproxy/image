@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"io"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -33,6 +34,8 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/jpegdata"
+	"manael.org/x/image/internal/jxlcontainer"
 )
 
 // encoderCorpus returns the corpus images that the encoder's corpus tests
@@ -747,5 +750,333 @@ func TestEncodeImageCodestreamICC(t *testing.T) {
 				t.Error("EncodeImageCodestream without a profile differs from EncodeImage")
 			}
 		})
+	}
+}
+
+// TestRecompressJPEG recompresses the JPEG files of testJPEGs and checks
+// what checkRecompressed checks of each, and the orientation and the
+// level of the file.
+func TestRecompressJPEG(t *testing.T) {
+	maxPixels := 256 * 192
+	if raceEnabled {
+		maxPixels = 64 * 64
+	}
+	for _, f := range testJPEGs(t, maxPixels) {
+		t.Run(f.name, func(t *testing.T) {
+			j, err := jpegdata.Decode(f.data, testMaxJPEGBlocks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			if err := RecompressJPEG(&buf, j); err != nil {
+				t.Fatal(err)
+			}
+			h, level := checkRecompressed(t, j, buf.Bytes())
+			if h.Metadata.Orientation != f.orientation {
+				t.Errorf("orientation %d, want %d", h.Metadata.Orientation, f.orientation)
+			}
+			if level != f.level {
+				t.Errorf("level %d, want %d", level, f.level)
+			}
+			t.Logf("%d bytes recompressed to %d", len(f.data), buf.Len())
+		})
+	}
+}
+
+// checkRecompressed checks the file that RecompressJPEG wrote of the JPEG
+// file j, and returns its headers and its level:
+//
+//   - The container holds a 'jbrd' box, then an 'Exif' box of the first
+//     Exif of j after 4 zero bytes and an 'xml ' box of its first XMP,
+//     each if j has one that is not empty, and the codestream.
+//   - The 'jbrd' box ends with the Brotli stream of the APPn segments that
+//     hold neither the ICC profile, nor that Exif nor that XMP, of the
+//     COM segments, of the bytes between segments and of those after EOI.
+//   - The image is of the size of j and of 8 bits, with the ICC profile of
+//     j, the concatenation of its chunks, if it has one, and greyscale if
+//     j has one component.
+//   - Its one frame is a VarDCT frame of the colour transform and the
+//     chroma subsampling of j, with a varblock DCT8 of quantisation 1 at
+//     each block, and a RAW quantisation table of DCT8 whose weights are
+//     the quantisation table of each component, transposed.
+//   - The LF image is the DC coefficients of j, offset as the colour
+//     transform has them, and the HF coefficients are those of j,
+//     transposed, and 0 in a channel of no component.
+func checkRecompressed(tb testing.TB, j *jpegdata.JPEG, file []byte) (*Headers, int) {
+	tb.Helper()
+	z, err := jxlcontainer.NewReader(bytes.NewReader(file), true)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	cs, err := io.ReadAll(z)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	md, err := jpegAppMetadata(j)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	boxes := z.Boxes()
+	if len(boxes) == 0 || boxes[0].Type != jxlcontainer.TypeJPEGReconstruction {
+		tb.Fatalf("boxes %v without a 'jbrd' box first", boxes)
+	}
+	var unknown [][]byte
+	for i, app := range j.Apps {
+		if md.types[i] == appUnknown {
+			unknown = append(unknown, segmentBytes(appMarkers(j)[i], app))
+		}
+	}
+	for _, com := range j.Comments {
+		unknown = append(unknown, segmentBytes(0xfe, com))
+	}
+	unknown = append(append(unknown, j.InterMarker...), j.Tail)
+	var brotli bitWriter
+	writeUncompressedBrotli(&brotli, unknown)
+	if !bytes.HasSuffix(boxes[0].Data, brotli.b) {
+		tb.Error("'jbrd' box without the Brotli stream of the segments it holds")
+	}
+	wantBoxes := []jxlcontainer.Box{boxes[0]}
+	for i, app := range j.Apps {
+		switch md.types[i] {
+		case appExif:
+			wantBoxes = append(wantBoxes, jxlcontainer.Box{Type: jxlcontainer.TypeExif, Data: append([]byte{0, 0, 0, 0}, app[6:]...)})
+		case appXMP:
+			wantBoxes = append(wantBoxes, jxlcontainer.Box{Type: jxlcontainer.TypeXML, Data: app[29:]})
+		}
+	}
+	slices.SortStableFunc(wantBoxes[1:], func(a, b jxlcontainer.Box) int { return bytes.Compare(a.Type[:], b.Type[:]) })
+	if !slices.EqualFunc(boxes, wantBoxes, func(a, b jxlcontainer.Box) bool { return a.Type == b.Type && bytes.Equal(a.Data, b.Data) }) {
+		tb.Errorf("boxes %v, want %v", boxes, wantBoxes)
+	}
+
+	level := z.Level()
+	h, err := ParseHeaders(cs, level)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	m := &h.Metadata
+	if h.Size != (Dimensions{Width: uint32(j.Width), Height: uint32(j.Height)}) || m.BitDepth != (BitDepth{BitsPerSample: 8}) || m.XYBEncoded {
+		tb.Errorf("size %v, bit depth %+v, XYB %v", h.Size, m.BitDepth, m.XYBEncoded)
+	}
+	var icc []byte
+	for i, app := range j.Apps {
+		if md.types[i] == appICC {
+			icc = append(icc, app[14:]...)
+		}
+	}
+	if m.Color.WantICC != (icc != nil) || !bytes.Equal(h.ICC, icc) {
+		tb.Errorf("ICC profile %v of %d bytes, want %d", m.Color.WantICC, len(h.ICC), len(icc))
+	}
+	if gray := len(j.Components) == 1; icc == nil && (m.Color.ColorSpace == Gray) != gray {
+		tb.Errorf("colour space %v of %d components", m.Color.ColorSpace, len(j.Components))
+	}
+
+	fr, err := ParseFrame(cs, h.Len, h, level)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	f := &fr.Header
+	ct := jpegColorTransform(j)
+	comps := jpegChannels(j, ct)
+	if f.Encoding != VarDCT || f.ColorTransform != ct || !f.IsLast {
+		tb.Fatalf("frame of encoding %d, colour transform %d, last %v", f.Encoding, f.ColorTransform, f.IsLast)
+	}
+	for ch, c := range comps {
+		jc := &j.Components[max(c, 0)]
+		if 1<<modeHShift[f.ChromaSubsampling[ch]] != jc.H || 1<<modeVShift[f.ChromaSubsampling[ch]] != jc.V {
+			tb.Fatalf("chroma subsampling %v of sampling factors %d×%d of channel %d", f.ChromaSubsampling, jc.H, jc.V, ch)
+		}
+	}
+	lf, err := DecodeLF(cs, h, fr)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	hf, err := DecodeHF(cs, h, fr, lf)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if end := fr.Sections[len(fr.Sections)-1].End; end != len(cs) {
+		tb.Errorf("codestream of %d bytes after its frame of %d", len(cs), end)
+	}
+
+	tables, err := jpegQuantTables(j, comps)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	qt := &hf.quantTables[0]
+	if qt.mode != quantRAW || qt.rawDen != float32(math.Float32frombits(uint32(f16Truncated(1.0/2040))<<13+(127-15)<<23)) {
+		tb.Fatalf("quantisation table of DCT8 of mode %d and denominator %g", qt.mode, qt.rawDen)
+	}
+	for ch := range tables {
+		for k, v := range tables[ch] {
+			if got := qt.raw[64*ch+k%8*8+k/8]; got != int32(v) {
+				tb.Fatalf("weight %d of channel %d is %d, want %d", k, ch, got, v)
+			}
+		}
+	}
+	steps := lf.quant.lfSteps(&lf.lfFactors)
+	cshift := f.ChromaSubsampling
+	for gi := range lf.Groups {
+		g := &lf.Groups[gi]
+		for ch := range g.LF {
+			hs, vs := cshift.HShift(ch), cshift.VShift(ch)
+			p := &g.LF[ch]
+			for y := range p.Height {
+				for x := range p.Width {
+					want := int32(0)
+					if c := comps[ch]; c >= 0 {
+						jc := &j.Components[c]
+						want = int32(jc.Coeffs[64*((g.Y0>>vs+y)*jc.BlocksX+g.X0>>hs+x)])
+						if ct != ColorTransformYCbCr {
+							want += 1024 / int32(tables[ch][0])
+						}
+					}
+					if got := int32(math.Round(float64(p.Pix[y*p.Width+x] / steps[ch]))); got != want {
+						tb.Fatalf("LF sample %d, %d of channel %d of LF group %d is %d, want %d", x, y, ch, gi, got, want)
+					}
+				}
+			}
+		}
+	}
+	for gi := range hf.Groups {
+		g := &hf.Groups[gi]
+		var n [3]int
+		for _, v := range g.Varblocks {
+			if v.Type != DCT8 || v.Quant != 1 {
+				tb.Fatalf("varblock %+v", v)
+			}
+			for ch := range 3 {
+				if !codes(cshift, ch, v) {
+					continue
+				}
+				got := g.Coeffs[ch][n[ch]:][:64]
+				n[ch] += 64
+				var block []int16
+				if c := comps[ch]; c >= 0 {
+					jc := &j.Components[c]
+					block = jc.Coeffs[64*((v.Y>>cshift.VShift(ch))*jc.BlocksX+v.X>>cshift.HShift(ch)):][:64]
+				}
+				for k := 1; k < 64; k++ {
+					want := int32(0)
+					if block != nil {
+						want = int32(block[k])
+					}
+					if got[k%8*8+k/8] != want {
+						tb.Fatalf("coefficient %d of channel %d of the block at %d, %d is %d, want %d", k, ch, v.X, v.Y, got[k%8*8+k/8], want)
+					}
+				}
+			}
+		}
+	}
+	return h, level
+}
+
+// TestRecompressJPEGUnsupported checks that RecompressJPEG returns an
+// UnsupportedError for the JPEG files that it cannot recompress, each a
+// synthetic file changed as edit changes it, and writes nothing.
+func TestRecompressJPEGUnsupported(t *testing.T) {
+	ycc := [][2]int{{1, 1}, {1, 1}, {1, 1}}
+	tests := []struct {
+		name string
+		o    jpegOptions
+		edit func(j *jpegdata.JPEG)
+	}{
+		{"two components", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}, {1, 1}}}, nil},
+		{"sampling 3×1", jpegOptions{width: 24, height: 8, sampling: [][2]int{{3, 1}, {1, 1}, {1, 1}}}, nil},
+		{"sampling 4×4", jpegOptions{width: 32, height: 32, sampling: [][2]int{{4, 4}, {2, 2}, {1, 1}}}, nil},
+		{"subsampled RGB", jpegOptions{width: 16, height: 16, sampling: [][2]int{{2, 2}, {1, 1}, {1, 1}}, ids: []int{'R', 'G', 'B'}}, nil},
+		{"quantisation ratio", jpegOptions{width: 8, height: 8, sampling: ycc}, func(j *jpegdata.JPEG) {
+			j.QuantTables[0][0].Pq = 1
+			j.QuantTables[0][0].Values[5] = 256
+			j.QuantTables[0][1].Values[5] = 1
+		}},
+		{"unused quantisation table", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}}, func(j *jpegdata.JPEG) {
+			q := j.QuantTables[0][0]
+			q.Tq, q.Values[0] = 3, 99
+			j.QuantTables = append(j.QuantTables, []jpegdata.QuantTable{q})
+		}},
+		{"four quantisation tables", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}}, func(j *jpegdata.JPEG) {
+			q := j.QuantTables[0][0]
+			j.QuantTables = append(j.QuantTables, []jpegdata.QuantTable{q, q, q})
+		}},
+		{"ICC chunk out of order", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}, segments: []testSegment{
+			{0xe2, iccChunk(2, 2, testICCProfile(40, "GRAY"))},
+		}}, nil},
+		{"ICC chunk missing", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}, segments: []testSegment{
+			{0xe2, iccChunk(1, 2, testICCProfile(40, "GRAY"))},
+		}}, nil},
+		{"ICC profile of CMYK", jpegOptions{width: 8, height: 8, sampling: ycc, segments: []testSegment{
+			{0xe2, iccChunk(1, 1, testICCProfile(40, "CMYK"))},
+		}}, nil},
+		{"DC coefficient", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}}, func(j *jpegdata.JPEG) {
+			j.Components[0].Coeffs[0] = 2048
+		}},
+		{"DC Huffman symbol 12", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}}, func(j *jpegdata.JPEG) {
+			j.HuffmanTables[0][0].Values = append(j.HuffmanTables[0][0].Values, 12)
+			j.HuffmanTables[0][0].Counts[3]++
+		}},
+		{"255 codes of the longest length", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}}, func(j *jpegdata.JPEG) {
+			t := &j.HuffmanTables[0][1]
+			t.Counts = [16]uint8{}
+			t.Counts[7] = 255
+		}},
+		{"90 Huffman tables", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}}, func(j *jpegdata.JPEG) {
+			for range 44 {
+				j.HuffmanTables = append(j.HuffmanTables, j.HuffmanTables[0])
+			}
+		}},
+		{"five ZRL symbols", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}}, func(j *jpegdata.JPEG) {
+			j.Scans[0].ExtraZeroRuns = []jpegdata.ZeroRuns{{Block: 0, Count: 5}}
+		}},
+		{"tail", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}}, func(j *jpegdata.JPEG) {
+			j.Tail = make([]byte, maxTailLength+1)
+		}},
+		{"markers", jpegOptions{width: 8, height: 8, sampling: [][2]int{{1, 1}}}, func(j *jpegdata.JPEG) {
+			j.Markers = append(make([]byte, maxJPEGMarkers), j.Markers...)
+			for i := range maxJPEGMarkers {
+				j.Markers[i] = testCOM
+				j.Comments = append(j.Comments, nil)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			j, err := jpegdata.Decode(syntheticJPEG(t, tt.o), testMaxJPEGBlocks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.edit != nil {
+				tt.edit(j)
+			}
+			checkRecompressUnsupported(t, j)
+		})
+	}
+	// A file that image/jpeg writes of a grey image holds the
+	// quantisation table of chroma, which no component uses.
+	for _, c := range imagetest.Corpus() {
+		if isGrayImage(c) {
+			t.Run(c.Name, func(t *testing.T) {
+				j, err := jpegdata.Decode(imageJPEG(t, c), testMaxJPEGBlocks)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkRecompressUnsupported(t, j)
+			})
+		}
+	}
+}
+
+// checkRecompressUnsupported checks that RecompressJPEG returns an
+// UnsupportedError for j, and writes nothing.
+func checkRecompressUnsupported(t *testing.T, j *jpegdata.JPEG) {
+	t.Helper()
+	var buf bytes.Buffer
+	err := RecompressJPEG(&buf, j)
+	var ue UnsupportedError
+	if !errors.As(err, &ue) {
+		t.Fatalf("returned %v, want an UnsupportedError", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("wrote %d bytes", buf.Len())
 	}
 }

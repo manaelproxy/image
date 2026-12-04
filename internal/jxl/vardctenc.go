@@ -72,7 +72,8 @@ func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]P
 	if err != nil {
 		return err
 	}
-	hf, err := encodeHF(qf.groups, &d)
+	bc := defaultBlockContexts()
+	hf, err := encodeHF(qf.groups, &d, f.ChromaSubsampling, &bc, nil)
 	if err != nil {
 		return err
 	}
@@ -88,6 +89,18 @@ func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]P
 			sections[i].append(s)
 		}
 	}
+	return writeFrameSections(w, &f, m, size, sections)
+}
+
+// writeFrameSections writes the frame of header f, of an image of
+// metadata m and the given size, whose sections are sections, in the
+// order of the table of contents: the frame header, the table of
+// contents and the sections. A frame of one section holds them one after
+// another, and each section of a frame of several is padded to a byte
+// boundary. It returns an error for a section too large for the table of
+// contents, having written nothing.
+func writeFrameSections(w *bitWriter, f *FrameHeader, m *ImageMetadata, size Dimensions, sections []*bitWriter) error {
+	d := f.dimensions()
 	var body bitWriter
 	var sizes []uint32
 	if tocEntries(&d, 1) == 1 {
@@ -105,7 +118,7 @@ func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]P
 	}
 	// A size past maxSectionSize stays past it, for writeTOC to reject.
 	var head bitWriter
-	head.frameHeader(&f, m, size)
+	head.frameHeader(f, m, size)
 	if err := writeTOC(&head, sizes, nil); err != nil {
 		return err
 	}
@@ -388,7 +401,7 @@ func encodeLF(qf *quantizedFrame, d *FrameDimensions, q quantizer, quant int32) 
 	sections := []*bitWriter{global}
 	for i := range int(d.NumLFGroups()) {
 		w := new(bitWriter)
-		writeLFGroup(w, d, i, &lf, qf.types, &qf.tiles, quant)
+		writeLFGroup(w, d, ChromaSubsampling{}, i, &lf, qf.types, &qf.tiles, quant)
 		sections = append(sections, w)
 	}
 	return sections, nil

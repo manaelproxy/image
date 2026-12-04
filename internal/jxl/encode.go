@@ -26,6 +26,7 @@ import (
 	"io"
 	"math/bits"
 
+	"manael.org/x/image/internal/jpegdata"
 	"manael.org/x/image/internal/jxlcontainer"
 )
 
@@ -206,6 +207,44 @@ func EncodeLossyImageCodestream(m image.Image, opts *LossyOptions) ([]byte, int,
 		return nil, 0, err
 	}
 	return codestream, encodedLevel(h), nil
+}
+
+// RecompressJPEG writes to w the JPEG file j, as jpegdata.Decode parses
+// it, recompressed losslessly (Sneyers et al. 2025, Sections 1.1.13 and
+// 2.4.3): a file in the container format whose codestream codes the
+// quantised DCT coefficients of j as one VarDCT frame, which a decoder
+// renders as it would j, and whose 'jbrd' box holds what a decoder needs
+// besides to write j again byte for byte. The frame and the box are laid
+// out as libjxl's encoder lays them out, so that its decoder writes j
+// again, as recompress.go describes, before an 'Exif' box of the Exif of
+// j and an 'xml ' box of its XMP, if it has them:
+//
+//   - An ICC profile in APP2 segments is the colour encoding of the image,
+//     and is otherwise sRGB.
+//   - The first Exif of an APP1 segment goes in an 'Exif' box, and its
+//     orientation is that of the image.
+//   - The first XMP of an APP1 segment goes in an 'xml ' box.
+//
+// The codestream needs level 10 for quantisation values beyond 32767,
+// which a JPEG file of 16-bit tables may hold, and for an image beyond
+// the size of level 5, and the file then has a 'jxll' box.
+//
+// It returns an UnsupportedError for a JPEG file that JPEG XL cannot
+// recompress, or that libjxl's encoder rejects: one of other than 1 or 3
+// components, of sampling factors that no chroma subsampling gives, of
+// an RGB file of subsampled components, of quantisation tables whose
+// ratios are too large or of which no component uses one, of an ICC
+// profile in chunks out of order, or beyond the limits of the fields of
+// the reconstruction data. Errors from w are returned as they are.
+func RecompressJPEG(w io.Writer, j *jpegdata.JPEG) error {
+	codestream, level, boxes, err := encodeJPEG(j)
+	if err != nil {
+		return err
+	}
+	if level == 5 {
+		level = 0
+	}
+	return jxlcontainer.Write(w, codestream, &jxlcontainer.WriteOptions{Level: level, Boxes: boxes})
 }
 
 // writeFile writes to w the codestream of the given level: the bare

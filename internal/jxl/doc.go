@@ -39,7 +39,9 @@
 // Modular frame, in groups, with the RCT and palettes that make each
 // smallest, and writes an image.Image as such a frame in a file. It
 // encodes an image.Image lossily as an XYB VarDCT frame, at a quality from
-// 1 to 100, with its alpha coded losslessly in Modular.
+// 1 to 100, with its alpha coded losslessly in Modular. It recompresses a
+// JPEG file losslessly, as a VarDCT frame of its coefficients and the
+// data from which a decoder writes the file again.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -919,4 +921,86 @@
 // EncodeImage converts, 12 for the linear RGB, which it converts to XYB
 // in place, and 12 for the quantised HF coefficients, besides what the
 // sections written take.
+//
+// # JPEG recompression
+//
+// RecompressJPEG writes a JPEG file that jpegdata.Decode parsed as a JPEG
+// XL file from which a decoder writes the JPEG file again byte for byte
+// (Sneyers et al. 2025, Sections 1.1.13 and 2.4.3). The codestream holds
+// one VarDCT frame of the quantised DCT coefficients of the JPEG file,
+// laid out as libjxl's encoder lays it out, since its decoder writes the
+// JPEG file from it: YCbCr, or RGB for a file that libjxl's encoder takes
+// as RGB, without XYB, in 8 bits, with the chroma subsampling of the
+// file (Sections 4.2.2 and 4.2.3); a greyscale file codes its one
+// component as Y, and 0 in X and B. Every varblock is a DCT8 of
+// quantisation 1 (Sections 6.3.2 and 6.3.3), the global scale is that of
+// the denominator and the LF quantisation 1, so that each step is that
+// of the quantisation tables of the file, which HfGlobal codes as a RAW
+// table of DCT8 with the denominator 1/2040 (Section 6.4.1), each
+// transposed, as JPEG XL transposes the DCT. The DC coefficients are the
+// LF image, offset by 1024 divided by their step in an RGB frame, and the
+// AC coefficients the HF coefficients, transposed. LfGlobal codes the
+// steps of the DC coefficients as LF dequantisation factors, in binary16
+// with the bits beyond its precision dropped as libjxl's encoder drops
+// them, and a colour correlation of 0 written out, since libjxl's
+// decoder takes the default to predict B from Y in any frame, which its
+// decoder of a JPEG file rejects. The frame smooths the LF image of a
+// file of 4:4:4 only, and has no restoration filter.
+//
+// The encoder chooses nothing that would change the coefficients, and
+// codes them as the VarDCT encoder does, with a fixed block context map
+// of one context for each channel that codes a component, and one for a
+// greyscale file, rather than the default, which shares one between X
+// and B. It leaves out what cjxl chooses from the statistics of the file:
+// thresholds of the LF image in the block context map, and the
+// prediction of the chroma from Y in each tile of a file of 4:4:4, which
+// libjxl's decoder adds in floating point when it decodes the samples,
+// so that they differ from those of the JPEG file. The LF image is coded
+// with the fixed tree that makes it smallest.
+//
+// The reconstruction data of the 'jbrd' box are the fields of libjxl's
+// JPEGData, in the order and the codings of JPEGData::VisitFields in
+// lib/jxl/jpeg/jpeg_data.cc: the markers, how each APPn segment is
+// marked and the sizes of the APPn and COM segments, the quantisation and
+// Huffman tables, the components and the scans, what writes the coded
+// data of each scan again as the file has it, and the sizes of the bytes
+// between segments and after EOI. A Brotli stream of the bytes that
+// neither the fields nor the codestream hold follows, the APPn segments
+// of no known kind, the COM segments, the bytes between segments and
+// those after EOI, in uncompressed meta-blocks (RFC 7932, Section 9.2),
+// which a Brotli decoder reads without the encoder needing a compressor.
+// The APPn segments of the ICC profile, chunks 1 to n of n in order, are
+// marked so that a decoder writes them from the ICC profile of the
+// codestream, which is that of the image; the first Exif and the first
+// XMP that hold more than their tag go in 'Exif' and 'xml ' boxes,
+// uncompressed, from which a decoder writes their segments, and the
+// orientation of the Exif is that of the image, as libjxl's encoder
+// reads it.
+//
+// RecompressJPEG returns an UnsupportedError for a file that it cannot
+// recompress, or that cjxl --lossless_jpeg=1 rejects or recompresses to a
+// file that libjxl's decoder does not write again: one of other than 1
+// or 3 components, of sampling factors that no chroma subsampling gives,
+// an RGB file that subsamples a component, quantisation tables of which
+// no component uses one that is not the copy of the one before it, or
+// whose ratio of Y to another channel at a position is 256 or more, a DC
+// coefficient beyond ±2047, an ICC profile in chunks out of order, of a
+// colour space other than RGB or grey, or empty, and a file beyond the
+// limits of the fields of the reconstruction data. A file that image/jpeg
+// writes of a greyscale image is one of these, as it holds the table of
+// chroma, which no component uses.
+//
+// On the 127 JPEG files that the interop tests recompress, those that
+// image/jpeg and djxl with libjpeg and with sjpeg write of the corpus
+// images and those of the recompressed JPEG files of the conformance
+// suite, the files that RecompressJPEG writes are 86.2% of the size of
+// the JPEG files in all, and those of cjxl --lossless_jpeg=1 at its
+// default effort 84.0%: they are 2.7% larger than cjxl's.
+//
+// The encoder allocates the HF coefficients of the frame, 4 bytes for
+// each coefficient of each channel, the X and B of a greyscale file
+// included, the LF image, 12 bytes for each block, the reconstruction
+// data, as large as the segments, the bytes between them and after EOI
+// that it holds, and the codestream, besides the symbols of one group at
+// a time that the VarDCT encoder allocates.
 package jxl

@@ -72,6 +72,30 @@ func f16Encode(f float32) (uint16, bool) {
 	return sign | uint16(exp)<<10 | uint16(b>>13&0x3ff), true
 }
 
+// f16Truncated returns the binary16 encoding of f, which must be finite
+// and less than 2^16 in magnitude, with the bits beyond the precision of
+// binary16 dropped rather than rounded, and a magnitude below the least
+// subnormal written as 0, as libjxl's encoder writes an F16 field
+// (F16Coder::Write in lib/jxl/enc_fields.cc). A decoder of a JPEG file
+// recompressed by libjxl reads the values that this gives, which those of
+// the frame must equal for the file to be decoded alike.
+func f16Truncated(f float32) uint16 {
+	b := math.Float32bits(f)
+	sign := uint16(b>>16) & 0x8000
+	exp := int(b>>23&0xff) - 127
+	mantissa := b & (1<<23 - 1)
+	switch {
+	case exp > 15:
+		panic("jxl: value too large for binary16")
+	case exp < -24:
+		return sign
+	case exp < -14:
+		sub := uint(-14 - exp)
+		return sign | uint16(1<<(10-sub)+mantissa>>(13+sub))
+	}
+	return sign | uint16(exp+15)<<10 | uint16(mantissa>>13)
+}
+
 // size writes a SizeHeader for d, choosing small and the ratio as an
 // encoder that minimises the bits would.
 func (w *bitWriter) size(d Dimensions) {
