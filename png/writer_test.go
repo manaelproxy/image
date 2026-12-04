@@ -31,6 +31,7 @@ import (
 	"image/color"
 	stdpng "image/png"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -742,6 +743,98 @@ func TestEncodeAllMetadataErrors(t *testing.T) {
 		a.Exif, a.XMP = exif(maxSize), xmp(maxSize)
 		checkRoundTrip(t, encode(t, a, &Options{CompressionLevel: stdpng.BestSpeed}), a)
 	})
+}
+
+// linearRamp returns a LinearImage of r in the BT.2100 primaries whose
+// samples rise from the left of r to the right, red to peak times SDR
+// white, green to half that and blue to a quarter, so that a frame holds
+// highlights above SDR white as well as shadows.
+func linearRamp(r image.Rectangle, peak float32) *LinearImage {
+	m := &LinearImage{Pix: make([]float32, 3*r.Dx()*r.Dy()), Stride: 3 * r.Dx(), Rect: r, Primaries: BT2100}
+	for y := range r.Dy() {
+		for x := range r.Dx() {
+			v := peak * float32(x+1) / float32(r.Dx())
+			i := y*m.Stride + 3*x
+			m.Pix[i], m.Pix[i+1], m.Pix[i+2] = v, v/2, v/4
+		}
+	}
+	return m
+}
+
+// TestEncodeAllHDR checks that a PQ and an HLG animation, whose frames
+// LinearImage.PQ and HLG encode and whose cICP, mDCV and cLLI chunks are
+// in Animation.Color, are read by DecodeAll with those chunks and the
+// samples as they were written, with the default image in the animation
+// and outside it, and that each canvas converts back to the linear light
+// of the frames that it shows when it is given to HDRImage.Linear with
+// Animation.Color.
+func TestEncodeAllHDR(t *testing.T) {
+	const w, h = 6, 4
+	full := image.Rect(0, 0, w, h)
+	// Two ramps over the whole output buffer, one beyond SDR white and one
+	// within it, and a patch of a third over part of the second.
+	linear := []*LinearImage{linearRamp(full, 4), linearRamp(full, 1), linearRamp(image.Rect(2, 1, 5, 3), 3)}
+	for _, tc := range []struct {
+		name   string
+		cicp   CICP
+		encode func(*LinearImage) (*image.RGBA64, int, error)
+	}{
+		{"PQ", CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}, func(m *LinearImage) (*image.RGBA64, int, error) {
+			return m.PQ(ReferenceWhite)
+		}},
+		{"HLG", CICP{ColorPrimaries: 9, TransferFunction: 18, FullRange: true}, func(m *LinearImage) (*image.RGBA64, int, error) {
+			return m.HLG(ReferenceWhite, DefaultHLGPeak)
+		}},
+	} {
+		for _, hidden := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/hidden=%v", tc.name, hidden), func(t *testing.T) {
+				cicp := tc.cicp
+				a := &Animation{
+					Config:         image.Config{Width: w, Height: h},
+					DefaultIsFrame: !hidden,
+					Color:          Color{CICP: &cicp, MasteringDisplay: mdcv, ContentLightLevel: clli},
+				}
+				for _, l := range linear {
+					m, clipped, err := tc.encode(l)
+					if err != nil || clipped != 0 {
+						t.Fatalf("encoding a frame: %d samples clipped, error %v", clipped, err)
+					}
+					a.Frames = append(a.Frames, Frame{Image: m, DelayNum: 1, DelayDen: 10})
+				}
+				if hidden {
+					a.Default = a.Frames[1].Image
+				}
+				got := checkRoundTrip(t, encode(t, a, nil), a)
+				if _, tf, err := got.Color.Space(); err != nil || tf.String() != tc.name {
+					t.Fatalf("Color.Space returned the transfer %v, error %v; want %s", tf, err, tc.name)
+				}
+
+				for i, c := range got.Canvases() {
+					l, err := (&HDRImage{Pixels: c, Color: got.Color}).Linear(ReferenceWhite, DefaultHLGPeak)
+					if err != nil {
+						t.Fatalf("canvas %d: Linear: %v", i, err)
+					}
+					for y := range h {
+						for x := range w {
+							// Every frame is opaque and kept, so each pixel
+							// shows the last frame that covers it.
+							j := i
+							for !image.Pt(x, y).In(linear[j].Rect) {
+								j--
+							}
+							r, g, b := l.RGB(x, y)
+							wr, wg, wb := linear[j].RGB(x, y)
+							for k, s := range [][2]float32{{r, wr}, {g, wg}, {b, wb}} {
+								if d := math.Abs(float64(s[0] - s[1])); d > 1e-3*max(1, float64(s[1])) {
+									t.Fatalf("canvas %d, (%d, %d), channel %d: %g, want %g, from frame %d", i, x, y, k, s[0], s[1], j)
+								}
+							}
+						}
+					}
+				}
+			})
+		}
+	}
 }
 
 // beyondUint31 is 2^31, the first value beyond a PNG four-byte unsigned

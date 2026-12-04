@@ -1352,10 +1352,16 @@ func TestDecodeLikeImagePNG(t *testing.T) {
 
 // TestAnimationColor checks that DecodeAll returns the colour chunks of a
 // datastream with and without an acTL chunk as DecodeHDR returns them,
-// that EncodeAll writes them back, and that DecodeAll and DecodeAllConfig
-// return a FormatError for colour chunks that DecodeHDR rejects, as
-// EncodeAll does for those that EncodeHDR rejects, before it writes
-// anything.
+// those of a PQ and an HLG animation among them, that EncodeAll writes
+// them back, and that DecodeAll and DecodeAllConfig return a FormatError
+// for colour chunks that DecodeHDR rejects, as EncodeAll does for those
+// that EncodeHDR rejects, before it writes anything.
+//
+// Every frame inherits the chunks before the first IDAT chunk, PNG Third
+// Edition, Section 11.3.6.3, and Table 7 places the colour chunks before
+// PLTE and IDAT but not before fcTL, so colour chunks between the fcTL
+// chunk of a default image that is the first frame and its IDAT chunk
+// are read as the animation's, and those after IDAT are rejected.
 func TestAnimationColor(t *testing.T) {
 	s := imagetest.Sequences()[0]
 	want := Color{CICP: &CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}, MasteringDisplay: mdcv, ContentLightLevel: clli}
@@ -1364,6 +1370,24 @@ func TestAnimationColor(t *testing.T) {
 		fx.Before = before
 		return fx.File()
 	}
+	// inserted returns the animation whose default image is the first
+	// frame, with cs inserted before its nth chunk of type typ, counted
+	// from 0.
+	inserted := func(typ string, n int, cs ...chunk) []byte {
+		var out []chunk
+		for _, c := range chunks(t, pngtest.SequenceAnimation(&s, false, 0).File()) {
+			if c.typ == typ {
+				if n == 0 {
+					out = append(out, cs...)
+				}
+				n--
+			}
+			out = append(out, chunk{Type: c.typ, Data: c.data})
+		}
+		return pngFile(out...)
+	}
+	hlg := want
+	hlg.CICP = &CICP{ColorPrimaries: 9, TransferFunction: 18, FullRange: true}
 	still, _ := testFile(rgb16, false, iccpChunk("p", testICC), gamaChunk, chrmChunk)
 	tests := []struct {
 		name  string
@@ -1371,6 +1395,8 @@ func TestAnimationColor(t *testing.T) {
 		color Color
 	}{
 		{"animated", animated(pqChunk, mdcvChunk, clliChunk), want},
+		{"HLG animated", animated(hlgChunk, mdcvChunk, clliChunk), hlg},
+		{"between fcTL and IDAT", inserted("IDAT", 0, pqChunk, mdcvChunk, clliChunk), want},
 		{"still", still, Color{ICCProfileName: "p", ICCProfile: testICC, Gamma: 45455, Chromaticities: chrm}},
 	}
 	for _, tt := range tests {
@@ -1393,19 +1419,24 @@ func TestAnimationColor(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		data []byte
+		// msg is part of the error's message, when the test checks it.
+		msg string
 	}{
-		{"mDCV without cICP", animated(mdcvChunk)},
-		{"cICP matrix coefficients", animated(cicpChunk(9, 16, 1, 1))},
-		{"second cICP", animated(pqChunk, hlgChunk)},
-		{"sRGB rendering intent", animated(chunk{Type: "sRGB", Data: []byte{4}})},
-		{"gAMA of 0", animated(chunk{Type: "gAMA", Data: be32(0)})},
-		{"cICP after PLTE", pngFile(ihdr(1, 1, format{ColorType: 3, Depth: 8}), chunk{Type: "PLTE", Data: []byte{1, 2, 3}}, pqChunk, idat(deflate([]byte{0, 0})), iend())},
+		{"cICP after IDAT", inserted("fcTL", 1, pqChunk), "cICP chunk after IDAT"},
+		{"cICP and mDCV between fcTL and fdAT", inserted("fdAT", 0, pqChunk, mdcvChunk), "cICP chunk after IDAT"},
+		{"cLLI after the last fdAT", inserted("IEND", 0, clliChunk), "cLLI chunk after IDAT"},
+		{"mDCV without cICP", animated(mdcvChunk), ""},
+		{"cICP matrix coefficients", animated(cicpChunk(9, 16, 1, 1)), ""},
+		{"second cICP", animated(pqChunk, hlgChunk), ""},
+		{"sRGB rendering intent", animated(chunk{Type: "sRGB", Data: []byte{4}}), ""},
+		{"gAMA of 0", animated(chunk{Type: "gAMA", Data: be32(0)}), ""},
+		{"cICP after PLTE", pngFile(ihdr(1, 1, format{ColorType: 3, Depth: 8}), chunk{Type: "PLTE", Data: []byte{1, 2, 3}}, pqChunk, idat(deflate([]byte{0, 0})), iend()), "cICP chunk after PLTE"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := DecodeAll(bytes.NewReader(tt.data))
 			var fe FormatError
-			if !errors.As(err, &fe) {
-				t.Errorf("DecodeAll error = %v, want a FormatError", err)
+			if !errors.As(err, &fe) || !strings.Contains(err.Error(), tt.msg) {
+				t.Errorf("DecodeAll error = %v, want a FormatError of %q", err, tt.msg)
 			}
 			if _, cerr := DecodeAllConfig(bytes.NewReader(tt.data)); cerr != err {
 				t.Errorf("DecodeAllConfig error = %v, DecodeAll error = %v", cerr, err)
