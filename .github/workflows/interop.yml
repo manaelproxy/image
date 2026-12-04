@@ -232,8 +232,11 @@ jobs:
           - shard: argon-high
             run: "^TestAV1DecodeArgonHigh$"
             argon: .argon
+          - shard: argon-headers-professional
+            run: "^TestAV1HeadersArgonProfessional$"
+            argon: .argon
           - shard: argon-professional
-            run: "^TestAV1(Decode|Headers)ArgonProfessional$"
+            run: "^TestAV1DecodeArgonProfessional$"
             argon: .argon
           - shard: argon-memory
             run: "^TestAV1DecodeArgonMemory$"
