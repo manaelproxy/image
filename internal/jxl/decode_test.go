@@ -273,21 +273,24 @@ func TestDecodeUnsupported(t *testing.T) {
 // reaches: 2^27 pixels of three channels, 2^26 of four with an alpha
 // channel, and a frame of 2^27 pixels cropped from a small image. The
 // sections are empty, so that a decoder that went on would fail on them.
+// CheckImageSize returns the same error for the images, from the headers
+// alone, and nil for the small image whose frame only Decode sees.
 func TestDecodeAddressSpace(t *testing.T) {
 	if strconv.IntSize != 32 {
 		t.Skip("only an int of 32 bits reaches maxDecodedSamples")
 	}
 	for _, tt := range []struct {
-		name string
-		h    *Headers
-		set  func(*FrameHeader)
+		name  string
+		h     *Headers
+		set   func(*FrameHeader)
+		image bool // whether the image itself is too large
 	}{
-		{"RGB", rgba(Dimensions{1 << 14, 1 << 13}), func(*FrameHeader) {}},
-		{"alpha", rgba(Dimensions{1 << 13, 1 << 13}, defaultExtraChannelInfo), func(*FrameHeader) {}},
+		{"RGB", rgba(Dimensions{1 << 14, 1 << 13}), func(*FrameHeader) {}, true},
+		{"alpha", rgba(Dimensions{1 << 13, 1 << 13}, defaultExtraChannelInfo), func(*FrameHeader) {}, true},
 		{"cropped frame", rgba(Dimensions{8, 8}), func(f *FrameHeader) {
 			f.CustomSizeOrOrigin = true
 			f.Width, f.Height = 1<<14, 1<<13
-		}},
+		}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			in := encodeHeaders(tt.h)
@@ -295,12 +298,16 @@ func TestDecodeAddressSpace(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			want := UnsupportedError("image too large for the address space")
+			if err := CheckImageSize(parsed); tt.image && err != want || !tt.image && err != nil {
+				t.Errorf("CheckImageSize returned %v", err)
+			}
 			f := plainFrame(parsed)
 			tt.set(&f)
 			var w bitWriter
 			w.frameHeader(&f, &parsed.Metadata, parsed.Size)
 			w.toc(emptySections(&f)...)
-			if _, err := Decode(append(in, w.b...), parsed, 5); err != UnsupportedError("image too large for the address space") {
+			if _, err := Decode(append(in, w.b...), parsed, 5); err != want {
 				t.Fatalf("returned %v", err)
 			}
 		})

@@ -29,6 +29,7 @@ import (
 	"io"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -592,20 +593,96 @@ func TestDecodeConfigLargestImage(t *testing.T) {
 			runtime.ReadMemStats(&before)
 			c, err := DecodeConfig(bytes.NewReader(data))
 			runtime.ReadMemStats(&after)
-			if !tc.ok {
+			switch {
+			case !tc.ok:
 				if _, ok := err.(FormatError); !ok || !strings.Contains(err.Error(), "exceeds the limits of the level") {
 					t.Errorf("DecodeConfig of %d × %d at level %d = %v, want a FormatError for the size", tc.w, tc.h, tc.level, err)
 				}
 				return
-			}
-			if err != nil {
+			case strconv.IntSize == 32:
+				// Each image within the limits here has more samples
+				// than Decode counts with an int of 32 bits, which
+				// TestDecodeAddressSpace checks at the boundary.
+				if err != errAddressSpace {
+					t.Errorf("DecodeConfig of %d × %d at level %d = %v, want %v", tc.w, tc.h, tc.level, err, errAddressSpace)
+				}
+			case err != nil:
 				t.Fatalf("DecodeConfig of %d bytes: %v", len(data), err)
-			}
-			if c.Width != int(tc.w) || c.Height != int(tc.h) || c.ColorModel != color.NRGBAModel {
+			case c.Width != int(tc.w) || c.Height != int(tc.h) || c.ColorModel != color.NRGBAModel:
 				t.Errorf("DecodeConfig = %dx%d %v, want %dx%d %v", c.Width, c.Height, c.ColorModel, tc.w, tc.h, color.NRGBAModel)
 			}
 			if n := after.TotalAlloc - before.TotalAlloc; n > 1<<16 {
 				t.Errorf("DecodeConfig allocated %d bytes for a %d-byte file", n, len(data))
+			}
+		})
+	}
+}
+
+// errAddressSpace is the UnsupportedError for an image of more samples
+// than Decode counts, which only an int of 32 bits reaches within the
+// limits of a level.
+const errAddressSpace = UnsupportedError("image too large for the address space")
+
+// TestDecodeAddressSpace checks that, where an int is 32 bits,
+// DecodeConfig returns the UnsupportedError that Decode and DecodeAll
+// return for an image of more samples than Decode counts, from the
+// headers alone, so that the size it reports is one that Decode can
+// decode. The limit is 2^28 − 1 samples, counting three colour channels
+// and each extra channel, so an image of 2^13 × 2^13 pixels is within it
+// in RGB and past it with alpha, and one of 2^13 × (2^13 − 1) pixels
+// within it with alpha too. The files declare the size and hold no
+// frame, so a Decode that went on past the headers would fail on them.
+func TestDecodeAddressSpace(t *testing.T) {
+	if strconv.IntSize != 32 {
+		t.Skip("only an int of 32 bits reaches the sample limit of Decode")
+	}
+	rgb := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	for i := 3; i < len(rgb.Pix); i += 4 {
+		rgb.Pix[i] = 0xff
+	}
+	alpha := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	alpha.Pix[3] = 0x80
+	for _, tc := range []struct {
+		name  string
+		m     image.Image
+		w, h  uint32
+		level int
+		ok    bool
+	}{
+		{"RGB, 2^13 × 2^13", rgb, 1 << 13, 1 << 13, 5, true},
+		{"RGB, 2^14 × 2^13", rgb, 1 << 14, 1 << 13, 5, false},
+		{"alpha, 2^13 × (2^13 − 1)", alpha, 1 << 13, 1<<13 - 1, 5, true},
+		{"alpha, 2^13 × 2^13", alpha, 1 << 13, 1 << 13, 5, false},
+		{"alpha, level 10, 2^30 × 2^10", alpha, 1 << 30, 1 << 10, 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var src bytes.Buffer
+			if err := Encode(&src, tc.m, &Options{Lossless: true}); err != nil {
+				t.Fatal(err)
+			}
+			data := declareSize(t, src.Bytes(), tc.w, tc.h)
+			if tc.level == 10 {
+				var buf bytes.Buffer
+				if err := jxlcontainer.Write(&buf, data, &jxlcontainer.WriteOptions{Level: 10}); err != nil {
+					t.Fatal(err)
+				}
+				data = buf.Bytes()
+			}
+			c, err := DecodeConfig(bytes.NewReader(data))
+			if tc.ok {
+				if err != nil || c.Width != int(tc.w) || c.Height != int(tc.h) {
+					t.Errorf("DecodeConfig = %dx%d, %v, want %dx%d", c.Width, c.Height, err, tc.w, tc.h)
+				}
+				return
+			}
+			if err != errAddressSpace {
+				t.Errorf("DecodeConfig returned %v, want %v", err, errAddressSpace)
+			}
+			if _, err := Decode(bytes.NewReader(data)); err != errAddressSpace {
+				t.Errorf("Decode returned %v, want %v", err, errAddressSpace)
+			}
+			if _, err := DecodeAll(bytes.NewReader(data)); err != errAddressSpace {
+				t.Errorf("DecodeAll returned %v, want %v", err, errAddressSpace)
 			}
 		})
 	}
