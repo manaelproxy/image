@@ -21,8 +21,13 @@
 package jxl
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"math"
+
+	"manael.org/x/image/internal/jpegdata"
+	"manael.org/x/image/internal/jxlcontainer"
 )
 
 // maxDecodedSamples bounds the samples of an image that Decode decodes,
@@ -122,6 +127,69 @@ func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 	return render(h, fr, chans, color[:numColor])
 }
 
+// ReconstructJPEG writes to w the JPEG file that a JPEG XL file
+// recompressed losslessly (Sneyers et al. 2025, Sections 1.1.13 and
+// 2.4.3), as libjxl's decoder writes it: codestream, of the given level,
+// and boxes, the other boxes of the file, as jxlcontainer.Reader returns
+// them, among which the 'jbrd' box of the reconstruction data. The JPEG
+// file is the one that the reconstruction data describe, as
+// jpegdata.Encode writes it, completed with the quantised DCT
+// coefficients and the quantisation tables of the one VarDCT frame of
+// the codestream, and with the ICC profile of the codestream and the
+// Exif and the XMP of the first 'Exif' and 'xml ' boxes, decompressed
+// from a 'brob' box, for the APPn segments that the reconstruction data
+// mark as theirs. libjxl's decoder uses a 'jbrd' box only before the
+// first frame, which the caller checks with
+// jxlcontainer.Reader.JPEGReconstructionOffset.
+//
+// It returns an UnsupportedError for a file without a 'jbrd' box, the
+// errors of ParseHeaders, ParseFrame, DecodeLF and DecodeHF for the
+// codestream, and a FormatError for reconstruction data that are
+// malformed or that describe a JPEG file that the rest of the file does
+// not complete, as the package documentation lists. A FormatError that
+// jpegdata.Encode finds as it writes the file may follow part of it;
+// errors from w are returned as they are.
+func ReconstructJPEG(w io.Writer, codestream []byte, level int, boxes []jxlcontainer.Box) error {
+	var jbrd []byte
+	found := false
+	for _, b := range boxes {
+		if b.Type == jxlcontainer.TypeJPEGReconstruction {
+			if found {
+				return FormatError("more than one 'jbrd' box")
+			}
+			jbrd, found = b.Data, true
+		}
+	}
+	if !found {
+		return UnsupportedError("JPEG XL file without JPEG reconstruction data")
+	}
+	h, err := ParseHeaders(codestream, level)
+	if err != nil {
+		return err
+	}
+	rec, err := readJPEGReconstruction(jbrd)
+	if err != nil {
+		return err
+	}
+	if err := rec.readMetadata(h.ICC, boxes); err != nil {
+		return err
+	}
+	fr, err := jpegFrame(codestream, h, level)
+	if err != nil {
+		return err
+	}
+	if err := rec.readFrame(codestream, h, fr); err != nil {
+		return err
+	}
+	rec.j.Width, rec.j.Height = int(fr.Dimensions.Width), int(fr.Dimensions.Height)
+	err = jpegdata.Encode(w, rec.j)
+	var fe jpegdata.FormatError
+	if errors.As(err, &fe) {
+		return FormatError("JPEG reconstruction data of a JPEG file that cannot be written: " + string(fe))
+	}
+	return err
+}
+
 // CheckImageSize returns the UnsupportedError that Decode returns for an
 // image of headers h of more samples than maxDecodedSamples, which only
 // an int of 32 bits reaches within the limits of a level, and nil
@@ -154,7 +222,7 @@ func frameColor(codestream []byte, h *Headers, fr *Frame, lfImages *lfImages) ([
 	}
 	f := &fr.Header
 	if f.Encoding == VarDCT {
-		lf, err := decodeLF(codestream, h, fr, lfImage)
+		lf, err := decodeLF(codestream, h, fr, lfImage, false)
 		if err != nil {
 			return color, nil, err
 		}

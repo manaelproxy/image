@@ -252,7 +252,7 @@ func TestDecodeLFOneSection(t *testing.T) {
 	if lf.lfFactors != defaultLFFactors || lf.blockCtx.numContexts != 15 || len(lf.blockCtx.contextMap) != 3*numOrders {
 		t.Errorf("LfGlobal %+v", lf.lfGlobal)
 	}
-	if want := (colorCorrelation{colorFactor: 84, baseB: 1}); lf.cfl != want {
+	if want := (colorCorrelation{colorFactor: 84, baseB: 1, allDefault: true}); lf.cfl != want {
 		t.Errorf("colour correlation %+v, want %+v", lf.cfl, want)
 	}
 	// Y is 65536 / 512 times its quantised value, and B as much again.

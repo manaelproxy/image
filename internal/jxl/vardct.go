@@ -35,6 +35,9 @@ type LF struct {
 	Groups []LFGroup
 
 	lfGlobal
+	// keepQuantLF is whether each LF group keeps its quantised LF image,
+	// for the reconstruction of a JPEG file.
+	keepQuantLF bool
 }
 
 // DecodeLF decodes the LfGlobal and LF group sections of the VarDCT
@@ -54,7 +57,7 @@ type LF struct {
 // image, the metadata of its blocks and its varblocks, at most 43 bytes
 // for each block of 64 pixels, once its streams are.
 func DecodeLF(codestream []byte, h *Headers, fr *Frame) (*LF, error) {
-	return decodeLF(codestream, h, fr, nil)
+	return decodeLF(codestream, h, fr, nil, false)
 }
 
 // decodeLF decodes the LfGlobal and LF group sections of the VarDCT
@@ -63,8 +66,10 @@ func DecodeLF(codestream []byte, h *Headers, fr *Frame) (*LF, error) {
 // each block of fr, and returns an UnsupportedError if lfImage is nil or
 // of another size (FrameDecoder::ProcessDCGroup in libjxl's
 // lib/jxl/dec_frame.cc and InitializePassesSharedState in
-// lib/jxl/passes_state.cc).
-func decodeLF(codestream []byte, h *Headers, fr *Frame, lfImage *[3]Plane) (*LF, error) {
+// lib/jxl/passes_state.cc). With keepQuantLF, each LF group keeps its
+// quantised LF image too, 4 bytes for each sample, from which a JPEG file
+// is reconstructed.
+func decodeLF(codestream []byte, h *Headers, fr *Frame, lfImage *[3]Plane, keepQuantLF bool) (*LF, error) {
 	f := &fr.Header
 	d := &fr.Dimensions
 	if f.Encoding != VarDCT {
@@ -89,7 +94,7 @@ func decodeLF(codestream []byte, h *Headers, fr *Frame, lfImage *[3]Plane) (*LF,
 	if err != nil {
 		return nil, err
 	}
-	lf := &LF{lfGlobal: *g}
+	lf := &LF{lfGlobal: *g, keepQuantLF: keepQuantLF}
 	lf.Groups = make([]LFGroup, 0, min(d.NumLFGroups(), 1024))
 	for i := range int(d.NumLFGroups()) {
 		r, err := lf.modular.reader(fr.LFGroup(i))
@@ -201,6 +206,10 @@ type colorCorrelation struct {
 	colorFactor    uint32
 	baseX, baseB   float32
 	yToXLF, yToBLF int32
+	// allDefault is whether LfGlobal codes the all_default bit of the
+	// colour correlation, which libjxl's decoder takes to predict B from
+	// Y in any frame (ColorCorrelation in lib/jxl/chroma_from_luma.h).
+	allDefault bool
 }
 
 const (
@@ -277,6 +286,7 @@ func (g *lfGlobal) readVarDCT(r *bitReader, xyb bool) {
 		g.cfl.baseB = 1
 	}
 	if r.bool() {
+		g.cfl.allDefault = true
 		return
 	}
 	c := &g.cfl

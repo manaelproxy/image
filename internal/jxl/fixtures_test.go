@@ -179,6 +179,17 @@ var fixtures = []struct {
 		size: Dimensions{129, 67}, bits: 8, color: srgb, intensity: 255,
 		encoding: Modular, upsampling: 1, sections: 5,
 	},
+	{
+		// jpeg-cfl.jpg, a JPEG file of 4:4:4 with an ICC profile that djxl
+		// writes of permuted.jxl, recompressed: the headers in a first
+		// 'jxlp' box, the 'jbrd' box, and then the frame, which predicts
+		// the chroma from Y in its tiles.
+		name: "jpeg-cfl.jxl", kind: jxlcontainer.Boxed, level: 5, boxes: []string{"jbrd"},
+		size: Dimensions{129, 67}, bits: 8, intensity: 255,
+		color:    ColorEncoding{WantICC: true, WhitePoint: D65, Primaries: SRGBPrimaries, TransferFunction: SRGB, RenderingIntent: Relative},
+		icc:      "87948cdb39dc5fe2044fa8a340b09b27ad06a3a0795f6eed5b8ef4cbcf6ea051",
+		encoding: VarDCT, upsampling: 1, sections: 1,
+	},
 }
 
 // graySRGB is the colour encoding that cjxl gives a greyscale PNG file
