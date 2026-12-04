@@ -204,7 +204,9 @@
 // the codestream (Section 2.4.6): 2^18 pixels on a side and 2^28 in all
 // for level 5, the level of a file without a 'jxll' box, and 2^30 and
 // 2^40 for level 10. Where an int is 32 bits, an image or a frame of more
-// samples than an int counts returns an UnsupportedError. What Decode
+// samples than an int counts returns an UnsupportedError, from
+// DecodeConfig too for an image, whose size the headers give, so that the
+// size DecodeConfig reports is one that Decode counts. What Decode
 // allocates grows with the size of the frames, the sections decoded and
 // the channels of the image: decoding the files that cjxl and Encode
 // write of the images of the corpus of the tests, of 8 and 16 bits, with

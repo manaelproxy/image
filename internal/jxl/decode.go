@@ -74,10 +74,11 @@ func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 			return nil, err
 		}
 	}
+	if err := CheckImageSize(h); err != nil {
+		return nil, err
+	}
 	d := &fr.Dimensions
-	n := uint64(len(h.Metadata.ExtraChannels) + 3)
-	if uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight)*n > maxDecodedSamples ||
-		uint64(h.Size.Width)*uint64(h.Size.Height)*n > maxDecodedSamples {
+	if uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight)*numChannels(h) > maxDecodedSamples {
 		return nil, UnsupportedError("image too large for the address space")
 	}
 	f := &fr.Header
@@ -122,6 +123,25 @@ func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 	}
 	chans := append(make([]Channel, numColor, numColor+len(extra)), extra...)
 	return render(h, fr, chans, color[:numColor])
+}
+
+// CheckImageSize returns the UnsupportedError that Decode returns for an
+// image of headers h of more samples than maxDecodedSamples, which only
+// an int of 32 bits reaches within the limits of a level, and nil
+// otherwise, without decoding a frame. Decode checks the size of each
+// frame besides, which only the frame header gives.
+func CheckImageSize(h *Headers) error {
+	if uint64(h.Size.Width)*uint64(h.Size.Height)*numChannels(h) > maxDecodedSamples {
+		return UnsupportedError("image too large for the address space")
+	}
+	return nil
+}
+
+// numChannels returns the number of channels that Decode counts for each
+// pixel of the image of headers h: three colour channels, as many as it
+// reconstructs for a greyscale VarDCT frame too, and the extra channels.
+func numChannels(h *Headers) uint64 {
+	return uint64(len(h.Metadata.ExtraChannels) + 3)
 }
 
 // frameColor decodes frame fr, a VarDCT frame or an XYB Modular one, and

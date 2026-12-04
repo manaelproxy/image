@@ -293,7 +293,7 @@ type layout struct {
 
 // layoutOf returns the layout of the image of headers h, and an
 // UnsupportedError for an image whose samples the package does not
-// return.
+// return or that has more samples than jxl.Decode counts.
 func layoutOf(h *jxl.Headers) (layout, error) {
 	md := &h.Metadata
 	c := &md.Color
@@ -340,6 +340,9 @@ func layoutOf(h *jxl.Headers) (layout, error) {
 		}
 	}
 	if err := jxl.CheckXYBOutput(h); err != nil {
+		return l, convertError(err)
+	}
+	if err := jxl.CheckImageSize(h); err != nil {
 		return l, convertError(err)
 	}
 	l.deep = l.colorBits > 8 || l.alphaBits > 8
