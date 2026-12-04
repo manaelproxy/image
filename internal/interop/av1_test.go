@@ -310,14 +310,13 @@ func argonAnnexB(name string) bool {
 var argonMD5 = regexp.MustCompile(`^[0-9a-f]{32}  \S+\n?$`)
 
 // TestAV1HeadersArgon reads every stream of the sets of the Argon
-// conformance suite that cover the decoding process, of the AV1 Main,
-// High and Professional profile streams that
-// scripts/install-argon-streams.sh installs, and checks that it splits
-// into OBUs, in the format of Annex B or of Section 5 as its set says,
-// that ParseSequenceHeader reads each of its sequence headers as the
-// seq_profile of its set, and that its reference MD5 is there. It checks
-// that those sets are installed in full, for the tests that decode the
-// streams.
+// conformance suite that cover the decoding process, of the AV1 Main
+// profile streams that scripts/install-argon-streams.sh installs, and
+// checks that it splits into OBUs, in the format of Annex B or of
+// Section 5 as its set says, that ParseSequenceHeader reads each of its
+// sequence headers as the seq_profile of its set, and that its reference
+// MD5 is there. It checks that those sets are installed in full, for the
+// tests that decode the streams.
 //
 // It also parses every frame header of each stream with
 // av1.HeaderParser, which reads the headers of inter and switch frames
@@ -326,8 +325,26 @@ var argonMD5 = regexp.MustCompile(`^[0-9a-f]{32}  \S+\n?$`)
 // group starts. The headers must reach each part of the syntax of inter
 // and switch frames that interHeaderUse counts.
 func TestAV1HeadersArgon(t *testing.T) {
+	testAV1HeadersArgon(t, argonMain)
+}
+
+// TestAV1HeadersArgonHigh is TestAV1HeadersArgon on the sets of the AV1
+// High profile.
+func TestAV1HeadersArgonHigh(t *testing.T) {
+	testAV1HeadersArgon(t, argonHigh)
+}
+
+// TestAV1HeadersArgonProfessional is TestAV1HeadersArgon on the sets of
+// the AV1 Professional profile and the streams that change seq_profile.
+func TestAV1HeadersArgonProfessional(t *testing.T) {
+	testAV1HeadersArgon(t, argonProfessional)
+}
+
+// testAV1HeadersArgon reads the streams of the sets of profile p that
+// cover the decoding process, as TestAV1HeadersArgon describes.
+func testAV1HeadersArgon(t *testing.T, p argonProfile) {
 	dir := argonDir(t)
-	streams, md5s := argonStreams(t, argonCoverage, argonAll)
+	streams, md5s := argonStreams(t, argonCoverage, p)
 	var (
 		mu  sync.Mutex
 		use interHeaderUse

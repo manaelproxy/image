@@ -200,9 +200,12 @@ jobs:
   #
   # TestAV1DecodeArgonStress and its variants for the High and
   # Professional profiles, which decode the Argon stress streams in hours
-  # of processor time, each run in several shards, about 17 minutes each,
-  # each decoding the streams that ARGON_STRESS_SHARD selects; the
-  # coverage job counts each once. The stress shards restore only the
+  # of processor time, each run in several shards, each decoding the
+  # streams that ARGON_STRESS_SHARD selects; the coverage job counts each
+  # once. A shard of the Main profile takes about 15 minutes. A stream of
+  # the High and Professional profiles takes up to 20 minutes on its own,
+  # so their shards, which only scheduled and manual runs wait for, take
+  # about 20 minutes and run under a longer timeout. The stress shards restore only the
   # stress sets, in .argon-stress, and the other Argon shards the other
   # sets, in .argon.
   test-av1:
@@ -221,16 +224,16 @@ jobs:
             run: "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$"
           - shard: av1-b
             run: "^TestAV1"
-            skip: "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$|^TestAV1HeadersArgon$|^TestAV1DecodeArgon(High|Professional|Memory)$|^TestAV1DecodeArgonStress"
+            skip: "^TestAV1Decode(Segmentation|Restoration|TxSize|IntraTools)Avifenc$|^TestAV1HeadersArgon|^TestAV1DecodeArgon(High|Professional|Memory)$|^TestAV1DecodeArgonStress"
             argon: .argon
           - shard: argon-headers
-            run: "^TestAV1HeadersArgon$"
+            run: "^TestAV1HeadersArgon(High)?$"
             argon: .argon
           - shard: argon-high
             run: "^TestAV1DecodeArgonHigh$"
             argon: .argon
           - shard: argon-professional
-            run: "^TestAV1DecodeArgonProfessional$"
+            run: "^TestAV1(Decode|Headers)ArgonProfessional$"
             argon: .argon
           - shard: argon-memory
             run: "^TestAV1DecodeArgonMemory$"
@@ -282,7 +285,8 @@ jobs:
       # go test -json carries the same output as -v, which is printed as
       # it arrives, and the name of each test that started, which is kept
       # for the coverage job. The timeout leaves room for each shard to
-      # double in length.
+      # grow by half, or to double in length where it takes less than 20
+      # minutes.
       - name: Test
         shell: bash
         env:
@@ -291,10 +295,11 @@ jobs:
           SHARD: ${{ matrix.shard }}
           ARGON: ${{ github.workspace }}/${{ matrix.argon }}
           ARGON_STRESS_SHARD: ${{ matrix.stress }}
+          TIMEOUT: ${{ matrix.timeout || '25m' }}
         run: |
           mkdir -p "$RUNNER_TEMP/shard"
           status=0
-          go test -tags interop -timeout 25m -json -run "$RUN" -skip "$SKIP" ./internal/interop/ |
+          go test -tags interop -timeout "$TIMEOUT" -json -run "$RUN" -skip "$SKIP" ./internal/interop/ |
             tee "$RUNNER_TEMP/test.json" |
             jq --unbuffered -j 'select(.Output) | .Output' || status=$?
           jq -r 'select(.Action == "run" and (.Test | contains("/") | not)) | .Test' \
@@ -319,7 +324,7 @@ jobs:
     needs: [changes, reference-codecs]
     if: needs.changes.outputs.stress == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
@@ -328,50 +333,72 @@ jobs:
         include:
           - shard: stress-high-1
             run: &stress-high "^TestAV1DecodeArgonStressHigh$"
-            stress: 1/5
-            argon: .argon-stress
-          - shard: stress-high-2
-            run: *stress-high
-            stress: 2/5
-            argon: .argon-stress
-          - shard: stress-high-3
-            run: *stress-high
-            stress: 3/5
-            argon: .argon-stress
-          - shard: stress-high-4
-            run: *stress-high
-            stress: 4/5
-            argon: .argon-stress
-          - shard: stress-high-5
-            run: *stress-high
-            stress: 5/5
-            argon: .argon-stress
-          - shard: stress-professional-1
-            run: &stress-professional "^TestAV1DecodeArgonStressProfessional$"
             stress: 1/6
             argon: .argon-stress
-          - shard: stress-professional-2
-            run: *stress-professional
+            timeout: &stress-timeout 45m
+          - shard: stress-high-2
+            run: *stress-high
             stress: 2/6
             argon: .argon-stress
-          - shard: stress-professional-3
-            run: *stress-professional
+            timeout: *stress-timeout
+          - shard: stress-high-3
+            run: *stress-high
             stress: 3/6
             argon: .argon-stress
-          - shard: stress-professional-4
-            run: *stress-professional
+            timeout: *stress-timeout
+          - shard: stress-high-4
+            run: *stress-high
             stress: 4/6
             argon: .argon-stress
-          - shard: stress-professional-5
-            run: *stress-professional
+            timeout: *stress-timeout
+          - shard: stress-high-5
+            run: *stress-high
             stress: 5/6
             argon: .argon-stress
-          - shard: stress-professional-6
-            run: *stress-professional
+            timeout: *stress-timeout
+          - shard: stress-high-6
+            run: *stress-high
             stress: 6/6
             argon: .argon-stress
+            timeout: *stress-timeout
+          - shard: stress-professional-1
+            run: &stress-professional "^TestAV1DecodeArgonStressProfessional$"
+            stress: 1/7
+            argon: .argon-stress
+            timeout: *stress-timeout
+          - shard: stress-professional-2
+            run: *stress-professional
+            stress: 2/7
+            argon: .argon-stress
+            timeout: *stress-timeout
+          - shard: stress-professional-3
+            run: *stress-professional
+            stress: 3/7
+            argon: .argon-stress
+            timeout: *stress-timeout
+          - shard: stress-professional-4
+            run: *stress-professional
+            stress: 4/7
+            argon: .argon-stress
+            timeout: *stress-timeout
+          - shard: stress-professional-5
+            run: *stress-professional
+            stress: 5/7
+            argon: .argon-stress
+            timeout: *stress-timeout
+          - shard: stress-professional-6
+            run: *stress-professional
+            stress: 6/7
+            argon: .argon-stress
+            timeout: *stress-timeout
+          - shard: stress-professional-7
+            run: *stress-professional
+            stress: 7/7
+            argon: .argon-stress
+            timeout: *stress-timeout
 
     steps: *shard-steps
+
   test:
     name: test (${{ matrix.shard }})
     needs: reference-codecs
