@@ -232,7 +232,7 @@ func (se *scanEncoder) acValue(h *huffmanCode, r, v int) {
 // symbols after its last non-zero coefficient.
 func (se *scanEncoder) block(i int, coeffs []int16, extra int) {
 	s := se.s
-	if !se.e.j.Progressive() {
+	if !se.e.progressive {
 		se.sequential(i, coeffs, extra)
 		return
 	}

@@ -125,9 +125,9 @@ func mutate(j *JPEG, op byte, a, b int) {
 			c.Coeffs[ab%len(c.Coeffs)] = int16(ab - 1<<15)
 		}
 	case 5:
-		s.Ss, s.Se = a%70, b%70
+		s.Ss, s.Se = a%70-1, b%70-1
 	case 6:
-		s.Ah, s.Al = a%17, b%17
+		s.Ah, s.Al = a%18-1, b%18-1
 	case 7:
 		sc := &s.Components[b%len(s.Components)]
 		sc.Component, sc.Td, sc.Ta = a%6-1, b%5, a%5

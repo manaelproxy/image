@@ -77,13 +77,16 @@ type parser struct {
 	pos       int
 	maxBlocks int
 
-	sof      bool
-	dri      bool
-	dc, ac   [4]*huffmanCode // the Huffman tables of each destination
-	tq       [4]bool         // the quantisation tables defined
-	coded    [][64]int8      // the Al of the last scan of each coefficient of each component, or -1
-	padding  []byte
-	anyZeroP bool
+	sof bool
+	// progressive caches whether the frame header is SOF2, which every
+	// scan reads, rather than JPEG.Progressive looking for it each time.
+	progressive bool
+	dri         bool
+	dc, ac      [4]*huffmanCode // the Huffman tables of each destination
+	tq          [4]bool         // the quantisation tables defined
+	coded       [][64]int8      // the Al of the last scan of each coefficient of each component, or -1
+	padding     []byte
+	anyZeroP    bool
 }
 
 // isMarker reports whether 0xff followed by b is a marker that starts a
@@ -156,6 +159,7 @@ func (p *parser) marker(m byte) error {
 		if err != nil {
 			return err
 		}
+		p.progressive = m == markerSOF2
 		return p.frame(seg)
 	case m == markerDHT:
 		seg, err := p.segment()
@@ -427,10 +431,10 @@ func (p *parser) scan(seg []byte) error {
 	}
 	b := seg[1+2*ns:]
 	s.Ss, s.Se, s.Ah, s.Al = int(b[0]), int(b[1]), int(b[2]>>4), int(b[2]&15)
-	if err := checkScan(j, &s); err != nil {
+	progressive := p.progressive
+	if err := checkScan(&s, progressive); err != nil {
 		return err
 	}
-	progressive := j.Progressive()
 	var dc, ac [4]*huffmanCode
 	for i, sc := range s.Components {
 		// libjxl's reader wants a DC table for every scan that starts
@@ -473,7 +477,7 @@ func (p *parser) scan(seg []byte) error {
 	j.Scans = append(j.Scans, s)
 	sp := &j.Scans[len(j.Scans)-1]
 	n := len(p.padding)
-	pos, padding, err := decodeScan(j, sp, p.data, p.pos, dc, ac, ri, p.padding)
+	pos, padding, err := decodeScan(j, sp, progressive, p.data, p.pos, dc, ac, ri, p.padding)
 	if err != nil {
 		return err
 	}
@@ -486,17 +490,20 @@ func (p *parser) scan(seg []byte) error {
 	return nil
 }
 
-// checkScan checks the parameters of a scan header, for parsing and for
-// writing alike. Every scan has its spectral selection within the 64
-// coefficients, as libjxl's reader wants (ProcessSOS). A progressive
+// checkScan checks the parameters of a scan header, of a frame coded by
+// the progressive process if progressive is set, for parsing and for
+// writing alike; when writing, they come from a JPEG that may have been
+// built from untrusted data, so none may be negative either. Every scan
+// has its spectral selection within the 64 coefficients, as libjxl's
+// reader wants (ProcessSOS). A progressive
 // scan follows T.81, Section G.1.1.1: a DC scan codes no AC coefficient,
 // an AC scan codes one component, and a refinement lowers Al by one.
 // libjxl's reader also caps Al at 10 (ProcessScan).
-func checkScan(j *JPEG, s *Scan) error {
-	if s.Ss > 63 || s.Se > 63 || s.Ss > s.Se || s.Ah > 15 || s.Al > 15 || len(s.Components) == 0 || len(s.Components) > 4 {
+func checkScan(s *Scan, progressive bool) error {
+	if s.Ss < 0 || s.Ss > s.Se || s.Se > 63 || s.Ah < 0 || s.Ah > 15 || s.Al < 0 || s.Al > 15 || len(s.Components) == 0 || len(s.Components) > 4 {
 		return FormatError("scan parameters out of range")
 	}
-	if !j.Progressive() {
+	if !progressive {
 		return nil
 	}
 	if s.Ss == 0 && s.Se != 0 {

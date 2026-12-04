@@ -138,13 +138,14 @@ type scanDecoder struct {
 	padding []byte
 }
 
-// decodeScan decodes the coded data that starts at data[pos] for scan s,
+// decodeScan decodes the coded data that starts at data[pos] for scan s
+// of a frame coded by the progressive process if progressive is set,
 // with the Huffman tables given for each of its components and the
 // restart interval ri, and returns the position of the byte after it.
 // It records the reset points and the extra zero runs of the scan, and
 // appends the padding bits to padding.
-func decodeScan(j *JPEG, s *Scan, data []byte, pos int, dc, ac [4]*huffmanCode, ri int, padding []byte) (int, []byte, error) {
-	d := &scanDecoder{j: j, s: s, dc: dc, ac: ac, progressive: j.Progressive(), padding: padding}
+func decodeScan(j *JPEG, s *Scan, progressive bool, data []byte, pos int, dc, ac [4]*huffmanCode, ri int, padding []byte) (int, []byte, error) {
+	d := &scanDecoder{j: j, s: s, dc: dc, ac: ac, progressive: progressive, padding: padding}
 	d.br = bitReader{data: data, pos: pos}
 	mx, my := j.scanSize(s)
 	block := 0

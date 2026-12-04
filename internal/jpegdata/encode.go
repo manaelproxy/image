@@ -61,9 +61,12 @@ type encoder struct {
 	buf []byte
 	err error
 
-	dc, ac  [4]*huffmanCode
-	dri     bool
-	padding []byte // the padding bits still to write, or nil for ones
+	dc, ac [4]*huffmanCode
+	dri    bool
+	// progressive caches whether the frame header is SOF2, which every
+	// block of every scan reads.
+	progressive bool
+	padding     []byte // the padding bits still to write, or nil for ones
 }
 
 // flushSize is the size of output that the encoder holds before it
@@ -139,6 +142,7 @@ func (e *encoder) markers() error {
 				return FormatError("more than one frame header")
 			}
 			sof = true
+			e.progressive = m == markerSOF2
 			e.frame(m)
 		case m == markerDHT:
 			if dhts >= len(j.HuffmanTables) {
@@ -305,13 +309,13 @@ func (e *encoder) quantTables(tables []QuantTable) error {
 // the scan.
 func (e *encoder) scan(s *Scan) error {
 	j := e.j
-	if err := checkScan(j, s); err != nil {
+	progressive := e.progressive
+	if err := checkScan(s, progressive); err != nil {
 		if _, ok := err.(UnsupportedError); ok {
 			return FormatError(string(err.(UnsupportedError)))
 		}
 		return err
 	}
-	progressive := j.Progressive()
 	var dc, ac [4]*huffmanCode
 	n := 6 + 2*len(s.Components)
 	e.buf = append(e.buf, 0xff, markerSOS, byte(n>>8), byte(n), byte(len(s.Components)))
