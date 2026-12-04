@@ -74,7 +74,8 @@ func withinFuzzBudget(data []byte) bool {
 }
 
 // fuzzSeeds returns files that Encode writes, of each layout that Decode
-// returns, lossy and lossless, with metadata, and with an orientation.
+// returns, lossy and lossless, with metadata, uncompressed and in 'brob'
+// boxes, and with an orientation.
 func fuzzSeeds(tb testing.TB) [][]byte {
 	tb.Helper()
 	nrgba := image.NewNRGBA(image.Rect(0, 0, 13, 9))
@@ -102,6 +103,14 @@ func fuzzSeeds(tb testing.TB) [][]byte {
 			seeds = append(seeds, buf.Bytes())
 		}
 	}
+	var buf bytes.Buffer
+	if err := jxlcontainer.Write(&buf, seeds[len(seeds)-2], &jxlcontainer.WriteOptions{Boxes: []jxlcontainer.Box{
+		{Type: jxlcontainer.TypeBrotli, Data: []byte("Exif" + storedBrotli("\x00\x00\x00\x00II*\x00"))},
+		{Type: jxlcontainer.TypeBrotli, Data: []byte("xml " + storedBrotli("<x/>"))},
+	}}); err != nil {
+		tb.Fatal(err)
+	}
+	seeds = append(seeds, buf.Bytes())
 	hd := baseHeaders(tb, 3, 2)
 	hd.Metadata.Orientation = 6
 	seeds = append(seeds, modularFile(tb, hd, [][]int32{{1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}, {0, 0, 0, 0, 0, 0}, {255, 0, 255, 0, 255, 0}}))

@@ -49,9 +49,9 @@
 // included, from a naked codestream or from its box or boxes, reading the
 // file as its caller reads the codestream. It returns the level and the
 // other boxes, with their raw payload, or skips them. It does not
-// decompress 'brob' boxes, since neither the standard library nor
-// golang.org/x has a Brotli decoder, and it does not check the codestream,
-// not even its signature, inside a box.
+// decompress 'brob' boxes, which is left to its caller, as jpegxl does
+// with internal/brotli, and it does not check the codestream, not even
+// its signature, inside a box.
 //
 // A Reader takes untrusted input. A file that breaks the rules below
 // returns a FormatError, one that ends before them io.ErrUnexpectedEOF,

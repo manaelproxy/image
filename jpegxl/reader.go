@@ -28,6 +28,7 @@ import (
 	"image/color"
 	"io"
 
+	"manael.org/x/image/internal/brotli"
 	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/internal/jxlcontainer"
 )
@@ -92,13 +93,13 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 //
 // Of several 'Exif' boxes, or several 'xml ' boxes, the first is
 // returned and the others are not read. Exif or XMP that the file holds
-// in a Brotli-compressed 'brob' box, as cjxl writes them by default,
-// returns an UnsupportedError, since neither the standard library nor
-// golang.org/x has a Brotli decoder, so DecodeAll can fail on a file
-// that Decode reads. An 'Exif' box whose offset to the TIFF header lies
-// past its end returns a FormatError, and an ICC profile, Exif or XMP of
-// more than 16 MiB an UnsupportedError. It returns the other errors of
-// Decode.
+// in a Brotli-compressed 'brob' box, as cjxl writes them by default, is
+// decompressed (RFC 7932), and a Brotli stream that is not valid returns
+// a FormatError, so DecodeAll can fail on a file that Decode reads. An
+// 'Exif' box whose offset to the TIFF header lies past its end returns a
+// FormatError, and an ICC profile, Exif or XMP of more than 16 MiB an
+// UnsupportedError, a compressed box once it decompresses to more. It
+// returns the other errors of Decode.
 func DecodeAll(r io.Reader) (*Animation, error) {
 	f, err := read(r, true)
 	if err != nil {
@@ -127,41 +128,70 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 
 // metadata returns the Exif of the first 'Exif' box of boxes, from its
 // TIFF header on, and the XMP of the first 'xml ' box, each nil when it
-// is absent or empty. A 'brob' box that compresses either, before a box
-// that holds it uncompressed, returns an UnsupportedError.
+// is absent or empty. Either may be compressed in a 'brob' box, which is
+// decompressed.
 func metadata(boxes []jxlcontainer.Box) (exif, xmp []byte, err error) {
 	var haveExif, haveXMP bool
 	for _, b := range boxes {
-		t := b.Type
+		t, payload := b.Type, b.Data
 		compressed := t == jxlcontainer.TypeBrotli
 		if compressed {
 			// Reader checks that a 'brob' box holds the type of the box
 			// it compresses.
-			t = jxlcontainer.BoxType(b.Data[:4])
+			t, payload = jxlcontainer.BoxType(b.Data[:4]), b.Data[4:]
 		}
 		switch {
 		case t == jxlcontainer.TypeExif && !haveExif:
 			haveExif = true
 			if compressed {
-				return nil, nil, UnsupportedError("Brotli-compressed 'Exif' box")
+				// The payload of an 'Exif' box has a 4-byte offset
+				// before the Exif.
+				if payload, err = decompress(payload, 4+maxMetadataSize, "Exif"); err != nil {
+					return nil, nil, err
+				}
 			}
-			if exif, err = exifData(b.Data); err != nil {
+			if exif, err = exifData(payload); err != nil {
 				return nil, nil, err
 			}
 		case t == jxlcontainer.TypeXML && !haveXMP:
 			haveXMP = true
 			if compressed {
-				return nil, nil, UnsupportedError("Brotli-compressed 'xml ' box")
+				if payload, err = decompress(payload, maxMetadataSize, "XMP"); err != nil {
+					return nil, nil, err
+				}
 			}
-			if len(b.Data) > maxMetadataSize {
-				return nil, nil, UnsupportedError(fmt.Sprintf("XMP of %d bytes, more than 16 MiB", len(b.Data)))
+			if len(payload) > maxMetadataSize {
+				return nil, nil, UnsupportedError(fmt.Sprintf("XMP of %d bytes, more than 16 MiB", len(payload)))
 			}
-			if len(b.Data) != 0 {
-				xmp = b.Data
+			if len(payload) != 0 {
+				xmp = payload
 			}
 		}
 	}
 	return exif, xmp, nil
+}
+
+// decompress returns the payload of the box that the Brotli stream of a
+// 'brob' box holds (Sneyers et al. 2025, Section 2.4.2), of at most limit
+// bytes; what names the metadata in errors. A stream that ends early
+// lies within its box, and so is malformed.
+func decompress(stream []byte, limit int, what string) ([]byte, error) {
+	data, err := brotli.Decode(stream, limit)
+	var (
+		bf brotli.FormatError
+		bu brotli.UnsupportedError
+	)
+	switch {
+	case err == nil:
+		return data, nil
+	case errors.As(err, &bu):
+		return nil, UnsupportedError(fmt.Sprintf("%s of more than 16 MiB in a 'brob' box", what))
+	case errors.As(err, &bf):
+		return nil, FormatError(fmt.Sprintf("Brotli stream of %s in its 'brob' box: %s", what, string(bf)))
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return nil, FormatError(fmt.Sprintf("Brotli stream of %s cut short in its 'brob' box", what))
+	}
+	return nil, err
 }
 
 // exifData returns the Exif of the payload of an 'Exif' box: a 4-byte

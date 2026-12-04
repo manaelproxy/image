@@ -24,12 +24,12 @@ package interop
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -214,10 +214,9 @@ func TestJPEGXLDecodeOrientation(t *testing.T) {
 
 // TestJPEGXLDecodeAllCjxl checks the metadata that jpegxl.DecodeAll
 // returns of the files that cjxl writes: the Exif and XMP given to cjxl,
-// in boxes it does not compress, and an UnsupportedError for the boxes it
-// compresses by default, of which jpegxl.Decode still reads the image;
-// and the ICC profile that cjxl embeds, of a file that djxl decodes to
-// the samples that jpegxl.Decode returns.
+// in boxes it does not compress and in the 'brob' boxes it compresses
+// them into by default; and the ICC profile that cjxl embeds, of a file
+// that djxl decodes to the samples that jpegxl.Decode returns.
 func TestJPEGXLDecodeAllCjxl(t *testing.T) {
 	src := imagetest.Corpus()[1].Image // photo-rgba
 	in := inputPNG(t, src)
@@ -241,12 +240,14 @@ func TestJPEGXLDecodeAllCjxl(t *testing.T) {
 	checkJPEGXLDecode(t, plain, p.headers, jpegxlLossyTolerance(8))
 
 	compressed := cjxlEncode(t, dir, in, append([]string{"-d", "1"}, meta...)...)
-	var ue jpegxl.UnsupportedError
-	if _, err := jpegxl.DecodeAll(bytes.NewReader(compressed)); !errors.As(err, &ue) {
-		t.Errorf("DecodeAll of Brotli-compressed boxes: %v, want an UnsupportedError", err)
+	if info := runJXLInfo(t, compressed); !slices.Contains(info.boxes, "brob") {
+		t.Fatalf("cjxl wrote the boxes %q, without a 'brob' box", info.boxes)
 	}
-	if _, err := jpegxl.Decode(bytes.NewReader(compressed)); err != nil {
-		t.Errorf("Decode of a file with Brotli-compressed boxes: %v", err)
+	if a, err = jpegxl.DecodeAll(bytes.NewReader(compressed)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(a.Exif, exif) || !bytes.Equal(a.XMP, xmp) {
+		t.Errorf("DecodeAll of Brotli-compressed boxes returned Exif %q and XMP %q, want %q and %q", a.Exif, a.XMP, exif, xmp)
 	}
 
 	// cjxl takes an ICC profile for a PPM file, but refuses the

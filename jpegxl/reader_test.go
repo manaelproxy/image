@@ -720,10 +720,16 @@ func TestDecodeAllMetadata(t *testing.T) {
 		// Offsets that an int of 32 bits would turn negative.
 		{"exif-offset-2^31", []jxlcontainer.Box{box("Exif", "\x80\x00\x00\x00"+"abcd")}, "", "", FormatError("'Exif' box offset past its end")},
 		{"exif-offset-2^32-1", []jxlcontainer.Box{box("Exif", "\xff\xff\xff\xff"+"abcd")}, "", "", FormatError("'Exif' box offset past its end")},
-		{"brob-exif", []jxlcontainer.Box{box("brob", "Exif\x00")}, "", "", UnsupportedError("Brotli-compressed 'Exif' box")},
-		{"brob-xml", []jxlcontainer.Box{box("brob", "xml \x00")}, "", "", UnsupportedError("Brotli-compressed 'xml ' box")},
-		// Only the first box of a kind is read.
+		// Boxes compressed in 'brob' boxes are decompressed.
+		{"brob-exif-xmp", []jxlcontainer.Box{box("brob", "Exif"+storedBrotli("\x00\x00\x00\x06Exif\x00\x00"+exif)), box("brob", "xml "+storedBrotli("<x/>"))}, exif, "<x/>", nil},
+		{"brob-empty", []jxlcontainer.Box{box("brob", "Exif"+storedBrotli("\x00\x00\x00\x00")), box("brob", "xml "+storedBrotli(""))}, "", "", nil},
+		{"brob-exif-short", []jxlcontainer.Box{box("brob", "Exif"+storedBrotli("\x00\x00\x00"))}, "", "", FormatError("'Exif' box too short for its offset")},
+		{"brob-cut-short", []jxlcontainer.Box{box("brob", "Exif\x00")}, "", "", FormatError("Brotli stream of Exif cut short in its 'brob' box")},
+		{"brob-invalid", []jxlcontainer.Box{box("brob", "xml \x11\x00")}, "", "", FormatError("Brotli stream of XMP in its 'brob' box: window size bit pattern 0010001")},
+		{"brob-trailing", []jxlcontainer.Box{box("brob", "xml "+storedBrotli("<x/>")+"\x00")}, "", "", FormatError("Brotli stream of XMP in its 'brob' box: data after the end of the stream")},
+		// Only the first box of a kind is read, compressed or not.
 		{"brob-after", []jxlcontainer.Box{box("Exif", "\x00\x00\x00\x00"+exif), box("brob", "Exif\x00")}, exif, "", nil},
+		{"brob-before", []jxlcontainer.Box{box("brob", "xml "+storedBrotli("<a/>")), box("xml ", "<b/>")}, "", "<a/>", nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -747,9 +753,30 @@ func TestDecodeAllMetadata(t *testing.T) {
 	}
 }
 
+// storedBrotli returns a Brotli stream of data in uncompressed
+// meta-blocks, as the trivial compressor of RFC 7932, Section 11.1,
+// writes it.
+func storedBrotli(data string) string {
+	if data == "" {
+		return "\x06"
+	}
+	c := []byte{12}
+	i := 0
+	for ; i+65535 < len(data); i += 65536 {
+		c = append(c, 248, 255, 15)
+		c = append(c, data[i:i+65536]...)
+	}
+	if i < len(data) {
+		r := len(data) - i - 1
+		c = append(c, byte(r&31<<3), byte(r>>5), byte(8+r>>13))
+		c = append(c, data[i:]...)
+	}
+	return string(append(c, 3))
+}
+
 // TestDecodeAllMetadataSize checks that DecodeAll returns an
-// UnsupportedError for Exif or XMP of more than 16 MiB, and the metadata
-// of 16 MiB.
+// UnsupportedError for Exif or XMP of more than 16 MiB, in a box or
+// decompressed from a 'brob' box, and the metadata of 16 MiB.
 func TestDecodeAllMetadataSize(t *testing.T) {
 	if testing.Short() {
 		t.Skip("writes files of 16 MiB")
@@ -760,6 +787,9 @@ func TestDecodeAllMetadataSize(t *testing.T) {
 	}
 	exif := append([]byte("\x00\x00\x00\x00MM\x00*"), make([]byte, maxMetadataSize-4)...)
 	xmp := make([]byte, maxMetadataSize)
+	brob := func(typ string, data []byte) jxlcontainer.Box {
+		return jxlcontainer.Box{Type: jxlcontainer.TypeBrotli, Data: []byte(typ + storedBrotli(string(data)))}
+	}
 	for _, c := range []struct {
 		name string
 		box  jxlcontainer.Box
@@ -769,6 +799,10 @@ func TestDecodeAllMetadataSize(t *testing.T) {
 		{"exif-large", jxlcontainer.Box{Type: jxlcontainer.TypeExif, Data: append(exif, 0)}, UnsupportedError("Exif of 16777217 bytes, more than 16 MiB")},
 		{"xmp", jxlcontainer.Box{Type: jxlcontainer.TypeXML, Data: xmp}, nil},
 		{"xmp-large", jxlcontainer.Box{Type: jxlcontainer.TypeXML, Data: append(xmp, 0)}, UnsupportedError("XMP of 16777217 bytes, more than 16 MiB")},
+		{"brob-exif", brob("Exif", exif), nil},
+		{"brob-exif-large", brob("Exif", append(exif, 0)), UnsupportedError("Exif of more than 16 MiB in a 'brob' box")},
+		{"brob-xmp", brob("xml ", xmp), nil},
+		{"brob-xmp-large", brob("xml ", append(xmp, 0)), UnsupportedError("XMP of more than 16 MiB in a 'brob' box")},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var buf bytes.Buffer

@@ -31,8 +31,8 @@ while IFS= read -r file; do
     ;;
   internal/interop/*)
     case ${file#internal/interop/} in
-    alph* | anim* | apng* | avif* | bench* | gainmap* | hdrpng* | heif* | \
-      jpegdata* | jpegxl* | jxl* | ultrahdr* | vp8* | webp*) ;;
+    alph* | anim* | apng* | avif* | bench* | brotli* | gainmap* | hdrpng* | \
+      heif* | jpegdata* | jpegxl* | jxl* | ultrahdr* | vp8* | webp*) ;;
     *) av1=true ;;
     esac
     ;;

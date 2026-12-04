@@ -120,13 +120,15 @@
 // first is returned.
 //
 // cjxl compresses the Exif and XMP boxes with Brotli by default, into
-// 'brob' boxes (Section 2.4.2), which the package cannot decompress, as
-// neither the standard library nor golang.org/x has a Brotli decoder: for
-// them DecodeAll returns an UnsupportedError, though Decode reads the
-// image. It also returns an UnsupportedError for an ICC profile, Exif or
-// XMP of more than 16 MiB, the profile once the first bytes of its stream
-// give its size and before it is decoded, and a FormatError for an 'Exif'
-// box whose offset lies past its end.
+// 'brob' boxes (Section 2.4.2), which DecodeAll decompresses with a
+// Brotli decoder of the module's own, written from RFC 7932, since
+// neither the standard library nor golang.org/x has one; a stream that is
+// not valid returns a FormatError, though Decode reads the image.
+// DecodeAll returns an UnsupportedError for an ICC profile, Exif or XMP
+// of more than 16 MiB, the profile once the first bytes of its stream
+// give its size and before it is decoded, and a compressed box once it
+// decompresses to more, at which the decompression stops; and a
+// FormatError for an 'Exif' box whose offset lies past its end.
 //
 // # Encoding
 //
@@ -195,7 +197,9 @@
 //
 // Decode and DecodeAll read the file to its end and keep its codestream
 // in memory, and DecodeAll the boxes of the container besides, which add
-// up to no more than the file. DecodeConfig reads past the boxes before
+// up to no more than the file, and the Exif and XMP that it decompresses
+// from 'brob' boxes, of up to 16 MiB each, which a few bytes of Brotli
+// can expand to. DecodeConfig reads past the boxes before
 // the codestream without keeping them, and the codestream up to the end
 // of its headers, the embedded ICC profile included,
 // and at most 1 KiB or twice their bytes, whichever is more, and
