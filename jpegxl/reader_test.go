@@ -27,6 +27,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -495,6 +496,118 @@ func TestDecodeConfigReadsHeaders(t *testing.T) {
 		if read >= buf.Len() || read > 2*(len(o.ICCProfile)+headerChunk) {
 			t.Errorf("DecodeConfig read %d bytes of %d", read, buf.Len())
 		}
+	}
+}
+
+// declareSize returns a copy of the headers of codestream, a naked
+// codestream of level 5 of 8 × 8 pixels, with its SizeHeader replaced by
+// one of w × h pixels and no frame after them: a codestream of about a
+// dozen bytes that declares an image of any size that a SizeHeader codes,
+// for the reader to check against the level. The SizeHeader of 8 × 8 pixels
+// that the encoder writes takes 9 bits after the signature, small set,
+// a height of 8 in 5 bits and the ratio 1:1 in 3; the one of w × h codes
+// both dimensions with sizeDist of internal/jxl, 1 + u(9), 1 + u(13),
+// 1 + u(18) or 1 + u(30), with a ratio of 0 (Sneyers et al. 2025,
+// Section 3.1.1).
+func declareSize(tb testing.TB, codestream []byte, w, h uint32) []byte {
+	tb.Helper()
+	hd, err := jxl.ParseHeaders(codestream, 5)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if hd.Size.Width != 8 || hd.Size.Height != 8 {
+		tb.Fatalf("ParseHeaders = %+v, want 8 × 8 pixels", hd.Size)
+	}
+	out := []byte(codestreamSignature)
+	n := 0 // bits written after the signature
+	put := func(bits int, v uint32) {
+		for i := range bits {
+			if n%8 == 0 {
+				out = append(out, 0)
+			}
+			out[len(out)-1] |= byte(v>>i&1) << (n % 8)
+			n++
+		}
+	}
+	dimension := func(v uint32) {
+		for k, bits := range []int{9, 13, 18, 30} {
+			if v-1 < 1<<bits {
+				put(2, uint32(k))
+				put(bits, v-1)
+				return
+			}
+		}
+		tb.Fatalf("a SizeHeader cannot code %d", v)
+	}
+	put(1, 0) // small
+	dimension(h)
+	put(3, 0) // ratio
+	dimension(w)
+	for i := 8*(len(codestreamSignature)+1) + 1; i < 8*hd.Len; i++ {
+		put(1, uint32(codestream[i/8]>>(i%8)))
+	}
+	return out
+}
+
+// TestDecodeConfigLargestImage checks that files of a few dozen bytes
+// that declare the largest images of each level, which Decode would take
+// tens of gigabytes to terabytes to decode, report their size through
+// DecodeConfig without allocating for it, and that a larger image
+// returns a FormatError for its size, so that the size DecodeConfig reports never
+// exceeds the limits of the level.
+func TestDecodeConfigLargestImage(t *testing.T) {
+	m := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	m.Pix[3] = 0x80
+	var src bytes.Buffer
+	if err := Encode(&src, m, &Options{Lossless: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		w, h  uint32
+		level int
+		ok    bool
+	}{
+		{"level 5, 2^18 × 2^10", 1 << 18, 1 << 10, 5, true},
+		{"level 5, 2^10 × 2^18", 1 << 10, 1 << 18, 5, true},
+		{"level 5, 2^14 × 2^14", 1 << 14, 1 << 14, 5, true},
+		{"level 10, 2^30 × 2^10", 1 << 30, 1 << 10, 10, true},
+		{"level 10, 2^20 × 2^20", 1 << 20, 1 << 20, 10, true},
+		{"level 5, 2^18 + 1 × 1", 1<<18 + 1, 1, 5, false},
+		{"level 5, 2^14 + 1 × 2^14", 1<<14 + 1, 1 << 14, 5, false},
+		{"level 5, 2^30 × 2^10", 1 << 30, 1 << 10, 5, false},
+		{"level 10, 2^30 × (2^10 + 1)", 1 << 30, 1<<10 + 1, 10, false},
+		{"level 10, 2^20 + 1 × 2^20", 1<<20 + 1, 1 << 20, 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := declareSize(t, src.Bytes(), tc.w, tc.h)
+			if tc.level == 10 {
+				var buf bytes.Buffer
+				if err := jxlcontainer.Write(&buf, data, &jxlcontainer.WriteOptions{Level: 10}); err != nil {
+					t.Fatal(err)
+				}
+				data = buf.Bytes()
+			}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			c, err := DecodeConfig(bytes.NewReader(data))
+			runtime.ReadMemStats(&after)
+			if !tc.ok {
+				if _, ok := err.(FormatError); !ok || !strings.Contains(err.Error(), "exceeds the limits of the level") {
+					t.Errorf("DecodeConfig of %d × %d at level %d = %v, want a FormatError for the size", tc.w, tc.h, tc.level, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DecodeConfig of %d bytes: %v", len(data), err)
+			}
+			if c.Width != int(tc.w) || c.Height != int(tc.h) || c.ColorModel != color.NRGBAModel {
+				t.Errorf("DecodeConfig = %dx%d %v, want %dx%d %v", c.Width, c.Height, c.ColorModel, tc.w, tc.h, color.NRGBAModel)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; n > 1<<16 {
+				t.Errorf("DecodeConfig allocated %d bytes for a %d-byte file", n, len(data))
+			}
+		})
 	}
 }
 
