@@ -130,12 +130,33 @@ func segment(marker byte, payload []byte) []byte {
 	return append([]byte{0xff, marker, byte(n >> 8), byte(n)}, payload...)
 }
 
+// checkJBRDBeforeFrame checks that the Go packages read data, a
+// recompressed JPEG file, as jxlinfo reads it, and that its 'jbrd' box
+// comes no later than the first frame.
+func checkJBRDBeforeFrame(t *testing.T, name string, data []byte) {
+	t.Helper()
+	p, _, err := checkJXLInfo(t, data)
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if !p.hasJBRD {
+		t.Fatalf("%s has no 'jbrd' box", name)
+	}
+	if p.jbrdOffset > uint64(p.headers.Len) {
+		t.Errorf("%s has its 'jbrd' box after %d bytes of the codestream, past the first frame at %d", name, p.jbrdOffset, p.headers.Len)
+	}
+}
+
 // TestJXLRecompressJPEGDjxl recompresses the JPEG files of
 // recompressInputs with jxl.RecompressJPEG, which must return an
 // UnsupportedError for those that cjxl --lossless_jpeg=1 rejects, and
 // must recompress the others:
 //
-//   - jxlinfo must read the file as the Go packages read it.
+//   - jxlinfo must read the file, and the file that cjxl
+//     --lossless_jpeg=1 writes by default, as the Go packages read them,
+//     and the 'jbrd' box of each must come before the first frame, where
+//     libjxl's decoder uses it. cjxl puts it between a first 'jxlp' box,
+//     which holds the image headers, and the frame.
 //   - djxl must write the JPEG file again from it byte for byte.
 //   - djxl must decode the same samples from it as from the file that
 //     cjxl --lossless_jpeg=1 --jpeg_reconstruction_cfl=0 writes of the
@@ -176,15 +197,14 @@ func TestJXLRecompressJPEGDjxl(t *testing.T) {
 					t.Fatal(err)
 				}
 				data := buf.Bytes()
-				if _, _, err := checkJXLInfo(t, data); err != nil {
-					t.Fatal(err)
-				}
+				checkJBRDBeforeFrame(t, "the file", data)
 				writeFile(t, dir, "out.jxl", data)
 				djxl.run(t, dir, "--quiet", "out.jxl", "out.jpg")
 				if !bytes.Equal(readFile(t, filepath.Join(dir, "out.jpg")), in.data) {
 					t.Fatal("djxl reconstructs another JPEG file")
 				}
 				ref := readFile(t, filepath.Join(dir, "cjxl.jxl"))
+				checkJBRDBeforeFrame(t, "cjxl's file", ref)
 				// cjxl predicts the chroma of a file of 4:4:4 from Y by
 				// default, which it codes in the integers of the JPEG
 				// file but djxl adds in floating point when it decodes

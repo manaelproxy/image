@@ -66,8 +66,10 @@
 //     The indices of the 'jxlp' boxes count from 0 and the last has the
 //     last-box flag; no codestream box follows it. 'jxlp' boxes out of
 //     order, which a file of version 1 may have, are unsupported.
-//   - A 'jxll' box, of one byte, level 5 or 10, and a 'jbrd' box come at
-//     most once each, and before the codestream.
+//   - A 'jxll' box, of one byte, level 5 or 10, comes at most once, and
+//     before the codestream. A 'jbrd' box comes at most once, before the
+//     codestream or between two of its 'jxlp' boxes, and not after a
+//     'jxlc' box or the last 'jxlp' box.
 //   - A 'brob' box holds at least the type of the box it compresses, and
 //     that type does not begin with "jxl" and is not 'jbrd' or 'brob'.
 //
