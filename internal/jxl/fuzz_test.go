@@ -22,6 +22,7 @@ package jxl
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"image"
 	"image/color"
@@ -121,8 +122,11 @@ func FuzzParseFrame(f *testing.F) {
 				t.Fatalf("%d sections, want %d", len(fr.Sections), n)
 			}
 			// The sections follow one another in some order, which a
-			// permutation sets.
-			sorted := slices.SortedFunc(slices.Values(fr.Sections), func(a, b Section) int { return a.Start - b.Start })
+			// permutation sets. A section can be empty, and so start where
+			// the next one does: ordering by End as well puts it first.
+			sorted := slices.SortedFunc(slices.Values(fr.Sections), func(a, b Section) int {
+				return cmp.Or(a.Start-b.Start, a.End-b.End)
+			})
 			at := sorted[0].Start
 			if at <= offset {
 				t.Fatalf("sections start at %d, the frame at %d", at, offset)
@@ -707,7 +711,8 @@ func FuzzEncodeImage(f *testing.F) {
 // fuzzImage returns an image of bounds r whose type kind & 7 chooses:
 // *image.Gray, *image.Gray16, *image.NRGBA, *image.RGBA, *image.NRGBA64,
 // *image.RGBA64, *image.Paletted of a palette of colours of each kind,
-// from the end of data, or *image.NYCbCrA; its samples repeat data.
+// from the end of data, or *image.NYCbCrA, which is moved to a
+// non-negative origin; its samples repeat data.
 func fuzzImage(data []byte, kind uint8, r image.Rectangle) image.Image {
 	var m image.Image
 	var pix []byte
@@ -749,6 +754,11 @@ func fuzzImage(data []byte, kind uint8, r image.Rectangle) image.Image {
 		pal[5] = color.Alpha16{uint16(k[18])<<8 | uint16(k[19])}
 		m, pix = p, p.Pix
 	case 7:
+		// image.NewNYCbCrA halves coordinates by truncating division,
+		// which makes the chroma planes too small for an odd negative
+		// origin, and At then panics, so the image is moved to a
+		// non-negative one.
+		r = r.Sub(image.Pt(min(r.Min.X, 0), min(r.Min.Y, 0)))
 		n := image.NewNYCbCrA(r, image.YCbCrSubsampleRatio420)
 		m, planes = n, [][]byte{n.Y, n.Cb, n.Cr, n.A}
 	}

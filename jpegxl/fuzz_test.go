@@ -161,10 +161,11 @@ const fuzzKinds = 12
 
 // fuzzImage returns an image of type kind%fuzzKinds, of the bits of kind
 // below the highest, w pixels wide and as tall as pix fills, at least 1,
-// with its bounds at (x0, y0), its samples taken from pix in turn. With
-// the highest bit of kind set, the image is wrapped in a generic, so that
-// Encode reads it through its colour model and At, as it reads a type
-// that is not the standard library's.
+// with its bounds at (x0, y0), or at a non-negative origin for the 4:2:0
+// *image.YCbCr, its samples taken from pix in turn. With the highest bit
+// of kind set, the image is wrapped in a generic, so that Encode reads it
+// through its colour model and At, as it reads a type that is not the
+// standard library's.
 func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 	m := standardImage((kind&0x7f)%fuzzKinds, w, x0, y0, pix)
 	if kind&0x80 != 0 {
@@ -217,6 +218,10 @@ func standardImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 		}
 		return g
 	case 7:
+		// image.NewYCbCr halves coordinates by truncating division, which
+		// makes the chroma planes too small for an odd negative origin,
+		// and At then panics, so the image is moved to a non-negative one.
+		r = r.Sub(image.Pt(min(r.Min.X, 0), min(r.Min.Y, 0)))
 		g := image.NewYCbCr(r, image.YCbCrSubsampleRatio420)
 		for _, p := range [][]uint8{g.Y, g.Cb, g.Cr} {
 			for i := range p {
