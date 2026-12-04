@@ -288,7 +288,8 @@ jobs:
     steps: *shard-steps
 
   # Fails when a top-level test ran in no shard, for instance because a
-  # shard stopped early, or in more than one. When the AV1 shards were
+  # shard stopped early, or in more than one, as
+  # scripts/interop-check-shards.sh checks. When the AV1 shards were
   # skipped, the AV1 tests, which they alone run, are left out.
   coverage:
     needs: [changes, test, test-av1]
@@ -312,36 +313,7 @@ jobs:
           path: ${{ runner.temp }}/shards
           merge-multiple: true
 
-      # go test -list prints the package's tests, benchmarks, fuzz targets
-      # and examples, then a line "ok <package> <time>". Benchmarks run
-      # with -bench in a single shard and are left out.
       - name: Check the shards
-        shell: bash
         env:
           AV1: ${{ needs.changes.outputs.av1 }}
-        run: |
-          go test -tags interop -list . ./internal/interop/ |
-            grep -E '^(Test|Fuzz|Example)' |
-            if [ "$AV1" = true ]; then cat; else grep -v '^TestAV1'; fi |
-            sort > "$RUNNER_TEMP/all.txt"
-          # The stress shards share one test, which counts once.
-          {
-            find "$RUNNER_TEMP/shards" -name '*.txt' ! -name 'stress-*' -exec cat {} +
-            find "$RUNNER_TEMP/shards" -name 'stress-*.txt' -exec cat {} + | sort -u
-          } | sort > "$RUNNER_TEMP/ran.txt"
-          echo "$(wc -l < "$RUNNER_TEMP/all.txt") tests in the package, $(wc -l < "$RUNNER_TEMP/ran.txt") run:"
-          wc -l "$RUNNER_TEMP"/shards/*.txt
-          status=0
-          for name in $(comm -23 "$RUNNER_TEMP/all.txt" <(uniq "$RUNNER_TEMP/ran.txt")); do
-            echo "::error::$name ran in no shard"
-            status=1
-          done
-          for name in $(uniq -d "$RUNNER_TEMP/ran.txt"); do
-            echo "::error::$name ran in more than one shard: $(grep -lx "$name" "$RUNNER_TEMP"/shards/*.txt | xargs -n1 basename | tr '\n' ' ')"
-            status=1
-          done
-          for name in $(comm -13 "$RUNNER_TEMP/all.txt" <(uniq "$RUNNER_TEMP/ran.txt")); do
-            echo "::error::$name ran but is not listed by go test -list"
-            status=1
-          done
-          exit "$status"
+        run: scripts/interop-check-shards.sh "$RUNNER_TEMP/shards" "$AV1"

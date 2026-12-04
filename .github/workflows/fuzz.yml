@@ -32,17 +32,11 @@ jobs:
         with:
           go-version: "1.27"
 
-      # go test -list prints the matching names of a package's tests and
-      # then a line "ok <package> <time>", so each name is paired with the
-      # package line that follows it.
+      # scripts/fuzz-targets.sh finds the targets by name.
       - name: List fuzz targets
         id: list
-        shell: bash
         run: |
-          targets=$(go test -list '^Fuzz' ./... | awk '
-            /^Fuzz/ { names[n++] = $1; next }
-            /^ok/ { for (i = 0; i < n; i++) printf "{\"package\":\"%s\",\"name\":\"%s\"}\n", $2, names[i]; n = 0 }
-          ' | jq -sc .)
+          targets=$(scripts/fuzz-targets.sh)
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
   fuzz:

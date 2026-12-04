@@ -9,9 +9,9 @@
 # The AV1 tests depend on internal/av1, internal/heif, internal/ycbcr and
 # internal/imagetest, on the files of internal/interop other than those
 # of the other formats' tests, and on the scripts that install the
-# reference codecs and the Argon streams, the module files and the
-# workflow. A new file in internal/interop counts as theirs until it is
-# named below with the other formats' tests.
+# reference codecs and the Argon streams, the module files, the workflow
+# and the script that checks its shards. A new file in internal/interop
+# counts as theirs until it is named below with the other formats' tests.
 
 set -eu
 
@@ -25,8 +25,8 @@ while IFS= read -r file; do
   case $file in
   internal/av1/* | internal/heif/* | internal/ycbcr/* | internal/imagetest/* | \
     scripts/install-argon-streams.sh | scripts/argon-streams.txt | \
-    scripts/install-reference-codecs.sh | go.mod | go.sum | \
-    .github/workflows/interop.yml)
+    scripts/install-reference-codecs.sh | scripts/interop-check-shards.sh | \
+    go.mod | go.sum | .github/workflows/interop.yml)
     av1=true
     ;;
   internal/interop/*)

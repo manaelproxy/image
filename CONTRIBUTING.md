@@ -41,7 +41,7 @@ $ go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 5m ./webp/
 
 When the fuzzer finds a failure, it writes the input to `testdata/fuzz/<target>/` in the package. Commit that file with the fix, so that every later `go test` checks it as a regression test; do the same for an input that took too long or allocated too much, together with the change that bounds it.
 
-The [Fuzz workflow](.github/workflows/fuzz.yml) runs every `Fuzz` function it finds, for several minutes each, once a day and on demand, and keeps the failing input as an artifact.
+The [Fuzz workflow](.github/workflows/fuzz.yml) runs every `Fuzz` function that [`scripts/fuzz-targets.sh`](scripts/fuzz-targets.sh) finds, for several minutes each, once a day and on demand, and keeps the failing input as an artifact.
 
 ## Interoperability tests and benchmarks
 
@@ -255,7 +255,7 @@ The tests take more than ten minutes, `go test`'s default limit, because they de
 
 Prebuilt releases exist for Linux on x86-64, and of libwebp and libjxl on arm64; on another platform, build the pinned versions and point `CWEBP`, `DWEBP`, `IMG2WEBP`, `WEBPMUX`, `ANIM_DUMP`, `AVIFENC`, `AVIFDEC`, `CJXL`, `DJXL`, `JXLINFO`, `ULTRAHDR_APP` and `FFMPEG` at them.
 
-The [Interop workflow](.github/workflows/interop.yml) runs the same tests on pull requests, as an informative check. It splits them by `-run` and `-skip` into shards that run side by side, and fails when a test ran in no shard or in more than one; a shard is run locally by passing the same flags.
+The [Interop workflow](.github/workflows/interop.yml) runs the same tests on pull requests, as an informative check. It splits them by `-run` and `-skip` into shards that run side by side, and fails when a test ran in no shard or in more than one, as [`scripts/interop-check-shards.sh`](scripts/interop-check-shards.sh) checks from the names of the tests each shard ran; a shard is run locally by passing the same flags.
 
 A pull request runs only the shards its changes can affect: one that changes only Markdown runs none, and one that changes nothing the AV1 tests depend on skips the AV1 shards, which take most of the workflow's time. [`scripts/interop-shards.sh`](scripts/interop-shards.sh) lists those paths, and run as `git diff --name-only origin/main... | scripts/interop-shards.sh` tells which shards a branch runs; a new file in `internal/interop` that is not another format's test counts as the AV1 tests' until it is named there. `main` runs every shard every three hours, when it has changed since the last scheduled run, rather than after each merge, and the workflow can be run on any branch by hand.
 
