@@ -264,3 +264,50 @@ func FuzzGenerate(f *testing.F) {
 		}
 	})
 }
+
+// FuzzParseISO checks that ParseISO returns a FormatError or an
+// UnsupportedError for arbitrary bytes, or valid metadata, read from no
+// more bytes than it was given, which ToISO holds exactly, since the
+// nearest fraction to each value is the one it was read from, and which
+// AppendISO writes as metadata that is read as the same, so that a gain
+// map read from ISO 21496-1 metadata is written again with the metadata
+// it had.
+func FuzzParseISO(f *testing.F) {
+	f.Add([]byte{0, 0, 0, 0})
+	f.Add(commonDenominatorISO)
+	f.Add(append(append([]byte{}, commonDenominatorISO[:4]...), append([]byte{ISOCommonDenominator | ISOBackwardDirection}, commonDenominatorISO[5:]...)...))
+	fr, err := ToISO(&isoTestMetadata)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(AppendISO(nil, &fr))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		m, n, err := ParseISO(b)
+		if err != nil {
+			var fe FormatError
+			var ue UnsupportedError
+			if !errors.As(err, &fe) && !errors.As(err, &ue) {
+				t.Fatalf("undocumented error %v (%T)", err, err)
+			}
+			return
+		}
+		if n < 5 || n > len(b) {
+			t.Fatalf("read %d of %d bytes", n, len(b))
+		}
+		if err := m.Metadata.Validate(); err != nil {
+			t.Fatalf("metadata %+v: %v", m.Metadata, err)
+		}
+		fr, err := ToISO(&m.Metadata)
+		if err != nil {
+			t.Fatalf("ToISO(%+v): %v", m.Metadata, err)
+		}
+		if got := fr.Metadata(); got != m.Metadata {
+			t.Fatalf("metadata %+v rounded to fractions as %+v", m.Metadata, got)
+		}
+		w := AppendISO(nil, &fr)
+		again, n, err := ParseISO(w)
+		if err != nil || n != len(w) || again.Metadata != m.Metadata || !again.UseBaseColorSpace {
+			t.Fatalf("metadata %+v written by AppendISO is read as %+v from %d of %d bytes (%v)", m.Metadata, again, n, len(w), err)
+		}
+	})
+}

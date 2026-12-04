@@ -18,49 +18,50 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-package ultrahdr
+package gainmap
 
 import (
 	"encoding/binary"
 	"fmt"
 	"math"
 	"math/big"
-
-	"manael.org/x/image/internal/gainmap"
 )
 
 // The flags of ISO 21496-1 metadata, as libultrahdr reads them
 // (decodeGainmapMetadata in gainmapmetadata.cpp, and kIsMultiChannelMask
 // and kUseBaseColorSpaceMask in gainmapmetadata.h).
 const (
-	isoMultiChannel      = 1 << 7
-	isoUseBaseColorSpace = 1 << 6
-	isoCommonDenominator = 1 << 3
-	isoBackwardDirection = 1 << 2
+	ISOMultiChannel      = 1 << 7
+	ISOUseBaseColorSpace = 1 << 6
+	ISOCommonDenominator = 1 << 3
+	ISOBackwardDirection = 1 << 2
 )
 
-// isoVersion reads the minimum and writer versions at the start of an ISO
-// 21496-1 payload. The primary image's payload holds only these, as
-// libultrahdr writes it (appendGainMap in jpegr.cpp).
-func isoVersion(b []byte) (minVersion, writerVersion uint16, err error) {
+// ISOVersion reads the minimum and writer versions at the start of an ISO
+// 21496-1 payload. The payload of an Ultra HDR primary image holds only
+// these, as libultrahdr writes it (appendGainMap in jpegr.cpp).
+func ISOVersion(b []byte) (minVersion, writerVersion uint16, err error) {
 	if len(b) < 4 {
 		return 0, 0, FormatError("ISO 21496-1 metadata too short for its version")
 	}
 	return binary.BigEndian.Uint16(b), binary.BigEndian.Uint16(b[2:]), nil
 }
 
-// isoMetadata is the gain map metadata of an ISO 21496-1 payload.
-type isoMetadata struct {
-	md gainmap.Metadata
-	// useBaseColorSpace reports that the gain map is applied in the
+// ISOMetadata is the gain map metadata of an ISO 21496-1 payload.
+type ISOMetadata struct {
+	Metadata Metadata
+	// UseBaseColorSpace reports that the gain map is applied in the
 	// colour space of the base image, rather than that of the alternate
 	// rendition.
-	useBaseColorSpace bool
+	UseBaseColorSpace bool
 }
 
-// parseISO reads the ISO 21496-1 metadata of a gain map image. Its byte
-// layout is the one libultrahdr reads and writes (decodeGainmapMetadata
-// and encodeGainmapMetadata in gainmapmetadata.cpp), big-endian:
+// ParseISO reads ISO 21496-1 gain map metadata from the start of b and
+// returns it with the number of bytes it read. The payload is the one
+// that follows the namespace of an Ultra HDR APP2 segment, and the version
+// byte of an AVIF 'tmap' item; its byte layout is the one libultrahdr
+// reads and writes (decodeGainmapMetadata and encodeGainmapMetadata in
+// gainmapmetadata.cpp), big-endian:
 //
 //   - the 16-bit minimum version, which must be 0, and the 16-bit writer
 //     version;
@@ -74,8 +75,9 @@ type isoMetadata struct {
 //     denominator, in the same order.
 //
 // Headrooms and gamma have unsigned numerators, and the gain map min and
-// max and the offsets signed ones. Values after them, which a later writer
-// version may add, are ignored.
+// max and the offsets signed ones. Bytes after the values, which a later
+// writer version may add, are not read: the caller decides what may
+// follow them in its container.
 //
 // The values map onto Metadata as libultrahdr maps them
 // (gainmapMetadataFractionToFloat in gainmapmetadata.cpp): the gain map
@@ -85,19 +87,20 @@ type isoMetadata struct {
 // HDRCapacityMax. A minimum version other than 0, or the backward
 // direction, which makes the base image the HDR rendition, returns an
 // UnsupportedError; a denominator of 0 a FormatError. The values are then
-// checked by gainmap.Metadata.Validate.
-func parseISO(b []byte) (isoMetadata, error) {
-	var m isoMetadata
-	minVersion, _, err := isoVersion(b)
+// checked by Metadata.Validate.
+func ParseISO(b []byte) (ISOMetadata, int, error) {
+	var m ISOMetadata
+	minVersion, _, err := ISOVersion(b)
 	if err != nil {
-		return m, err
+		return m, 0, err
 	}
 	if minVersion != 0 {
-		return m, UnsupportedError(fmt.Sprintf("ISO 21496-1 metadata of minimum version %d", minVersion))
+		return m, 0, UnsupportedError(fmt.Sprintf("ISO 21496-1 metadata of minimum version %d", minVersion))
 	}
+	size := len(b)
 	b = b[4:]
 	if len(b) < 1 {
-		return m, FormatError("ISO 21496-1 metadata has no flags")
+		return m, 0, FormatError("ISO 21496-1 metadata has no flags")
 	}
 	flags := b[0]
 	b = b[1:]
@@ -110,9 +113,9 @@ func parseISO(b []byte) (isoMetadata, error) {
 		return v, nil
 	}
 	var common uint32
-	if flags&isoCommonDenominator != 0 {
+	if flags&ISOCommonDenominator != 0 {
 		if common, err = read(); err != nil {
-			return m, err
+			return m, 0, err
 		}
 	}
 	// fraction reads a numerator, and its denominator unless there is a
@@ -123,7 +126,7 @@ func parseISO(b []byte) (isoMetadata, error) {
 			return 0, err
 		}
 		d := common
-		if flags&isoCommonDenominator == 0 {
+		if flags&ISOCommonDenominator == 0 {
 			if d, err = read(); err != nil {
 				return 0, err
 			}
@@ -136,14 +139,15 @@ func parseISO(b []byte) (isoMetadata, error) {
 		}
 		return float64(n) / float64(d), nil
 	}
-	if m.md.HDRCapacityMin, err = fraction("base HDR headroom", false); err != nil {
-		return m, err
+	md := &m.Metadata
+	if md.HDRCapacityMin, err = fraction("base HDR headroom", false); err != nil {
+		return m, 0, err
 	}
-	if m.md.HDRCapacityMax, err = fraction("alternate HDR headroom", false); err != nil {
-		return m, err
+	if md.HDRCapacityMax, err = fraction("alternate HDR headroom", false); err != nil {
+		return m, 0, err
 	}
 	channels := 1
-	if flags&isoMultiChannel != 0 {
+	if flags&ISOMultiChannel != 0 {
 		channels = 3
 	}
 	for c := range channels {
@@ -152,29 +156,29 @@ func parseISO(b []byte) (isoMetadata, error) {
 			dst    *[3]float64
 			signed bool
 		}{
-			{"gain map min", &m.md.GainMapMin, true},
-			{"gain map max", &m.md.GainMapMax, true},
-			{"gamma", &m.md.Gamma, false},
-			{"base offset", &m.md.OffsetSDR, true},
-			{"alternate offset", &m.md.OffsetHDR, true},
+			{"gain map min", &md.GainMapMin, true},
+			{"gain map max", &md.GainMapMax, true},
+			{"gamma", &md.Gamma, false},
+			{"base offset", &md.OffsetSDR, true},
+			{"alternate offset", &md.OffsetHDR, true},
 		} {
 			if f.dst[c], err = fraction(f.name, f.signed); err != nil {
-				return m, err
+				return m, 0, err
 			}
 		}
 	}
 	for c := channels; c < 3; c++ {
-		m.md.GainMapMin[c], m.md.GainMapMax[c], m.md.Gamma[c] = m.md.GainMapMin[0], m.md.GainMapMax[0], m.md.Gamma[0]
-		m.md.OffsetSDR[c], m.md.OffsetHDR[c] = m.md.OffsetSDR[0], m.md.OffsetHDR[0]
+		md.GainMapMin[c], md.GainMapMax[c], md.Gamma[c] = md.GainMapMin[0], md.GainMapMax[0], md.Gamma[0]
+		md.OffsetSDR[c], md.OffsetHDR[c] = md.OffsetSDR[0], md.OffsetHDR[0]
 	}
-	if flags&isoBackwardDirection != 0 {
-		return m, UnsupportedError("ISO 21496-1 metadata whose base image is the HDR rendition")
+	if flags&ISOBackwardDirection != 0 {
+		return m, 0, UnsupportedError("ISO 21496-1 metadata whose base image is the HDR rendition")
 	}
-	m.useBaseColorSpace = flags&isoUseBaseColorSpace != 0
-	if err := m.md.Validate(); err != nil {
-		return m, err
+	m.UseBaseColorSpace = flags&ISOUseBaseColorSpace != 0
+	if err := md.Validate(); err != nil {
+		return m, 0, err
 	}
-	return m, nil
+	return m, size - len(b), nil
 }
 
 // fraction is a value of ISO 21496-1 metadata as libultrahdr stores it: a
@@ -189,8 +193,8 @@ func (f fraction) float() float64 { return float64(f.n) / float64(f.d) }
 
 // toFraction returns the fraction nearest to v whose numerator and
 // denominator fit their fields: -2^31 ≤ n ≤ 2^31-1 for a signed field,
-// the range of the int32 that parseISO reads, and 0 ≤ n ≤ 2^32-1 for an
-// unsigned one, so that every value that parseISO returns is held exactly.
+// the range of the int32 that ParseISO reads, and 0 ≤ n ≤ 2^32-1 for an
+// unsigned one, so that every value that ParseISO returns is held exactly.
 // It is found among the convergents and semiconvergents of the continued
 // fraction of v, computed exactly from the float64, which hold the best
 // rational approximation for each bound on the denominator. A value that
@@ -261,20 +265,20 @@ func minInt(a, b *big.Int) *big.Int {
 	return b
 }
 
-// isoFractions holds the values of metadata as the fractions that
-// appendISO writes, in the order of the payload.
-type isoFractions struct {
+// ISOFractions holds the values of metadata as the fractions that
+// AppendISO writes, in the order of the payload.
+type ISOFractions struct {
 	baseHeadroom, altHeadroom fraction
 	// min, max, gamma, base offset and alternate offset, per channel.
 	channel [3][5]fraction
 }
 
-// toISO converts md to the fractions of ISO 21496-1 metadata, the gain map
+// ToISO converts md to the fractions of ISO 21496-1 metadata, the gain map
 // min and max and the offsets as signed fractions and the headrooms and
-// gamma as unsigned ones, as parseISO reads them. It returns a FormatError
+// gamma as unsigned ones, as ParseISO reads them. It returns a FormatError
 // for a value that no fraction of its field can hold.
-func toISO(md *gainmap.Metadata) (isoFractions, error) {
-	var f isoFractions
+func ToISO(md *Metadata) (ISOFractions, error) {
+	var f ISOFractions
 	var err error
 	conv := func(name string, v float64, signed bool) fraction {
 		fr, ok := toFraction(v, signed)
@@ -297,9 +301,9 @@ func toISO(md *gainmap.Metadata) (isoFractions, error) {
 	return f, err
 }
 
-// metadata returns the values of f as parseISO reads them.
-func (f *isoFractions) metadata() gainmap.Metadata {
-	var md gainmap.Metadata
+// Metadata returns the values of f as ParseISO reads them.
+func (f *ISOFractions) Metadata() Metadata {
+	var md Metadata
 	md.HDRCapacityMin, md.HDRCapacityMax = f.baseHeadroom.float(), f.altHeadroom.float()
 	for c := range 3 {
 		v := f.channel[c]
@@ -311,23 +315,23 @@ func (f *isoFractions) metadata() gainmap.Metadata {
 
 // multiChannel reports whether the channels have different values, which
 // takes three channels in ISO 21496-1 metadata.
-func (f *isoFractions) multiChannel() bool {
+func (f *ISOFractions) multiChannel() bool {
 	return f.channel[1] != f.channel[0] || f.channel[2] != f.channel[0]
 }
 
-// appendISO appends the ISO 21496-1 metadata of a gain map image, after
-// its namespace, in the layout that parseISO reads and libultrahdr writes
+// AppendISO appends the ISO 21496-1 metadata of a gain map, the payload
+// that ParseISO reads, in the layout that it reads and libultrahdr writes
 // (encodeGainmapMetadata in gainmapmetadata.cpp): minimum and writer
 // versions 0, the flags, then every value as a numerator and its own
 // denominator, for one channel or three. The use base colour space flag is
-// always set, since the gain map is applied in the colour space of the
-// base image, as XMP metadata always has it.
-func appendISO(b []byte, f *isoFractions) []byte {
+// always set, since Generate makes gain maps in the colour space of the
+// base image, as hdrgm XMP metadata always has them.
+func AppendISO(b []byte, f *ISOFractions) []byte {
 	b = append(b, 0, 0, 0, 0)
-	flags := byte(isoUseBaseColorSpace)
+	flags := byte(ISOUseBaseColorSpace)
 	channels := 1
 	if f.multiChannel() {
-		flags |= isoMultiChannel
+		flags |= ISOMultiChannel
 		channels = 3
 	}
 	b = append(b, flags)

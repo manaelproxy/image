@@ -32,6 +32,13 @@
 // which parses the XMP or ISO 21496-1 metadata into a Metadata, and the
 // Ultra HDR JPEG encoder, which writes the Metadata that Generate returns.
 //
+// ParseISO and AppendISO read and write the binary ISO 21496-1 metadata,
+// in the byte layout that libultrahdr reads and writes, as a payload
+// without framing: each container puts its own before it, as Ultra HDR
+// puts the namespace of its APP2 segment, and decides what may follow it.
+// ToISO converts a Metadata to the fractions that the payload holds, the
+// nearest to each value.
+//
 // # Samples
 //
 // The renditions are hdrcolor.Image values: linear-light RGB samples as
