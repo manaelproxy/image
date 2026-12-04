@@ -25,10 +25,10 @@ import (
 	"math"
 )
 
-// maxDecodedSamples bounds the samples of an image or a frame that Decode
-// decodes, so that their number, and that of the bytes they take, fits
-// in an int. Only a 32-bit platform reaches it within the limits of a
-// level.
+// maxDecodedSamples bounds the samples of an image that Decode decodes,
+// and so of its frames, which are no larger, so that their number, and
+// that of the bytes they take, fits in an int. Only a 32-bit platform
+// reaches it within the limits of a level.
 const maxDecodedSamples = math.MaxInt / 8
 
 // Decode decodes the still image of codestream, whose headers h
@@ -58,12 +58,13 @@ const maxDecodedSamples = math.MaxInt / 8
 // It returns a FormatError for a malformed codestream, io.ErrUnexpectedEOF
 // when it ends early, and an UnsupportedError for one that the package
 // cannot decode yet: an image of several frames, such as an animation, or
-// whose frame refers to others, YCbCr in a Modular frame, a frame with
-// patches, splines or noise, the colour channels upsampled, and an XYB
-// image of a colour encoding that libjxl converts to only with a colour
-// management system, or of the PQ or HLG transfer function. An image or
-// a frame of more samples than an int counts, which only a 32-bit
-// platform reaches within the limits of a level, is unsupported too.
+// whose frame refers to others, more than one LF frame of a level, a
+// frame wider or taller than the image, YCbCr in a Modular frame, a frame
+// with patches, splines or noise, the colour channels upsampled, and an
+// XYB image of a colour encoding that libjxl converts to only with a
+// colour management system, or of the PQ or HLG transfer function. An
+// image of more samples than an int counts, which only a 32-bit platform
+// reaches within the limits of a level, is unsupported too.
 func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 	fr, lfFrames, err := stillFrame(codestream, h, level)
 	if err != nil {
@@ -76,10 +77,6 @@ func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 	}
 	if err := CheckImageSize(h); err != nil {
 		return nil, err
-	}
-	d := &fr.Dimensions
-	if uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight)*numChannels(h) > maxDecodedSamples {
-		return nil, UnsupportedError("image too large for the address space")
 	}
 	f := &fr.Header
 	var out *xybOutput
@@ -128,8 +125,8 @@ func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 // CheckImageSize returns the UnsupportedError that Decode returns for an
 // image of headers h of more samples than maxDecodedSamples, which only
 // an int of 32 bits reaches within the limits of a level, and nil
-// otherwise, without decoding a frame. Decode checks the size of each
-// frame besides, which only the frame header gives.
+// otherwise, without decoding a frame. A frame that Decode decodes is no
+// larger than the image, so this bounds its samples too.
 func CheckImageSize(h *Headers) error {
 	if uint64(h.Size.Width)*uint64(h.Size.Height)*numChannels(h) > maxDecodedSamples {
 		return UnsupportedError("image too large for the address space")

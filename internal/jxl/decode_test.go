@@ -163,6 +163,13 @@ func TestDecodeLFFrame(t *testing.T) {
 	if _, err := Decode(cs, p.headers, p.z.Level()); err != FormatError("frame uses an LF frame of level 1 that no frame coded") {
 		t.Errorf("Decode without the LF frame returned %v", err)
 	}
+	// Each LF frame is decoded, and a few bytes can code one, so a second
+	// of the same level, which only the frames after it could use, is
+	// unsupported.
+	twice := slices.Concat(p.codestream[:lf.End], p.codestream[p.headers.Len:])
+	if _, err := Decode(twice, p.headers, p.z.Level()); err != UnsupportedError("more than one LF frame of level 1") {
+		t.Errorf("Decode with the LF frame twice returned %v", err)
+	}
 }
 
 func TestDecodeFixturesUnsupported(t *testing.T) {
@@ -240,6 +247,16 @@ func TestDecodeUnsupported(t *testing.T) {
 	}{
 		{"YCbCr", func(f *FrameHeader) { f.ColorTransform = ColorTransformYCbCr }, "YCbCr in a Modular frame"},
 		{"upsampling", func(f *FrameHeader) { f.Upsampling = 2 }, "upsampling of the colour channels"},
+		// A frame cropped from the canvas may be larger than the image, up
+		// to the limits of the level, which DecodeConfig does not see.
+		{"wider frame", func(f *FrameHeader) {
+			f.CustomSizeOrOrigin = true
+			f.X0, f.Width, f.Height = -1, 3, 2
+		}, "frame of 3×2 larger than the image of 2×2"},
+		{"taller frame", func(f *FrameHeader) {
+			f.CustomSizeOrOrigin = true
+			f.Width, f.Height = 1, 1<<14
+		}, "frame of 1×16384 larger than the image of 2×2"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := plainFrame(h)
@@ -251,7 +268,7 @@ func TestDecodeUnsupported(t *testing.T) {
 				t.Fatal(err)
 			}
 			w.frameHeader(&f, &parsed.Metadata, parsed.Size)
-			w.toc(0)
+			w.toc(emptySections(&f)...)
 			if _, err := Decode(append(in, w.b...), parsed, 5); err != UnsupportedError(tt.want) {
 				t.Fatalf("returned %v, want an UnsupportedError for %s", err, tt.want)
 			}
@@ -268,29 +285,23 @@ func TestDecodeUnsupported(t *testing.T) {
 }
 
 // TestDecodeAddressSpace checks that Decode returns an UnsupportedError,
-// before it decodes a section, for an image or a frame within level 5 of
-// more samples than maxDecodedSamples, which only an int of 32 bits
-// reaches: 2^27 pixels of three channels, 2^26 of four with an alpha
-// channel, and a frame of 2^27 pixels cropped from a small image. The
-// sections are empty, so that a decoder that went on would fail on them.
-// CheckImageSize returns the same error for the images, from the headers
-// alone, and nil for the small image whose frame only Decode sees.
+// before it decodes a section, for an image within level 5 of more
+// samples than maxDecodedSamples, which only an int of 32 bits reaches:
+// 2^27 pixels of three channels and 2^26 of four with an alpha channel.
+// The sections are empty, so that a decoder that went on would fail on
+// them. CheckImageSize returns the same error from the headers alone. A
+// frame larger than the image is unsupported, which TestDecodeUnsupported
+// checks, so no frame is larger than the image that CheckImageSize checks.
 func TestDecodeAddressSpace(t *testing.T) {
 	if strconv.IntSize != 32 {
 		t.Skip("only an int of 32 bits reaches maxDecodedSamples")
 	}
 	for _, tt := range []struct {
-		name  string
-		h     *Headers
-		set   func(*FrameHeader)
-		image bool // whether the image itself is too large
+		name string
+		h    *Headers
 	}{
-		{"RGB", rgba(Dimensions{1 << 14, 1 << 13}), func(*FrameHeader) {}, true},
-		{"alpha", rgba(Dimensions{1 << 13, 1 << 13}, defaultExtraChannelInfo), func(*FrameHeader) {}, true},
-		{"cropped frame", rgba(Dimensions{8, 8}), func(f *FrameHeader) {
-			f.CustomSizeOrOrigin = true
-			f.Width, f.Height = 1<<14, 1<<13
-		}, false},
+		{"RGB", rgba(Dimensions{1 << 14, 1 << 13})},
+		{"alpha", rgba(Dimensions{1 << 13, 1 << 13}, defaultExtraChannelInfo)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			in := encodeHeaders(tt.h)
@@ -299,11 +310,10 @@ func TestDecodeAddressSpace(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := UnsupportedError("image too large for the address space")
-			if err := CheckImageSize(parsed); tt.image && err != want || !tt.image && err != nil {
+			if err := CheckImageSize(parsed); err != want {
 				t.Errorf("CheckImageSize returned %v", err)
 			}
 			f := plainFrame(parsed)
-			tt.set(&f)
 			var w bitWriter
 			w.frameHeader(&f, &parsed.Metadata, parsed.Size)
 			w.toc(emptySections(&f)...)

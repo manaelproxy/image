@@ -631,39 +631,46 @@
 // The package returns an UnsupportedError for what it cannot decode yet:
 // an image of several frames other than LF frames, among them animations,
 // layers that are blended onto each other and the reference frames of
-// patches, YCbCr in a Modular frame, patches, splines and noise, and
+// patches, more than one LF frame of a level, a frame wider or taller than
+// the image, YCbCr in a Modular frame, patches, splines and noise, and
 // upsampling of the colour channels. It returns one too for an XYB image
 // whose colour libjxl's decoder converts only with a colour management
 // system, which the package does not have: one of an ICC profile, of
 // greyscale of another white point than D65, or of primaries that do not
-// convert from sRGB; and for one of the PQ or HLG transfer function,
-// whose conversion depends on the luminance of the display.
+// convert from sRGB; and for one of the PQ or HLG transfer function, whose
+// conversion depends on the luminance of the display.
 //
 // Decode takes untrusted input, and returns the errors of ParseFrame,
-// DecodeModular, DecodeLF and DecodeHF. What it allocates is bounded by
-// the level of the codestream, through the size of the frames and of the
-// image that ParseHeaders and ParseFrame check against it, and the number
-// of extra channels. Besides the channels that DecodeModular allocates,
-// 4 bytes for each sample of the frame, or what DecodeLF, DecodeHF and
+// DecodeModular, DecodeLF and DecodeHF. What it allocates and the work it
+// does are bounded by the size of the image, which ParseHeaders checks
+// against the level of the codestream, and the number of extra channels.
+// libjxl's decoder decodes every LF frame, and a frame cropped from the
+// canvas up to the limits of the level, so that a codestream of a few
+// bytes for each LF frame, or with an image header of a single pixel,
+// takes as much as an image of the largest size that the level allows;
+// Decode decodes at most one LF frame of each level, the image scaled down
+// by 8 or more on each side, and a frame no wider or taller than the
+// image. Besides the channels that DecodeModular allocates, 4 bytes for
+// each sample of the frame, or what DecodeLF, DecodeHF and
 // ReconstructColor allocate for a VarDCT frame, it allocates the samples
-// of the image, 2 bytes each for integers of at most 16 bits and 4 for
-// the others. A channel that it upsamples or blends takes, in addition,
-// 4 bytes for each of its samples at the resolution at which it is coded
-// and for each sample of the frame on the canvas, and a blended frame 4
-// bytes for each sample of the canvas while it is converted. The colour
-// channels of a frame with restoration filters, of a VarDCT frame and of
-// an XYB Modular one take 12 bytes for each pixel of the frame, rounded
-// up to whole blocks, and 12 more while they are filtered, and 4 bytes
-// for each 8 × 8 block. Those of each LF frame are kept, 12 bytes for
-// each of its pixels, which is a 64th of the pixels of the frame below
-// it; the extra channels of an LF frame are released once it is decoded,
-// and the channels of the frame as each is converted. The work is a
-// fixed amount for each sample of the frames and of the canvas, of at
-// most 25 multiply-adds to upsample one, about 200 additions for each
-// iteration of the edge-preserving filter, and the inverse transforms of
-// ReconstructColor. An image or a frame of more samples than an int can
-// count on the platform, which only a 32-bit platform reaches within a
-// level, is unsupported.
+// of the image, 2 bytes each for integers of at most 16 bits and 4 for the
+// others. A channel that it upsamples or blends takes, in addition, 4
+// bytes for each of its samples at the resolution at which it is coded and
+// for each sample of the frame on the canvas, and a blended frame 4 bytes
+// for each sample of the canvas while it is converted. The colour channels
+// of a frame with restoration filters, of a VarDCT frame and of an XYB
+// Modular one take 12 bytes for each pixel of the frame, rounded up to
+// whole blocks, and 12 more while they are filtered, and 4 bytes for each
+// 8 × 8 block. Those of each LF frame are kept, 12 bytes for each of its
+// pixels, which is a 64th of the pixels of the frame below it; the extra
+// channels of an LF frame are released once it is decoded, and the
+// channels of the frame as each is converted. The work is a fixed amount
+// for each sample of the frames and of the canvas, of at most 25
+// multiply-adds to upsample one, about 200 additions for each iteration of
+// the edge-preserving filter, and the inverse transforms of
+// ReconstructColor. An image of more samples than an int can count on the
+// platform, which only a 32-bit platform reaches within a level, is
+// unsupported.
 //
 // # Modular encoding
 //
