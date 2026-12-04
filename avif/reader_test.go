@@ -228,6 +228,13 @@ func TestDecodeErrors(t *testing.T) {
 			f.Primary.Color.MatrixCoefficients = 8
 			return writeFile(t, f)
 		}, isUnsupported},
+		// AV1 allows the identity matrix only for 4:4:4 (Section 6.4.2),
+		// but a 'colr' property overrides the sequence header.
+		{"identity matrix of 4:2:0 samples", func(t *testing.T) []byte {
+			f := encodedFile(t, opaque)
+			f.Primary.Color.MatrixCoefficients = 0
+			return writeFile(t, f)
+		}, isUnsupported},
 		{"'av1C' of another level", func(t *testing.T) []byte {
 			f := encodedFile(t, opaque)
 			f.Primary.Config.SeqLevelIdx0 = 5
@@ -698,14 +705,16 @@ func TestDecodeConfigLargestImage(t *testing.T) {
 // maxDecodeBytes is the most that Decode allocates for each pixel of the
 // frame with its sides rounded up to multiples of 128, besides the file
 // and the copies of its data, and maxDecodeFixed what it allocates
-// besides, as the package documentation states: up to 24 bytes per pixel
-// and 512 KiB for each of the colour and the alpha frames, which
-// TestDecodeMemory in internal/av1 checks on the frames that take the
-// most, 8 bytes per pixel for the conversion, 8 for the copy that a
+// besides, as the package documentation states: up to 48 bytes per pixel
+// for the colour frame and 24 for the alpha frame, which is monochrome,
+// and 512 KiB for each, which TestDecodeMemory in internal/av1 checks on
+// the monochrome and 4:2:0 frames that take the most and
+// TestAV1DecodeArgonMemory in internal/interop on frames of every
+// subsampling, 8 bytes per pixel for the conversion, 8 for the copy that a
 // transformative property makes, and 4 MiB for the container, which
 // TestReadLargestMeta in internal/heif checks.
 const (
-	maxDecodeBytes = 24 + 24 + 8 + 8
+	maxDecodeBytes = 48 + 24 + 8 + 8
 	maxDecodeFixed = 2*512<<10 + 4<<20
 )
 

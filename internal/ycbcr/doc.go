@@ -30,8 +30,9 @@
 // to the 8-bit or 10-bit Planes that av1.EncodePlanes takes, rounding
 // each sample once from the 16-bit colour values of image/color.
 //
-// ToImage converts the other way, the 8-bit and 10-bit 4:2:0 and
-// monochrome samples that the AV1 decoding process outputs, with the
+// ToImage converts the other way, the 8-bit, 10-bit and 12-bit 4:2:0,
+// 4:2:2, 4:4:4 and monochrome samples that the AV1 decoding process
+// outputs, with the
 // alpha image, straight or premultiplied, to the image types that
 // README.md specifies for the AVIF decoder; Describe chooses the colour
 // description that applies to them. ToImage keeps the samples as they

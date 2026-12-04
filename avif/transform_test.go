@@ -79,15 +79,18 @@ func (r transformRef) apply(src image.Image) image.Image {
 	return out
 }
 
-// subsampled reports whether the 2 × 2 blocks of the output, from the
-// top left, each come from one 2 × 2 block of the frame, so that 4:2:0
+// subsampled reports whether the pixels of the output that one chroma
+// sample of the ratio out covers, from the top left, all take their
+// chroma from one chroma sample of a frame of the ratio in, so that the
 // chroma stays aligned, by trying every pixel.
-func (r transformRef) subsampled() bool {
+func (r transformRef) subsampled(in, out image.YCbCrSubsampleRatio) bool {
+	ix, iy := ratioShifts(in)
+	ox, oy := ratioShifts(out)
 	blocks := make(map[image.Point]image.Point)
 	for y := range r.h {
 		for x := range r.w {
 			sx, sy := r.at(x, y)
-			b, s := image.Pt(x/2, y/2), image.Pt(sx/2, sy/2)
+			b, s := image.Pt(x>>ox, y>>oy), image.Pt(sx>>ix, sy>>iy)
 			if c, ok := blocks[b]; ok && c != s {
 				return false
 			}
@@ -95,6 +98,20 @@ func (r transformRef) subsampled() bool {
 		}
 	}
 	return true
+}
+
+// ratioShifts returns the shifts from a luma position to the chroma
+// sample that covers it, for the subsampling ratio r.
+func ratioShifts(r image.YCbCrSubsampleRatio) (x, y int) {
+	switch r {
+	case image.YCbCrSubsampleRatio420:
+		return 1, 1
+	case image.YCbCrSubsampleRatio422:
+		return 1, 0
+	case image.YCbCrSubsampleRatio440:
+		return 0, 1
+	}
+	return 0, 0
 }
 
 // clap returns a 'clap' property of the rectangle c in an image of w × h
@@ -120,20 +137,29 @@ func testImages(rng *rand.Rand, w, h int) []image.Image {
 	gray, gray16 := image.NewGray(r), image.NewGray16(r)
 	nrgba, nrgba64 := image.NewNRGBA(r), image.NewNRGBA64(r)
 	rgba, rgba64 := image.NewRGBA(r), image.NewRGBA64(r)
-	ycc := image.NewYCbCr(r, image.YCbCrSubsampleRatio420)
-	nycca := image.NewNYCbCrA(r, image.YCbCrSubsampleRatio420)
-	for _, b := range [][]byte{gray.Pix, gray16.Pix, nrgba.Pix, nrgba64.Pix, rgba.Pix, rgba64.Pix, ycc.Y, ycc.Cb, ycc.Cr, nycca.Y, nycca.Cb, nycca.Cr, nycca.A} {
+	images := []image.Image{gray, gray16, nrgba, nrgba64, rgba, rgba64}
+	for _, b := range [][]byte{gray.Pix, gray16.Pix, nrgba.Pix, nrgba64.Pix, rgba.Pix, rgba64.Pix} {
 		fill(b)
 	}
-	return []image.Image{gray, gray16, nrgba, nrgba64, rgba, rgba64, ycc, nycca}
+	for _, ratio := range []image.YCbCrSubsampleRatio{image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio444} {
+		ycc := image.NewYCbCr(r, ratio)
+		nycca := image.NewNYCbCrA(r, ratio)
+		for _, b := range [][]byte{ycc.Y, ycc.Cb, ycc.Cr, nycca.Y, nycca.Cb, nycca.Cr, nycca.A} {
+			fill(b)
+		}
+		images = append(images, ycc, nycca)
+	}
+	return images
 }
 
 // TestPlace checks the image that Decode returns for each combination of
 // a clean aperture, a rotation and a mirror, in each order, applied to
 // images of every type that ToImage returns and of small sizes, odd and
-// even, against transformRef: the same type with the same pixels, 4:2:0
-// chroma kept exactly where every 2 × 2 block comes from one block of
-// the frame and 4:4:4 otherwise, and the size that DecodeConfig reports.
+// even, against transformRef: the same type with the same pixels,
+// 4:2:0, 4:2:2 and 4:4:0 chroma kept exactly where every block of pixels
+// that one chroma sample covers comes from one chroma sample of the
+// frame, the subsampled axes of 4:2:2 following a rotation, and 4:4:4
+// otherwise, and the size that DecodeConfig reports.
 func TestPlace(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	type step struct {
@@ -211,19 +237,17 @@ func TestPlace(t *testing.T) {
 					if fmt.Sprintf("%T", got) != fmt.Sprintf("%T", src) {
 						t.Fatalf("%s: %T, want %T", name, got, src)
 					}
-					want := image.YCbCrSubsampleRatio420
-					if !ref.subsampled() {
-						want = image.YCbCrSubsampleRatio444
-					}
+					var in, out image.YCbCrSubsampleRatio
 					switch m := got.(type) {
 					case *image.YCbCr:
-						if m.SubsampleRatio != want {
-							t.Fatalf("%s: %T of %v, want %v", name, m, m.SubsampleRatio, want)
-						}
+						in, out = src.(*image.YCbCr).SubsampleRatio, m.SubsampleRatio
 					case *image.NYCbCrA:
-						if m.SubsampleRatio != want {
-							t.Fatalf("%s: %T of %v, want %v", name, m, m.SubsampleRatio, want)
-						}
+						in, out = src.(*image.NYCbCrA).SubsampleRatio, m.SubsampleRatio
+					default:
+						continue
+					}
+					if err := checkRatio(ref, in, out); err != nil {
+						t.Fatalf("%s: %T: %v", name, got, err)
 					}
 				}
 			}
@@ -267,6 +291,35 @@ func sameColors(got, want image.Image) error {
 	return nil
 }
 
+// checkRatio reports how the subsampling ratio out, of an image that
+// ref places from a frame of the ratio in, is not the one that keeps the
+// chroma as it is: out must keep the chroma aligned, subsample as many
+// axes as in does, and be 4:4:4 only when no ratio that does is aligned,
+// leaving out a ratio that subsamples an axis one pixel long, which
+// holds no fewer chroma samples than 4:4:4.
+func checkRatio(ref transformRef, in, out image.YCbCrSubsampleRatio) error {
+	axes := func(r image.YCbCrSubsampleRatio) int { x, y := ratioShifts(r); return x + y }
+	if !ref.subsampled(in, out) {
+		return fmt.Errorf("%v chroma is not aligned with the %v chroma of the frame", out, in)
+	}
+	if axes(out) == axes(in) {
+		return nil
+	}
+	if out != image.YCbCrSubsampleRatio444 {
+		return fmt.Errorf("%v from %v", out, in)
+	}
+	for _, r := range []image.YCbCrSubsampleRatio{image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio440} {
+		x, y := ratioShifts(r)
+		if x == 1 && ref.w == 1 || y == 1 && ref.h == 1 {
+			continue
+		}
+		if axes(r) == axes(in) && ref.subsampled(in, r) {
+			return fmt.Errorf("4:4:4 where %v chroma stays aligned", r)
+		}
+	}
+	return nil
+}
+
 // TestPlaceSinglePixelAxis checks that an image one pixel wide or high
 // keeps 4:2:0 chroma whatever the transform does along that axis, since
 // none of its blocks spans two chroma samples there.
@@ -285,7 +338,7 @@ func TestPlaceSinglePixelAxis(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := p.chroma(); !ok {
+			if _, _, _, ok := p.chroma(true, true); !ok {
 				t.Errorf("placement %+v takes 4:2:0 chroma to 4:4:4", p)
 			}
 		})

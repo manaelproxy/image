@@ -25,10 +25,11 @@
 # releases only too, so ffmpeg is built here, with nothing but its PNG and
 # APNG codecs and the zlib they need, from the pinned source releases of
 # FFmpeg and zlib, which needs a C compiler and make; FFMPEG points the
-# tests at another build. The AV1 Main profile streams of the Argon
-# conformance suite are installed by scripts/install-argon-streams.sh into
-# DIR/share/argon, where the tests look for them next to avifdec; ARGON
-# points the tests at another copy, and SKIP_ARGON=1 leaves them out.
+# tests at another build. The AV1 Main, High and Professional profile
+# streams of the Argon conformance suite are installed by
+# scripts/install-argon-streams.sh into DIR/share/argon, where the tests
+# look for them next to avifdec; ARGON points the tests at another copy,
+# and SKIP_ARGON=1 leaves them out.
 #
 # When updating a version, update its checksums here and the matching
 # constant in internal/interop/tools_test.go.
@@ -190,8 +191,8 @@ mkdir "$work/ffmpeg-build"
 install -m 0755 "$work/ffmpeg-build/ffmpeg" "$dest/bin/"
 echo "Installed ffmpeg $FFMPEG_VERSION (zlib $ZLIB_VERSION) into $dest/bin"
 
-# The AV1 Main profile streams of the Argon conformance suite and their
-# reference MD5s.
+# The AV1 Main, High and Professional profile streams of the Argon
+# conformance suite and their reference MD5s.
 if [ "${SKIP_ARGON:-}" = 1 ]; then
 	echo "Skipped the Argon conformance suite (SKIP_ARGON=1)"
 else

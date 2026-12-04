@@ -741,6 +741,13 @@ func (t *tileCoder) partition(r, c int, bSize blockSize) {
 	}
 	subSize := partitionSubsize[p][bSize]
 	splitSize := partitionSubsize[partitionSplit][bSize]
+	// Section 6.10.4 requires get_plane_residual_size(subSize, 1) not to
+	// be BLOCK_INVALID, which only a 4:2:2 frame can make it, with a
+	// block taller than it is wide.
+	if subsampledSize[subSize][f.subX][f.subY] == blockInvalid {
+		t.err = FormatError("partition into blocks without a chroma block size")
+		return
+	}
 	switch p {
 	case partitionNone:
 		t.block(r, c, subSize)

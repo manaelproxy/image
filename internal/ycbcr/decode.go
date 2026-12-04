@@ -30,6 +30,10 @@ import (
 // Values of MatrixCoefficients, H.273 Table 4, that ToImage reads
 // besides those that FromImage converts with.
 const (
+	// Identity is MC_IDENTITY, the identity matrix, by which the three
+	// planes hold G, B and R (equations 48 to 50). The AV1 specification
+	// (Section 6.4.2) allows it only for 4:4:4 samples.
+	Identity = 0
 	// Unspecified is MC_UNSPECIFIED, which ToImage reads as BT601.
 	Unspecified = 2
 )
@@ -85,7 +89,8 @@ func Describe(seq Description, colr *Description) Description {
 // process outputs them (AV1 specification, Section 7.18): the luma
 // plane, of Width by Height samples, and for a frame that is not
 // monochrome the two chroma planes, each sample of which covers two
-// luma samples in each direction that is subsampled. Sample (x, y) of the
+// luma samples in each direction that is subsampled: both for 4:2:0
+// and monochrome frames, x alone for 4:2:2, and neither for 4:4:4. Sample (x, y) of the
 // luma plane is Y[y*YStride+x], and of a chroma plane Cb[y*CStride+x]
 // and Cr[y*CStride+x].
 type Planes struct {
@@ -104,19 +109,29 @@ func (p *Planes) checkFormat(what string) error {
 		return UnsupportedError(what + " size")
 	}
 	switch p.BitDepth {
-	case 8, 10:
-	case 12:
-		return UnsupportedError("12-bit samples")
+	case 8, 10, 12:
 	default:
 		return errBadPlanes
 	}
-	if !p.SubsamplingX || !p.SubsamplingY {
-		if p.Monochrome {
-			return errBadPlanes
-		}
-		return UnsupportedError("4:4:4 or 4:2:2 chroma subsampling")
+	// The AV1 decoding process outputs no other layout: color_config()
+	// (Section 5.5.2) sets subsampling_y only with subsampling_x, and
+	// both for a monochrome frame.
+	if !p.SubsamplingX && p.SubsamplingY || p.Monochrome && !p.SubsamplingX {
+		return errBadPlanes
 	}
 	return nil
+}
+
+// chromaSize returns the width and height of the chroma planes of p.
+func (p *Planes) chromaSize() (w, h int) {
+	w, h = p.Width, p.Height
+	if p.SubsamplingX {
+		w = (w + 1) / 2
+	}
+	if p.SubsamplingY {
+		h = (h + 1) / 2
+	}
+	return w, h
 }
 
 // checkSamples reports planes that are smaller than their dimensions
@@ -126,7 +141,7 @@ func (p *Planes) checkSamples() error {
 		return errBadPlanes
 	}
 	if !p.Monochrome {
-		cw, ch := (p.Width+1)/2, (p.Height+1)/2
+		cw, ch := p.chromaSize()
 		if !planeFits(p.Cb, p.CStride, cw, ch) || !planeFits(p.Cr, p.CStride, cw, ch) {
 			return errBadPlanes
 		}
@@ -157,21 +172,26 @@ func planeFits(s []uint16, stride, w, h int) bool {
 //
 //   - 8-bit monochrome without alpha: an *image.Gray, holding the
 //     samples as they are in the full range.
-//   - 8-bit 4:2:0 without alpha, or with straight alpha: an *image.YCbCr,
-//     or an *image.NYCbCrA, holding the samples as they are when d is
-//     BT470BG, BT601 or Unspecified in the full range, which image/color
-//     converts by the same equations.
-//   - 10-bit monochrome without alpha: an *image.Gray16.
+//   - 8-bit 4:2:0, 4:2:2 or 4:4:4 without alpha, or with straight alpha:
+//     an *image.YCbCr, or an *image.NYCbCrA, of the same subsampling
+//     ratio, holding the samples as they are when d is BT470BG, BT601 or
+//     Unspecified in the full range, which image/color converts by the
+//     same equations.
+//   - 10-bit or 12-bit monochrome without alpha: an *image.Gray16.
 //   - Otherwise, with no alpha or straight alpha, an *image.NRGBA, or an
-//     *image.NRGBA64 for 10-bit samples; with premultiplied alpha, an
-//     *image.RGBA, or an *image.RGBA64, whose colour values are already
-//     multiplied by alpha, as those types hold them.
+//     *image.NRGBA64 for 10-bit and 12-bit samples; with premultiplied
+//     alpha, an *image.RGBA, or an *image.RGBA64, whose colour values are
+//     already multiplied by alpha, as those types hold them.
 //
 // The conversion is the inverse of the quantization of H.273, Section
 // 8.3, by equation 36 to 38, or 30 to 32 in the limited range, with
 // BitDepthY and BitDepthC p.BitDepth, giving E′Y, E′PB and E′PR, and
 // then of equations 45 to 47, with KR and KB from Table 4, giving E′R,
-// E′G and E′B. Each is clipped to the range from 0 to 1 and rounded to
+// E′G and E′B. With the identity matrix, MC_IDENTITY, the planes hold
+// G, B and R (equations 48 to 50), each of which is quantized as luma
+// is, by equations 27 to 29, or 33 to 35 in the full range, and is
+// converted back to E′G, E′B and E′R by the inverse of equation 30 or
+// 36. Each is clipped to the range from 0 to 1 and rounded to
 // the bit depth of the image, 8 or 16 bits, by Round of Section 5.4 and
 // with the arithmetic in integers, so the result is the same on every
 // platform. A monochrome plane is E′Y, which equations 45 to 47 make
@@ -195,12 +215,12 @@ func planeFits(s []uint16, stride, w, h int) bool {
 //
 // ToImage returns an UnsupportedError for what it does not convert:
 // the transfer characteristics PQ and HLG, which ToHDRImage converts,
-// matrix coefficients
-// other than BT709, BT470BG, BT601, BT2020NCL and Unspecified, such as
-// MC_IDENTITY, YCgCo, ICtCp and the constant luminance matrices, 12-bit
-// samples and 4:4:4 and 4:2:2 chroma subsampling (#58), an alpha image of
-// another size or bit depth, and an image larger than an int can count
-// the bytes of.
+// matrix coefficients other than BT709, BT470BG, BT601, BT2020NCL,
+// Unspecified and Identity, such as YCgCo, ICtCp and the constant
+// luminance matrices, Identity for subsampled chroma, which a 'colr'
+// property can claim for 4:2:0 samples although the AV1 specification
+// allows it only for 4:4:4, an alpha image of another size or bit
+// depth, and an image larger than an int can count the bytes of.
 func ToImage(p *Planes, d Description, alpha *Planes, premultiplied bool) (image.Image, error) {
 	if err := checkTransfer(d); err != nil {
 		return nil, err
@@ -320,12 +340,20 @@ func plan(p *Planes, d Description, alpha *Planes, premultiplied bool) (kind, *i
 	if mc == Unspecified {
 		mc = BT601
 	}
-	if mc > math.MaxUint8 {
-		return 0, nil, UnsupportedError("matrix coefficients")
-	}
-	kr, kb, ok := coefficients(uint8(mc))
-	if !ok {
-		return 0, nil, UnsupportedError("matrix coefficients")
+	identity := mc == Identity && !p.Monochrome
+	var kr, kb int64
+	switch {
+	case identity && (p.SubsamplingX || p.SubsamplingY):
+		return 0, nil, UnsupportedError("identity matrix coefficients with subsampled chroma")
+	case identity:
+	default:
+		var ok bool
+		if mc <= math.MaxUint8 {
+			kr, kb, ok = coefficients(uint8(mc))
+		}
+		if !ok {
+			return 0, nil, UnsupportedError("matrix coefficients")
+		}
 	}
 	if alpha != nil {
 		if err := alpha.checkFormat("alpha image"); err != nil {
@@ -343,7 +371,8 @@ func plan(p *Planes, d Description, alpha *Planes, premultiplied bool) (kind, *i
 		return 0, nil, UnsupportedError("image size")
 	}
 	c := newInverse(p.BitDepth, kr, kb, d.FullRange)
-	jfif := d.FullRange && mc != BT709 && mc != BT2020NCL
+	c.identity = identity
+	jfif := d.FullRange && mc != BT709 && mc != BT2020NCL && !identity
 	wide := p.BitDepth > 8
 	switch {
 	case p.Monochrome && alpha == nil && wide:
@@ -364,12 +393,20 @@ func plan(p *Planes, d Description, alpha *Planes, premultiplied bool) (kind, *i
 	return kindNRGBA, c, nil
 }
 
-// toYCbCr copies 8-bit 4:2:0 planes to an *image.YCbCr.
+// toYCbCr copies 8-bit 4:2:0, 4:2:2 or 4:4:4 planes to an *image.YCbCr
+// of the same subsampling ratio.
 func toYCbCr(p *Planes) *image.YCbCr {
 	w, h := p.Width, p.Height
-	m := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
+	ratio := image.YCbCrSubsampleRatio444
+	switch {
+	case p.SubsamplingY:
+		ratio = image.YCbCrSubsampleRatio420
+	case p.SubsamplingX:
+		ratio = image.YCbCrSubsampleRatio422
+	}
+	m := image.NewYCbCr(image.Rect(0, 0, w, h), ratio)
 	copy8(m.Y, m.YStride, p.Y, p.YStride, w, h)
-	cw, ch := (w+1)/2, (h+1)/2
+	cw, ch := p.chromaSize()
 	copy8(m.Cb, m.CStride, p.Cb, p.CStride, cw, ch)
 	copy8(m.Cr, m.CStride, p.Cr, p.CStride, cw, ch)
 	return m
@@ -395,6 +432,10 @@ type inverse struct {
 	kr, kg, kb int64 // KR, 1 − KR − KB and KB, in units of 1/kDen.
 	den        int64
 	maxSample  int64 // 2^n − 1, which every sample is taken to be at most.
+	// identity is set for the identity matrix, by which each plane is
+	// one colour component quantized as luma, and kr, kb, kg and den
+	// are unused.
+	identity bool
 }
 
 // newInverse returns the inverse of the quantization of H.273, Section
@@ -429,7 +470,8 @@ func gcd(a, b int64) int64 {
 // quantize returns Round(Q × num / den) clipped to the range from 0 to
 // q, the colour value num / den clipped to the range from 0 to 1 and
 // scaled to q. Clipping first keeps the product within an int64: den
-// is at most about 2 × 10^13, for 10-bit samples in the limited range.
+// is at most about 5.7 × 10^13, for 12-bit samples in the limited range
+// with BT.709, so 2 × num × q, with q at most 0xffff, is below 2^63.
 func (c *inverse) quantize(num, q int64) int64 {
 	if num <= 0 {
 		return 0
@@ -470,7 +512,8 @@ func (c *inverse) gray(p *Planes) *image.Gray {
 	return m
 }
 
-// gray16 converts a 10-bit monochrome plane to an *image.Gray16.
+// gray16 converts a 10-bit or 12-bit monochrome plane to an
+// *image.Gray16.
 func (c *inverse) gray16(p *Planes) *image.Gray16 {
 	m := image.NewGray16(image.Rect(0, 0, p.Width, p.Height))
 	for y := range p.Height {
@@ -517,12 +560,21 @@ func (c *inverse) rgb(p *Planes, alpha *Planes, premultiplied bool) image.Image 
 	bCb := 2 * (kDen - c.kb) * c.kg
 	gCr := 2 * c.kr * (kDen - c.kr)
 	gCb := 2 * c.kb * (kDen - c.kb)
+	// The shifts from a luma position to the chroma sample that covers
+	// it.
+	var shX, shY int
+	if p.SubsamplingX {
+		shX = 1
+	}
+	if p.SubsamplingY {
+		shY = 1
+	}
 	for y := range h {
 		yRow := p.Y[y*p.YStride : y*p.YStride+w]
 		var cbRow, crRow []uint16
 		if !p.Monochrome {
-			cbRow = p.Cb[y/2*p.CStride:]
-			crRow = p.Cr[y/2*p.CStride:]
+			cbRow = p.Cb[y>>shY*p.CStride:]
+			crRow = p.Cr[y>>shY*p.CStride:]
 		}
 		var aRow []uint16
 		if alpha != nil {
@@ -531,13 +583,19 @@ func (c *inverse) rgb(p *Planes, alpha *Planes, premultiplied bool) image.Image 
 		out := pix[y*stride:]
 		var dr, dg, db int64
 		for x, v := range yRow {
-			if cbRow != nil && x%2 == 0 {
-				npb := (min(int64(cbRow[x/2]), c.maxSample) - c.cOff) * c.cMul
-				npr := (min(int64(crRow[x/2]), c.maxSample) - c.cOff) * c.cMul
-				dr, dg, db = rCr*npr, -gCr*npr-gCb*npb, bCb*npb
+			var rv, gv, bv int64
+			if c.identity {
+				// Equations 48 to 50: Cr, Y and Cb are R, G and B.
+				rv, gv, bv = c.grey(crRow[x], q), c.grey(v, q), c.grey(cbRow[x], q)
+			} else {
+				if cbRow != nil && x&(1<<shX-1) == 0 {
+					npb := (min(int64(cbRow[x>>shX]), c.maxSample) - c.cOff) * c.cMul
+					npr := (min(int64(crRow[x>>shX]), c.maxSample) - c.cOff) * c.cMul
+					dr, dg, db = rCr*npr, -gCr*npr-gCb*npb, bCb*npb
+				}
+				ny := c.luma(v)
+				rv, gv, bv = c.quantize(ny+dr, q), c.quantize(ny+dg, q), c.quantize(ny+db, q)
 			}
-			ny := c.luma(v)
-			rv, gv, bv := c.quantize(ny+dr, q), c.quantize(ny+dg, q), c.quantize(ny+db, q)
 			a := q
 			if aRow != nil {
 				a = c.alphaValue(aRow[x], q)

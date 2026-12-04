@@ -6,24 +6,29 @@
 # stopped early, in more than one, or ran without go test -list listing
 # it, and prints a GitHub Actions error line for each.
 #
-# Usage: scripts/interop-check-shards.sh <directory> <av1>
+# Usage: scripts/interop-check-shards.sh <directory> <av1> <stress>
 #
 # <av1> is true when the AV1 shards ran, and anything else when they were
 # skipped; the AV1 tests, which they alone run, are then left out.
+# <stress> is true when the shards of the stress streams of the AV1 High
+# and Professional profiles ran, and anything else when they were
+# skipped, as a pull request skips them; their tests are then left out.
 #
 # go test -list prints the package's tests, benchmarks, fuzz targets and
 # examples, then a line "ok <package> <time>". Benchmarks run with -bench
-# in a single shard and are left out. The stress shards, stress-1.txt to
-# stress-4.txt, share one test, which counts once.
+# in a single shard and are left out. The stress shards, whose names
+# start with stress-, such as stress-1.txt and stress-high-1.txt, share
+# one test for each profile, which counts once.
 
 set -euo pipefail
 
-if [ $# -ne 2 ]; then
-  echo "usage: $0 <directory> <av1>" >&2
+if [ $# -ne 3 ]; then
+  echo "usage: $0 <directory> <av1> <stress>" >&2
   exit 2
 fi
 shards=$(cd "$1" && pwd)
 av1=$2
+stress=$3
 
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -32,6 +37,7 @@ trap 'rm -rf "$tmp"' EXIT
 go test -tags interop -list . ./internal/interop/ |
   grep -E '^(Test|Fuzz|Example)' |
   if [ "$av1" = true ]; then cat; else grep -v '^TestAV1'; fi |
+  if [ "$stress" = true ]; then cat; else grep -Ev '^TestAV1DecodeArgonStress(High|Professional)$'; fi |
   sort > "$tmp/all.txt"
 {
   find "$shards" -name '*.txt' ! -name 'stress-*' -exec cat {} +

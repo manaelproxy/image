@@ -602,8 +602,8 @@ func checkStreamError(t *testing.T, err, want error) {
 }
 
 // TestStreamDecoderUnsupported checks that streamDecoder returns an
-// UnsupportedError for a frame of more samples than it decodes and for
-// a stream of 12 bits, without decoding it.
+// UnsupportedError for a frame of more samples than it decodes, without
+// decoding it.
 func TestStreamDecoderUnsupported(t *testing.T) {
 	seq, fr := codedFrames(t, 1, func(*SequenceHeader) {})
 	for _, tc := range []struct {
@@ -612,7 +612,6 @@ func TestStreamDecoderUnsupported(t *testing.T) {
 		mutate  func(*SequenceHeader)
 	}{
 		{"frame larger than the limit", 40*24 - 1, func(*SequenceHeader) {}},
-		{"12 bits", 0, func(s *SequenceHeader) { s.Profile, s.ColorConfig.BitDepth = 2, 12 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := *seq

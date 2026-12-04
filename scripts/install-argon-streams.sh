@@ -1,20 +1,26 @@
 #!/bin/sh
-# Installs the AV1 Main profile streams of the Argon conformance suite,
-# AOMedia's conformance streams for AV1, with their reference MD5s, for
-# the interoperability tests in internal/interop: the streams/*.obu and
-# md5_ref/*.md5 files of the profile0_core, profile0_core_special,
-# profile0_not_annexb, profile0_not_annexb_special and profile0_stress
-# sets, and the streams/*.obu files of the profile0_error set, which
-# have no reference MD5.
+# Installs the AV1 Main, High and Professional profile streams of the
+# Argon conformance suite, AOMedia's conformance streams for AV1, with
+# their reference MD5s, for the interoperability tests in
+# internal/interop: for each profile N of 0, 1 and 2, the streams/*.obu
+# and md5_ref/*.md5 files of the profileN_core, profileN_core_special,
+# profileN_not_annexb, profileN_not_annexb_special and profileN_stress
+# sets, and the streams/*.obu files of the profileN_error set, which
+# have no reference MD5, and the streams that change seq_profile, of the
+# profile_switching set, with the Professional profile.
 #
 # Usage: scripts/install-argon-streams.sh [DIR]
 #
 # The files are installed into DIR, by default .tools/share/argon in the
 # repository root, where the tests look for them next to the reference
-# codecs; ARGON points the tests at another copy.
+# codecs; ARGON points the tests at another copy. ARGON_SETS, an
+# extended regular expression, installs the files of the sets whose names
+# it matches alone, such as '^profile0_' for the Main profile or
+# '_stress$' for the stress sets; unset, it installs all of them.
 #
 # The suite is published only as one ZIP archive of 7 GB, of which these
-# files take about 1.4 GB. scripts/argon-streams.txt lists each file with
+# files take about 6.3 GB: 1.4 GB for the Main profile, 2.1 GB for the
+# High profile and 2.8 GB for the Professional profile. scripts/argon-streams.txt lists each file with
 # its SHA-256, the offset of its local file header in the archive, and
 # the number of bytes up to the next member, so each is read on its own
 # with an HTTP range request and unpacked by funzip, which comes with
@@ -49,6 +55,14 @@ done
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# The lines of the list of the sets that ARGON_SETS matches.
+awk -v sets="${ARGON_SETS:-.}" '{ split($4, p, "/") } p[1] ~ sets' \
+	"$root/scripts/argon-streams.txt" >"$work/list"
+if [ ! -s "$work/list" ]; then
+	echo "ARGON_SETS=\"$ARGON_SETS\" matches no set of the list." >&2
+	exit 1
+fi
+
 # The files not yet installed with their listed hash. The hashes are
 # compared as strings rather than with sha256sum --check, whose output for
 # a missing file differs between implementations.
@@ -57,8 +71,8 @@ while read -r sum offset length name; do
 	if [ "$have" != "$sum" ]; then
 		echo "$sum $offset $length $name"
 	fi
-done <"$root/scripts/argon-streams.txt" >"$work/todo"
-total=$(wc -l <"$root/scripts/argon-streams.txt")
+done <"$work/list" >"$work/todo"
+total=$(wc -l <"$work/list")
 missing=$(wc -l <"$work/todo")
 
 if [ "$missing" -gt 0 ]; then
