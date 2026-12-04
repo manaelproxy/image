@@ -50,21 +50,41 @@ type Samples struct {
 // stillFrame returns the frame of the still image of codestream, which
 // must be the only one besides the preview frame and LF frames, and the
 // LF frames before it, in order.
+//
+// A second LF frame of a level, which only the frames after it could
+// use, and a frame wider or taller than the image are unsupported, where
+// libjxl's decoder decodes any number of LF frames and frames up to the
+// limits of the level. cjxl writes neither in a still image, and both
+// keep what Decode does in proportion to the size of the image, which
+// DecodeConfig reports: a few bytes can code an LF frame, each of which
+// is decoded, and a frame cropped from the canvas can be larger than
+// the canvas, up to the limits of the level.
 func stillFrame(codestream []byte, h *Headers, level int) (*Frame, []*Frame, error) {
 	offset := h.Len
 	var lfFrames []*Frame
+	var lfLevels [4]bool
 	for {
 		fr, err := ParseFrame(codestream, offset, h, level)
 		if err != nil {
 			return nil, nil, err
 		}
+		f := &fr.Header
 		switch {
 		case fr.Preview:
-		case fr.Header.Type == LFFrame:
+		case f.Type == LFFrame:
+			// readFrameHeader reads a level from 1 to 4.
+			if lfLevels[f.LFLevel-1] {
+				return nil, nil, UnsupportedError(fmt.Sprintf("more than one LF frame of level %d", f.LFLevel))
+			}
+			lfLevels[f.LFLevel-1] = true
 			lfFrames = append(lfFrames, fr)
-		case !fr.Header.IsLast:
+		case !f.IsLast:
 			return nil, nil, UnsupportedError("image of several frames")
 		default:
+			d := &fr.Dimensions
+			if d.UpsampledWidth > h.Size.Width || d.UpsampledHeight > h.Size.Height {
+				return nil, nil, UnsupportedError(fmt.Sprintf("frame of %d×%d larger than the image of %d×%d", d.UpsampledWidth, d.UpsampledHeight, h.Size.Width, h.Size.Height))
+			}
 			return fr, lfFrames, nil
 		}
 		offset = fr.End

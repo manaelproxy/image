@@ -99,6 +99,9 @@
 //     than RGB and greyscale, and an XYB image of an ICC profile or of
 //     another colour encoding that libjxl's decoder converts to only with
 //     a colour management system.
+//   - More than one LF frame of a level, and a frame wider or taller
+//     than the image, which cjxl does not write in a still image, so
+//     that the size that DecodeConfig reports bounds what Decode does.
 //   - A file whose 'jxlp' boxes are out of order.
 //
 // DecodeConfig reads only the headers, and returns the errors that Decode
@@ -200,20 +203,23 @@
 // of up to 256 bytes for each byte of its stream and up to 16 MiB, the
 // bound beyond which it returns an UnsupportedError, but no frame.
 //
-// The size of the image, and of each frame, is bounded by the level of
-// the codestream (Section 2.4.6): 2^18 pixels on a side and 2^28 in all
-// for level 5, the level of a file without a 'jxll' box, and 2^30 and
-// 2^40 for level 10. Where an int is 32 bits, an image or a frame of more
-// samples than an int counts returns an UnsupportedError, from
-// DecodeConfig too for an image, whose size the headers give, so that the
-// size DecodeConfig reports is one that Decode counts. What Decode
-// allocates grows with the size of the frames, the sections decoded and
-// the channels of the image: decoding the files that cjxl and Encode
-// write of the images of the corpus of the tests, of 8 and 16 bits, with
-// and without alpha, lossy and lossless, takes in all at most 160 bytes
-// per pixel and 1 MiB besides about twice the file, as the interop tests
-// check. That is a measure of those files, not a bound: the internal/jxl
-// package documents the bounds of each part of the decoder for any file.
+// The size of the image is bounded by the level of the codestream (Section
+// 2.4.6): 2^18 pixels on a side and 2^28 in all for level 5, the level of
+// a file without a 'jxll' box, and 2^30 and 2^40 for level 10. A frame is
+// no larger than the image, and an LF frame, of which there is at most one
+// of each level, is the image scaled down by 8 or more on each side, or
+// Decode returns an UnsupportedError, so that the size DecodeConfig
+// reports bounds the frames that Decode decodes. Where an int is 32 bits,
+// an image of more samples than an int counts returns an UnsupportedError,
+// from DecodeConfig too, so that the size DecodeConfig reports is one that
+// Decode counts. What Decode allocates grows with the size of the image,
+// its channels and the sections decoded: decoding the files that cjxl and
+// Encode write of the images of the corpus of the tests, of 8 and 16 bits,
+// with and without alpha, lossy and lossless, takes in all at most 160
+// bytes per pixel and 1 MiB besides about twice the file, as the interop
+// tests check. That is a measure of those files, not a bound: the
+// internal/jxl package documents the bounds of each part of the decoder
+// for any file.
 //
 // A file of a few dozen bytes can declare an image of 2^28 pixels, and a
 // container a level-10 image of far more, so a program that decodes
