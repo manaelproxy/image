@@ -87,6 +87,9 @@ func wantModel(m image.Image) color.Model {
 
 // isStraight reports whether the colour of m is not multiplied by alpha.
 func isStraight(m image.Image) bool {
+	if g, ok := m.(generic); ok {
+		m = g.Image
+	}
 	switch m.(type) {
 	case *image.NRGBA, *image.NRGBA64, *image.NYCbCrA, *image.Paletted:
 		return true
