@@ -33,6 +33,7 @@ func FuzzReader(f *testing.F) {
 	f.Add(file(box("jxll", []byte{5}), box("Exif", be32(0)), box("jxlc", codestream)))
 	f.Add(file(box("jxlp", be32(0), codestream[:4]), box("xml "), eofBox("jxlp", be32(1|lastPart), codestream[4:])))
 	f.Add(file(largeBox("brob", []byte("xml \x00")), eofBox("jxlc", codestream)))
+	f.Add(file(box("jxlp", be32(0), codestream[:4]), box("jbrd", []byte{1}), box("jxlp", be32(1|lastPart), codestream[4:])))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		cs, z, err := readAll(b, nil)
 		cs2, z2, err2 := readAllSkipping(b)
@@ -50,8 +51,13 @@ func FuzzReader(f *testing.F) {
 		if err2 != nil {
 			t.Fatalf("keeping boxes succeeded, skipping returned %v", err2)
 		}
-		if !bytes.Equal(cs, cs2) || z.Level() != z2.Level() {
+		offset, ok := z.JPEGReconstructionOffset()
+		offset2, ok2 := z2.JPEGReconstructionOffset()
+		if !bytes.Equal(cs, cs2) || z.Level() != z2.Level() || offset != offset2 || ok != ok2 {
 			t.Fatalf("keeping and skipping boxes disagree")
+		}
+		if offset > uint64(len(cs)) {
+			t.Fatalf("'jbrd' box at %d of a codestream of %d bytes", offset, len(cs))
 		}
 		if z.Kind() == Naked {
 			if !bytes.Equal(cs, b) {

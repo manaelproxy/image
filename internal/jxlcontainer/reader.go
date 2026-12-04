@@ -91,6 +91,10 @@ type Reader struct {
 	version   uint32
 	seenLevel bool
 	seenJBRD  bool
+	// read counts the bytes of the codestream that Read has returned,
+	// and jbrdOffset is what it was when the 'jbrd' box was read.
+	read       uint64
+	jbrdOffset uint64
 
 	err error
 }
@@ -150,6 +154,21 @@ func (z *Reader) Kind() Kind { return z.kind }
 // file that does not declare one (Sneyers et al. 2025, Section 2.4.6).
 func (z *Reader) Level() int { return z.level }
 
+// JPEGReconstructionOffset returns how many bytes of the codestream come
+// before the 'jbrd' box, and whether the Reader has read one, kept or
+// skipped. A 'jbrd' box before the codestream has the offset 0, and one
+// between 'jxlp' boxes the length of the parts before it.
+//
+// libjxl's decoder attaches the reconstruction data to the first frame
+// and does not use a 'jbrd' box that it reads after the start of that
+// frame (lib/jxl/decode.cc, HandleBoxes and
+// JxlDecoderProcessCodestream). The Reader does not read the codestream,
+// so it is for the caller to compare the offset with where the first
+// frame starts.
+func (z *Reader) JPEGReconstructionOffset() (offset uint64, ok bool) {
+	return z.jbrdOffset, z.seenJBRD
+}
+
 // Boxes returns the boxes read so far, in the order of the file, if the
 // Reader keeps them: before the first Read, those before the codestream,
 // and after Read has returned io.EOF, all of them. The boxes that
@@ -172,6 +191,7 @@ func (z *Reader) Read(p []byte) (int, error) {
 	if len(z.head) > 0 {
 		n := copy(p, z.head)
 		z.head = z.head[n:]
+		z.read += uint64(n)
 		return n, nil
 	}
 	for z.state == inCodestream && !z.toEOF && z.remain == 0 {
@@ -198,6 +218,7 @@ func (z *Reader) Read(p []byte) (int, error) {
 	}
 	n, err := z.r.Read(p)
 	z.remain -= uint64(n)
+	z.read += uint64(n)
 	if err == io.EOF {
 		switch {
 		case z.toEOF:
@@ -420,15 +441,22 @@ func (z *Reader) other(typ BoxType, size uint64, toEOF bool) error {
 		// libjxl's decoder rejects a second 'jbrd' box, and uses
 		// one only if it comes before the first frame, which it
 		// attaches it to (lib/jxl/decode.cc, HandleBoxes and
-		// JxlDecoderProcessCodestream); its encoder
-		// writes it before the codestream. The Reader rejects one
-		// after the start of the codestream, which libjxl ignores.
+		// JxlDecoderProcessCodestream). Its encoder writes it
+		// before the codestream, or, with the image headers in a
+		// first 'jxlp' box, between that box and the next
+		// (lib/jxl/encode.cc, JxlEncoder::ProcessOneEnqueuedInput),
+		// as cjxl --lossless_jpeg=1 does by default. The Reader
+		// accepts one before the last codestream box and returns
+		// its offset from JPEGReconstructionOffset, for the caller
+		// to check against the first frame, and rejects one after
+		// the codestream, which libjxl ignores.
 		if z.seenJBRD {
 			return FormatError("more than one 'jbrd' box")
 		}
-		if z.state != beforeCodestream {
+		if z.state == afterCodestream {
 			return FormatError("'jbrd' box after the codestream")
 		}
+		z.jbrdOffset = z.read
 		z.seenJBRD = true
 	case TypeBrotli:
 		if !toEOF && size < 4 {

@@ -130,6 +130,16 @@ func TestRead(t *testing.T) {
 			},
 		},
 		{
+			name: "jbrd between jxlp parts",
+			file: file(
+				box("jxlp", be32(0), codestream[:4]),
+				box("jbrd", []byte{2}),
+				box("jxlp", be32(1|lastPart), codestream[4:]),
+			),
+			level: 5,
+			boxes: []Box{{TypeJPEGReconstruction, []byte{2}}},
+		},
+		{
 			name:  "ftyp with more brands, version 1",
 			file:  bytes.Join([][]byte{containerSignature, box("ftyp", []byte("jxl \x00\x00\x00\x01jxl isom")), box("brob", []byte("JXL ")), box("jxlp", be32(lastPart), codestream)}, nil),
 			level: 5,
@@ -195,6 +205,65 @@ func TestReadSkipsBoxes(t *testing.T) {
 	}
 	if z.Boxes() != nil {
 		t.Errorf("Boxes = %q, want none", z.Boxes())
+	}
+}
+
+func TestReadJPEGReconstructionOffset(t *testing.T) {
+	jbrd := box("jbrd", []byte{2})
+	tests := []struct {
+		name   string
+		file   []byte
+		offset uint64
+		ok     bool
+	}{
+		{name: "naked codestream", file: codestream},
+		{name: "no jbrd", file: file(box("jxlc", codestream))},
+		{name: "before jxlc", file: file(jbrd, box("jxlc", codestream)), ok: true},
+		{name: "before jxlp", file: file(jbrd, box("jxlp", be32(lastPart), codestream)), ok: true},
+		{
+			name:   "between jxlp parts",
+			file:   file(box("jxlp", be32(0), codestream[:4]), jbrd, box("jxlp", be32(1|lastPart), codestream[4:])),
+			offset: 4,
+			ok:     true,
+		},
+		{
+			name: "after empty and other parts",
+			file: file(
+				box("jxlp", be32(0), codestream[:3]),
+				box("jxlp", be32(1)),
+				largeBox("jxlp", be32(2), codestream[3:7]),
+				box("Exif", be32(0)),
+				jbrd,
+				eofBox("jxlp", be32(3|lastPart), codestream[7:]),
+			),
+			offset: 7,
+			ok:     true,
+		},
+	}
+	for _, tt := range tests {
+		for _, keep := range []bool{false, true} {
+			name := tt.name + "/skip"
+			if keep {
+				name = tt.name + "/keep"
+			}
+			t.Run(name, func(t *testing.T) {
+				z, err := NewReader(iotest.OneByteReader(bytes.NewReader(tt.file)), keep)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cs, err := io.ReadAll(z)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(cs, codestream) {
+					t.Errorf("codestream = %x, want %x", cs, codestream)
+				}
+				offset, ok := z.JPEGReconstructionOffset()
+				if offset != tt.offset || ok != tt.ok {
+					t.Errorf("JPEGReconstructionOffset = %d, %t, want %d, %t", offset, ok, tt.offset, tt.ok)
+				}
+			})
+		}
 	}
 }
 
@@ -264,6 +333,10 @@ func TestReadMalformed(t *testing.T) {
 		{"jxll of level 7", file(box("jxll", []byte{7}), jxlc), UnsupportedError("")},
 		{"two jbrd", file(box("jbrd"), box("jbrd"), jxlc), FormatError("")},
 		{"jbrd after the codestream", file(jxlc, box("jbrd")), FormatError("")},
+		{"jbrd after the last jxlp", file(box("jxlp", be32(0), codestream[:4]), box("jxlp", be32(1|lastPart), codestream[4:]), box("jbrd")), FormatError("")},
+		{"jbrd before and between jxlp", file(box("jbrd"), box("jxlp", be32(0), codestream[:4]), box("jbrd"), box("jxlp", be32(1|lastPart), codestream[4:])), FormatError("")},
+		{"two jbrd between jxlp", file(box("jxlp", be32(0), codestream[:4]), box("jbrd"), box("jbrd"), box("jxlp", be32(1|lastPart), codestream[4:])), FormatError("")},
+		{"jxll between jxlp", file(box("jxlp", be32(0), codestream[:4]), box("jxll", []byte{5}), box("jxlp", be32(1|lastPart), codestream[4:])), FormatError("")},
 		{"brob too short", file(box("brob", []byte("xml")), jxlc), FormatError("")},
 		{"brob of brob", file(box("brob", []byte("brob")), jxlc), FormatError("")},
 		{"brob of jxlc", file(box("brob", []byte("jxlc")), jxlc), FormatError("")},

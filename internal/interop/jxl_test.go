@@ -61,6 +61,10 @@ type parsedJXL struct {
 	// the end of the file; boxes is then not nil.
 	boxes      []jxlcontainer.Box
 	codestream []byte
+	// jbrdOffset is how many bytes of the codestream come before the
+	// 'jbrd' box, if hasJBRD.
+	jbrdOffset uint64
+	hasJBRD    bool
 	headers    *jxl.Headers
 	frames     []*jxl.Frame
 }
@@ -82,6 +86,7 @@ func parseJXL(data []byte) (*parsedJXL, error) {
 	}
 	p.codestream = codestream
 	p.boxes = append([]jxlcontainer.Box{}, z.Boxes()...)
+	p.jbrdOffset, p.hasJBRD = z.JPEGReconstructionOffset()
 	if p.headers, err = jxl.ParseHeaders(p.codestream, p.level); err != nil {
 		return p, err
 	}
