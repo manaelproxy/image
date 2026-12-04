@@ -87,14 +87,26 @@ func limitsOf(level int) (levelLimits, error) {
 // this package cannot parse yet: one with an extra channel of a type it
 // does not know.
 func ParseHeaders(codestream []byte, level int) (*Headers, error) {
-	h, _, err := parseHeaders(codestream, level)
+	h, _, err := parseHeaders(codestream, level, maxICCSize)
 	return h, err
 }
 
-// parseHeaders is ParseHeaders, and also returns the position, in bits
-// after the signature, at which the headers end before the ICC profile
-// and the padding.
-func parseHeaders(codestream []byte, level int) (*Headers, uint64, error) {
+// ParseHeadersMaxICC is ParseHeaders, but returns an UnsupportedError for
+// an embedded ICC profile of more than maxICC bytes, which it reports
+// once the first bytes of the profile's stream, which give its size, are
+// decoded, so that it allocates no more than about maxICC bytes for the
+// profile. A maxICC of more than 2^28, the most that the format codes,
+// is taken as 2^28.
+func ParseHeadersMaxICC(codestream []byte, level, maxICC int) (*Headers, error) {
+	h, _, err := parseHeaders(codestream, level, min(uint64(max(maxICC, 0)), maxICCSize))
+	return h, err
+}
+
+// parseHeaders is ParseHeaders, with an embedded ICC profile of at most
+// maxICC bytes, and also returns the position, in bits after the
+// signature, at which the headers end before the ICC profile and the
+// padding.
+func parseHeaders(codestream []byte, level int, maxICC uint64) (*Headers, uint64, error) {
 	limits, err := limitsOf(level)
 	if err != nil {
 		return nil, 0, err
@@ -132,7 +144,7 @@ func parseHeaders(codestream []byte, level int) (*Headers, uint64, error) {
 	}
 	iccPos := r.pos
 	if h.Metadata.Color.WantICC {
-		if h.ICC = readICC(r); r.err != nil {
+		if h.ICC = readICC(r, maxICC); r.err != nil {
 			return nil, 0, r.err
 		}
 	}

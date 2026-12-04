@@ -62,7 +62,7 @@ reviews:
           RFC 6386, AV1 Bitstream, AV1 Image File Format). Flag behaviour that
           diverges from the cited text, and code that reads as a translation of
           another codec rather than an implementation of the specification.
-        - The webp and avif packages are public API that follows image/jpeg and
+        - The webp, avif and jpegxl packages are public API that follows image/jpeg and
           image/png (Decode, DecodeConfig, Encode, image.RegisterFormat,
           FormatError, UnsupportedError). Flag removed or changed exported
           identifiers, and API changes that do not update README.md.

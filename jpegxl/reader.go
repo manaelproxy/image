@@ -1,0 +1,510 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package jpegxl
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"io"
+
+	"manael.org/x/image/internal/jxl"
+	"manael.org/x/image/internal/jxlcontainer"
+)
+
+// The signatures of a JPEG XL file (Sneyers et al. 2025, Section 2.1.2):
+// a naked codestream starts with the codestream signature, and a file in
+// the container format with the signature box.
+const (
+	codestreamSignature = "\xff\x0a"
+	containerSignature  = "\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"
+)
+
+func init() {
+	image.RegisterFormat("jxl", codestreamSignature, Decode, DecodeConfig)
+	image.RegisterFormat("jxl", containerSignature, Decode, DecodeConfig)
+}
+
+// Decode reads a JPEG XL image from r and returns it as an image.Image,
+// of the type that the package documentation lists for its samples,
+// turned by the orientation of its image header.
+//
+// It reads the file to its end and keeps its codestream in memory. It
+// returns a FormatError for a malformed file, io.ErrUnexpectedEOF for one
+// that ends early, and an UnsupportedError for a valid file outside the
+// package's scope, which the package documentation lists, such as an
+// animation.
+func Decode(r io.Reader) (image.Image, error) {
+	f, err := read(r, false)
+	if err != nil {
+		return nil, err
+	}
+	return f.decode()
+}
+
+// DecodeConfig returns the colour model and the size of a JPEG XL image
+// without decoding it: the colour model of the image that Decode returns,
+// and its size once the orientation of the image header has turned it.
+//
+// It reads the file only up to the end of the headers of its codestream,
+// the embedded ICC profile included, and returns the errors that Decode
+// returns for them. A file whose frames are malformed or use a feature
+// outside the package's scope returns its error only from Decode.
+func DecodeConfig(r io.Reader) (image.Config, error) {
+	z, err := jxlcontainer.NewReader(r, false)
+	if err != nil {
+		return image.Config{}, convertError(err)
+	}
+	h, err := readHeaders(z)
+	if err != nil {
+		return image.Config{}, err
+	}
+	l, err := layoutOf(h)
+	if err != nil {
+		return image.Config{}, err
+	}
+	return l.config(), nil
+}
+
+// DecodeAll reads a JPEG XL file from r and returns its image as an
+// Animation of one frame, as Decode returns it, with the ICC profile
+// embedded in the codestream and the Exif and XMP of the file's boxes.
+//
+// Of several 'Exif' boxes, or several 'xml ' boxes, the first is
+// returned and the others are not read. Exif or XMP that the file holds
+// in a Brotli-compressed 'brob' box, as cjxl writes them by default,
+// returns an UnsupportedError, since neither the standard library nor
+// golang.org/x has a Brotli decoder, so DecodeAll can fail on a file
+// that Decode reads. An 'Exif' box whose offset to the TIFF header lies
+// past its end returns a FormatError, and an ICC profile, Exif or XMP of
+// more than 16 MiB an UnsupportedError. It returns the other errors of
+// Decode.
+func DecodeAll(r io.Reader) (*Animation, error) {
+	f, err := read(r, true)
+	if err != nil {
+		return nil, err
+	}
+	exif, xmp, err := metadata(f.boxes)
+	if err != nil {
+		return nil, err
+	}
+	m, err := f.decode()
+	if err != nil {
+		return nil, err
+	}
+	a := &Animation{
+		Config:    f.layout.config(),
+		LoopCount: 1,
+		Frames:    []Frame{{Image: m}},
+		Exif:      exif,
+		XMP:       xmp,
+	}
+	if len(f.h.ICC) != 0 {
+		a.ICCProfile = f.h.ICC
+	}
+	return a, nil
+}
+
+// metadata returns the Exif of the first 'Exif' box of boxes, from its
+// TIFF header on, and the XMP of the first 'xml ' box, each nil when it
+// is absent or empty. A 'brob' box that compresses either, before a box
+// that holds it uncompressed, returns an UnsupportedError.
+func metadata(boxes []jxlcontainer.Box) (exif, xmp []byte, err error) {
+	var haveExif, haveXMP bool
+	for _, b := range boxes {
+		t := b.Type
+		compressed := t == jxlcontainer.TypeBrotli
+		if compressed {
+			// Reader checks that a 'brob' box holds the type of the box
+			// it compresses.
+			t = jxlcontainer.BoxType(b.Data[:4])
+		}
+		switch {
+		case t == jxlcontainer.TypeExif && !haveExif:
+			haveExif = true
+			if compressed {
+				return nil, nil, UnsupportedError("Brotli-compressed 'Exif' box")
+			}
+			if exif, err = exifData(b.Data); err != nil {
+				return nil, nil, err
+			}
+		case t == jxlcontainer.TypeXML && !haveXMP:
+			haveXMP = true
+			if compressed {
+				return nil, nil, UnsupportedError("Brotli-compressed 'xml ' box")
+			}
+			if len(b.Data) > maxMetadataSize {
+				return nil, nil, UnsupportedError(fmt.Sprintf("XMP of %d bytes, more than 16 MiB", len(b.Data)))
+			}
+			if len(b.Data) != 0 {
+				xmp = b.Data
+			}
+		}
+	}
+	return exif, xmp, nil
+}
+
+// exifData returns the Exif of the payload of an 'Exif' box: a 4-byte
+// big-endian offset to the TIFF header, which libjxl's encoder writes
+// before the Exif data (JxlEncoderAddBox in lib/jxl/encode.cc and
+// jxl::FindExifTagPosition in lib/jxl/exif.h read it), and the data, of
+// which the bytes from the TIFF header on are returned, as avif.DecodeAll
+// returns those of an HEIF 'Exif' item.
+func exifData(payload []byte) ([]byte, error) {
+	if len(payload) < 4 {
+		return nil, FormatError("'Exif' box too short for its offset")
+	}
+	offset := uint64(binary.BigEndian.Uint32(payload))
+	data := payload[4:]
+	if offset > uint64(len(data)) {
+		return nil, FormatError("'Exif' box offset past its end")
+	}
+	data = data[offset:]
+	if len(data) > maxMetadataSize {
+		return nil, UnsupportedError(fmt.Sprintf("Exif of %d bytes, more than 16 MiB", len(data)))
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	return data, nil
+}
+
+// file is a JPEG XL file read into memory: its codestream, of the level
+// that the file declares, with the headers parsed and checked, and,
+// when they are kept, the boxes besides those that structure the file.
+type file struct {
+	codestream []byte
+	level      int
+	h          *jxl.Headers
+	layout     layout
+	boxes      []jxlcontainer.Box
+}
+
+// read reads the file from r to its end, keeping its boxes if keep is
+// set, and parses and checks the headers of its codestream.
+func read(r io.Reader, keep bool) (*file, error) {
+	z, err := jxlcontainer.NewReader(r, keep)
+	if err != nil {
+		return nil, convertError(err)
+	}
+	codestream, err := io.ReadAll(z)
+	if err != nil {
+		return nil, convertError(err)
+	}
+	h, err := parseHeaders(codestream, z.Level())
+	if err != nil {
+		return nil, err
+	}
+	l, err := layoutOf(h)
+	if err != nil {
+		return nil, err
+	}
+	return &file{codestream: codestream, level: z.Level(), h: h, layout: l, boxes: z.Boxes()}, nil
+}
+
+// parseHeaders parses the headers of codestream, of the given level,
+// with an embedded ICC profile of at most 16 MiB.
+func parseHeaders(codestream []byte, level int) (*jxl.Headers, error) {
+	h, err := jxl.ParseHeadersMaxICC(codestream, level, maxMetadataSize)
+	return h, convertError(err)
+}
+
+// headerChunk is the most bytes that readHeaders reads before it first
+// parses the headers. The headers of most files take a few dozen bytes,
+// and those with an ICC profile a few hundred to a few thousand.
+const headerChunk = 1 << 10
+
+// readHeaders reads the codestream from z up to the end of its headers,
+// and parses them. It reads as many bytes again as it holds each time the
+// headers end past them, so that it reads at most twice the bytes of the
+// headers, and parses them as many times as the bytes double.
+func readHeaders(z *jxlcontainer.Reader) (*jxl.Headers, error) {
+	var buf []byte
+	for n := headerChunk; ; n = len(buf) {
+		buf = append(buf, make([]byte, n)...)
+		start := len(buf) - n
+		m, rerr := io.ReadFull(z, buf[start:])
+		buf = buf[:start+m]
+		h, err := parseHeaders(buf, z.Level())
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			return h, err
+		}
+		switch rerr {
+		case nil:
+		case io.EOF:
+			return nil, io.ErrUnexpectedEOF
+		default:
+			return nil, convertError(rerr)
+		}
+	}
+}
+
+// decode decodes the image of the codestream.
+func (f *file) decode() (image.Image, error) {
+	m, err := jxl.Decode(f.codestream, f.h, f.level)
+	if err != nil {
+		return nil, convertError(err)
+	}
+	return f.layout.toImage(m), nil
+}
+
+// A layout is how the channels of an image that the package decodes
+// become an image.Image.
+type layout struct {
+	// width and height are the size of the image before the orientation
+	// turns it, which is 1 to 8 as in Exif.
+	width, height int
+	orientation   uint32
+	// numColor is the number of colour channels, 1 for greyscale and 3
+	// for RGB.
+	numColor int
+	// alpha is the index among the channels of the image of the alpha
+	// channel, the first extra channel of the type, or -1 when there is
+	// none. associated reports whether the colour is premultiplied by it.
+	alpha      int
+	associated bool
+	// colorBits and alphaBits are the bit depths of the colour channels
+	// and of the alpha channel, from 1 to 16.
+	colorBits, alphaBits uint32
+	// deep reports whether the image has 16 bits per sample, because a
+	// channel has more than 8, rather than 8.
+	deep bool
+}
+
+// layoutOf returns the layout of the image of headers h, and an
+// UnsupportedError for an image whose samples the package does not
+// return.
+func layoutOf(h *jxl.Headers) (layout, error) {
+	md := &h.Metadata
+	c := &md.Color
+	l := layout{
+		width:       int(h.Size.Width),
+		height:      int(h.Size.Height),
+		orientation: md.Orientation,
+		alpha:       -1,
+		colorBits:   md.BitDepth.BitsPerSample,
+	}
+	switch c.ColorSpace {
+	case jxl.RGB:
+		l.numColor = 3
+	case jxl.Gray:
+		l.numColor = 1
+	default:
+		return l, UnsupportedError("colour space other than RGB and greyscale")
+	}
+	switch {
+	case md.Animation != nil:
+		return l, UnsupportedError("animation")
+	case !c.WantICC && !c.HaveGamma && (c.TransferFunction == jxl.PQ || c.TransferFunction == jxl.HLG):
+		return l, UnsupportedError("PQ or HLG transfer function")
+	}
+	if err := checkBitDepth(md.BitDepth, "colour"); err != nil {
+		return l, err
+	}
+	for i, e := range md.ExtraChannels {
+		switch e.Type {
+		case jxl.Alpha:
+			if l.alpha >= 0 {
+				continue
+			}
+			if err := checkBitDepth(e.BitDepth, "alpha"); err != nil {
+				return l, err
+			}
+			l.alpha = l.numColor + i
+			l.associated = e.AlphaAssociated
+			l.alphaBits = e.BitDepth.BitsPerSample
+		case jxl.SpotColor:
+			return l, UnsupportedError("spot colour channel")
+		case jxl.Black:
+			return l, UnsupportedError("black channel of CMYK")
+		}
+	}
+	if err := jxl.CheckXYBOutput(h); err != nil {
+		return l, convertError(err)
+	}
+	l.deep = l.colorBits > 8 || l.alphaBits > 8
+	return l, nil
+}
+
+// checkBitDepth returns an UnsupportedError for samples that are not
+// integers of 1 to 16 bits.
+func checkBitDepth(d jxl.BitDepth, what string) error {
+	switch {
+	case d.FloatingPoint:
+		return UnsupportedError("floating-point " + what + " samples")
+	case d.BitsPerSample > 16:
+		return UnsupportedError(fmt.Sprintf("%s samples of %d bits", what, d.BitsPerSample))
+	}
+	return nil
+}
+
+// config returns the colour model and the size of the image that
+// toImage returns.
+func (l *layout) config() image.Config {
+	w, h := l.orientedSize()
+	return image.Config{ColorModel: l.colorModel(), Width: w, Height: h}
+}
+
+// orientedSize returns the size of the image once the orientation has
+// turned it: that of the image, or its transpose for orientations 5 to
+// 8, which turn it by a quarter.
+func (l *layout) orientedSize() (int, int) {
+	if l.orientation >= 5 {
+		return l.height, l.width
+	}
+	return l.width, l.height
+}
+
+// colorModel returns the colour model of the image that toImage returns.
+func (l *layout) colorModel() color.Model {
+	switch {
+	case l.numColor == 1 && l.alpha < 0 && l.deep:
+		return color.Gray16Model
+	case l.numColor == 1 && l.alpha < 0:
+		return color.GrayModel
+	case (l.alpha < 0 || l.associated) && l.deep:
+		return color.RGBA64Model
+	case l.alpha < 0 || l.associated:
+		return color.RGBAModel
+	case l.deep:
+		return color.NRGBA64Model
+	}
+	return color.NRGBAModel
+}
+
+// toImage returns the samples of m, which jxl.Decode decoded from an
+// image of this layout, as an image.Image of the colour model of the
+// layout, turned by its orientation.
+func (l *layout) toImage(m *jxl.Image) image.Image {
+	w, h := l.orientedSize()
+	r := image.Rect(0, 0, w, h)
+	gray := m.Channels[0].Int
+	var red, green, blue, alpha []uint16
+	if l.numColor == 3 {
+		red, green, blue = gray, m.Channels[1].Int, m.Channels[2].Int
+	}
+	if l.alpha >= 0 {
+		alpha = m.Channels[l.alpha].Int
+	}
+	cs := newScale(l.colorBits, l.deep)
+	as := newScale(l.alphaBits, l.deep)
+
+	var out image.Image
+	var pix []uint8
+	var bpp int
+	switch l.colorModel() {
+	case color.GrayModel:
+		g := image.NewGray(r)
+		out, pix, bpp = g, g.Pix, 1
+	case color.Gray16Model:
+		g := image.NewGray16(r)
+		out, pix, bpp = g, g.Pix, 2
+	case color.RGBAModel:
+		g := image.NewRGBA(r)
+		out, pix, bpp = g, g.Pix, 4
+	case color.RGBA64Model:
+		g := image.NewRGBA64(r)
+		out, pix, bpp = g, g.Pix, 8
+	case color.NRGBAModel:
+		g := image.NewNRGBA(r)
+		out, pix, bpp = g, g.Pix, 4
+	default:
+		g := image.NewNRGBA64(r)
+		out, pix, bpp = g, g.Pix, 8
+	}
+
+	i := 0
+	for y := range h {
+		for x := range w {
+			sx, sy := orientSource(x, y, l.width, l.height, l.orientation)
+			j := sy*l.width + sx
+			p := pix[i : i+bpp : i+bpp]
+			i += bpp
+			if l.numColor == 1 && l.alpha < 0 {
+				put(p, 0, cs.of(gray[j]), l.deep)
+				continue
+			}
+			a := as.max
+			if alpha != nil {
+				a = as.of(alpha[j])
+			}
+			var rv, gv, bv uint32
+			if l.numColor == 1 {
+				rv = cs.of(gray[j])
+				gv, bv = rv, rv
+			} else {
+				rv, gv, bv = cs.of(red[j]), cs.of(green[j]), cs.of(blue[j])
+			}
+			if l.associated {
+				// Colour premultiplied by alpha is at most the alpha, which
+				// lossy coding and scaling to another bit depth may break.
+				rv, gv, bv = min(rv, a), min(gv, a), min(bv, a)
+			}
+			n := bpp / 4
+			put(p, 0, rv, l.deep)
+			put(p, n, gv, l.deep)
+			put(p, 2*n, bv, l.deep)
+			put(p, 3*n, a, l.deep)
+		}
+	}
+	return out
+}
+
+// put stores v at byte i of p, in one byte, or in two big-endian bytes,
+// as the standard library's 16-bit image types hold their samples, when
+// deep is set.
+func put(p []uint8, i int, v uint32, deep bool) {
+	if deep {
+		p[i], p[i+1] = uint8(v>>8), uint8(v)
+		return
+	}
+	p[i] = uint8(v)
+}
+
+// A scale converts integer samples of a bit depth to 8 or 16 bits.
+type scale struct {
+	// in is the largest sample of the bit depth, and max that of the
+	// output, 255 or 65535.
+	in, max uint32
+}
+
+// newScale returns the scale from samples of bits bits, 0 for a channel
+// that the image does not have, to 16 bits if deep is set and to 8
+// otherwise.
+func newScale(bits uint32, deep bool) scale {
+	s := scale{in: 1<<bits - 1, max: 0xff}
+	if deep {
+		s.max = 0xffff
+	}
+	return s
+}
+
+// of returns sample v, from 0 to s.in, scaled to the output, rounded to
+// the nearest, as v / s.in · s.max. Samples of the bit depth of the
+// output are returned as they are.
+func (s scale) of(v uint16) uint32 {
+	if s.in == s.max {
+		return uint32(v)
+	}
+	return uint32((uint64(v)*uint64(s.max)*2 + uint64(s.in)) / (2 * uint64(s.in)))
+}

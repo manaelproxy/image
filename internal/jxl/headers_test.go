@@ -21,7 +21,10 @@
 package jxl
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"image"
 	"io"
 	"reflect"
 	"strings"
@@ -519,5 +522,41 @@ func TestSignature(t *testing.T) {
 		if _, err := ParseHeaders(c.in, 5); err != c.want {
 			t.Errorf("ParseHeaders(% x): err %v, want %v", c.in, err, c.want)
 		}
+	}
+}
+
+// TestParseHeadersMaxICC checks that ParseHeadersMaxICC reads an embedded
+// ICC profile of at most the bound it is given, as ParseHeaders reads it,
+// and returns an UnsupportedError for a larger one: of a stream too short
+// for its sizes to be checked as they are decoded, and of one whose sizes
+// are checked once its first bytes are.
+func TestParseHeadersMaxICC(t *testing.T) {
+	m := image.NewGray(image.Rect(0, 0, 3, 2))
+	for _, n := range []int{11, 5000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			profile := make([]byte, n)
+			for i := range profile {
+				profile[i] = byte(i * 7)
+			}
+			codestream, level, err := EncodeImageCodestream(m, profile, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, max := range []int{n, n + 1, 1 << 30} {
+				h, err := ParseHeadersMaxICC(codestream, level, max)
+				if err != nil || !bytes.Equal(h.ICC, profile) {
+					t.Errorf("ParseHeadersMaxICC(%d) = %d bytes, %v; want the %d bytes of the profile", max, len(h.ICC), err, n)
+				}
+			}
+			for _, max := range []int{n - 1, 0, -1} {
+				var ue UnsupportedError
+				if _, err := ParseHeadersMaxICC(codestream, level, max); !errors.As(err, &ue) {
+					t.Errorf("ParseHeadersMaxICC(%d) = %v, want an UnsupportedError", max, err)
+				}
+			}
+			if h, err := ParseHeaders(codestream, level); err != nil || !bytes.Equal(h.ICC, profile) {
+				t.Errorf("ParseHeaders = %v", err)
+			}
+		})
 	}
 }

@@ -148,7 +148,7 @@ func TestWriteICC(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := newBitReader(w.b)
-			got := readICC(r)
+			got := readICC(r, maxICCSize)
 			if r.err != nil {
 				t.Fatal(r.err)
 			}

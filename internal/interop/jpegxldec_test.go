@@ -1,0 +1,370 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+//go:build interop
+
+package interop
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"manael.org/x/image/hdrpng"
+	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/jxl"
+	"manael.org/x/image/jpegxl"
+)
+
+// jpegxlSamples returns the samples of the pixel at (x, y) of m, an image
+// that jpegxl.Decode returns, as m's type holds them: red, green, blue
+// and alpha, grey in each of the first three for a greyscale image, and
+// their bit depth, 8 or 16.
+func jpegxlSamples(tb testing.TB, m image.Image, x, y int) ([4]int32, uint32) {
+	switch m := m.(type) {
+	case *image.Gray:
+		v := int32(m.GrayAt(x, y).Y)
+		return [4]int32{v, v, v, 0xff}, 8
+	case *image.Gray16:
+		v := int32(m.Gray16At(x, y).Y)
+		return [4]int32{v, v, v, 0xffff}, 16
+	case *image.RGBA:
+		c := m.RGBAAt(x, y)
+		return [4]int32{int32(c.R), int32(c.G), int32(c.B), int32(c.A)}, 8
+	case *image.NRGBA:
+		c := m.NRGBAAt(x, y)
+		return [4]int32{int32(c.R), int32(c.G), int32(c.B), int32(c.A)}, 8
+	case *image.RGBA64:
+		c := m.RGBA64At(x, y)
+		return [4]int32{int32(c.R), int32(c.G), int32(c.B), int32(c.A)}, 16
+	case *image.NRGBA64:
+		c := m.NRGBA64At(x, y)
+		return [4]int32{int32(c.R), int32(c.G), int32(c.B), int32(c.A)}, 16
+	}
+	tb.Fatalf("jpegxl.Decode returned an image of type %T", m)
+	return [4]int32{}, 0
+}
+
+// checkJPEGXLDecode decodes data, a file of headers h whose colour and
+// alpha channels are of 8 or 16 bits, with jpegxl.Decode, and compares
+// the image with the samples that djxl decodes, oriented as djxl orients
+// them: the colour within tolerance of djxl's samples rounded to the bit
+// depth of the image, and alpha exactly. Colour multiplied by alpha is
+// compared once clamped to the alpha, as jpegxl.Decode clamps it.
+// DecodeConfig, DecodeAll and image.Decode must agree with Decode.
+func checkJPEGXLDecode(t *testing.T, data []byte, h *jxl.Headers, tolerance int32) {
+	t.Helper()
+	m, err := jpegxl.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("jpegxl.Decode: %v", err)
+	}
+	c, err := jpegxl.DecodeConfig(bytes.NewReader(data))
+	if err != nil || c.Width != m.Bounds().Dx() || c.Height != m.Bounds().Dy() || c.ColorModel != m.ColorModel() {
+		t.Errorf("jpegxl.DecodeConfig = %+v, %v, for an image %T of %v", c, err, m, m.Bounds())
+	}
+	if _, format, err := image.Decode(bytes.NewReader(data)); err != nil || format != "jxl" {
+		t.Errorf("image.Decode: %q, %v", format, err)
+	}
+
+	ref := djxlNPY(t, data)
+	b := m.Bounds()
+	if ref.width != b.Dx() || ref.height != b.Dy() {
+		t.Fatalf("djxl decoded %d×%d, jpegxl.Decode %v", ref.width, ref.height, b)
+	}
+	numColor := 3
+	if h.Metadata.Color.ColorSpace == jxl.Gray {
+		numColor = 1
+	}
+	alpha, associated := -1, false
+	for i, e := range h.Metadata.ExtraChannels {
+		if e.Type == jxl.Alpha {
+			alpha, associated = numColor+i, e.AlphaAssociated
+			break
+		}
+	}
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			got, bits := jpegxlSamples(t, m, x, y)
+			px := ref.pix[(y*ref.width+x)*ref.channels:]
+			want := [4]int32{3: 1<<bits - 1}
+			if alpha >= 0 {
+				want[3] = jxlToInt(px[alpha], bits)
+			}
+			for k := range 3 {
+				want[k] = jxlToInt(px[min(k, numColor-1)], bits)
+				if associated {
+					want[k] = min(want[k], want[3])
+				}
+			}
+			for k := range 4 {
+				tol := tolerance
+				if k == 3 {
+					tol = 0
+				}
+				if d := got[k] - want[k]; d < -tol || d > tol {
+					t.Fatalf("pixel (%d, %d): %v, djxl %v", x, y, got, want)
+				}
+			}
+		}
+	}
+}
+
+// jpegxlLossyTolerance is the most that a colour sample that
+// jpegxl.Decode returns of a lossy file may differ from djxl's: 10^-4 of
+// the range, which the internal/jxl tests allow for the rounding of
+// float32, and 1 for rounding each to an integer.
+func jpegxlLossyTolerance(bits uint32) int32 {
+	return int32(float64(int(1)<<bits-1)*1e-4) + 1
+}
+
+// TestJPEGXLDecodeCjxl encodes every corpus image, and 16-bit copies of
+// those of at most 128 × 128 pixels, with cjxl losslessly, lossily as
+// VarDCT and as lossy Modular, and in a container, and checks the image
+// that jpegxl.Decode returns against djxl.
+func TestJPEGXLDecodeCjxl(t *testing.T) {
+	for _, c := range append(imagetest.Corpus(), jxlDeepImages()...) {
+		t.Run(c.Name, func(t *testing.T) {
+			t.Parallel()
+			in := inputPNG(t, c.Image)
+			for _, opts := range [][]string{{"-d", "0"}, {"-d", "1"}, {"-d", "1", "-m", "1"}, {"-d", "2", "-e", "3", "--container=1"}} {
+				data := cjxlEncode(t, t.TempDir(), in, opts...)
+				p, err := parseJXL(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tol := int32(0)
+				if opts[1] != "0" {
+					tol = jpegxlLossyTolerance(p.headers.Metadata.BitDepth.BitsPerSample)
+				}
+				t.Run(fmt.Sprint(opts), func(t *testing.T) { checkJPEGXLDecode(t, data, p.headers, tol) })
+			}
+		})
+	}
+}
+
+// jpegxlOriented returns a file of the samples that jpegxl.Encode codes
+// losslessly from m, with the orientation o in its image header.
+func jpegxlOriented(tb testing.TB, m image.Image, o uint32) ([]byte, *jxl.Headers) {
+	tb.Helper()
+	codestream, level, err := jxl.EncodeImageCodestream(m, nil, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	h, err := jxl.ParseHeaders(codestream, level)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	img, err := jxl.Decode(codestream, h, level)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	chans := make([]jxl.Channel, len(img.Channels))
+	for i, s := range img.Channels {
+		pix := make([]int32, len(s.Int))
+		for j, v := range s.Int {
+			pix[j] = int32(v)
+		}
+		chans[i] = jxl.Channel{Width: img.Width, Height: img.Height, Pix: pix}
+	}
+	h.Metadata.Orientation = o
+	if codestream, _, err = jxl.EncodeModular(h, chans, nil); err != nil {
+		tb.Fatal(err)
+	}
+	return codestream, h
+}
+
+// TestJPEGXLDecodeOrientation checks that jpegxl.Decode turns the image
+// by each orientation of the image header as djxl turns it, for an odd
+// size in greyscale and in colour with alpha.
+func TestJPEGXLDecodeOrientation(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		if c.Name != "odd-17x13" && c.Name != "alpha-ramp" && c.Name != "gradient-gray-vertical" {
+			continue
+		}
+		for o := uint32(1); o <= 8; o++ {
+			t.Run(fmt.Sprintf("%s/%d", c.Name, o), func(t *testing.T) {
+				data, h := jpegxlOriented(t, c.Image, o)
+				checkJPEGXLDecode(t, data, h, 0)
+			})
+		}
+	}
+}
+
+// TestJPEGXLDecodeAllCjxl checks the metadata that jpegxl.DecodeAll
+// returns of the files that cjxl writes: the Exif and XMP given to cjxl,
+// in boxes it does not compress, and an UnsupportedError for the boxes it
+// compresses by default, of which jpegxl.Decode still reads the image;
+// and the ICC profile that cjxl embeds, of a file that djxl decodes to
+// the samples that jpegxl.Decode returns.
+func TestJPEGXLDecodeAllCjxl(t *testing.T) {
+	src := imagetest.Corpus()[1].Image // photo-rgba
+	in := inputPNG(t, src)
+	dir := t.TempDir()
+	meta := jxlMetadata(t, dir)
+	exif := readFile(t, filepath.Join(dir, "exif.bin"))
+	xmp := readFile(t, filepath.Join(dir, "xmp.xml"))
+
+	plain := cjxlEncode(t, dir, in, append([]string{"-d", "1", "--compress_boxes=0"}, meta...)...)
+	a, err := jpegxl.DecodeAll(bytes.NewReader(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(a.Exif, exif) || !bytes.Equal(a.XMP, xmp) || a.ICCProfile != nil {
+		t.Errorf("DecodeAll returned ICC %q, Exif %q and XMP %q, want Exif %q and XMP %q", a.ICCProfile, a.Exif, a.XMP, exif, xmp)
+	}
+	p, err := parseJXL(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkJPEGXLDecode(t, plain, p.headers, jpegxlLossyTolerance(8))
+
+	compressed := cjxlEncode(t, dir, in, append([]string{"-d", "1"}, meta...)...)
+	var ue jpegxl.UnsupportedError
+	if _, err := jpegxl.DecodeAll(bytes.NewReader(compressed)); !errors.As(err, &ue) {
+		t.Errorf("DecodeAll of Brotli-compressed boxes: %v, want an UnsupportedError", err)
+	}
+	if _, err := jpegxl.Decode(bytes.NewReader(compressed)); err != nil {
+		t.Errorf("Decode of a file with Brotli-compressed boxes: %v", err)
+	}
+
+	// cjxl takes an ICC profile for a PPM file, but refuses the
+	// greyscale profile of djxl for a PGM file, so only the colour
+	// profile is checked here; TestJPEGXLEncodeMetadata checks the other.
+	profile := jpegxlProfiles(t)["display-p3"]
+	dir = t.TempDir()
+	writeFile(t, dir, "profile.icc", profile)
+	writeFile(t, dir, "in.ppm", ppm(src))
+	cjxl.run(t, dir, "--quiet", "-d", "0", "-x", "icc_pathname=profile.icc", "in.ppm", "out.jxl")
+	data := readFile(t, filepath.Join(dir, "out.jxl"))
+	if a, err = jpegxl.DecodeAll(bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(a.ICCProfile, profile) {
+		t.Errorf("DecodeAll returned an ICC profile of %d bytes, want the %d bytes given to cjxl", len(a.ICCProfile), len(profile))
+	}
+	if p, err = parseJXL(data); err != nil {
+		t.Fatal(err)
+	}
+	checkJPEGXLDecode(t, data, p.headers, 0)
+}
+
+// ppm returns m as a binary PPM file of its 8-bit samples, a format for
+// which cjxl takes an ICC profile.
+func ppm(m image.Image) []byte {
+	b := m.Bounds()
+	out := fmt.Appendf(nil, "P6\n%d %d\n255\n", b.Dx(), b.Dy())
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := color.NRGBAModel.Convert(m.At(x, y)).(color.NRGBA)
+			out = append(out, c.R, c.G, c.B)
+		}
+	}
+	return out
+}
+
+// jpegxlProfiles returns ICC profiles that djxl writes for the colour
+// encodings that cjxl keeps from PNG files: Display P3, from the colour
+// cases of TestJXLCjxlColor, and greyscale sRGB, from a greyscale PNG
+// file.
+func jpegxlProfiles(tb testing.TB) map[string][]byte {
+	tb.Helper()
+	profiles := map[string][]byte{}
+	for _, cc := range jxlColorCases {
+		if cc.name != "display-p3" {
+			continue
+		}
+		var buf bytes.Buffer
+		if err := hdrpng.Encode(&buf, &hdrpng.Image{Pixels: imagetest.Corpus()[1].Image, Color: cc.color}, nil); err != nil {
+			tb.Fatal(err)
+		}
+		profiles[cc.name] = djxlProfile(tb, cjxlEncode(tb, tb.TempDir(), buf.Bytes(), "-d", "1"))
+	}
+	profiles["gray"] = djxlProfile(tb, cjxlEncode(tb, tb.TempDir(), inputPNG(tb, imagetest.Corpus()[3].Image), "-d", "1"))
+	return profiles
+}
+
+// djxlProfile returns the ICC profile that djxl writes for the colour
+// encoding of data.
+func djxlProfile(tb testing.TB, data []byte) []byte {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeFile(tb, dir, "in.jxl", data)
+	djxl.run(tb, dir, "--quiet", "--icc_out=profile.icc", "in.jxl", "out.png")
+	return readFile(tb, filepath.Join(dir, "profile.icc"))
+}
+
+// TestJPEGXLDecodeAllocations checks the allocations that the package
+// documentation gives for jpegxl.Decode on the files that cjxl and
+// jpegxl.Encode write: at most 160 bytes per pixel and 1 MiB besides
+// twice the file, for every corpus image, the 16-bit copies of the small
+// ones, and 16-bit copies of the photograph with and without alpha,
+// lossy and lossless, with an LF frame, progressive and lossy Modular.
+func TestJPEGXLDecodeAllocations(t *testing.T) {
+	cases := append(imagetest.Corpus(), jxlDeepImages()...)
+	photo := imagetest.Corpus()[0].Image
+	b := photo.Bounds()
+	for _, alpha := range []bool{false, true} {
+		m := image.NewNRGBA64(b)
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				r, g, bl, _ := photo.At(x, y).RGBA()
+				a := uint16(0xffff)
+				if alpha {
+					a = uint16(x*97 + y)
+				}
+				m.SetNRGBA64(x, y, color.NRGBA64{uint16(r) ^ uint16(x&0xff), uint16(g) ^ uint16(y&0xff), uint16(bl), a})
+			}
+		}
+		cases = append(cases, imagetest.Case{Name: fmt.Sprintf("photo-16-alpha-%v", alpha), Image: m})
+	}
+	for _, c := range cases {
+		in := inputPNG(t, c.Image)
+		var files [][]byte
+		for _, opts := range [][]string{{"-d", "1"}, {"-d", "0"}, {"-d", "1", "-p"}, {"-d", "1", "--progressive_dc=1"}, {"-d", "2", "-m", "1"}} {
+			files = append(files, cjxlEncode(t, t.TempDir(), in, opts...))
+		}
+		for _, o := range []*jpegxl.Options{nil, {Lossless: true}} {
+			var buf bytes.Buffer
+			if err := jpegxl.Encode(&buf, c.Image, o); err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, buf.Bytes())
+		}
+		pixels := uint64(c.Image.Bounds().Dx() * c.Image.Bounds().Dy())
+		for i, data := range files {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := jpegxl.Decode(bytes.NewReader(data))
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatalf("%s, file %d: %v", c.Name, i, err)
+			}
+			n := after.TotalAlloc - before.TotalAlloc
+			if limit := 160*pixels + 1<<20 + 2*uint64(len(data)); n > limit {
+				t.Errorf("%s, file %d: jpegxl.Decode allocated %d bytes, more than %d", c.Name, i, n, limit)
+			}
+		}
+	}
+}

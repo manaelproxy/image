@@ -59,7 +59,7 @@ func writeICC(w *bitWriter, profile []byte) error {
 	s.u64(uint64(len(enc)))
 	// The contexts are those of the ICC stream: this cannot fail.
 	_ = writeEntropyStream(&s, iccContexts, syms, entropyOptions{lz77: true})
-	if got := readICC(newBitReader(s.b)); !bytes.Equal(got, profile) {
+	if got := readICC(newBitReader(s.b), maxICCSize); !bytes.Equal(got, profile) {
 		s = bitWriter{}
 		s.u64(uint64(len(enc)))
 		writeFlatStream(&s, iccContexts, enc)

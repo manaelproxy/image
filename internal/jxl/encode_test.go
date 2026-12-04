@@ -666,3 +666,67 @@ func TestEncodeLossyImageErrors(t *testing.T) {
 		}
 	}
 }
+
+// TestEncodeImageCodestreamICC checks that EncodeImageCodestream embeds
+// the ICC profile it is given, which ParseHeaders reads back, codes the
+// samples as they are, and takes greyscale from the colour model of the
+// image rather than from its pixels; and that without a profile it
+// returns the codestream that EncodeImage writes.
+func TestEncodeImageCodestreamICC(t *testing.T) {
+	profile := []byte("an ICC profile, which the encoder does not parse")
+	grey := image.NewGray(image.Rect(2, 3, 13, 10))
+	for i := range grey.Pix {
+		grey.Pix[i] = uint8(i * 5)
+	}
+	// The same grey pixels in an image whose colour model is not
+	// greyscale.
+	rgba := image.NewRGBA(grey.Rect)
+	for i, v := range grey.Pix {
+		copy(rgba.Pix[4*i:], []uint8{v, v, v, 0xff})
+	}
+	for _, c := range []struct {
+		name  string
+		m     image.Image
+		space ColorSpace
+	}{
+		{"gray", grey, Gray},
+		{"rgba", rgba, RGB},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			codestream, level, err := EncodeImageCodestream(c.m, profile, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := ParseHeaders(codestream, level)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if col := h.Metadata.Color; !col.WantICC || col.ColorSpace != c.space || !bytes.Equal(h.ICC, profile) {
+				t.Errorf("colour encoding %+v with a profile of %d bytes, want the profile in colour space %d", col, len(h.ICC), c.space)
+			}
+			img, err := Decode(codestream, h, level)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, ch := range img.Channels {
+				for j, v := range ch.Int {
+					if v != uint16(grey.Pix[j]) {
+						t.Fatalf("channel %d, sample %d: %d, want %d", i, j, v, grey.Pix[j])
+					}
+				}
+			}
+
+			plain, _, err := EncodeImageCodestream(c.m, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			if err := EncodeImage(&buf, c.m, nil); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(plain, buf.Bytes()) {
+				t.Error("EncodeImageCodestream without a profile differs from EncodeImage")
+			}
+		})
+	}
+}

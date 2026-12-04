@@ -873,7 +873,13 @@
 // The conversion allocates 16 bytes for each pixel, the channels that
 // EncodeModular is given, and returns an UnsupportedError for an image
 // beyond the size that level 5 allows or of more bytes than an int
-// counts.
+// counts. EncodeImageCodestream returns the codestream and its level
+// without the container, and embeds an ICC profile that it is given as
+// the colour encoding of the headers in place of sRGB; the image is then
+// coded in greyscale exactly when its colour model is color.GrayModel or
+// color.Gray16Model, so that the profile matches the colour space coded.
+// EncodeLossyImageCodestream does the same for EncodeLossyImage, without
+// a profile.
 //
 // # Lossy image encoding
 //
