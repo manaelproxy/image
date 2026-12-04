@@ -218,6 +218,47 @@ The encoder writes the colour chunks as they are given between the `IHDR` chunk 
 
 The decoder and the encoder are checked against FFmpeg's `png` encoder and decoder, and the decoder also against `avifdec`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
+### JPEG XL
+
+JPEG XL is being written in `internal/jxl` and has no package yet, so nothing in this section can be imported. Its two encoders of still images are measured here so that what a package will offer is known, and so that later work knows what is left: `jxl.EncodeImage` codes an image losslessly as one Modular frame, and `jxl.EncodeLossyImage` codes it lossily as one VarDCT frame in XYB, with any alpha coded losslessly.
+
+#### Compression
+
+The encoders were measured against `cjxl` from libjxl 0.13.0, the pinned reference, on 3 December 2026, over the 14 images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 13 generated images of at most 256 × 192. `cjxl` runs at its default effort, 7, and at effort 3, on one thread (`--num_threads=0`), as the encoders, which use one goroutine, run. Each figure is that of the encoder divided by that of `cjxl`, so 1.10 means 10% larger or slower.
+
+| Relative to `cjxl`                             | Lossless, `-e 7` | Lossless, `-e 3` | Lossy, `-e 7` | Lossy, `-e 3` |
+| ---------------------------------------------- | ---------------- | ---------------- | ------------- | ------------- |
+| Size, geometric mean of the corpus             | 0.88             | 0.56             | 1.15          | 0.83          |
+| Size, geometric mean without the gradients     | 1.09             | 0.87             | 1.18          | 0.90          |
+| Size, photograph                               | 1.05             | 0.98             | 1.15          | 1.07          |
+| Encode time, total of the corpus               | 11               | 46               | 2.0           | 6.1           |
+| Encode time, photograph                        | 8.6              | 54               | 2.1           | 10            |
+| Peak memory, photograph                        | 4.7              | 5.4              | 1.8           | 2.5           |
+
+- **Size** comes from `BenchmarkJXLSize`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes. Lossless files are compared with `cjxl -d 0` given the same samples. Lossy files are compared at equal SSIM, over the range of SSIM that both encoders reach as `Quality` and `-q` run from 5 to 100.
+
+  The four gradients move the mean over the corpus more than the other images do, so the table also gives it without them. Losslessly, the encoder codes them in 0.34 to 1.06 times the size of `cjxl` at effort 7 and 0.04 to 0.55 times at effort 3. Lossily, they range from 0.38 to 3.1 times the size at effort 7 and from 0.36 to 0.90 times at effort 3.
+
+  Losslessly, the photographs and the images with graded alpha are 0.87 to 1.06 times the size of `cjxl` at effort 7, and the two illustrations and the image with binary alpha 1.24 to 1.37 times. At effort 3, all of them are 0.41 to 1.02 times.
+
+  Lossily, the photographs are 1.15 to 1.25 times the size of `cjxl` at effort 7, the illustrations 1.02 and 1.09 times, and the images with alpha 1.06 to 1.57 times. At effort 3, the same images are 0.69 to 1.07 times.
+
+  SSIM is the only measure of quality taken, and it is computed on luma, so the ratio at equal PSNR, with the chroma weighed, or by a perceptual metric such as the Butteraugli distance that `cjxl` aims at, is not known.
+- **Encode time** is the median of six runs of `BenchmarkJXLEncode` on an Intel Core Ultra 5 125H. Lossy figures are at quality 75; over the corpus, quality 50 takes 1.9 times as long as `cjxl` at effort 7 and 6.2 times as at effort 3, and quality 90 2.4 and 6.9 times. The time of `cjxl` is that of its whole process, including starting it and reading a PAM file, so the ratios understate the difference, most for the small generated images.
+- **Peak memory** is the peak resident set size of a process that reads the PNG file of the photograph and encodes it once, measured outside the benchmarks: 131 MiB losslessly, against 28 MiB for `cjxl` at effort 7 and 24 MiB at effort 3, and 60 MiB at quality 75, against 33 MiB and 24 MiB. A process that only reads the PNG file peaks at 5 MiB. `BenchmarkJXLEncode` reports the bytes allocated per encode instead, 534 MiB losslessly and 89 MiB at quality 75 for the photograph, which is the figure a change to an encoder reports.
+
+Where the encoders fall behind, and the time and memory they take, follow from choices the project makes on purpose:
+
+- **Coding tools that [PATENTS.md](PATENTS.md) leaves out.** The lossy encoder writes no AFV varblocks and no transforms smaller than 8 × 8 or larger than 32 × 32, gives every varblock of a frame the same quantisation instead of an adaptive quantisation field, codes no patches, and asks for neither of the restoration filters, the edge-preserving filter and the Gabor-like transform.
+
+  At its default effort, `cjxl` coded the photograph with AFV varblocks, the identity transform and DCTs of 2 × 2, 4 × 8 and up to 64 × 64, an adaptive quantisation field and both filters, and at quality 50 with patches too. At effort 3 it coded it with DCT8 alone and one quantisation for the frame, which the encoder has too, and with the edge-preserving filter, which it does not. Turned off in `cjxl`, the restoration filters make its files 4% larger at effort 3 at equal SSIM, over the corpus without the gradients, and the same size at effort 7; on the photograph, 3% larger at effort 3 and 8% at effort 7.
+
+  The lossless encoder takes its MA trees from a fixed set in the code and keeps the one that makes each stream smallest, instead of learning a tree from the image as `cjxl` does. It codes the indices of a palette in a context of their own, whatever the indices around them. The illustrations and the image with binary alpha are coded with a palette, so nearly all of their streams are indices, whose contexts no choice of a fixed tree changes, and no fixed tree tried brought them closer to `cjxl`.
+
+  PATENTS.md records, for each of these tools, the claims that it may meet, and adds one only after they are compared again.
+- **Compression and maintainability come before peak speed.** The choices of each encoder are made by trying every candidate and keeping the smallest or the one of least rate-distortion cost, not by detecting what the image holds. The Modular encoder compares each RCT of a fixed set by the exact size of the stream, and each palette and fixed tree by the exact size with every tree, which builds an entropy code for each candidate: on the photograph that takes about 80% of the time of a lossless encode, and those codes and the channels of each RCT tried are about half of what it allocates. The VarDCT encoder tries every partition of each 32 × 32 area into varblocks. Neither offers a setting that trades size for speed, as the effort of `cjxl` does.
+- **No handwritten assembly or experimental SIMD.** The encoders are scalar, portable Go, whereas libjxl has SIMD versions of its inner loops. Part of the difference in time is that, and it is not meant to be closed until a stable, portable SIMD API exists in Go, which [#17](https://github.com/manaelproxy/image/issues/17) waits for.
+
 ### Limitations
 
 - `Decode` and `DecodeConfig` reject animated WebP and AVIF image sequences with an unsupported-feature error rather than decode them as their first frame, so callers can tell them apart from a still image. Animated WebP is decoded by `webp.DecodeAll` instead, and AVIF image sequences by `avif.DecodeAll`.
