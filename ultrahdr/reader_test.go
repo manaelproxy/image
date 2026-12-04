@@ -243,7 +243,7 @@ func TestDecodeAllPrecedence(t *testing.T) {
 		// The backward direction is what the preferred metadata says of
 		// the gain map, so the XMP metadata must not be used instead.
 		iso := imagetest.ISO21496(fixture(&testMetadata), true)
-		iso[4] |= isoBackwardDirection
+		iso[4] |= gainmap.ISOBackwardDirection
 		m, err := DecodeAll(bytes.NewReader(both(iso).Assemble()))
 		if err != nil {
 			t.Fatal(err)
@@ -423,7 +423,7 @@ func TestDecodeAllGainMapErrors(t *testing.T) {
 		{"malformed-xml", xmpWith(func(s string) string { return s[:len(s)/2] }), format},
 		{"iso-backward", func() []byte {
 			u := isoFile(t, &testMetadata)
-			u.GainMapISO[4] |= isoBackwardDirection
+			u.GainMapISO[4] |= gainmap.ISOBackwardDirection
 			return u.Assemble()
 		}(), unsupported},
 		{"iso-zero-denominator", func() []byte {

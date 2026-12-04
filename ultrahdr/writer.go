@@ -199,7 +199,7 @@ func encode(m *Image, o *Options) ([]byte, error) {
 	if err := checkColour(m); err != nil {
 		return nil, err
 	}
-	var iso isoFractions
+	var iso gainmap.ISOFractions
 	if m.GainMap == nil {
 		if m.Metadata != nil {
 			return nil, FormatError("metadata without a gain map")
@@ -219,12 +219,12 @@ func encode(m *Image, o *Options) ([]byte, error) {
 		if err := md.Validate(); err != nil {
 			return nil, publicError(err)
 		}
-		if iso, err = toISO(&md); err != nil {
-			return nil, err
+		if iso, err = gainmap.ToISO(&md); err != nil {
+			return nil, publicError(err)
 		}
 		// The rounding to fractions must not make the metadata invalid,
 		// for example by making HDRCapacityMax equal HDRCapacityMin.
-		rounded := iso.metadata()
+		rounded := iso.Metadata()
 		if err := rounded.Validate(); err != nil {
 			return nil, publicError(err)
 		}
@@ -254,11 +254,11 @@ func encode(m *Image, o *Options) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	md := iso.metadata()
+	md := iso.Metadata()
 	var gainMap []byte
 	gainMap = append(gainMap, gm[:2]...)
 	gainMap = appendSegment(gainMap, markerAPP1, xmpNamespace, gainMapXMP(&md))
-	gainMap = appendSegment(gainMap, markerAPP2, isoNamespace, appendISO(nil, &iso))
+	gainMap = appendSegment(gainMap, markerAPP2, isoNamespace, gainmap.AppendISO(nil, &iso))
 	gainMap = append(gainMap, gm[2:]...)
 
 	var p []byte

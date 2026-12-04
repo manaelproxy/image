@@ -323,19 +323,19 @@ func describesGainMap(img *jpegImage) bool {
 func gainMapMetadata(img *jpegImage) (gainmap.Metadata, bool, error) {
 	var isoErr error
 	if img.iso != nil {
-		m, err := parseISO(img.iso)
+		m, _, err := gainmap.ParseISO(img.iso)
 		if err == nil {
-			return m.md, m.useBaseColorSpace, nil
+			return m.Metadata, m.UseBaseColorSpace, nil
 		}
 		// Only a minimum version that the package does not read falls
 		// back to XMP: that metadata is of a form the package cannot
 		// interpret, whereas any other error, such as the backward
 		// direction, is what the preferred metadata says of this gain
 		// map, which the XMP metadata then must not override.
-		if minVersion, _, _ := isoVersion(img.iso); minVersion == 0 || img.xmp == nil {
-			return m.md, false, publicError(err)
+		if minVersion, _, _ := gainmap.ISOVersion(img.iso); minVersion == 0 || img.xmp == nil {
+			return m.Metadata, false, publicError(err)
 		}
-		isoErr = err
+		isoErr = publicError(err)
 	}
 	if img.xmp == nil {
 		return gainmap.Metadata{}, false, FormatError("the gain map image has no gain map metadata")

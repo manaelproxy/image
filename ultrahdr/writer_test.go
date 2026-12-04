@@ -176,14 +176,14 @@ func TestEncodeAll(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fromISO, err := parseISO(gm.iso)
+			fromISO, _, err := gainmap.ParseISO(gm.iso)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if fromXMP != fromISO.md || !fromISO.useBaseColorSpace {
+			if fromXMP != fromISO.Metadata || !fromISO.UseBaseColorSpace {
 				t.Errorf("XMP metadata %+v, ISO 21496-1 metadata %+v", fromXMP, fromISO)
 			}
-			if minV, writerV, err := isoVersion(primary.iso); err != nil || minV != 0 || writerV != 0 || len(primary.iso) != 4 {
+			if minV, writerV, err := gainmap.ISOVersion(primary.iso); err != nil || minV != 0 || writerV != 0 || len(primary.iso) != 4 {
 				t.Errorf("primary ISO 21496-1 payload % x", primary.iso)
 			}
 			pp, err := parseXMP(primary.xmp)

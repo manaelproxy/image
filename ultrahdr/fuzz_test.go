@@ -270,9 +270,9 @@ func checkReencode(t *testing.T, m *Image) {
 	fits := !bb.Empty()
 	if fits && m.Metadata != nil {
 		md := m.Metadata.internal()
-		iso, err := toISO(&md)
+		iso, err := gainmap.ToISO(&md)
 		if err == nil {
-			want = iso.metadata()
+			want = iso.Metadata()
 			err = want.Validate()
 		}
 		fits = err == nil
@@ -540,54 +540,30 @@ func FuzzParseXMP(f *testing.F) {
 	})
 }
 
-// FuzzParseISO checks that parseISO returns a FormatError or an
-// UnsupportedError for arbitrary bytes, or valid metadata, which toISO
-// holds exactly, since the nearest fraction to each value is the one it
-// was read from, and which appendISO and gainMapXMP write as ISO 21496-1
-// and XMP metadata that are read as the same, so that an Image that
-// DecodeAll reads from ISO 21496-1 metadata is written again with the
-// metadata it had, in both kinds.
-func FuzzParseISO(f *testing.F) {
-	f.Add([]byte{0, 0, 0, 0})
+// FuzzISOAsXMP checks that metadata that gainmap.ParseISO reads from
+// arbitrary bytes, which internal/gainmap fuzzes on its own, is written by
+// gainMapXMP as XMP metadata that is read as the same, so that an Image
+// that DecodeAll reads from ISO 21496-1 metadata is written again with the
+// metadata it had in both kinds.
+func FuzzISOAsXMP(f *testing.F) {
 	f.Add(imagetest.ISO21496(fixture(&testMetadata), true))
 	f.Add(imagetest.ISO21496(fixture(&perChannelMetadata), false))
-	fr, err := toISO(&perChannelMetadata)
+	fr, err := gainmap.ToISO(&perChannelMetadata)
 	if err != nil {
 		f.Fatal(err)
 	}
-	f.Add(appendISO(nil, &fr))
-	// A common denominator of 4, and the backward direction.
-	common := []byte{0, 0, 0, 0, isoCommonDenominator, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 12, 0xff, 0xff, 0xff, 0xfe, 0, 0, 0, 10, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1}
-	f.Add(common)
-	f.Add(append(common[:4:4], append([]byte{common[4] | isoBackwardDirection}, common[5:]...)...))
+	f.Add(gainmap.AppendISO(nil, &fr))
 	f.Fuzz(func(t *testing.T, b []byte) {
-		m, err := parseISO(b)
+		m, _, err := gainmap.ParseISO(b)
 		if err != nil {
-			if !isDocumented(err) {
-				t.Fatalf("undocumented error %v (%T)", err, err)
-			}
 			return
 		}
-		if err := m.md.Validate(); err != nil {
-			t.Fatalf("metadata %+v: %v", m.md, err)
-		}
-		fr, err := toISO(&m.md)
+		p, err := parseXMP(gainMapXMP(&m.Metadata))
 		if err != nil {
-			t.Fatalf("toISO(%+v): %v", m.md, err)
+			t.Fatalf("gainMapXMP(%+v): %v", m.Metadata, err)
 		}
-		if got := fr.metadata(); got != m.md {
-			t.Fatalf("metadata %+v rounded to fractions as %+v", m.md, got)
-		}
-		again, err := parseISO(appendISO(nil, &fr))
-		if err != nil || again.md != m.md || !again.useBaseColorSpace {
-			t.Fatalf("metadata %+v written by appendISO is read as %+v (%v)", m.md, again, err)
-		}
-		p, err := parseXMP(gainMapXMP(&m.md))
-		if err != nil {
-			t.Fatalf("gainMapXMP(%+v): %v", m.md, err)
-		}
-		if got, err := p.metadata(); err != nil || got != m.md {
-			t.Fatalf("metadata %+v written by gainMapXMP is read as %+v (%v)", m.md, got, err)
+		if got, err := p.metadata(); err != nil || got != m.Metadata {
+			t.Fatalf("metadata %+v written by gainMapXMP is read as %+v (%v)", m.Metadata, got, err)
 		}
 	})
 }
