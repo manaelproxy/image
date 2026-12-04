@@ -91,7 +91,6 @@ func (e *encoder) check() error {
 	if len(j.Components) < 1 || len(j.Components) > 4 {
 		return FormatError("frame of a wrong number of components")
 	}
-	mx, my, _, _ := mcus(j.Width, j.Height, j.Components)
 	for i, c := range j.Components {
 		if c.ID < 0 || c.ID > 255 || c.H < 1 || c.H > 4 || c.V < 1 || c.V > 4 || c.Tq < 0 || c.Tq > 3 {
 			return FormatError("component parameters out of range")
@@ -101,6 +100,11 @@ func (e *encoder) check() error {
 				return FormatError("two components of the same identifier")
 			}
 		}
+	}
+	// The sampling factors are checked before they size the MCUs, so
+	// that none can overflow 8·Hmax.
+	mx, my, _, _ := mcus(j.Width, j.Height, j.Components)
+	for _, c := range j.Components {
 		if c.BlocksX != mx*c.H || c.BlocksY != my*c.V || len(c.Coeffs) != c.BlocksX*c.BlocksY*64 {
 			return FormatError("component of the wrong number of blocks")
 		}

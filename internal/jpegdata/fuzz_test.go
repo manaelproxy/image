@@ -23,6 +23,7 @@ package jpegdata
 import (
 	"bytes"
 	"errors"
+	"math"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -118,6 +119,9 @@ func mutate(j *JPEG, op byte, a, b int) {
 		j.Height = ab
 	case 2:
 		c.H, c.V = b%6, a%6
+		if a%7 == 0 {
+			c.H = math.MaxInt>>(b%4) + 1
+		}
 	case 3:
 		c.BlocksX += int(int8(b))
 	case 4:

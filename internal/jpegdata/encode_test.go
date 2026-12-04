@@ -369,6 +369,8 @@ func TestEncodeInvalid(t *testing.T) {
 		{"blocks", func(k *JPEG) { k.Components[0].BlocksX++ }},
 		{"coefficients", func(k *JPEG) { k.Components[1].Coeffs = k.Components[1].Coeffs[1:] }},
 		{"sampling", func(k *JPEG) { k.Components[1].H = 5 }},
+		{"sampling that overflows the MCU width", func(k *JPEG) { k.Components[1].H = math.MaxInt>>2 + 1 }},
+		{"sampling that overflows the MCU height", func(k *JPEG) { k.Components[0].V = math.MaxInt>>2 + 1 }},
 		{"identifier", func(k *JPEG) { k.Components[1].ID = k.Components[0].ID }},
 		{"scan component", func(k *JPEG) { k.Scans[0].Components = []ScanComponent{{Component: 3}} }},
 		{"scan table", func(k *JPEG) { k.Scans[1].Components = []ScanComponent{{Component: 0, Ta: 2}} }},
