@@ -118,6 +118,66 @@ func Example_untrustedInput() {
 	// Output: *image.Gray (0,0)-(40,30)
 }
 
+// A program that decodes untrusted image sequences checks what
+// DecodeAllConfig reports before DecodeAll decodes any frame, since a
+// sample of a few bytes can show a whole frame again. DecodeAll holds
+// every frame it returns, at most 10 bytes per pixel of the frames
+// together and 512 bytes for each frame, and while it decodes them at
+// most 112 bytes for each pixel of one frame with its sides rounded up to
+// multiples of 128, for the reference frames and the decoding of a
+// frame of each track, and 5.5 MiB more, besides the file and the copies
+// of its data, so twice the bytes it reads. The frames of a sequence are
+// of the size of Config; the frame of a still file may be larger than
+// its image, which Config describes, so the program asks
+// DecodeFrameConfig for it, which returns an UnsupportedError for a
+// sequence. The checks are divisions, so that no product overflows an
+// int of 32 bits. DecodeAllConfig reads the file to its end, so the
+// bytes it reads are kept and read again by DecodeFrameConfig and
+// DecodeAll, and the input is not read twice.
+func Example_untrustedSequence() {
+	const (
+		maxBytes   = 8 << 20   // 8 MiB of compressed data
+		maxMemory  = 512 << 20 // 512 MiB for DecodeAll besides 2 × maxBytes
+		perPixel   = 10        // the most DecodeAll holds per pixel of every frame
+		perFrame   = 512       // and per frame
+		perRounded = 112       // and per rounded pixel of one frame
+		fixed      = 11 << 19  // and besides, 5.5 MiB
+	)
+	file, err := os.ReadFile("testdata/sequence-alpha.avif")
+	if err != nil {
+		log.Fatal(err)
+	}
+	upload := bytes.NewReader(file) // stands for a request body or a file
+
+	r := io.LimitReader(upload, maxBytes)
+	var head bytes.Buffer
+	c, err := avif.DecodeAllConfig(io.TeeReader(r, &head))
+	if err != nil {
+		log.Fatal(err)
+	}
+	w, h := c.Config.Width, c.Config.Height
+	if fc, err := avif.DecodeFrameConfig(bytes.NewReader(head.Bytes())); err == nil {
+		w, h = fc.Width, fc.Height
+	}
+	w, h = (w+127)&^127, (h+127)&^127
+	budget := maxMemory - fixed
+	if w > budget/perRounded/h {
+		log.Fatalf("frames of %dx%d pixels are over the limit", c.Config.Width, c.Config.Height)
+	}
+	budget -= perRounded * w * h
+	if c.Frames > budget/perFrame || c.FramePixels > (budget-perFrame*c.Frames)/perPixel {
+		log.Fatalf("%d frames of %d pixels together are over the limit", c.Frames, c.FramePixels)
+	}
+	// A file larger than maxBytes is cut short by the LimitReader, and
+	// DecodeAllConfig returns an error for it.
+	a, err := avif.DecodeAll(io.MultiReader(&head, r))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(c.Frames, c.FramePixels, len(a.Frames), a.Config.Width, a.Config.Height)
+	// Output: 4 24576 4 96 64
+}
+
 // DecodeHDR reads an image of the PQ or HLG transfer characteristics,
 // which Decode rejects, with its colour description and HDR metadata.
 // DecodeHDRConfig reports the size of the frame first, which a program

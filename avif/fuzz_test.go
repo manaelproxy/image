@@ -397,41 +397,46 @@ func FuzzDecode(f *testing.F) {
 	})
 }
 
-// maxFuzzSequencePixels is the most pixels of all the frames of an image
-// sequence together that FuzzDecodeAll decodes, so that a small input of
-// many samples cannot make an iteration take seconds.
+// maxFuzzSequencePixels is the most pixels of all the frames of a file of
+// more than one frame together that FuzzDecodeAll decodes, so that a small
+// input of many samples cannot make an iteration take seconds.
 const maxFuzzSequencePixels = 1 << 18
 
 // FuzzDecodeAll decodes arbitrary bytes, starting from the fixtures, the
 // image sequences under testdata and the files that Encode writes, and
-// checks that DecodeAll returns without a panic, only a FormatError, an
-// UnsupportedError or io.ErrUnexpectedEOF, and metadata that is nil or
-// of 1 byte to 16 MiB. For a still file that Decode reads, it must
-// return the image that Decode returns as one frame, played once, or fail
-// on the metadata alone; where Decode fails other than with an
+// checks that DecodeAll and DecodeAllConfig return without a panic, only a
+// FormatError, an UnsupportedError or io.ErrUnexpectedEOF, and DecodeAll
+// metadata that is nil or of 1 byte to 16 MiB. DecodeAllConfig must return
+// the error that DecodeAll returns, or describe what it returns, and only
+// files within a pixel budget, which DecodeAllConfig reports, are decoded,
+// as a caller with a budget checks it. For a still file that Decode reads,
+// it must return the image that Decode returns as one frame, played once,
+// or fail on the metadata alone; where Decode fails other than with an
 // UnsupportedError, as it does for every image sequence, DecodeAll must
-// fail too. Each frame of a sequence must be of the size and colour
-// model of the Animation's Config, with bounds at the origin.
+// fail too. Each frame of a sequence must be of the size and colour model
+// of the Animation's Config, with bounds at the origin.
 func FuzzDecodeAll(f *testing.F) {
 	addDecodeSeeds(f)
 	for _, fx := range sequenceFixtures {
 		f.Add(readFixture(f, fx.name))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		// A caller with a budget checks the size of the frames before
-		// it decodes them, as DecodeFrameConfig reports it for a still
-		// file and the sample tables give it for a sequence.
-		if h, err := heif.Read(bytes.NewReader(data), heif.WithSequence); err == nil {
-			if s := h.Sequence; s != nil {
-				if uint64(len(s.Color.Samples))*uint64(s.Color.Width)*uint64(s.Color.Height) > maxFuzzSequencePixels {
-					return
-				}
-			} else if fc, err := DecodeFrameConfig(bytes.NewReader(data)); err == nil && fc.Width*fc.Height > maxFuzzPixels {
-				return
-			}
+		// A caller with a budget checks the frames that DecodeAllConfig
+		// reports before it decodes them.
+		c, cerr := DecodeAllConfig(bytes.NewReader(data))
+		checkDecodeError(t, "DecodeAllConfig", cerr)
+		limit := maxFuzzSequencePixels
+		if c.Frames == 1 {
+			limit = maxFuzzPixels
+		}
+		if cerr == nil && c.FramePixels > limit {
+			return
 		}
 		a, allErr := DecodeAll(bytes.NewReader(data))
 		checkDecodeError(t, "DecodeAll", allErr)
+		if cerr != nil && allErr != cerr {
+			t.Fatalf("DecodeAllConfig: %v, but DecodeAll: %v", cerr, allErr)
+		}
 		m, err := Decode(bytes.NewReader(data))
 		checkDecodeError(t, "Decode", err)
 		var ue UnsupportedError
@@ -440,6 +445,9 @@ func FuzzDecodeAll(f *testing.F) {
 		}
 		if allErr != nil {
 			return
+		}
+		if want := allConfigOf(data, a); c != want {
+			t.Fatalf("DecodeAllConfig = %+v, but DecodeAll returned %+v", c, want)
 		}
 		for _, md := range [][]byte{a.ICCProfile, a.Exif, a.XMP} {
 			if md != nil && (len(md) == 0 || len(md) > 1<<24) {

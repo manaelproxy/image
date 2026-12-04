@@ -98,8 +98,10 @@ func (m *Image) Decode() (*ycbcr.Planes, error) {
 // temporal unit with a sequence header and a key frame.
 //
 // It keeps up to eight reference frames, each of the samples of its
-// frame, two bytes for each, and what Section 7.20 saves with them, and
-// decodes each frame as Decode does.
+// frame, two bytes for each, and what Section 7.20 saves with them, at
+// most 4 bytes for each luma sample of the frame with its sides rounded
+// up to multiples of 128 and 32 KiB more, and decodes each frame as
+// Decode does, allocating at most what Decode allocates for it.
 type Stream struct {
 	d streamDecoder
 }
@@ -116,6 +118,22 @@ type Stream struct {
 // what s decodes is unspecified.
 func (s *Stream) Decode(data []byte) ([]*ycbcr.Planes, error) {
 	return s.d.decodeTemporalUnit(data)
+}
+
+// DecodeSample decodes the next temporal unit, data, as Decode does, and
+// returns the one frame that it outputs, as AV1-ISOBMFF Section 2.4
+// requires of a sample of an AV1 track, a temporal unit of which one
+// frame is presented. A unit whose frame headers show no frame returns a
+// FormatError, and one whose headers show more than one an
+// UnsupportedError, once its headers are parsed and before any of its
+// tiles is decoded, so that decoding a unit outputs, and holds, no more
+// than one frame however many frame headers it repeats.
+func (s *Stream) DecodeSample(data []byte) (*ycbcr.Planes, error) {
+	out, err := s.d.decodeUnit(data, true)
+	if err != nil {
+		return nil, err
+	}
+	return out[0], nil
 }
 
 // Sequence returns the sequence header in force, that of the last

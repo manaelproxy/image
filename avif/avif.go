@@ -82,6 +82,27 @@ type Animation struct {
 	XMP        []byte
 }
 
+// AnimationConfig is what the container and the sequence headers of an
+// AVIF file say about the Animation that DecodeAll returns for it.
+// DecodeAllConfig returns one.
+type AnimationConfig struct {
+	// Config is the colour model and size of the frames, as
+	// Animation.Config holds it.
+	Config image.Config
+	// Frames is the number of frames, at most 65536, and 1 for a still
+	// file.
+	Frames int
+	// FramePixels is the number of pixels of the frames that DecodeAll
+	// decodes, all of them together: Frames times the size of the
+	// sample entry of the colour track for a sequence, and for a still
+	// file the size of the frame that DecodeFrameConfig reports, before
+	// the transformative properties. DecodeAll holds the frames it
+	// returns in at most 10 bytes per pixel and 512 bytes per frame, and
+	// what it holds besides follows the size of one frame, as the
+	// package documentation describes.
+	FramePixels int
+}
+
 // Frame is one frame of an Animation.
 type Frame struct {
 	// Image is the frame as Decode returns it: for a still file after

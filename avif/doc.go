@@ -31,12 +31,14 @@
 //
 // Decode, DecodeConfig and Encode follow image/jpeg and image/png, with
 // DecodeFrameConfig besides, which reports the size of the frame that
-// Decode decodes, and DecodeAll, which returns the frames of an image
+// Decode decodes, DecodeAll, which returns the frames of an image
 // sequence, or a still file as an Animation of one frame, with the ICC
-// profile, Exif and XMP metadata, as webp.DecodeAll does. DecodeHDR and
-// DecodeHDRConfig read images of the PQ and HLG transfer functions of
-// HDR, which Decode rejects, with their colour description, as
-// hdrpng.Decode and hdrpng.DecodeConfig read PNG images. Importing the
+// profile, Exif and XMP metadata, as webp.DecodeAll does, and
+// DecodeAllConfig, which reports the frames before DecodeAll decodes
+// them, as webp.DecodeAllConfig does. DecodeHDR and DecodeHDRConfig read
+// images of the PQ and HLG transfer functions of HDR, which Decode
+// rejects, with their colour description, as hdrpng.Decode and
+// hdrpng.DecodeConfig read PNG images. Importing the
 // package registers the "avif" format with image.RegisterFormat, for a
 // file whose 'ftyp' box has the major brand 'avif'. The AV1 decoder conforms to the Main profile, which the
 // AOMedia Patent License requires of a decoder it covers: it decodes
@@ -169,13 +171,13 @@
 // 'clap', 'irot' or 'imir' box in the sample entry or a track matrix
 // other than the identity, which no reference encoder writes, an edit
 // list other than one edit of the whole media at the normal rate, a
-// sample that outputs more than one frame or a frame of another size
+// sample that shows more than one frame or a frame of another size
 // than its sample entry, and an alpha track whose samples differ from
 // the colour track's in number or in duration, or whose edit list does. It returns a FormatError
 // for a sequence that breaks what AV1-ISOBMFF requires of an AV1 track:
 // a first sample that is not a sync sample, a sync sample without a
 // sequence header and a shown key frame, a sequence header that differs
-// from the first or from the 'av1C' box, a sample that outputs no frame,
+// from the first or from the 'av1C' box, a sample that shows no frame,
 // and composition offsets ('ctts').
 //
 // # Encoding
@@ -217,18 +219,19 @@
 //
 // # Untrusted input
 //
-// Decode, DecodeConfig, DecodeFrameConfig, DecodeAll, DecodeHDR and
-// DecodeHDRConfig are written to be fed arbitrary bytes: malformed input
-// returns an error rather than a panic, and no allocation is sized from a
-// field of the file before the bytes it describes have been read. All of
-// them read the file to its end and keep it in memory. DecodeConfig,
-// DecodeFrameConfig and DecodeHDRConfig parse the container and the
-// headers of the AV1 data but decode no tile, so they allocate in
-// proportion to the file, whatever the size of the image. DecodeAll
-// and DecodeHDR allocate what Decode does for a still file, and copy the
-// metadata, each item of which they check against a bound of 16 MiB
-// before they allocate anything for it, as DecodeHDRConfig does. The
-// 'mdcv' and 'clli' properties are of a fixed size.
+// Decode, DecodeConfig, DecodeFrameConfig, DecodeAll, DecodeAllConfig,
+// DecodeHDR and DecodeHDRConfig are written to be fed arbitrary bytes:
+// malformed input returns an error rather than a panic, and no
+// allocation is sized from a field of the file before the bytes it
+// describes have been read. All of them read the file to its end and
+// keep it in memory. DecodeConfig, DecodeFrameConfig, DecodeAllConfig and
+// DecodeHDRConfig parse the container and the headers of the AV1 data but
+// decode no tile, so they allocate in proportion to the file and to the
+// number of samples of an image sequence, whatever the size of the image.
+// DecodeAll and DecodeHDR allocate what Decode does for a still file, and
+// copy the metadata, each item of which they check against a bound of
+// 16 MiB before they allocate anything for it, as DecodeHDRConfig does.
+// The 'mdcv' and 'clli' properties are of a fixed size.
 //
 // All of them copy the data of an image item that the file splits into
 // several extents into one, and DecodeAll copies the metadata out of
@@ -298,26 +301,52 @@
 //     decoding.
 //
 // DecodeAll decodes the frames of an image sequence one by one and holds
-// every frame it returns, besides, for the colour track and the alpha
-// track each, what Decode allocates for one frame and up to eight
-// reference frames, which keep the samples of their frame at two bytes
-// each. It reads the sample tables before it decodes a frame, checks
-// every sample against the file, and returns an UnsupportedError for
-// more than 65536 samples, and samples that overlap a FormatError, so
-// that a file cannot make it decode the same bytes more than once. A
-// sample of a few bytes can still show a frame again, so a small file
-// can make DecodeAll return many frames of the size of its sample entry.
-// DecodeConfig and DecodeFrameConfig return an UnsupportedError for an
-// image sequence, so a program that checks DecodeFrameConfig before it
-// calls DecodeAll, as the example does, decodes no sequence; one that
-// decodes image sequences from untrusted sources has, as yet, no way to
-// check the number of their frames before DecodeAll decodes them.
+// every frame it returns: 8 bytes per pixel at most, for an
+// *image.NRGBA64 or *image.RGBA64, the largest types it returns, and with
+// what Go's allocator rounds them up to and the entries of the sample
+// tables, at most 10 bytes per pixel of the frames together and 512 bytes
+// for each frame. While it decodes, the decoder of the colour track and that
+// of the alpha track each keep up to eight reference frames, of at most
+// 4 bytes for each pixel of the frame with its sides rounded up to
+// multiples of 128 and 32 KiB each, and decoding the sample of each track
+// allocates what Decode allocates for one frame, at most 24 bytes per
+// such pixel and 512 KiB. What DecodeAll holds at once is therefore at
+// most 10 bytes per pixel of the frames and 512 bytes per frame, 112
+// bytes for each pixel of one frame rounded up, and 5.5 MiB with the
+// container, besides the file and the copies of its data. For a still
+// file, which Decode would decode in 64 bytes per rounded pixel and
+// 5 MiB, these rates hold too.
+//
+// DecodeAll reads the sample tables before it decodes a frame, checks
+// every sample against the file, and returns an UnsupportedError for more
+// than 65536 samples, and samples that overlap a FormatError, so that a
+// file cannot make it decode the same bytes more than once. It checks the
+// sequence headers of each sample against the first, and that its frame
+// headers show one frame, before it decodes the sample, so that no frame
+// is larger than the sample entry and a sample adds one frame at most. A
+// sample of a few bytes can still show a frame again, so a small file can
+// make DecodeAll return up to 65536 frames of 2²⁶ pixels each. Where an
+// int is 32 bits, DecodeAll and DecodeAllConfig return an UnsupportedError
+// for a sequence whose frames hold more pixels together than an int
+// counts.
+//
+// A program that decodes image sequences from untrusted sources therefore
+// calls DecodeAllConfig first, as the example for sequences shows. It
+// reads and checks what DecodeAll reads and checks before it decodes a
+// frame, returns the same errors for it, and reports the colour model
+// and size of the frames, their number and their pixels together. The
+// program rejects a file whose frames exceed its budget at the rates
+// above before calling DecodeAll, taking the size of one frame from
+// Config for a sequence and from DecodeFrameConfig for a still file,
+// whose frame may be larger than its image. DecodeAllConfig reads the
+// file to its end, so the program keeps the bytes it reads and gives them
+// to DecodeAll, rather than reading the input twice.
 //
 // The package keeps no mutable state, so Decode, DecodeConfig,
-// DecodeFrameConfig, DecodeAll, DecodeHDR, DecodeHDRConfig and Encode
-// may be called from any number of goroutines at once, each with its own
-// reader or writer, and the methods of HDRImage and LinearImage on
-// different images.
+// DecodeFrameConfig, DecodeAll, DecodeAllConfig, DecodeHDR,
+// DecodeHDRConfig and Encode may be called from any number of goroutines
+// at once, each with its own reader or writer, and the methods of
+// HDRImage and LinearImage on different images.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and like Decode runs to its end

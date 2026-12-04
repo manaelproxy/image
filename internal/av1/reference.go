@@ -232,9 +232,31 @@ func (d *streamDecoder) maxSamples() uint64 {
 // frame, a FormatError. Either leaves the decoder in an unspecified
 // state.
 func (d *streamDecoder) decodeTemporalUnit(data []byte) ([]*ycbcr.Planes, error) {
+	return d.decodeUnit(data, false)
+}
+
+// decodeUnit is decodeTemporalUnit, which with one returns, once the
+// frame headers are parsed and before any tile is decoded, a FormatError
+// for a unit that shows no frame and an UnsupportedError for one that
+// shows more than one.
+func (d *streamDecoder) decodeUnit(data []byte, one bool) ([]*ycbcr.Planes, error) {
 	tu, err := parseTemporalUnit(data, d.seq, &d.hdrs, false)
 	if err != nil {
 		return nil, err
+	}
+	if one {
+		shown := 0
+		for i := range tu.Frames {
+			if h := tu.Frames[i].Header; h.ShowFrame || h.ShowExistingFrame {
+				shown++
+			}
+		}
+		switch {
+		case shown == 0:
+			return nil, FormatError("temporal unit that shows no frame")
+		case shown > 1:
+			return nil, UnsupportedError("temporal unit that shows more than one frame")
+		}
 	}
 	d.seq = tu.Sequence
 	var out []*ycbcr.Planes
