@@ -244,6 +244,7 @@ Where the encoders fall behind, and the time and memory they take, follow from c
 | `iCCP`, `sRGB`, `gAMA` and `cHRM`                                                    | Read and checked, kept as coded; the profile is not applied | Checked and written as given; the profile is not read          |
 | Linear light from sRGB, PQ or HLG, BT.709, Display P3 or BT.2100 primaries           | Supported, full range                                       | Encoded as PQ or HLG with its `cICP`                           |
 | Linear light from an ICC profile, `gAMA` and `cHRM`, narrow range, other code points | Unsupported                                                 | —                                                              |
+| HDR animation (`cICP`, `mDCV` and `cLLI` for every frame)                            | Supported; each canvas converts with `HDRImage.Linear`      | Supported; frames encoded by `LinearImage.PQ` or `HLG`         |
 | Metadata (`eXIf`, `iTXt` with XMP)                                                   | Returned                                                    | Written as given                                               |
 | Other text chunks                                                                    | Skipped                                                     | Not written                                                    |
 
@@ -471,6 +472,8 @@ Each frame is the type that `image/png` returns for the file's colour type and b
 `png.EncodeAll` writes an `Animation` of the same form with each frame as it is given: its region, delay fraction, blending and disposal. It writes `Default` as the default image unless `DefaultIsFrame` is set, when `Frames[0]` is the default image and must cover the output buffer. It also writes the metadata of the `Animation`, which `DecodeAll` returns, as described under [Metadata](#metadata).
 
 `Animation.Color` holds the colour chunks of an animation, which every frame shares, as `HDRImage.Color` holds those of a still image: `DecodeAll` returns them as they are coded, with the checks that `DecodeHDR` makes, and `EncodeAll` writes them as they are given, after `IHDR` and `acTL`, with the checks that `EncodeHDR` makes, so that an HDR animation is read and written again with its colour chunks.
+
+An HDR animation is converted with the functions of a still image, frame by frame. A canvas that `Canvases` yields, given to `HDRImage.Linear` with `Animation.Color`, converts to linear light as a still image does, and frames that `LinearImage.PQ` or `HLG` encode are written by `EncodeAll` with the `cICP` chunk that describes them in `Animation.Color`.
 
 Every frame of an APNG file has the colour type, bit depth and palette of its `IHDR` and `PLTE` chunks (Section 11.3.6.3), whereas `png.Encode` chooses them for each image. `EncodeAll` therefore chooses one format from what `png.Encode` chooses for each image alone:
 

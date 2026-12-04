@@ -147,6 +147,122 @@ func ExampleDecodeAll() {
 	// (8,0)-(12,3) for 100ms: (5,1) is {255 127 127 255}
 }
 
+// grey returns a LinearImage of r in the primaries p, every sample of it
+// v times SDR white.
+func grey(r image.Rectangle, p png.Primaries, v float32) *png.LinearImage {
+	m := &png.LinearImage{Pix: make([]float32, 3*r.Dx()*r.Dy()), Stride: 3 * r.Dx(), Rect: r, Primaries: p}
+	for i := range m.Pix {
+		m.Pix[i] = v
+	}
+	return m
+}
+
+// pqAnimation returns an APNG datastream of a grey that brightens from SDR
+// white to four times it, in PQ with the BT.2100 primaries, with the cICP
+// chunk that PQImage gives and the cLLI chunk of the brightest frame.
+func pqAnimation() []byte {
+	a := &png.Animation{Config: image.Config{Width: 4, Height: 2}, DefaultIsFrame: true}
+	for _, v := range []float32{1, 2, 4} {
+		m, _, err := grey(image.Rect(0, 0, 4, 2), png.BT2100, v).PQImage(png.ReferenceWhite)
+		if err != nil {
+			log.Fatal(err)
+		}
+		a.Color = m.Color
+		a.Frames = append(a.Frames, png.Frame{Image: m.Pixels, DelayNum: 1, DelayDen: 2})
+	}
+	// cLLI counts in units of 0.0001 cd/m².
+	const peak = 4 * png.ReferenceWhite * 10000
+	a.Color.ContentLightLevel = &png.ContentLightLevel{MaxCLL: peak, MaxFALL: peak}
+	var buf bytes.Buffer
+	if err := png.EncodeAll(&buf, a, nil); err != nil {
+		log.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// DecodeAll returns the colour chunks of an animation in Animation.Color,
+// which every frame shares, so the canvases of a PQ or HLG animation are
+// converted to linear light as a still image is: each is given to
+// HDRImage.Linear with Animation.Color, and can then be tone-mapped and
+// encoded as SDR or as HDR again, frame by frame.
+func ExampleDecodeAll_hdr() {
+	a, err := png.DecodeAll(bytes.NewReader(pqAnimation()))
+	if err != nil {
+		log.Fatal(err)
+	}
+	p, t, err := a.Color.Space()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%v primaries, %v transfer, HDR: %v, MaxCLL %d cd/m²\n", p, t, t.HDR(), a.Color.ContentLightLevel.MaxCLL/10000)
+	for i, c := range a.Canvases() {
+		linear, err := (&png.HDRImage{Pixels: c, Color: a.Color}).Linear(png.ReferenceWhite, png.DefaultHLGPeak)
+		if err != nil {
+			log.Fatal(err)
+		}
+		r, g, b := linear.RGB(0, 0)
+		fmt.Printf("canvas %d, %T: %.2f %.2f %.2f times SDR white\n", i, c, r, g, b)
+	}
+	// Output:
+	// BT.2100 primaries, PQ transfer, HDR: true, MaxCLL 812 cd/m²
+	// canvas 0, *image.NRGBA64: 1.00 1.00 1.00 times SDR white
+	// canvas 1, *image.NRGBA64: 2.00 2.00 2.00 times SDR white
+	// canvas 2, *image.NRGBA64: 4.00 4.00 4.00 times SDR white
+}
+
+// EncodeAll writes an HDR animation from frames in linear light: each is
+// encoded by LinearImage.PQ or HLG, here HLG for a grey that brightens
+// beyond SDR white in the Display P3 primaries, and Animation.Color holds
+// the cICP chunk that describes them all, as HLGImage would give it for
+// each frame.
+func ExampleEncodeAll_hdr() {
+	bounds := image.Rect(0, 0, 4, 2)
+	a := &png.Animation{
+		Config:         image.Config{Width: bounds.Dx(), Height: bounds.Dy()},
+		DefaultIsFrame: true,
+		// The Display P3 primaries are 12 in ITU-T H.273, Table 2, and HLG
+		// is 18 in Table 3.
+		Color: png.Color{CICP: &png.CICP{ColorPrimaries: 12, TransferFunction: 18, FullRange: true}},
+	}
+	for _, v := range []float32{0.5, 1, 3} {
+		m, clipped, err := grey(bounds, png.DisplayP3, v).HLG(png.ReferenceWhite, png.DefaultHLGPeak)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if clipped > 0 {
+			log.Fatalf("%d samples clipped", clipped)
+		}
+		a.Frames = append(a.Frames, png.Frame{Image: m, DelayNum: 1, DelayDen: 4})
+	}
+	var buf bytes.Buffer
+	if err := png.EncodeAll(&buf, a, nil); err != nil {
+		log.Fatal(err)
+	}
+
+	b, err := png.DecodeAll(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	p, t, err := b.Color.Space()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%d frames, %v primaries, %v transfer\n", len(b.Frames), p, t)
+	for i, f := range b.Frames {
+		linear, err := (&png.HDRImage{Pixels: f.Image, Color: b.Color}).Linear(png.ReferenceWhite, png.DefaultHLGPeak)
+		if err != nil {
+			log.Fatal(err)
+		}
+		r, _, _ := linear.RGB(0, 0)
+		fmt.Printf("frame %d, %T: signal %v, %.2f times SDR white\n", i, f.Image, f.Image.At(0, 0), r)
+	}
+	// Output:
+	// 3 frames, Display P3 primaries, HLG transfer
+	// frame 0, *image.RGBA64: signal {41435 41435 41435 65535}, 0.50 times SDR white
+	// frame 1, *image.RGBA64: signal {49143 49143 49143 65535}, 1.00 times SDR white
+	// frame 2, *image.RGBA64: signal {60545 60545 60545 65535}, 3.00 times SDR white
+}
+
 // A program that decodes untrusted animations checks what DecodeAllConfig
 // reports against its budget before DecodeAll decodes the images: the
 // number of frames, their pixels, the output buffer that Canvases

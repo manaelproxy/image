@@ -112,6 +112,14 @@
 // return an HDRImage with the cICP chunk that describes it, which
 // EncodeHDR writes as an HDR PNG image.
 //
+// An HDR animation is handled frame by frame with the same functions,
+// since every frame shares the colour chunks in Animation.Color: a canvas
+// that Canvases yields, given to HDRImage.Linear with Animation.Color,
+// converts to linear light as a still image does, and frames that
+// LinearImage.PQ or HLG encode are written by EncodeAll with the cICP
+// chunk that describes them in Animation.Color, as the examples of
+// DecodeAll and EncodeAll show.
+//
 // The package does not apply the mDCV and cLLI metadata: it returns
 // them, and a caller that tone-maps can take the headroom from them,
 // such as the MaxCLL of cLLI divided by the luminance of SDR white.
