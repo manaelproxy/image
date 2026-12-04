@@ -256,7 +256,10 @@ func jpegChannels(j *jpegdata.JPEG, ct ColorTransform) [3]int {
 // (SetChromaSubsamplingFromJpegData and YCbCrChromaSubsampling::Set in
 // lib/jxl/frame_header.h). It returns an UnsupportedError for sampling
 // factors that no mode gives, which JPEG XL does not code (Section
-// 4.2.3), and for an RGB file that subsamples a component.
+// 4.2.3), and for an RGB file of sampling factors other than 1×1, since
+// the frame header of a frame other than YCbCr codes no chroma
+// subsampling (Section 4.2.2), which libjxl's encoder rejects
+// (MakeFrameHeader in lib/jxl/enc_frame.cc).
 func jpegChromaSubsampling(j *jpegdata.JPEG, ct ColorTransform, comps [3]int) (ChromaSubsampling, error) {
 	var cs ChromaSubsampling
 	for ch := range cs {
@@ -272,8 +275,8 @@ func jpegChromaSubsampling(j *jpegdata.JPEG, ct ColorTransform, comps [3]int) (C
 		}
 		cs[ch] = uint32(mode)
 	}
-	if ct != ColorTransformYCbCr && !cs.Is444() {
-		return cs, UnsupportedError("RGB JPEG file of subsampled components")
+	if ct != ColorTransformYCbCr && (cs.MaxHShift() != 0 || cs.MaxVShift() != 0) {
+		return cs, UnsupportedError("RGB JPEG file of sampling factors other than 1×1")
 	}
 	return cs, nil
 }

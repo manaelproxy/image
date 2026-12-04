@@ -981,12 +981,12 @@
 // recompress, or that cjxl --lossless_jpeg=1 rejects or recompresses to a
 // file that libjxl's decoder does not write again: one of other than 1
 // or 3 components, of sampling factors that no chroma subsampling gives,
-// an RGB file that subsamples a component, quantisation tables of which
-// no component uses one that is not the copy of the one before it, or
-// whose ratio of Y to another channel at a position is 256 or more, a DC
-// coefficient beyond ±2047, an ICC profile in chunks out of order, of a
-// colour space other than RGB or grey, or empty, and a file beyond the
-// limits of the fields of the reconstruction data. A file that image/jpeg
+// an RGB file of sampling factors other than 1×1, quantisation tables
+// of which no component uses one that is not the copy of the one before
+// it, or whose ratio of Y to another channel at a position is 256 or
+// more, a DC coefficient beyond ±2047, an ICC profile in chunks out of
+// order, of a colour space other than RGB or grey, or empty, and a file
+// beyond the limits of the fields of the reconstruction data. A file that image/jpeg
 // writes of a greyscale image is one of these, as it holds the table of
 // chroma, which no component uses.
 //

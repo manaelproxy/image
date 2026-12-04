@@ -985,6 +985,7 @@ func TestRecompressJPEGUnsupported(t *testing.T) {
 		{"sampling 3×1", jpegOptions{width: 24, height: 8, sampling: [][2]int{{3, 1}, {1, 1}, {1, 1}}}, nil},
 		{"sampling 4×4", jpegOptions{width: 32, height: 32, sampling: [][2]int{{4, 4}, {2, 2}, {1, 1}}}, nil},
 		{"subsampled RGB", jpegOptions{width: 16, height: 16, sampling: [][2]int{{2, 2}, {1, 1}, {1, 1}}, ids: []int{'R', 'G', 'B'}}, nil},
+		{"RGB of sampling 2×2", jpegOptions{width: 19, height: 9, sampling: [][2]int{{2, 2}, {2, 2}, {2, 2}}, ids: []int{'R', 'G', 'B'}}, nil},
 		{"quantisation ratio", jpegOptions{width: 8, height: 8, sampling: ycc}, func(j *jpegdata.JPEG) {
 			j.QuantTables[0][0].Pq = 1
 			j.QuantTables[0][0].Values[5] = 256
