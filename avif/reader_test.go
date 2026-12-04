@@ -1472,3 +1472,215 @@ func TestDecodeHDRErrors(t *testing.T) {
 		})
 	}
 }
+
+// testGainMapMetadata is the metadata of the gain maps of gainMapFile.
+var testGainMapMetadata = imagetest.GainMapMetadata{
+	GainMapMin:     [3]float64{-0.5, -0.5, -0.5},
+	GainMapMax:     [3]float64{2, 2, 2},
+	Gamma:          [3]float64{1, 1, 1},
+	OffsetSDR:      [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64},
+	OffsetHDR:      [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64},
+	HDRCapacityMin: 0,
+	HDRCapacityMax: 2,
+}
+
+// gainMapFile returns, as heif.Read reads it with heif.WithGainMap, a
+// file of a 32 × 24 colour image with a gain map of the grey image gm,
+// coded with the ISO 21496-1 metadata of testGainMapMetadata.
+func gainMapFile(t *testing.T, gm image.Image) *heif.File {
+	t.Helper()
+	f := encodedFile(t, colourTile(32, 24)(0, 0))
+	f.GainMap = &heif.GainMap{Image: encodedFile(t, gm).Primary, Metadata: imagetest.ISO21496(testGainMapMetadata, true)}
+	return f
+}
+
+// TestDecodeGainMap checks that DecodeGainMap returns the image that
+// Decode returns as the base image, with the colour description that
+// DecodeHDR returns, the gain map as Decode would return it as the
+// primary item, transformed with the base image, its metadata, and the
+// colour description of the alternate rendition, the default of libavif
+// when the 'tmap' item has none.
+func TestDecodeGainMap(t *testing.T) {
+	gm := grayTile(16, 12)(0, 0)
+	rotated := []heif.Transform{{Kind: heif.RotationTransform, Angle: 1}, {Kind: heif.MirrorTransform, Axis: 1}}
+	for _, c := range []struct {
+		name   string
+		change func(f *heif.File)
+		alt    Color
+	}{
+		{"defaults", func(*heif.File) {}, Color{CICP: CICP{ColorPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: 2, FullRange: true}}},
+		{"alternate colour", func(f *heif.File) {
+			md := testMasteringDisplay
+			f.GainMap.Color = &heif.NCLX{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9}
+			f.GainMap.MasteringDisplay = &md
+			f.GainMap.ContentLightLevel = &heif.ContentLightLevel{MaxCLL: 1000, MaxFALL: 400}
+			f.GainMap.ICCProfile = []byte("an ICC profile")
+		}, Color{
+			CICP:              CICP{ColorPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9},
+			MasteringDisplay:  (*MasteringDisplay)(&testMasteringDisplay),
+			ContentLightLevel: &ContentLightLevel{MaxCLL: 1000, MaxFALL: 400},
+			ICCProfile:        []byte("an ICC profile"),
+		}},
+		{"transformed", func(f *heif.File) {
+			f.Primary.Transforms = rotated
+			f.GainMap.Image.Transforms = rotated
+		}, Color{CICP: CICP{ColorPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: 2, FullRange: true}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := gainMapFile(t, gm)
+			c.change(h)
+			g, err := decodeGainMap(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if g.GainMapError != nil {
+				t.Fatalf("GainMapError: %v", g.GainMapError)
+			}
+			base := *h
+			base.GainMap = nil
+			data := writeFile(t, &base)
+			want := checkDecode(t, data)
+			if err := sameImage(g.Base, want); err != nil {
+				t.Errorf("base image: %v", err)
+			}
+			hdr, err := DecodeHDR(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(g.Color, hdr.Color) {
+				t.Errorf("Color %s, want %s", describeColor(g.Color), describeColor(hdr.Color))
+			}
+			gmFile := encodedFile(t, gm)
+			gmFile.Primary.Transforms = h.GainMap.Image.Transforms
+			if err := sameImage(g.GainMap, checkDecode(t, writeFile(t, gmFile))); err != nil {
+				t.Errorf("gain map: %v", err)
+			}
+			md := testGainMapMetadata
+			wantMD := &GainMapMetadata{
+				GainMapMin: md.GainMapMin, GainMapMax: md.GainMapMax, Gamma: md.Gamma,
+				OffsetSDR: md.OffsetSDR, OffsetHDR: md.OffsetHDR,
+				HDRCapacityMin: md.HDRCapacityMin, HDRCapacityMax: md.HDRCapacityMax,
+				UseBaseColorSpace: true,
+			}
+			if !reflect.DeepEqual(g.Metadata, wantMD) {
+				t.Errorf("Metadata %+v, want %+v", g.Metadata, wantMD)
+			}
+			if !reflect.DeepEqual(g.Alternate, c.alt) {
+				t.Errorf("Alternate %s, want %s", describeColor(g.Alternate), describeColor(c.alt))
+			}
+		})
+	}
+}
+
+// TestDecodeGainMapNone checks that DecodeGainMap returns a file without
+// a gain map as Decode does, with no gain map and no error, and that HDR
+// then returns ErrNoGainMap.
+func TestDecodeGainMapNone(t *testing.T) {
+	data := readFixture(t, "opaque-420.avif")
+	g, err := DecodeGainMap(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sameImage(g.Base, checkDecode(t, data)); err != nil {
+		t.Errorf("base image: %v", err)
+	}
+	if g.GainMap != nil || g.Metadata != nil || g.GainMapError != nil {
+		t.Errorf("gain map %T, metadata %v, error %v; want none", g.GainMap, g.Metadata, g.GainMapError)
+	}
+	if _, err := g.HDR(4); err != ErrNoGainMap {
+		t.Errorf("HDR: %v, want ErrNoGainMap", err)
+	}
+}
+
+// TestDecodeGainMapErrors checks that DecodeGainMap returns the base
+// image, without a gain map and with the error in GainMapError, for a
+// gain map that it does not apply, and the error of Decode for a primary
+// item that Decode does not read.
+func TestDecodeGainMapErrors(t *testing.T) {
+	gm := grayTile(16, 12)(0, 0)
+	const (
+		format = iota
+		unsupported
+		other
+	)
+	for _, c := range []struct {
+		name   string
+		gm     image.Image
+		change func(t *testing.T, f *heif.File)
+		kind   int
+	}{
+		{"error of heif.Read", gm, func(t *testing.T, f *heif.File) {
+			f.GainMap, f.GainMapError = nil, heif.UnsupportedError("a 'tmap' item of version 1")
+		}, unsupported},
+		{"bytes after the metadata", gm, func(t *testing.T, f *heif.File) {
+			f.GainMap.Metadata = append(f.GainMap.Metadata, 0)
+		}, format},
+		{"truncated metadata", gm, func(t *testing.T, f *heif.File) {
+			f.GainMap.Metadata = f.GainMap.Metadata[:len(f.GainMap.Metadata)-1]
+		}, format},
+		{"metadata of minimum version 1", gm, func(t *testing.T, f *heif.File) {
+			f.GainMap.Metadata[1] = 1
+		}, unsupported},
+		{"invalid metadata", gm, func(t *testing.T, f *heif.File) {
+			md := testGainMapMetadata
+			md.Gamma = [3]float64{}
+			f.GainMap.Metadata = imagetest.ISO21496(md, true)
+		}, format},
+		{"metadata of an HDR base image", gm, func(t *testing.T, f *heif.File) {
+			md := testGainMapMetadata
+			md.HDRCapacityMin, md.HDRCapacityMax = 2, 0
+			f.GainMap.Metadata = imagetest.ISO21496(md, true)
+		}, unsupported},
+		{"transforms of the primary item only", gm, func(t *testing.T, f *heif.File) {
+			f.Primary.Transforms = []heif.Transform{{Kind: heif.RotationTransform, Angle: 1}}
+		}, unsupported},
+		{"transforms of the gain map only", gm, func(t *testing.T, f *heif.File) {
+			f.GainMap.Image.Transforms = []heif.Transform{{Kind: heif.MirrorTransform, Axis: 0}}
+		}, unsupported},
+		{"clean aperture of a smaller gain map", gm, func(t *testing.T, f *heif.File) {
+			f.Primary.Transforms = []heif.Transform{clap(image.Rect(0, 0, 16, 12), 32, 24)}
+			f.GainMap.Image.Transforms = f.Primary.Transforms
+		}, unsupported},
+		{"larger gain map", grayTile(48, 36)(0, 0), func(*testing.T, *heif.File) {}, unsupported},
+		{"gain map of another aspect ratio", grayTile(16, 16)(0, 0), func(*testing.T, *heif.File) {}, format},
+		{"gain map frame larger than the primary item's", gm, func(t *testing.T, f *heif.File) {
+			f.GainMap.Image = *gridOf(t, 1, 1, 48, 36, 32, 24, grayTile(48, 36))
+		}, unsupported},
+		{"gain map image that does not decode", gm, func(t *testing.T, f *heif.File) {
+			f.GainMap.Image.Data = f.GainMap.Image.Data[:len(f.GainMap.Image.Data)/2]
+		}, other},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := gainMapFile(t, c.gm)
+			c.change(t, h)
+			g, err := decodeGainMap(h)
+			if err != nil {
+				t.Fatalf("decodeGainMap: %v", err)
+			}
+			if g.Base == nil || g.GainMap != nil || g.Metadata != nil {
+				t.Errorf("base %T, gain map %T, metadata %v; want the base image alone", g.Base, g.GainMap, g.Metadata)
+			}
+			var fe FormatError
+			var ue UnsupportedError
+			switch {
+			case g.GainMapError == nil:
+				t.Error("no GainMapError")
+			case c.kind == format && !errors.As(g.GainMapError, &fe):
+				t.Errorf("GainMapError %v, want a FormatError", g.GainMapError)
+			case c.kind == unsupported && !errors.As(g.GainMapError, &ue):
+				t.Errorf("GainMapError %v, want an UnsupportedError", g.GainMapError)
+			}
+			if _, err := g.HDR(4); err != ErrNoGainMap {
+				t.Errorf("HDR: %v, want ErrNoGainMap", err)
+			}
+		})
+	}
+	t.Run("primary item that Decode does not read", func(t *testing.T) {
+		h := gainMapFile(t, gm)
+		h.Primary.Color = &heif.NCLX{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true}
+		var ue UnsupportedError
+		if _, err := decodeGainMap(h); !errors.As(err, &ue) {
+			t.Errorf("decodeGainMap: %v, want the UnsupportedError of Decode", err)
+		}
+	})
+}

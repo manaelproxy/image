@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"manael.org/x/image/internal/av1"
+	"manael.org/x/image/internal/gainmap"
 	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/ycbcr"
@@ -144,8 +145,8 @@ func av1Config(s *av1.SequenceHeader) heif.AV1Config {
 // encoding, the size and the colour description are checked before the
 // internal packages see them, so only the size limits of
 // ycbcr.FromImage, av1.CheckSize and heif.Metadata.Check are expected to
-// reach the caller this way; in decoding, the errors of the container, the AV1 bitstream
-// and the conversion of its samples all do.
+// reach the caller this way; in decoding, the errors of the container, the AV1 bitstream,
+// the conversion of its samples and the gain map metadata all do.
 func convertError(err error) error {
 	var (
 		af av1.FormatError
@@ -153,18 +154,24 @@ func convertError(err error) error {
 		hf heif.FormatError
 		hu heif.UnsupportedError
 		yu ycbcr.UnsupportedError
+		gf gainmap.FormatError
+		gu gainmap.UnsupportedError
 	)
 	switch {
 	case errors.As(err, &af):
 		return FormatError(af)
 	case errors.As(err, &hf):
 		return FormatError(hf)
+	case errors.As(err, &gf):
+		return FormatError(gf)
 	case errors.As(err, &au):
 		return UnsupportedError(au)
 	case errors.As(err, &hu):
 		return UnsupportedError(hu)
 	case errors.As(err, &yu):
 		return UnsupportedError(yu)
+	case errors.As(err, &gu):
+		return UnsupportedError(gu)
 	}
 	return err
 }
@@ -192,6 +199,88 @@ type HDRImage struct {
 	// each nil for none. They are not parsed or applied.
 	Exif []byte
 	XMP  []byte
+}
+
+// ErrNoGainMap is returned by GainMapImage.HDR for an image without a
+// gain map, which a display shows as its base image.
+var ErrNoGainMap = errors.New("avif: image has no gain map")
+
+// GainMapImage is a still AVIF image with a gain map, as DecodeGainMap
+// reads it: the base image, which is the primary image that every AVIF
+// decoder shows, and the gain map that turns it into the alternate
+// rendition, with its metadata and the colour description of that
+// rendition (AVIF Section 4.2.2). It is the way to read the HDR rendition
+// of an AVIF file whose primary image is SDR.
+type GainMapImage struct {
+	// Base is the primary image as Decode returns it, with its alpha
+	// auxiliary image and transformative properties applied.
+	Base image.Image
+	// Color is the colour description of Base, as DecodeHDR returns it
+	// for the primary item, its ICC profile among it.
+	Color Color
+	// Exif and XMP are the metadata that DecodeAll returns for the
+	// file, each nil for none. They are not parsed or applied.
+	Exif []byte
+	XMP  []byte
+
+	// GainMap is the gain map image, the hidden image item that the
+	// 'tmap' item derives the alternate rendition from, as Decode would
+	// return it for the item, with the transformative properties of the
+	// primary item applied: an *image.Gray or *image.Gray16 for a
+	// single-channel gain map, and another type, such as an
+	// *image.YCbCr, for a multi-channel one. It is nil when the file has
+	// no gain map that can be used, which GainMapError explains.
+	GainMap image.Image
+	// Metadata describes GainMap, and is nil when it is.
+	Metadata *GainMapMetadata
+	// Alternate is the colour description of the alternate rendition,
+	// from the 'colr', 'mdcv' and 'clli' properties of the 'tmap' item:
+	// its CICP is that of the 'nclx' colour information, or 2, 2 and 2,
+	// unspecified, in the full range without one, as libavif reads it.
+	// It is the zero Color when GainMap is nil.
+	Alternate Color
+	// GainMapError reports why a file that signals a gain map is
+	// returned without one: the 'tmap' item, the gain map image or its
+	// metadata is invalid, a FormatError, or uses what the package does
+	// not decode, an UnsupportedError, or the gain map image lies past
+	// the end of the file, io.ErrUnexpectedEOF. A display shows the base
+	// image then. It is nil when GainMap is set, and for a file that
+	// signals no gain map.
+	GainMapError error
+}
+
+// GainMapMetadata describes how a gain map turns the base image into the
+// alternate rendition. It has the fields and units of ultrahdr.Metadata,
+// so that metadata is copied between an Ultra HDR JPEG file and an AVIF
+// file field by field: GainMapMin, GainMapMax, HDRCapacityMin and
+// HDRCapacityMax are base-2 logarithms of boosts, not the boosts
+// themselves, as the hdrgm XMP metadata of Ultra HDR v1.1, "HDR Gain map
+// metadata", has them. DecodeGainMap converts the fractions of the file to
+// them as libultrahdr converts those of ISO 21496-1 metadata.
+//
+// The per-channel fields hold the red, green and blue values in that
+// order. Metadata that gives one value for every channel repeats it.
+type GainMapMetadata struct {
+	// GainMapMin and GainMapMax are log2 of the minimum and maximum
+	// content boost, the gains that a gain map sample of 0 and of its
+	// greatest value stand for.
+	GainMapMin, GainMapMax [3]float64
+	// Gamma is the gamma that the gain map samples are encoded with.
+	Gamma [3]float64
+	// OffsetSDR and OffsetHDR are the base and alternate offsets: added
+	// to the base image and subtracted from the result, so that black
+	// pixels have a gain.
+	OffsetSDR, OffsetHDR [3]float64
+	// HDRCapacityMin and HDRCapacityMax are log2 of the display boosts
+	// at which the gain map starts to be applied and is applied in full:
+	// the HDR headrooms of the base and of the alternate rendition.
+	HDRCapacityMin, HDRCapacityMax float64
+	// UseBaseColorSpace reports that the gain map is applied in the
+	// colour space of the base image, rather than in that of the
+	// alternate rendition. Ultra HDR metadata always applies it in the
+	// colour space of the base image, so a caller that copies it from
+	// ultrahdr.Metadata sets UseBaseColorSpace.
+	UseBaseColorSpace bool
 }
 
 // HDRConfig is the configuration of an AVIF image as DecodeHDRConfig

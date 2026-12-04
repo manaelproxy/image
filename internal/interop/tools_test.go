@@ -70,8 +70,12 @@ var (
 	animDump = &refTool{name: "anim_dump", env: "ANIM_DUMP", version: libwebpVersion, verArgs: []string{"-version"}}
 	avifenc  = &refTool{name: "avifenc", env: "AVIFENC", version: libavifVersion, verArgs: []string{"--version"}}
 	avifdec  = &refTool{name: "avifdec", env: "AVIFDEC", version: libavifVersion, verArgs: []string{"--version"}}
-	cjxl     = &refTool{name: "cjxl", env: "CJXL", version: libjxlVersion, verArgs: []string{"--version"}}
-	djxl     = &refTool{name: "djxl", env: "DJXL", version: libjxlVersion, verArgs: []string{"--version"}}
+	// avifgainmaputil has no version option. It comes from the same
+	// archive as avifenc and avifdec, whose versions are checked, and is
+	// not checked itself.
+	avifgainmaputil = &refTool{name: "avifgainmaputil", env: "AVIFGAINMAPUTIL"}
+	cjxl            = &refTool{name: "cjxl", env: "CJXL", version: libjxlVersion, verArgs: []string{"--version"}}
+	djxl            = &refTool{name: "djxl", env: "DJXL", version: libjxlVersion, verArgs: []string{"--version"}}
 	// jxlinfo has no version option. It comes from the same archive as
 	// cjxl and djxl, whose versions are checked, and is not checked
 	// itself.

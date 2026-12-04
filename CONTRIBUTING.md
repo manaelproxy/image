@@ -48,7 +48,7 @@ The [Fuzz workflow](.github/workflows/fuzz.yml) runs every `Fuzz` function that 
 `internal/interop` checks the codecs against the reference implementations:
 
 - libwebp's `cwebp`, `dwebp`, `img2webp`, `webpmux` and `anim_dump`
-- libavif's `avifenc` and `avifdec`
+- libavif's `avifenc`, `avifdec` and `avifgainmaputil`
 - libjxl's `cjxl`, `djxl` and `jxlinfo`
 - libultrahdr's `ultrahdr_app`
 - FFmpeg's `ffmpeg`
@@ -142,6 +142,14 @@ Ultra HDR encoding is checked on the files that `ultrahdr.EncodeAll` writes from
 The Exif and XMP that `ultrahdr.EncodeAll` writes are checked on a corpus image with and without a gain map: `ultrahdr_app` must still read a file with a gain map as above, and `cwebp`, which reads the file with libjpeg, must read the Exif byte for byte and the XMP packet that the file holds, as `webpmux` extracts them from the WebP file it writes. That packet is the XMP as given without a gain map, and the one merged with the container's otherwise. `ultrahdr.DecodeAll` must return the Exif as given and the XMP as given, or with a gain map the caller's properties without the container's.
 
 The Exif that `ultrahdr.DecodeAll` returns is checked on files that `ultrahdr_app` encodes from the SDR and HDR renditions of a corpus image with big- and little-endian Exif given to it: `DecodeAll` must return the Exif byte for byte, and no XMP, since libultrahdr writes none.
+
+### Gain map AVIF checks
+
+AVIF gain map decoding is checked on the files that `avifgainmaputil combine` writes from the SDR rendition of every opaque corpus image and an HDR rendition made from it, with 4:2:0, monochrome and 4:4:4 gain maps at the size of the base image and downscaled by 2 and 3, at 8, 10 and 12 bits, with the HDR rendition in BT.2100 primaries so that the gain map is applied in the colour space of the alternate rendition, and as grids where the image is large enough, and on the files `gainmap-*.avif` under `avif/testdata`, which also hold metadata that `avifgainmaputil convert` takes from an Ultra HDR JPEG file.
+
+`avif.DecodeGainMap` must return the base image that `avif.Decode` returns, the gain map that `ycbcr.ToImage` converts the planes that `avifgainmaputil extractgainmap` writes to, and the metadata that `avifgainmaputil printmetadata` prints. libavif 1.4.2 prints the values of the red channel for all three channels, so only those are compared. A file whose HDR rendition is nowhere brighter than SDR white gets equal headrooms, which libavif writes but never applies, and `DecodeGainMap` must return it without its gain map and with a `FormatError` in `GainMapError`.
+
+`GainMapImage.HDR` is checked against `avifgainmaputil tonemap` at half the HDR headroom and at all of it, which writes the rendition as 12-bit PQ in the primaries the gain map was applied in. libavif converts the base image and the gain map to RGB through libyuv, with chroma that libyuv interpolates, scales a smaller gain map to the size of the base image with libyuv, and computes in float32, so each sample of both must lie in the interval that the formula of the Ultra HDR specification gives for the base and gain map samples around the pixel. The interval is widened by 1.5 code values of the base image and of the gain map, for libyuv's fixed-point conversion, by 10<sup>-4</sup> of the result, for float32, and by half a 12-bit PQ code value, for the rounding of the output, as `internal/interop/avifgainmapdec_test.go` derives. The intervals around a downscaled gain map are wide where the gain map changes fast, so the largest difference is logged.
 
 ### HDR PNG checks
 
@@ -250,6 +258,7 @@ The reference releases are pinned: the install script downloads them and checks 
 - libultrahdr publishes no prebuilt tools, so the script builds `ultrahdr_app` from the pinned source releases of libultrahdr and libjpeg-turbo, which needs CMake and a C and C++ compiler.
 - FFmpeg publishes none either, so the script builds an `ffmpeg` with only its PNG and APNG codecs from the pinned source releases of FFmpeg and zlib, which needs a C compiler and make.
 - libjxl's prebuilt tools are compressed with lzip, which must be installed.
+- `avifgainmaputil` has no option that reports its version, so the tests check those of `avifenc` and `avifdec`, which come from the same archive, and not its own. The prebuilt `avifgainmaputil` needs glibc 2.38 or later, which `avifenc` and `avifdec` do not.
 - The libjxl conformance suite has no releases: the script downloads it at a pinned commit, checks the SHA-256 of GitHub's archive of that commit, and unpacks it into `.tools/share/jxl-conformance`, where the tests look for it next to `jxlinfo`; `JXL_CONFORMANCE` points them at another copy.
 - The Argon suite is published only as one archive of 7 GB, so the script runs `scripts/install-argon-streams.sh`, which reads the streams and reference MD5s of the sets that the tests use, about 6.3 GB, out of the pinned archive with HTTP range requests at the offsets that `scripts/argon-streams.txt` lists, and unpacks each with `funzip`, which comes with `unzip`.
 
@@ -262,7 +271,7 @@ $ PATH="$PWD/.tools/bin:$PATH" go test -tags interop -timeout 30m -v ./internal/
 
 The tests take more than ten minutes, `go test`'s default limit, because they decode each libaom case at 8 and 10 bits; `-timeout` raises it.
 
-Prebuilt releases exist for Linux on x86-64, and of libwebp and libjxl on arm64; on another platform, build the pinned versions and point `CWEBP`, `DWEBP`, `IMG2WEBP`, `WEBPMUX`, `ANIM_DUMP`, `AVIFENC`, `AVIFDEC`, `CJXL`, `DJXL`, `JXLINFO`, `ULTRAHDR_APP` and `FFMPEG` at them.
+Prebuilt releases exist for Linux on x86-64, and of libwebp and libjxl on arm64; on another platform, build the pinned versions and point `CWEBP`, `DWEBP`, `IMG2WEBP`, `WEBPMUX`, `ANIM_DUMP`, `AVIFENC`, `AVIFDEC`, `AVIFGAINMAPUTIL`, `CJXL`, `DJXL`, `JXLINFO`, `ULTRAHDR_APP` and `FFMPEG` at them.
 
 The [Interop workflow](.github/workflows/interop.yml) runs the same tests on pull requests, as an informative check. It splits them by `-run` and `-skip` into shards that run side by side, and fails when a test ran in no shard or in more than one, as [`scripts/interop-check-shards.sh`](scripts/interop-check-shards.sh) checks from the names of the tests each shard ran; a shard is run locally by passing the same flags.
 
@@ -325,11 +334,13 @@ HDR gain maps and the metadata that describes them are specified by ISO 21496-1,
 1. The [Ultra HDR Image Format v1.1](https://developer.android.com/media/platform/hdr-image-format), published by Android under the Apache 2.0 licence that covers the documentation on developer.android.com. It defines the gain map math, both generation and its application for a display boost, the `hdrgm` XMP metadata, the storage of the gain map image with the Multi-Picture Format, and which metadata a decoder prefers when both are present. Its headings are not numbered, so cite it by heading (for example `// Ultra HDR v1.1, "Use the gain map to create the adapted HDR rendition"`).
 2. [libultrahdr](https://github.com/google/libultrahdr) (MIT or Apache-2.0), for what the Android specification leaves to ISO 21496-1, such as the byte layout of the ISO 21496-1 metadata segment, and for details it leaves open, such as the layout of the Multi-Picture Format segment, which the specification cites but which is not among these sources, and the recognition of colour primaries in an ICC profile. Read it to learn what the format is, then write the code for this repository. Where a piece of code follows libultrahdr, name the file and function in a comment; where it adapts libultrahdr's code, record it in [THIRD_PARTY.md](THIRD_PARTY.md) with its licence notice.
 
+3. [libavif](https://github.com/AOMediaCodec/libavif) v1.4.2 (BSD-2-Clause), for how an AVIF file holds a gain map, which the [AVIF](https://aomediacodec.github.io/av1-avif/) specification, v1.2.0, Sections 4.2.2 and 5.1, describes but leaves the syntax of to HEIF: the item data of the tone map derived image item (`tmap`), the order of its inputs, its properties, and the `altr` entity group that makes it the preferred alternative to the primary item (`src/read.c` and `src/write.c`). HEIF's text on them is not read. Read libavif as libultrahdr above, and where a piece of code follows it, name the file and function in a comment.
+
 Other descriptions of gain maps, such as Adobe's Gain Map Specification, are used only once they are added to this list, after their terms have been checked for use with AI assistance.
 
 The colour science around the gain map is that of `internal/hdrcolor`, from the sources listed under [HDR colour](#hdr-colour).
 
-Without the normative text, conformance to ISO 21496-1 is not claimed. Correctness is established by numerical tests derived from the equations of the Android specification and by differential tests: every gain map and Ultra HDR decoder and encoder joins `internal/interop`, which checks it against the pinned libultrahdr tools. A disagreement with libultrahdr is treated as a bug here unless the Android specification shows that libultrahdr is wrong.
+Without the normative text, conformance to ISO 21496-1 is not claimed. Correctness is established by numerical tests derived from the equations of the Android specification and by differential tests: every gain map and Ultra HDR decoder and encoder joins `internal/interop`, which checks it against the pinned libultrahdr tools, and an AVIF one against the pinned libavif tools. A disagreement with libultrahdr or libavif is treated as a bug here unless the Android specification shows that it is wrong.
 
 ### HDR colour
 

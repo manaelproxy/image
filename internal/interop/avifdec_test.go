@@ -96,7 +96,8 @@ func TestAVIFDecodeAvifdec(t *testing.T) {
 // TestAVIFDecodeFixtures checks that avif.Decode returns for each file
 // under avif/testdata, which the tests of the avif package pin by pixel
 // hash, the image that ycbcr.ToImage converts avifdec's planes to, or
-// the UnsupportedError for a file whose colour ToImage does not convert.
+// the UnsupportedError for a file whose colour ToImage does not convert,
+// and checks the files with a gain map as checkAVIFGainMap does.
 func TestAVIFDecodeFixtures(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join("..", "..", "avif", "testdata", "*.avif"))
 	if err != nil {
@@ -117,6 +118,9 @@ func TestAVIFDecodeFixtures(t *testing.T) {
 			}
 			checkAVIFDecode(t, data)
 			checkAVIFDecodeHDR(t, data)
+			if strings.HasPrefix(filepath.Base(name), "gainmap-") {
+				checkAVIFGainMap(t, data)
+			}
 		})
 	}
 }

@@ -1,10 +1,10 @@
 #!/bin/sh
 # Installs the pinned reference codecs for the interoperability tests in
 # internal/interop: cwebp, dwebp, img2webp, webpmux and anim_dump from
-# libwebp, avifenc and avifdec from libavif, cjxl, djxl and jxlinfo from
-# libjxl, ultrahdr_app from libultrahdr, and ffmpeg from FFmpeg, and the
-# files of the libjxl conformance suite and of the Argon conformance suite
-# for AV1. Each archive is checked against its SHA-256 before it is
+# libwebp, avifenc, avifdec and avifgainmaputil from libavif, cjxl, djxl
+# and jxlinfo from libjxl, ultrahdr_app from libultrahdr, and ffmpeg from
+# FFmpeg, and the files of the libjxl conformance suite and of the Argon
+# conformance suite for AV1. Each archive is checked against its SHA-256 before it is
 # unpacked, and each Argon file after it is downloaded. The tools are for development and CI
 # only; the module never runs them outside the interop build tag.
 #
@@ -14,9 +14,9 @@
 # repository root. Prebuilt releases exist for Linux on x86-64 (libwebp,
 # libavif and libjxl) and arm64 (libwebp and libjxl); elsewhere, build the
 # pinned versions yourself and point CWEBP, DWEBP, IMG2WEBP, WEBPMUX,
-# ANIM_DUMP, AVIFENC, AVIFDEC, CJXL, DJXL and JXLINFO at them. libjxl's
-# archives are compressed with lzip, which must be installed. The
-# conformance files are unpacked into DIR/share/jxl-conformance, where the
+# ANIM_DUMP, AVIFENC, AVIFDEC, AVIFGAINMAPUTIL, CJXL, DJXL and JXLINFO at
+# them. libjxl's archives are compressed with lzip, which must be
+# installed. The conformance files are unpacked into DIR/share/jxl-conformance, where the
 # tests look for them next to jxlinfo; JXL_CONFORMANCE points the tests at
 # another copy. libultrahdr publishes no prebuilt tools, so ultrahdr_app
 # is built here from the pinned source releases of libultrahdr and of the
@@ -82,7 +82,7 @@ if ! command -v lzip >/dev/null; then
 	exit 1
 fi
 if [ "$os" != Linux ]; then
-	echo "No pinned prebuilt reference codecs for $os; build libwebp $LIBWEBP_VERSION, libavif $LIBAVIF_VERSION and libjxl $LIBJXL_VERSION and set CWEBP, DWEBP, IMG2WEBP, WEBPMUX, ANIM_DUMP, AVIFENC, AVIFDEC, CJXL, DJXL and JXLINFO." >&2
+	echo "No pinned prebuilt reference codecs for $os; build libwebp $LIBWEBP_VERSION, libavif $LIBAVIF_VERSION and libjxl $LIBJXL_VERSION and set CWEBP, DWEBP, IMG2WEBP, WEBPMUX, ANIM_DUMP, AVIFENC, AVIFDEC, AVIFGAINMAPUTIL, CJXL, DJXL and JXLINFO." >&2
 	exit 1
 fi
 
@@ -119,10 +119,10 @@ if [ "$arch" = x86_64 ]; then
 		"$LIBAVIF_SHA256_LINUX_X86_64" "$work/libavif.zip"
 	mkdir "$work/libavif"
 	unzip -q "$work/libavif.zip" -d "$work/libavif"
-	install -m 0755 "$work/libavif/avifenc" "$work/libavif/avifdec" "$dest/bin/"
-	echo "Installed avifenc and avifdec $LIBAVIF_VERSION into $dest/bin"
+	install -m 0755 "$work/libavif/avifenc" "$work/libavif/avifdec" "$work/libavif/avifgainmaputil" "$dest/bin/"
+	echo "Installed avifenc, avifdec and avifgainmaputil $LIBAVIF_VERSION into $dest/bin"
 else
-	echo "No pinned prebuilt libavif for $arch; build libavif $LIBAVIF_VERSION and set AVIFENC and AVIFDEC." >&2
+	echo "No pinned prebuilt libavif for $arch; build libavif $LIBAVIF_VERSION and set AVIFENC, AVIFDEC and AVIFGAINMAPUTIL." >&2
 fi
 
 # cjxl, djxl and jxlinfo, from libjxl's statically linked release, and the

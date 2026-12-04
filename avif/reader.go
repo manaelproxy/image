@@ -22,6 +22,7 @@ package avif
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"io"
@@ -31,6 +32,7 @@ import (
 	"time"
 
 	"manael.org/x/image/internal/av1"
+	"manael.org/x/image/internal/gainmap"
 	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/ycbcr"
 )
@@ -174,6 +176,167 @@ func DecodeHDRConfig(r io.Reader) (HDRConfig, error) {
 	}
 	w, h := f.frameSize()
 	return HDRConfig{Config: f.config(), FrameWidth: w, FrameHeight: h, Color: f.hdrColor()}, nil
+}
+
+// DecodeGainMap reads a still AVIF image from r and returns its primary
+// image, the base image that Decode returns, and, when the file signals
+// one, the gain map that a tone map derived image item ('tmap', AVIF
+// Section 4.2.2) applies to it, with the gain map metadata and the
+// colour description of the alternate rendition that it makes.
+// GainMapImage.HDR applies it. The Exif and XMP are those that DecodeAll
+// returns, and the colour description of the base image that which
+// DecodeHDR returns.
+//
+// AVIF leaves the syntax of the 'tmap' item to HEIF, whose text is not
+// used here, so DecodeGainMap finds the gain map as libavif v1.4.2 does
+// (avifDecoderFindGainMapItem in src/read.c). A file signals one when
+// its 'ftyp' box lists the 'tmap' brand and the first 'altr' entity group
+// (Section 5.1) that lists the primary item lists a 'tmap' item before
+// it, the first 'tmap' item, in the order of the 'iinf' box, whose first
+// 'dimg' input is the primary item. Its second input, the gain map
+// image, is an AV1 image item or a grid of them, read as Decode reads the
+// primary item, and the item data of the 'tmap' item is an 8-bit version,
+// 0, and the gain map metadata, which DecodeGainMap reads as libultrahdr
+// reads ISO 21496-1 metadata, and of which it rejects bytes after the
+// values for writer version 0, as libavif does.
+//
+// The 'ispe' property of the 'tmap' item must give the size of the
+// primary item, and the item may carry no transformative property. The
+// gain map image carries those of the primary item, as libavif writes
+// and requires them, and is transformed with the base image, so that
+// each of its pixels stays with the pixels of the base image it covers;
+// it may be smaller than the base image, but must have its aspect ratio,
+// and the frame it decodes may be no larger than that of the primary
+// item in either direction, so that DecodeFrameConfig bounds both. A
+// gain map image with a 'clap' property must be of the size of the
+// primary item, whose clean aperture it then shares.
+//
+// Errors in the primary image are returned as the error, as Decode
+// returns them, and so are those of the metadata items, as DecodeAll
+// returns them. Errors in the gain map, the 'tmap' item, its metadata or
+// the entity group leave the base image usable, so they are returned in
+// GainMapError instead, with a nil error. A 'tmap' item of a version
+// other than 0, metadata of a minimum version other than 0, metadata
+// whose base image is the HDR rendition, by the backward direction flag
+// or, as libavif writes it, by a base headroom greater than the
+// alternate one, and a gain map image that the package does not decode
+// or that is larger than the base image return an UnsupportedError. A
+// malformed 'tmap' item, gain map image or metadata returns a
+// FormatError, and so does metadata whose two headrooms are equal, which
+// libavif writes for an HDR rendition nowhere brighter than SDR white and
+// never applies; a gain map image that extends past the end of the file
+// returns io.ErrUnexpectedEOF. Nothing about the gain map makes
+// DecodeGainMap fail on a file that Decode and DecodeAll read.
+func DecodeGainMap(r io.Reader) (*GainMapImage, error) {
+	h, err := heif.Read(r, heif.WithGainMap)
+	if err != nil {
+		return nil, convertError(err)
+	}
+	return decodeGainMap(h)
+}
+
+// decodeGainMap decodes what heif.Read read with heif.WithGainMap as
+// DecodeGainMap returns it.
+func decodeGainMap(h *heif.File) (*GainMapImage, error) {
+	f, err := parse(h, false)
+	if err != nil {
+		return nil, err
+	}
+	var gm *file
+	var md *GainMapMetadata
+	gmErr := convertError(h.GainMapError)
+	if h.GainMap != nil {
+		gm, md, gmErr = parseGainMap(h, f)
+	}
+	m, err := decode(f)
+	if err != nil {
+		return nil, err
+	}
+	// heif.Read returns the metadata as copies, so that the GainMapImage
+	// does not keep the whole file in memory.
+	g := &GainMapImage{Base: m, Color: f.hdrColor(), Exif: h.Metadata.Exif, XMP: h.Metadata.XMP, GainMapError: gmErr}
+	if gm == nil {
+		return g, nil
+	}
+	if g.GainMap, err = decode(gm); err != nil {
+		g.GainMapError = err
+		return g, nil
+	}
+	g.Metadata, g.Alternate = md, alternateColor(h.GainMap)
+	return g, nil
+}
+
+// parseGainMap parses the gain map of h, whose primary image base is,
+// and its metadata, checking everything that DecodeGainMap checks before
+// it decodes the gain map image.
+func parseGainMap(h *heif.File, base *file) (*file, *GainMapMetadata, error) {
+	g := h.GainMap
+	iso, n, err := gainmap.ParseISO(g.Metadata)
+	if err != nil {
+		// libavif marks a base image that is the HDR rendition by a base
+		// headroom greater than the alternate one, for which it applies
+		// the gain map with a negative weight (avifGetGainMapWeight in
+		// src/gainmap.c), and does not set the backward direction flag
+		// (avifWriteGainmapMetadata in src/write.c). ParseISO has read
+		// the headrooms when Metadata.Validate rejects them.
+		if md := &iso.Metadata; md.HDRCapacityMin > md.HDRCapacityMax {
+			return nil, nil, UnsupportedError("gain map metadata whose base image is the HDR rendition")
+		}
+		return nil, nil, convertError(err)
+	}
+	// libavif reads no bytes after the metadata of a writer version it
+	// knows, 0, and rejects them (avifParseToneMappedImageBox in
+	// src/read.c); a later writer version may add fields.
+	if _, writer, _ := gainmap.ISOVersion(g.Metadata); writer == 0 && n != len(g.Metadata) {
+		return nil, nil, FormatError("bytes after the gain map metadata of writer version 0")
+	}
+	p, m := &h.Primary, &g.Image
+	if !slices.Equal(m.Transforms, p.Transforms) {
+		return nil, nil, UnsupportedError("gain map image with transformative properties other than the primary item's")
+	}
+	if err := gainmap.CheckDimensions(int(p.Width), int(p.Height), int(m.Width), int(m.Height)); err != nil {
+		return nil, nil, convertError(err)
+	}
+	if m.Width != p.Width || m.Height != p.Height {
+		for _, t := range m.Transforms {
+			if t.Kind == heif.CleanApertureTransform {
+				return nil, nil, UnsupportedError("clean aperture of a gain map image of another size than the primary item")
+			}
+		}
+	}
+	// The transfer characteristics of the gain map image describe no
+	// light, so the image is read whatever they are, as DecodeHDR reads
+	// an image.
+	gm, err := parse(&heif.File{Primary: *m, Uncropped: h.Uncropped}, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	bw, bh := base.color.frameSize()
+	if gw, gh := gm.frameSize(); gw > bw || gh > bh {
+		return nil, nil, UnsupportedError(fmt.Sprintf("gain map frame of %dx%d, larger than the %dx%d frame of the primary item", gw, gh, bw, bh))
+	}
+	md := &iso.Metadata
+	return gm, &GainMapMetadata{
+		GainMapMin: md.GainMapMin, GainMapMax: md.GainMapMax, Gamma: md.Gamma,
+		OffsetSDR: md.OffsetSDR, OffsetHDR: md.OffsetHDR,
+		HDRCapacityMin: md.HDRCapacityMin, HDRCapacityMax: md.HDRCapacityMax,
+		UseBaseColorSpace: iso.UseBaseColorSpace,
+	}, nil
+}
+
+// alternateColor returns the colour description of the alternate
+// rendition of g, as GainMapImage.Alternate holds it.
+func alternateColor(g *heif.GainMap) Color {
+	c := Color{
+		CICP:              CICP{ColorPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: 2, FullRange: true},
+		MasteringDisplay:  masteringDisplay(g.MasteringDisplay),
+		ContentLightLevel: contentLightLevel(g.ContentLightLevel),
+		ICCProfile:        g.ICCProfile,
+	}
+	if n := g.Color; n != nil {
+		c.CICP = CICP{ColorPrimaries: n.ColourPrimaries, TransferCharacteristics: n.TransferCharacteristics, MatrixCoefficients: n.MatrixCoefficients, FullRange: n.FullRange}
+	}
+	return c
 }
 
 // DecodeAll reads an AVIF file from r and returns it as an Animation:
@@ -571,22 +734,35 @@ func (f *file) frameSize() (int, int) {
 // HDRImage holds it.
 func (f *file) hdrColor() Color {
 	d := &f.description
-	c := Color{
+	return Color{
 		CICP: CICP{
 			ColorPrimaries:          d.ColourPrimaries,
 			TransferCharacteristics: d.TransferCharacteristics,
 			MatrixCoefficients:      d.MatrixCoefficients,
 			FullRange:               d.FullRange,
 		},
-		ICCProfile: f.metadata.ICCProfile,
+		MasteringDisplay:  masteringDisplay(f.masteringDisplay),
+		ContentLightLevel: contentLightLevel(f.contentLightLevel),
+		ICCProfile:        f.metadata.ICCProfile,
 	}
-	if m := f.masteringDisplay; m != nil {
-		c.MasteringDisplay = &MasteringDisplay{Primaries: m.Primaries, WhitePoint: m.WhitePoint, MaxLuminance: m.MaxLuminance, MinLuminance: m.MinLuminance}
+}
+
+// masteringDisplay returns an 'mdcv' property as a Color holds it, nil
+// for none.
+func masteringDisplay(m *heif.MasteringDisplay) *MasteringDisplay {
+	if m == nil {
+		return nil
 	}
-	if l := f.contentLightLevel; l != nil {
-		c.ContentLightLevel = &ContentLightLevel{MaxCLL: l.MaxCLL, MaxFALL: l.MaxFALL}
+	return &MasteringDisplay{Primaries: m.Primaries, WhitePoint: m.WhitePoint, MaxLuminance: m.MaxLuminance, MinLuminance: m.MinLuminance}
+}
+
+// contentLightLevel returns a 'clli' property as a Color holds it, nil
+// for none.
+func contentLightLevel(l *heif.ContentLightLevel) *ContentLightLevel {
+	if l == nil {
+		return nil
 	}
-	return c
+	return &ContentLightLevel{MaxCLL: l.MaxCLL, MaxFALL: l.MaxFALL}
 }
 
 // config returns the colour model and size of the image that Decode
