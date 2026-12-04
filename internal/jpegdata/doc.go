@@ -86,7 +86,7 @@
 //
 // Decode allocates the coefficients of the frame once it has read the
 // frame header, after checking their number against the limit that the
-// caller gives; every other allocation grows with the bytes read. No
+// caller gives and against what an int counts; every other allocation grows with the bytes read. No
 // file may make it panic or loop.
 //
 // # Writing

@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"io"
 	"math"
 	"reflect"
 	"testing"
@@ -336,6 +337,20 @@ func TestEncodeSegments(t *testing.T) {
 		t.Errorf("Decode returned the segments\n%x\n%q %q %q %q, want\n%x\n%q %q %q %q",
 			got.Markers, got.Apps, got.Comments, got.InterMarker, got.Tail,
 			k.Markers, k.Apps, k.Comments, k.InterMarker, k.Tail)
+	}
+}
+
+// TestEncodeCoefficientCount checks that Encode returns a FormatError for
+// a component of 8192 × 8192 blocks without coefficients: its 2^32
+// coefficients wrap to 0 in a 32-bit int, the length of none.
+func TestEncodeCoefficientCount(t *testing.T) {
+	k := synthetic(8, 8, [][2]int{{1, 1}}, 1)
+	j := withScans(k, sequentialScans(k, false), false)
+	j.Width, j.Height = 65535, 65535
+	j.Components = []Component{{ID: 1, H: 1, V: 1, BlocksX: 8192, BlocksY: 8192}}
+	var fe FormatError
+	if err := Encode(io.Discard, j); !errors.As(err, &fe) {
+		t.Errorf("Encode returned %v", err)
 	}
 }
 

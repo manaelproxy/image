@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -194,6 +195,26 @@ func TestDecodeLimit(t *testing.T) {
 	var ue UnsupportedError
 	if _, err := Decode(seq, n-1); !errors.As(err, &ue) {
 		t.Errorf("Decode with a limit of %d blocks returned %v", n-1, err)
+	}
+}
+
+// TestDecodeCoefficientCount checks that a frame whose coefficients an
+// int cannot count returns an UnsupportedError rather than allocating,
+// whatever the limit of blocks. Only a 32-bit platform has such frames;
+// on a 64-bit one the frame would be allocated, so the test is skipped.
+func TestDecodeCoefficientCount(t *testing.T) {
+	if strconv.IntSize != 32 {
+		t.Skip("an int counts the coefficients of every frame")
+	}
+	// A frame header of 65535 × 32768 samples of one component, 8192 ×
+	// 4096 blocks, whose 2^31 coefficients overflow an int.
+	data := []byte{
+		0xff, markerSOI,
+		0xff, markerSOF0, 0, 11, 8, 0x80, 0x00, 0xff, 0xff, 1, 1, 0x11, 0,
+	}
+	var ue UnsupportedError
+	if _, err := Decode(data, 1<<25); !errors.As(err, &ue) {
+		t.Errorf("Decode returned %v", err)
 	}
 }
 

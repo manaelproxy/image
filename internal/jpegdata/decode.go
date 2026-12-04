@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 )
 
 // Decode parses a JPEG file into its quantised DCT coefficients and what
@@ -34,8 +35,9 @@ import (
 // FormatError, one that ends early io.ErrUnexpectedEOF, and a valid file
 // that the model cannot hold an UnsupportedError: see the package
 // documentation. A frame whose components take more than maxBlocks
-// blocks of 64 coefficients returns an UnsupportedError before they are
-// allocated.
+// blocks of 64 coefficients, or a component more coefficients than an
+// int counts, as a large frame may on a 32-bit platform, returns an
+// UnsupportedError before they are allocated.
 //
 // Decode writes the JPEG it parsed with Encode and compares the output
 // with data, so that Encode is known to write the file again: a file
@@ -301,7 +303,14 @@ func (p *parser) frame(seg []byte) error {
 	for i := range j.Components {
 		c := &j.Components[i]
 		c.BlocksX, c.BlocksY = mx*c.H, my*c.V
-		total += c.BlocksX * c.BlocksY
+		n := c.BlocksX * c.BlocksY
+		// On a 32-bit platform the coefficients of a frame of up to
+		// 65535 × 65535 samples may not be counted in an int, whatever
+		// the limit of the caller.
+		if n > math.MaxInt/64 {
+			return UnsupportedError("frame of more coefficients than an int counts")
+		}
+		total += n
 	}
 	if total > p.maxBlocks {
 		return UnsupportedError(fmt.Sprintf("frame of %d blocks, more than %d", total, p.maxBlocks))

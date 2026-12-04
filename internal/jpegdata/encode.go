@@ -23,6 +23,7 @@ package jpegdata
 import (
 	"fmt"
 	"io"
+	"math"
 )
 
 // Encode writes the JPEG file that j describes. A JPEG that Decode
@@ -105,7 +106,9 @@ func (e *encoder) check() error {
 	// that none can overflow 8·Hmax.
 	mx, my, _, _ := mcus(j.Width, j.Height, j.Components)
 	for _, c := range j.Components {
-		if c.BlocksX != mx*c.H || c.BlocksY != my*c.V || len(c.Coeffs) != c.BlocksX*c.BlocksY*64 {
+		// The number of coefficients is checked not to overflow an
+		// int, as it may on a 32-bit platform, before it is compared.
+		if c.BlocksX != mx*c.H || c.BlocksY != my*c.V || c.BlocksX*c.BlocksY > math.MaxInt/64 || len(c.Coeffs) != c.BlocksX*c.BlocksY*64 {
 			return FormatError("component of the wrong number of blocks")
 		}
 	}
