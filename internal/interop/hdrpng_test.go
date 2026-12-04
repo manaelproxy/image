@@ -30,16 +30,16 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
-	"image/png"
+	stdpng "image/png"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 
-	"manael.org/x/image/hdrpng"
-	"manael.org/x/image/internal/apngtest"
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/pngtest"
+	"manael.org/x/image/png"
 )
 
 // hdrpngImages returns the corpus images that the HDR PNG tests encode:
@@ -106,28 +106,28 @@ func rawFrame(m image.Image, pixFmt string) []byte {
 }
 
 // hdrColor is a colour description that FFmpeg writes into a PNG file,
-// with the colour chunks hdrpng.Decode must read from it and the colour
+// with the colour chunks png.DecodeHDR must read from it and the colour
 // space Space must return.
 type hdrColor struct {
 	name string
 	args []string
-	cicp *hdrpng.CICP
+	cicp *png.CICP
 	srgb bool
-	p    hdrpng.Primaries
-	t    hdrpng.Transfer
+	p    png.Primaries
+	t    png.Transfer
 }
 
 var hdrColors = []hdrColor{
-	{"bt2100-pq", []string{"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-color_range", "pc"}, &hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}, false, hdrpng.BT2100, hdrpng.TransferPQ},
-	{"bt2100-hlg", []string{"-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-color_range", "pc"}, &hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 18, FullRange: true}, false, hdrpng.BT2100, hdrpng.TransferHLG},
-	{"bt709-pq", []string{"-color_primaries", "bt709", "-color_trc", "smpte2084", "-color_range", "pc"}, &hdrpng.CICP{ColorPrimaries: 1, TransferFunction: 16, FullRange: true}, false, hdrpng.BT709, hdrpng.TransferPQ},
-	{"display-p3", []string{"-color_primaries", "smpte432", "-color_trc", "iec61966-2-1", "-color_range", "pc"}, &hdrpng.CICP{ColorPrimaries: 12, TransferFunction: 13, FullRange: true}, false, hdrpng.DisplayP3, hdrpng.TransferSRGB},
-	{"srgb", []string{"-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "pc"}, nil, true, hdrpng.BT709, hdrpng.TransferSRGB},
+	{"bt2100-pq", []string{"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-color_range", "pc"}, &png.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}, false, png.BT2100, png.TransferPQ},
+	{"bt2100-hlg", []string{"-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-color_range", "pc"}, &png.CICP{ColorPrimaries: 9, TransferFunction: 18, FullRange: true}, false, png.BT2100, png.TransferHLG},
+	{"bt709-pq", []string{"-color_primaries", "bt709", "-color_trc", "smpte2084", "-color_range", "pc"}, &png.CICP{ColorPrimaries: 1, TransferFunction: 16, FullRange: true}, false, png.BT709, png.TransferPQ},
+	{"display-p3", []string{"-color_primaries", "smpte432", "-color_trc", "iec61966-2-1", "-color_range", "pc"}, &png.CICP{ColorPrimaries: 12, TransferFunction: 13, FullRange: true}, false, png.DisplayP3, png.TransferSRGB},
+	{"srgb", []string{"-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "pc"}, nil, true, png.BT709, png.TransferSRGB},
 	// Narrow range is read, and Space reports it as unsupported.
-	{"bt2100-pq-narrow", []string{"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-color_range", "tv"}, &hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 16}, false, 0, 0},
+	{"bt2100-pq-narrow", []string{"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-color_range", "tv"}, &png.CICP{ColorPrimaries: 9, TransferFunction: 16}, false, 0, 0},
 }
 
-// TestHDRPNGFromFFmpeg checks hdrpng.Decode on the PNG files that FFmpeg
+// TestHDRPNGFromFFmpeg checks png.DecodeHDR on the PNG files that FFmpeg
 // writes from raw frames, in every colour type and bit depth that its png
 // encoder writes, with each colour description of hdrColors: the samples
 // must be the raw frame's, as FFmpeg also decodes them, and the colour
@@ -148,7 +148,7 @@ func TestHDRPNGFromFFmpeg(t *testing.T) {
 					if !bytes.Equal(readFile(t, filepath.Join(dir, "dec.raw")), raw) {
 						t.Fatal("FFmpeg does not decode the file it wrote to its raw frame")
 					}
-					m, err := hdrpng.Decode(bytes.NewReader(readFile(t, filepath.Join(dir, "out.png"))))
+					m, err := png.DecodeHDR(bytes.NewReader(readFile(t, filepath.Join(dir, "out.png"))))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -167,12 +167,12 @@ func TestHDRPNGFromFFmpeg(t *testing.T) {
 
 // checkSpace checks that m's colour space is p and tf, or unsupported when
 // p is 0, and that Linear converts it or returns the same error.
-func checkSpace(t *testing.T, m *hdrpng.Image, p hdrpng.Primaries, tf hdrpng.Transfer) {
+func checkSpace(t *testing.T, m *png.HDRImage, p png.Primaries, tf png.Transfer) {
 	t.Helper()
 	gp, gt, err := m.Color.Space()
-	l, lerr := m.Linear(hdrpng.ReferenceWhite, hdrpng.DefaultHLGPeak)
+	l, lerr := m.Linear(png.ReferenceWhite, png.DefaultHLGPeak)
 	if p == 0 {
-		var ue hdrpng.UnsupportedError
+		var ue png.UnsupportedError
 		if !errors.As(err, &ue) || lerr == nil {
 			t.Errorf("Space() = %v, %v, %v and Linear %v, want an UnsupportedError", gp, gt, err, lerr)
 		}
@@ -188,14 +188,14 @@ func checkSpace(t *testing.T, m *hdrpng.Image, p hdrpng.Primaries, tf hdrpng.Tra
 
 // pngWithChunks returns a PNG file of m, 8-bit RGB, with the chunks
 // before its image data.
-func pngWithChunks(m image.Image, cs ...apngtest.Chunk) []byte {
-	f := apngtest.Format{ColorType: 2, Depth: 8}
+func pngWithChunks(m image.Image, cs ...pngtest.Chunk) []byte {
+	f := pngtest.Format{ColorType: 2, Depth: 8}
 	b := m.Bounds()
-	cs = append([]apngtest.Chunk{apngtest.IHDR(uint32(b.Dx()), uint32(b.Dy()), f)}, cs...)
-	return apngtest.File(append(cs, apngtest.IDAT(apngtest.ImageData(m, f)), apngtest.IEND())...)
+	cs = append([]pngtest.Chunk{pngtest.IHDR(uint32(b.Dx()), uint32(b.Dy()), f)}, cs...)
+	return pngtest.File(append(cs, pngtest.IDAT(pngtest.ImageData(m, f)), pngtest.IEND())...)
 }
 
-func iccpChunk(name string, profile []byte) apngtest.Chunk {
+func iccpChunk(name string, profile []byte) pngtest.Chunk {
 	var buf bytes.Buffer
 	zw := zlib.NewWriter(&buf)
 	// Writing to a bytes.Buffer does not fail.
@@ -205,7 +205,7 @@ func iccpChunk(name string, profile []byte) apngtest.Chunk {
 	if err := zw.Close(); err != nil {
 		panic(err)
 	}
-	return apngtest.Chunk{Type: "iCCP", Data: append(append([]byte(name), 0, 0), buf.Bytes()...)}
+	return pngtest.Chunk{Type: "iCCP", Data: append(append([]byte(name), 0, 0), buf.Bytes()...)}
 }
 
 // TestHDRPNGPrecedence checks the precedence of the colour chunks,
@@ -216,22 +216,22 @@ func iccpChunk(name string, profile []byte) apngtest.Chunk {
 // file FFmpeg writes from it.
 func TestHDRPNGPrecedence(t *testing.T) {
 	m := hdrpngImages(t)[0].Image
-	cicp := func(p, tf uint8) apngtest.Chunk { return apngtest.Chunk{Type: "cICP", Data: []byte{p, tf, 0, 1}} }
-	srgb := apngtest.Chunk{Type: "sRGB", Data: []byte{0}}
-	gama := apngtest.Chunk{Type: "gAMA", Data: apngtest.BE32(45455)}
-	chrmSRGB := apngtest.Chunk{Type: "cHRM", Data: apngtest.BE32(31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000)}
-	chrm2020 := apngtest.Chunk{Type: "cHRM", Data: apngtest.BE32(31270, 32900, 70800, 29200, 17000, 79700, 13100, 4600)}
+	cicp := func(p, tf uint8) pngtest.Chunk { return pngtest.Chunk{Type: "cICP", Data: []byte{p, tf, 0, 1}} }
+	srgb := pngtest.Chunk{Type: "sRGB", Data: []byte{0}}
+	gama := pngtest.Chunk{Type: "gAMA", Data: pngtest.BE32(45455)}
+	chrmSRGB := pngtest.Chunk{Type: "cHRM", Data: pngtest.BE32(31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000)}
+	chrm2020 := pngtest.Chunk{Type: "cHRM", Data: pngtest.BE32(31270, 32900, 70800, 29200, 17000, 79700, 13100, 4600)}
 	iccp := iccpChunk("profile", []byte("an ICC profile that neither decoder reads"))
 	tests := []struct {
 		name string
-		cs   []apngtest.Chunk
+		cs   []pngtest.Chunk
 	}{
 		{"none", nil},
-		{"cICP over all", []apngtest.Chunk{iccp, srgb, gama, chrmSRGB, cicp(9, 16)}},
-		{"cICP over sRGB", []apngtest.Chunk{srgb, cicp(12, 13)}},
-		{"iCCP over sRGB", []apngtest.Chunk{srgb, gama, chrmSRGB, iccp}},
-		{"sRGB over cHRM", []apngtest.Chunk{chrm2020, gama, srgb}},
-		{"cHRM and gAMA", []apngtest.Chunk{chrmSRGB, gama}},
+		{"cICP over all", []pngtest.Chunk{iccp, srgb, gama, chrmSRGB, cicp(9, 16)}},
+		{"cICP over sRGB", []pngtest.Chunk{srgb, cicp(12, 13)}},
+		{"iCCP over sRGB", []pngtest.Chunk{srgb, gama, chrmSRGB, iccp}},
+		{"sRGB over cHRM", []pngtest.Chunk{chrm2020, gama, srgb}},
+		{"cHRM and gAMA", []pngtest.Chunk{chrmSRGB, gama}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -239,11 +239,11 @@ func TestHDRPNGPrecedence(t *testing.T) {
 			in := pngWithChunks(m, tt.cs...)
 			writeFile(t, dir, "in.png", in)
 			ffmpeg.run(t, dir, "-hide_banner", "-loglevel", "error", "-i", "in.png", "-frames:v", "1", "out.png")
-			a, err := hdrpng.Decode(bytes.NewReader(in))
+			a, err := png.DecodeHDR(bytes.NewReader(in))
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, err := hdrpng.Decode(bytes.NewReader(readFile(t, filepath.Join(dir, "out.png"))))
+			b, err := png.DecodeHDR(bytes.NewReader(readFile(t, filepath.Join(dir, "out.png"))))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -256,7 +256,7 @@ func TestHDRPNGPrecedence(t *testing.T) {
 	}
 }
 
-// TestHDRPNGContentLightLevel checks that hdrpng.Decode reads the cLLI
+// TestHDRPNGContentLightLevel checks that png.DecodeHDR reads the cLLI
 // chunk that FFmpeg writes from the one it reads. FFmpeg holds the light
 // levels in whole cd/m², so the test uses whole values.
 //
@@ -268,21 +268,21 @@ func TestHDRPNGPrecedence(t *testing.T) {
 func TestHDRPNGContentLightLevel(t *testing.T) {
 	dir := t.TempDir()
 	in := pngWithChunks(hdrpngImages(t)[0].Image,
-		apngtest.Chunk{Type: "cICP", Data: []byte{9, 16, 0, 1}},
-		apngtest.Chunk{Type: "cLLI", Data: apngtest.BE32(1000*10000, 400*10000)})
+		pngtest.Chunk{Type: "cICP", Data: []byte{9, 16, 0, 1}},
+		pngtest.Chunk{Type: "cLLI", Data: pngtest.BE32(1000*10000, 400*10000)})
 	writeFile(t, dir, "in.png", in)
 	ffmpeg.run(t, dir, "-hide_banner", "-loglevel", "error", "-i", "in.png", "-frames:v", "1", "out.png")
-	m, err := hdrpng.Decode(bytes.NewReader(readFile(t, filepath.Join(dir, "out.png"))))
+	m, err := png.DecodeHDR(bytes.NewReader(readFile(t, filepath.Join(dir, "out.png"))))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := &hdrpng.ContentLightLevel{MaxCLL: 1000 * 10000, MaxFALL: 400 * 10000}
+	want := &png.ContentLightLevel{MaxCLL: 1000 * 10000, MaxFALL: 400 * 10000}
 	if !reflect.DeepEqual(m.Color.ContentLightLevel, want) {
 		t.Errorf("cLLI %+v, want %+v", m.Color.ContentLightLevel, want)
 	}
 }
 
-// TestHDRPNGFromAvifdec checks hdrpng.Decode on the 16-bit PNG files that
+// TestHDRPNGFromAvifdec checks png.DecodeHDR on the 16-bit PNG files that
 // avifdec writes from AVIF files that avifenc encodes with each colour
 // description: the cICP chunk must hold it, in full range and with the
 // matrix coefficients of RGB, and the samples must be the ones that
@@ -290,14 +290,14 @@ func TestHDRPNGContentLightLevel(t *testing.T) {
 func TestHDRPNGFromAvifdec(t *testing.T) {
 	tests := []struct {
 		cicp string
-		want hdrpng.CICP
-		p    hdrpng.Primaries
-		t    hdrpng.Transfer
+		want png.CICP
+		p    png.Primaries
+		t    png.Transfer
 	}{
-		{"9/16/9", hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}, hdrpng.BT2100, hdrpng.TransferPQ},
-		{"9/18/9", hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 18, FullRange: true}, hdrpng.BT2100, hdrpng.TransferHLG},
-		{"12/13/1", hdrpng.CICP{ColorPrimaries: 12, TransferFunction: 13, FullRange: true}, hdrpng.DisplayP3, hdrpng.TransferSRGB},
-		{"1/13/1", hdrpng.CICP{ColorPrimaries: 1, TransferFunction: 13, FullRange: true}, hdrpng.BT709, hdrpng.TransferSRGB},
+		{"9/16/9", png.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}, png.BT2100, png.TransferPQ},
+		{"9/18/9", png.CICP{ColorPrimaries: 9, TransferFunction: 18, FullRange: true}, png.BT2100, png.TransferHLG},
+		{"12/13/1", png.CICP{ColorPrimaries: 12, TransferFunction: 13, FullRange: true}, png.DisplayP3, png.TransferSRGB},
+		{"1/13/1", png.CICP{ColorPrimaries: 1, TransferFunction: 13, FullRange: true}, png.BT709, png.TransferSRGB},
 	}
 	for _, c := range hdrpngImages(t) {
 		for _, tt := range tests {
@@ -305,7 +305,7 @@ func TestHDRPNGFromAvifdec(t *testing.T) {
 				dir := t.TempDir()
 				writeFile(t, dir, "in.avif", avifencEncode(t, c.Image, "-s", "9", "-q", "90", "-d", "10", "--cicp", tt.cicp, "-r", "full", "--ignore-icc"))
 				avifdec.run(t, dir, "-d", "16", "in.avif", "out.png")
-				m, err := hdrpng.Decode(bytes.NewReader(readFile(t, filepath.Join(dir, "out.png"))))
+				m, err := png.DecodeHDR(bytes.NewReader(readFile(t, filepath.Join(dir, "out.png"))))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -329,7 +329,7 @@ func TestHDRPNGFromAvifdec(t *testing.T) {
 	}
 }
 
-// TestHDRPNGDecodeMetadata checks that hdrpng.Decode reads, byte for
+// TestHDRPNGDecodeMetadata checks that png.DecodeHDR reads, byte for
 // byte, the Exif and XMP that independent tools write. avifdec writes,
 // with libpng, a 16-bit PNG file from an AVIF file that avifenc made from
 // each image with the PQ code points and with the Exif and XMP, which it
@@ -340,7 +340,7 @@ func TestHDRPNGFromAvifdec(t *testing.T) {
 // with the data of that chunk, and no XMP; Decode must return the rest as
 // it returns the file that FFmpeg writes without metadata.
 func TestHDRPNGDecodeMetadata(t *testing.T) {
-	pq := &hdrpng.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}
+	pq := &png.CICP{ColorPrimaries: 9, TransferFunction: 16, FullRange: true}
 	for _, c := range hdrpngImages(t) {
 		t.Run("avifdec/"+c.Name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -350,7 +350,7 @@ func TestHDRPNGDecodeMetadata(t *testing.T) {
 			avifenc.run(t, dir, "-s", "9", "-d", "10", "--cicp", "9/16/9", "-r", "full", "--ignore-icc", "--exif", "exif.bin", "--xmp", "xmp.xml", "in.png", "out.avif")
 			avifdec.run(t, dir, "-d", "16", "out.avif", "out.png")
 			data := readFile(t, filepath.Join(dir, "out.png"))
-			m, err := hdrpng.Decode(bytes.NewReader(data))
+			m, err := png.DecodeHDR(bytes.NewReader(data))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -360,7 +360,7 @@ func TestHDRPNGDecodeMetadata(t *testing.T) {
 			if m.Color.CICP == nil || *m.Color.CICP != *pq {
 				t.Errorf("cICP %+v, want %+v", m.Color.CICP, pq)
 			}
-			want, err := png.Decode(bytes.NewReader(data))
+			want, err := stdpng.Decode(bytes.NewReader(data))
 			if err != nil {
 				t.Fatalf("image/png: %v", err)
 			}
@@ -375,9 +375,9 @@ func TestHDRPNGDecodeMetadata(t *testing.T) {
 		} {
 			draw.Draw(dst, b, c.Image, b.Min, draw.Src)
 			t.Run("FFmpeg/"+c.Name+"/"+name, func(t *testing.T) {
-				reencode := func(m *hdrpng.Image) []byte {
+				reencode := func(m *png.HDRImage) []byte {
 					var buf bytes.Buffer
-					if err := hdrpng.Encode(&buf, m, nil); err != nil {
+					if err := png.EncodeHDR(&buf, m, nil); err != nil {
 						t.Fatal(err)
 					}
 					dir := t.TempDir()
@@ -385,19 +385,19 @@ func TestHDRPNGDecodeMetadata(t *testing.T) {
 					ffmpeg.run(t, dir, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "in.png", "-c:v", "png", "-f", "image2", "out.png")
 					return readFile(t, filepath.Join(dir, "out.png"))
 				}
-				data := reencode(&hdrpng.Image{Pixels: dst, Color: hdrpng.Color{CICP: pq}, Exif: webpTestExif, XMP: webpTestXMP})
+				data := reencode(&png.HDRImage{Pixels: dst, Color: png.Color{CICP: pq}, Exif: webpTestExif, XMP: webpTestXMP})
 				exif, ok := pngChunkData(t, data, "eXIf")
 				if !ok {
 					t.Fatal("FFmpeg wrote no eXIf chunk")
 				}
-				m, err := hdrpng.Decode(bytes.NewReader(data))
+				m, err := png.DecodeHDR(bytes.NewReader(data))
 				if err != nil {
 					t.Fatal(err)
 				}
 				if !bytes.Equal(m.Exif, exif) || m.XMP != nil {
 					t.Errorf("Decode returned Exif %q and XMP %q, want %q and none", m.Exif, m.XMP, exif)
 				}
-				want, err := hdrpng.Decode(bytes.NewReader(reencode(&hdrpng.Image{Pixels: dst, Color: hdrpng.Color{CICP: pq}})))
+				want, err := png.DecodeHDR(bytes.NewReader(reencode(&png.HDRImage{Pixels: dst, Color: png.Color{CICP: pq}})))
 				if err != nil {
 					t.Fatalf("the file without metadata: %v", err)
 				}

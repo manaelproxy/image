@@ -31,7 +31,7 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
-	"image/png"
+	stdpng "image/png"
 	"io"
 	"math"
 	"os"
@@ -42,9 +42,9 @@ import (
 	"strings"
 	"testing"
 
-	"manael.org/x/image/hdrpng"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
+	"manael.org/x/image/png"
 )
 
 // npyImage is an image that djxl writes as a NumPy array: the samples of
@@ -206,7 +206,7 @@ func jxlGray16Input(tb testing.TB, m image.Image) []byte {
 		}
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, g); err != nil {
+	if err := stdpng.Encode(&buf, g); err != nil {
 		tb.Fatal(err)
 	}
 	return buf.Bytes()
@@ -863,8 +863,8 @@ func TestJXLDecodeLossyColor(t *testing.T) {
 	b := src.Bounds()
 	cases := append(slices.Clone(jxlColorCases), struct {
 		name  string
-		color hdrpng.Color
-	}{"bt709", hdrpng.Color{CICP: &hdrpng.CICP{ColorPrimaries: 1, TransferFunction: 1, FullRange: true}}})
+		color png.Color
+	}{"bt709", png.Color{CICP: &png.CICP{ColorPrimaries: 1, TransferFunction: 1, FullRange: true}}})
 	unsupported := map[string]string{
 		"pq":  "XYB image of the PQ transfer function",
 		"hlg": "XYB image of the HLG transfer function",
@@ -878,7 +878,7 @@ func TestJXLDecodeLossyColor(t *testing.T) {
 				}
 				draw.Draw(px, px.Bounds(), src, b.Min, draw.Src)
 				var buf bytes.Buffer
-				if err := hdrpng.Encode(&buf, &hdrpng.Image{Pixels: px, Color: cc.color}, nil); err != nil {
+				if err := png.EncodeHDR(&buf, &png.HDRImage{Pixels: px, Color: cc.color}, nil); err != nil {
 					t.Fatal(err)
 				}
 				data := cjxlEncode(t, t.TempDir(), buf.Bytes(), "-d", "1")

@@ -63,11 +63,11 @@ Animated WebP from `img2webp`, and assembled by `webpmux`, is decoded frame by f
 
 ### APNG checks
 
-APNG is checked against FFmpeg's `apng` demuxer and decoder, which composite each frame onto the output buffer. The canvases that `apng.DecodeAll` assembles are compared with FFmpeg's output buffers on these files:
+APNG is checked against FFmpeg's `apng` demuxer and decoder, which composite each frame onto the output buffer. The canvases that `png.DecodeAll` assembles are compared with FFmpeg's output buffers on these files:
 
 - The files that FFmpeg's `apng` encoder writes from the canvases of the animated sequences, in every colour type and bit depth it writes, which must also give back those canvases exactly.
-- The fixtures of the `apng` tests, which `internal/apngtest` writes and which cover what that encoder does not write, such as bit depths under 8, `tRNS`, Adam7 interlacing, a default image outside the animation and `APNG_DISPOSE_OP_PREVIOUS`.
-- The files that `apng.EncodeAll` writes in every colour type and bit depth it chooses, where FFmpeg's output buffers must be the reference assembly of `internal/imagetest`.
+- The fixtures of the `png` tests, which `internal/pngtest` writes and which cover what that encoder does not write, such as bit depths under 8, `tRNS`, Adam7 interlacing, a default image outside the animation and `APNG_DISPOSE_OP_PREVIOUS`.
+- The files that `png.EncodeAll` writes in every colour type and bit depth it chooses, where FFmpeg's output buffers must be the reference assembly of `internal/imagetest`.
 
 FFmpeg computes OVER onto a translucent pixel with a rounded alpha, which the tests allow for as `internal/interop/apng_test.go` derives, and departs from the specification in the cases that the same file lists, where its output is compared up to the frame it gets wrong.
 
@@ -143,7 +143,7 @@ The Exif that `ultrahdr.DecodeAll` returns is checked on files that `ultrahdr_ap
 
 ### HDR PNG checks
 
-HDR PNG decoding is checked on the files that FFmpeg's `png` encoder writes from raw frames of corpus images, in every colour type and bit depth it writes, each with the `cICP` or `sRGB` chunk of BT.2100 PQ and HLG, BT.709 PQ, Display P3, sRGB and narrow-range PQ: `hdrpng.Decode` must return the raw frame, as FFmpeg decodes it too, and the colour chunk FFmpeg was asked for.
+HDR PNG decoding is checked on the files that FFmpeg's `png` encoder writes from raw frames of corpus images, in every colour type and bit depth it writes, each with the `cICP` or `sRGB` chunk of BT.2100 PQ and HLG, BT.709 PQ, Display P3, sRGB and narrow-range PQ: `png.DecodeHDR` must return the raw frame, as FFmpeg decodes it too, and the colour chunk FFmpeg was asked for.
 
 The precedence of the colour chunks is checked against FFmpeg's `png` decoder, which takes the colour space from the same chunk and writes that one alone: `Color.Space` must return the same for a file with several colour chunks as for the file FFmpeg writes from it.
 
@@ -151,7 +151,7 @@ The precedence of the colour chunks is checked against FFmpeg's `png` decoder, w
 
 The 16-bit PNG files that `avifdec` writes from AVIF files with BT.2100 PQ and HLG, Display P3 and sRGB code points must carry them in a `cICP` chunk, and decode to the samples FFmpeg decodes.
 
-HDR PNG encoding is checked on the files that `hdrpng.Encode` writes from corpus images as 8- and 16-bit greyscale and truecolour, with each of those colour descriptions and a `cLLI` chunk, and from the PQ and HLG images that `LinearImage.PQImage` and `HLGImage` make in each of their primaries: FFmpeg must decode the samples that `hdrpng.Decode` returns, and write back from what it read the same `cICP` or `sRGB` chunk and light levels.
+HDR PNG encoding is checked on the files that `png.EncodeHDR` writes from corpus images as 8- and 16-bit greyscale and truecolour, with each of those colour descriptions and a `cLLI` chunk, and from the PQ and HLG images that `LinearImage.PQImage` and `HLGImage` make in each of their primaries: FFmpeg must decode the samples that `png.DecodeHDR` returns, and write back from what it read the same `cICP` or `sRGB` chunk and light levels.
 
 ### JPEG XL checks
 
@@ -339,10 +339,10 @@ Every package lays out its files by the same rules, so that a reader finds `Enco
 A public package has these files:
 
 - `doc.go` holds the package documentation and nothing else.
-- `<package>.go`, such as `apng.go`, holds the error types, and the types, constants and methods that reading and writing share, the animation types included.
+- `<package>.go`, such as `png.go`, holds the error types, and the types, constants and methods that reading and writing share, the animation types included.
 - `reader.go` holds `Decode`, `DecodeConfig`, `DecodeAll` and `DecodeAllConfig`, with their helpers.
 - `writer.go` holds `DefaultQuality`, `Options`, `Encode` and `EncodeAll`, with their helpers.
-- Code that is neither reading nor writing is in a file named after what it does, such as `canvas.go` in `apng`, `linear.go` in `hdrpng` or `generate.go` in `ultrahdr`.
+- Code that is neither reading nor writing is in a file named after what it does, such as `canvas.go` and `linear.go` in `png` or `generate.go` in `ultrahdr`.
 
 An internal package follows the same rules, by the kind of package it is:
 

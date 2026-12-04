@@ -29,16 +29,16 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/png"
+	stdpng "image/png"
 	"io"
 	"math"
 	"path/filepath"
 	"reflect"
 	"testing"
 
-	"manael.org/x/image/apng"
-	"manael.org/x/image/internal/apngtest"
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/pngtest"
+	"manael.org/x/image/png"
 )
 
 // FFmpeg is the reference for APNG: its apng demuxer and decoder read
@@ -100,17 +100,17 @@ const apngBlendTolerance = 2
 // format in which it reads and writes each.
 var apngPixFmts = []struct {
 	name string
-	f    apngtest.Format
+	f    pngtest.Format
 }{
-	{"gray", apngtest.Format{ColorType: 0, Depth: 8}},
-	{"gray16be", apngtest.Format{ColorType: 0, Depth: 16}},
-	{"rgb24", apngtest.Format{ColorType: 2, Depth: 8}},
-	{"rgb48be", apngtest.Format{ColorType: 2, Depth: 16}},
-	{"pal8", apngtest.Format{ColorType: 3, Depth: 8}},
-	{"ya8", apngtest.Format{ColorType: 4, Depth: 8}},
-	{"ya16be", apngtest.Format{ColorType: 4, Depth: 16}},
-	{"rgba", apngtest.Format{ColorType: 6, Depth: 8}},
-	{"rgba64be", apngtest.Format{ColorType: 6, Depth: 16}},
+	{"gray", pngtest.Format{ColorType: 0, Depth: 8}},
+	{"gray16be", pngtest.Format{ColorType: 0, Depth: 16}},
+	{"rgb24", pngtest.Format{ColorType: 2, Depth: 8}},
+	{"rgb48be", pngtest.Format{ColorType: 2, Depth: 16}},
+	{"pal8", pngtest.Format{ColorType: 3, Depth: 8}},
+	{"ya8", pngtest.Format{ColorType: 4, Depth: 8}},
+	{"ya16be", pngtest.Format{ColorType: 4, Depth: 16}},
+	{"rgba", pngtest.Format{ColorType: 6, Depth: 8}},
+	{"rgba64be", pngtest.Format{ColorType: 6, Depth: 16}},
 }
 
 // ffmpegDecodeAPNG decodes data with FFmpeg's apng demuxer and decoder and
@@ -142,13 +142,13 @@ func ffmpegDecodeAPNG(tb testing.TB, data []byte) ([]image.Image, error) {
 // ffmpegEncodeAPNG encodes the canvases with FFmpeg's apng encoder in the
 // colour type and bit depth of f, as an animation played without end.
 // Each canvas is given as a PNG file of that format, written by
-// apngtest.Still with the PLTE and tRNS chunks of before, which ffmpeg
+// pngtest.Still with the PLTE and tRNS chunks of before, which ffmpeg
 // reads in the pixel format it encodes, so that nothing is converted.
-func ffmpegEncodeAPNG(tb testing.TB, canvases []image.Image, pixFmt string, f apngtest.Format, before []apngtest.Chunk) []byte {
+func ffmpegEncodeAPNG(tb testing.TB, canvases []image.Image, pixFmt string, f pngtest.Format, before []pngtest.Chunk) []byte {
 	tb.Helper()
 	dir := tb.TempDir()
 	for i, c := range canvases {
-		writeFile(tb, dir, fmt.Sprintf("in%03d.png", i), apngtest.Still(c, f, before))
+		writeFile(tb, dir, fmt.Sprintf("in%03d.png", i), pngtest.Still(c, f, before))
 	}
 	ffmpeg.run(tb, dir, "-nostdin", "-hide_banner", "-loglevel", "error",
 		"-f", "image2", "-framerate", "25", "-i", "in%03d.png",
@@ -179,14 +179,14 @@ var apngPalette = func() color.Palette {
 
 // apngPaletteChunks returns the PLTE and tRNS chunks of p, Sections
 // 11.2.3 and 11.3.1.1.
-func apngPaletteChunks(p color.Palette) []apngtest.Chunk {
+func apngPaletteChunks(p color.Palette) []pngtest.Chunk {
 	var plte, trns []byte
 	for _, c := range p {
 		n := c.(color.NRGBA)
 		plte = append(plte, n.R, n.G, n.B)
 		trns = append(trns, n.A)
 	}
-	return []apngtest.Chunk{{Type: "PLTE", Data: plte}, {Type: "tRNS", Data: trns}}
+	return []pngtest.Chunk{{Type: "PLTE", Data: plte}, {Type: "tRNS", Data: trns}}
 }
 
 // inFormat returns m with the samples that the colour type and bit depth
@@ -198,7 +198,7 @@ func apngPaletteChunks(p color.Palette) []apngtest.Chunk {
 // low byte that varies with the position and the channel, so that the
 // low bits are coded, except that an alpha of 0 or 255 stays transparent
 // or opaque.
-func inFormat(m *image.NRGBA, f apngtest.Format) image.Image {
+func inFormat(m *image.NRGBA, f pngtest.Format) image.Image {
 	b := m.Bounds()
 	if f.ColorType == 3 {
 		out := image.NewPaletted(b, apngPalette)
@@ -254,7 +254,7 @@ func inFormat(m *image.NRGBA, f apngtest.Format) image.Image {
 }
 
 // canvasImages collects copies of the canvases of a.
-func canvasImages(a *apng.Animation) []image.Image {
+func canvasImages(a *png.Animation) []image.Image {
 	var out []image.Image
 	for _, c := range a.Canvases() {
 		switch c := c.(type) {
@@ -322,7 +322,7 @@ func compareAPNG(got, ref image.Image) (apngDiff, error) {
 	}
 	samples := func(m image.Image, x, y int) [4]float64 {
 		if wide {
-			c := apngtest.NRGBA64At(m, x, y)
+			c := pngtest.NRGBA64At(m, x, y)
 			return [4]float64{float64(c.R), float64(c.G), float64(c.B), float64(c.A)}
 		}
 		c := color.NRGBAModel.Convert(m.At(x, y)).(color.NRGBA)
@@ -363,7 +363,7 @@ func compareAPNG(got, ref image.Image) (apngDiff, error) {
 // premultiplied by alpha exactly until a translucent pixel has been
 // blended onto a translucent one, which apngBlendTolerance allows for
 // from that frame on.
-func checkAPNGCanvases(t *testing.T, a *apng.Animation, want, ref []image.Image) {
+func checkAPNGCanvases(t *testing.T, a *png.Animation, want, ref []image.Image) {
 	t.Helper()
 	blended := blendedOnto(a)
 	for i, r := range ref {
@@ -386,17 +386,17 @@ func checkAPNGCanvases(t *testing.T, a *apng.Animation, want, ref []image.Image)
 // does. Such a pixel comes out with an alpha between the frame's and
 // opaque, which an output buffer that was transparent or opaque there
 // does not give.
-func blendedOnto(a *apng.Animation) int {
+func blendedOnto(a *png.Animation) int {
 	for i, c := range a.Canvases() {
 		f := a.Frames[i]
-		if f.Blend != apng.BlendOver {
+		if f.Blend != png.BlendOver {
 			continue
 		}
 		r := f.Image.Bounds()
 		for y := r.Min.Y; y < r.Max.Y; y++ {
 			for x := r.Min.X; x < r.Max.X; x++ {
-				fa := apngtest.NRGBA64At(f.Image, x, y).A
-				ca := apngtest.NRGBA64At(c, x, y).A
+				fa := pngtest.NRGBA64At(f.Image, x, y).A
+				ca := pngtest.NRGBA64At(c, x, y).A
 				if fa != 0 && fa != 0xffff && ca != fa && ca != 0xffff {
 					return i
 				}
@@ -410,7 +410,7 @@ func blendedOnto(a *apng.Animation) int {
 // after it, where the frame shows unchanged: over its whole region when
 // it is drawn with BlendSource, and at its opaque pixels when with
 // BlendOver. Colour under alpha 0 is not compared.
-func checkAPNGFrames(t *testing.T, frames []apng.Frame, ref []image.Image) {
+func checkAPNGFrames(t *testing.T, frames []png.Frame, ref []image.Image) {
 	t.Helper()
 	for i, r := range ref {
 		f := frames[i]
@@ -418,11 +418,11 @@ func checkAPNGFrames(t *testing.T, frames []apng.Frame, ref []image.Image) {
 	pixels:
 		for y := b.Min.Y; y < b.Max.Y; y++ {
 			for x := b.Min.X; x < b.Max.X; x++ {
-				c := apngtest.NRGBA64At(f.Image, x, y)
-				if f.Blend == apng.BlendOver && c.A != 0xffff {
+				c := pngtest.NRGBA64At(f.Image, x, y)
+				if f.Blend == png.BlendOver && c.A != 0xffff {
 					continue
 				}
-				if want := apngtest.NRGBA64At(r, x, y); c != want && (c.A != 0 || want.A != 0) {
+				if want := pngtest.NRGBA64At(r, x, y); c != want && (c.A != 0 || want.A != 0) {
 					t.Errorf("frame %d: pixel (%d,%d) is %v, ffmpeg shows %v", i, x, y, c, want)
 					break pixels
 				}
@@ -458,7 +458,7 @@ func (d ffmpegDeparture) String() string {
 // format f with a tRNS chunk when trns is set, at which FFmpeg departs
 // from the specification, and how; for an animation that it decodes as
 // specified, len(a.Frames) and departNone.
-func ffmpegAPNGDeparture(f apngtest.Format, trns bool, a *apng.Animation) (int, ffmpegDeparture) {
+func ffmpegAPNGDeparture(f pngtest.Format, trns bool, a *png.Animation) (int, ffmpegDeparture) {
 	if f.ColorType == 0 && f.Depth == 1 {
 		return 0, departGray1
 	}
@@ -473,11 +473,11 @@ func ffmpegAPNGDeparture(f apngtest.Format, trns bool, a *apng.Animation) (int, 
 			continue
 		}
 		r := fr.Image.Bounds()
-		key := r == full && (fr.Blend == apng.BlendSource || fr.Dispose == apng.DisposalBackground)
+		key := r == full && (fr.Blend == png.BlendSource || fr.Dispose == png.DisposalBackground)
 		switch {
-		case key && fr.Blend == apng.BlendOver && !opaque(fr.Image):
+		case key && fr.Blend == png.BlendOver && !opaque(fr.Image):
 			return i, departKeyFrame
-		case alpha16 && fr.Blend == apng.BlendOver && !key:
+		case alpha16 && fr.Blend == png.BlendOver && !key:
 			return i, departBlend16
 		case f.Interlace == 1 && bitsPerPixel < 8 && r.Min.X != 0:
 			return i, departInterlace
@@ -491,7 +491,7 @@ func opaque(m image.Image) bool {
 	b := m.Bounds()
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		for x := b.Min.X; x < b.Max.X; x++ {
-			if apngtest.NRGBA64At(m, x, y).A != 0xffff {
+			if pngtest.NRGBA64At(m, x, y).A != 0xffff {
 				return false
 			}
 		}
@@ -503,7 +503,7 @@ func opaque(m image.Image) bool {
 // buffers that ffmpegAPNGDeparture says FFmpeg assembles as specified,
 // after checking that it stops with an error, or decodes every frame,
 // as that says.
-func decodeFFmpegAPNG(t *testing.T, data []byte, f apngtest.Format, trns bool, a *apng.Animation) []image.Image {
+func decodeFFmpegAPNG(t *testing.T, data []byte, f pngtest.Format, trns bool, a *png.Animation) []image.Image {
 	t.Helper()
 	n, dep := ffmpegAPNGDeparture(f, trns, a)
 	ref, err := ffmpegDecodeAPNG(t, data)
@@ -526,10 +526,10 @@ func decodeFFmpegAPNG(t *testing.T, data []byte, f apngtest.Format, trns bool, a
 	return ref[:n]
 }
 
-// apngFixture is a datastream of the apng tests.
+// apngFixture is a datastream of the APNG tests of the png package.
 type apngFixture struct {
 	name string
-	a    *apngtest.Animation
+	a    *pngtest.Animation
 }
 
 func (fx *apngFixture) trns() bool {
@@ -541,7 +541,7 @@ func (fx *apngFixture) trns() bool {
 	return false
 }
 
-// apngFixtures returns the fixtures that the apng tests decode: an
+// apngFixtures returns the fixtures that the png tests decode: an
 // animation in every colour type and bit depth, with and without tRNS and
 // interlacing, the animations of each disposal method, and the sequences
 // of the corpus, each with the default image as the first frame and apart
@@ -553,36 +553,36 @@ func (fx *apngFixture) trns() bool {
 func apngFixtures(tb testing.TB) []apngFixture {
 	tb.Helper()
 	var fxs []apngFixture
-	for _, c := range apngtest.FormatCases() {
+	for _, c := range pngtest.FormatCases() {
 		a := c.Animation()
 		fxs = append(fxs, apngFixture{c.String(), a})
-		d, err := apng.DecodeAll(bytes.NewReader(a.File()))
+		d, err := png.DecodeAll(bytes.NewReader(a.File()))
 		if err != nil {
 			tb.Fatal(err)
 		}
 		switch _, dep := ffmpegAPNGDeparture(c.Format, c.TRNS, d); dep {
 		case departBlend16:
 			v := *a
-			v.Frames = append([]apngtest.Frame(nil), a.Frames...)
+			v.Frames = append([]pngtest.Frame(nil), a.Frames...)
 			for i := range v.Frames {
 				v.Frames[i].Blend = 0
 			}
 			fxs = append(fxs, apngFixture{c.String() + "/source", &v})
 		case departInterlace:
 			v := *a
-			v.Frames = append([]apngtest.Frame(nil), a.Frames...)
+			v.Frames = append([]pngtest.Frame(nil), a.Frames...)
 			for i := range v.Frames {
 				v.Frames[i].Image = atLeft(v.Frames[i].Image)
 			}
 			fxs = append(fxs, apngFixture{c.String() + "/x0", &v})
 		}
 	}
-	for _, c := range apngtest.DisposalCases() {
+	for _, c := range pngtest.DisposalCases() {
 		fxs = append(fxs, apngFixture{"disposal/" + c.Name, c.Animation})
 	}
 	for _, s := range imagetest.Sequences() {
 		for _, hidden := range []bool{false, true} {
-			fxs = append(fxs, apngFixture{fmt.Sprintf("%s/hidden=%v", s.Name, hidden), apngtest.SequenceAnimation(&s, hidden, 0)})
+			fxs = append(fxs, apngFixture{fmt.Sprintf("%s/hidden=%v", s.Name, hidden), pngtest.SequenceAnimation(&s, hidden, 0)})
 		}
 	}
 	return fxs
@@ -604,7 +604,7 @@ func atLeft(m image.Image) image.Image {
 	panic(fmt.Sprintf("atLeft: %T", m))
 }
 
-// TestAPNGDecodeAllFixturesFFmpeg decodes the fixtures of the apng tests
+// TestAPNGDecodeAllFixturesFFmpeg decodes the fixtures of the png tests
 // with DecodeAll and with ffmpeg, and checks the canvases that Canvases
 // assembles against FFmpeg's output buffers, and the frames where they
 // show unchanged, as checkAPNGCanvases and checkAPNGFrames do, up to the
@@ -617,7 +617,7 @@ func TestAPNGDecodeAllFixturesFFmpeg(t *testing.T) {
 	for _, fx := range apngFixtures(t) {
 		t.Run(fx.name, func(t *testing.T) {
 			data := fx.a.File()
-			a, err := apng.DecodeAll(bytes.NewReader(data))
+			a, err := png.DecodeAll(bytes.NewReader(data))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -630,7 +630,7 @@ func TestAPNGDecodeAllFixturesFFmpeg(t *testing.T) {
 
 // sourceCanvases returns the canvases of s in format f, as inFormat
 // converts them.
-func sourceCanvases(s *imagetest.Sequence, f apngtest.Format) []image.Image {
+func sourceCanvases(s *imagetest.Sequence, f pngtest.Format) []image.Image {
 	var cs []image.Image
 	for _, c := range s.Canvases() {
 		cs = append(cs, inFormat(c, f))
@@ -653,12 +653,12 @@ func TestAPNGDecodeAllFFmpeg(t *testing.T) {
 		for _, pf := range apngPixFmts {
 			t.Run(s.Name+"/"+pf.name, func(t *testing.T) {
 				src := sourceCanvases(&s, pf.f)
-				var before []apngtest.Chunk
+				var before []pngtest.Chunk
 				if pf.f.ColorType == 3 {
 					before = apngPaletteChunks(apngPalette)
 				}
 				data := ffmpegEncodeAPNG(t, src, pf.name, pf.f, before)
-				a, err := apng.DecodeAll(bytes.NewReader(data))
+				a, err := png.DecodeAll(bytes.NewReader(data))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -689,8 +689,8 @@ func sameNRGBA64(a, b image.Image) error {
 	}
 	for y := range ab.Dy() {
 		for x := range ab.Dx() {
-			ca := apngtest.NRGBA64At(a, ab.Min.X+x, ab.Min.Y+y)
-			cb := apngtest.NRGBA64At(b, bb.Min.X+x, bb.Min.Y+y)
+			ca := pngtest.NRGBA64At(a, ab.Min.X+x, ab.Min.Y+y)
+			cb := pngtest.NRGBA64At(b, bb.Min.X+x, bb.Min.Y+y)
 			if ca != cb && (ca.A != 0 || cb.A != 0) {
 				return fmt.Errorf("pixel (%d,%d) is %v, want %v", x, y, ca, cb)
 			}
@@ -704,7 +704,7 @@ func sameNRGBA64(a, b image.Image) error {
 // chooses for it.
 type apngEncodeKind struct {
 	name string
-	f    apngtest.Format
+	f    pngtest.Format
 	// convert returns a frame as an image of the kind.
 	convert func(*image.NRGBA) image.Image
 }
@@ -716,13 +716,13 @@ type apngEncodeKind struct {
 func apngEncodeKinds() []apngEncodeKind {
 	gray := func(depth uint8) func(*image.NRGBA) image.Image {
 		return func(m *image.NRGBA) image.Image {
-			c := inFormat(m, apngtest.Format{ColorType: 0, Depth: depth})
+			c := inFormat(m, pngtest.Format{ColorType: 0, Depth: depth})
 			b := c.Bounds()
 			if depth == 8 {
 				g := image.NewGray(b)
 				for y := b.Min.Y; y < b.Max.Y; y++ {
 					for x := b.Min.X; x < b.Max.X; x++ {
-						g.SetGray(x, y, color.Gray{uint8(apngtest.NRGBA64At(c, x, y).R >> 8)})
+						g.SetGray(x, y, color.Gray{uint8(pngtest.NRGBA64At(c, x, y).R >> 8)})
 					}
 				}
 				return g
@@ -730,7 +730,7 @@ func apngEncodeKinds() []apngEncodeKind {
 			g := image.NewGray16(b)
 			for y := b.Min.Y; y < b.Max.Y; y++ {
 				for x := b.Min.X; x < b.Max.X; x++ {
-					g.SetGray16(x, y, color.Gray16{apngtest.NRGBA64At(c, x, y).R})
+					g.SetGray16(x, y, color.Gray16{pngtest.NRGBA64At(c, x, y).R})
 				}
 			}
 			return g
@@ -738,19 +738,19 @@ func apngEncodeKinds() []apngEncodeKind {
 	}
 	nrgba := func(ct uint8) func(*image.NRGBA) image.Image {
 		return func(m *image.NRGBA) image.Image {
-			c := inFormat(m, apngtest.Format{ColorType: ct, Depth: 8})
+			c := inFormat(m, pngtest.Format{ColorType: ct, Depth: 8})
 			b := c.Bounds()
 			out := image.NewNRGBA(b)
 			for y := b.Min.Y; y < b.Max.Y; y++ {
 				for x := b.Min.X; x < b.Max.X; x++ {
-					v := apngtest.NRGBA64At(c, x, y)
+					v := pngtest.NRGBA64At(c, x, y)
 					out.SetNRGBA(x, y, color.NRGBA{uint8(v.R >> 8), uint8(v.G >> 8), uint8(v.B >> 8), uint8(v.A >> 8)})
 				}
 			}
 			return out
 		}
 	}
-	format := func(f apngtest.Format) func(*image.NRGBA) image.Image {
+	format := func(f pngtest.Format) func(*image.NRGBA) image.Image {
 		return func(m *image.NRGBA) image.Image { return inFormat(m, f) }
 	}
 	paletted := func(p color.Palette) func(*image.NRGBA) image.Image {
@@ -766,16 +766,16 @@ func apngEncodeKinds() []apngEncodeKind {
 		}
 	}
 	return []apngEncodeKind{
-		{"gray", apngtest.Format{ColorType: 0, Depth: 8}, gray(8)},
-		{"gray16", apngtest.Format{ColorType: 0, Depth: 16}, gray(16)},
-		{"rgb", apngtest.Format{ColorType: 2, Depth: 8}, nrgba(2)},
-		{"rgba", apngtest.Format{ColorType: 6, Depth: 8}, nrgba(6)},
-		{"rgb16", apngtest.Format{ColorType: 2, Depth: 16}, format(apngtest.Format{ColorType: 2, Depth: 16})},
-		{"rgba16", apngtest.Format{ColorType: 6, Depth: 16}, format(apngtest.Format{ColorType: 6, Depth: 16})},
-		{"paletted1", apngtest.Format{ColorType: 3, Depth: 1}, paletted(smallPalette(2))},
-		{"paletted2", apngtest.Format{ColorType: 3, Depth: 2}, paletted(smallPalette(4))},
-		{"paletted4", apngtest.Format{ColorType: 3, Depth: 4}, paletted(smallPalette(16))},
-		{"paletted8", apngtest.Format{ColorType: 3, Depth: 8}, paletted(apngPalette)},
+		{"gray", pngtest.Format{ColorType: 0, Depth: 8}, gray(8)},
+		{"gray16", pngtest.Format{ColorType: 0, Depth: 16}, gray(16)},
+		{"rgb", pngtest.Format{ColorType: 2, Depth: 8}, nrgba(2)},
+		{"rgba", pngtest.Format{ColorType: 6, Depth: 8}, nrgba(6)},
+		{"rgb16", pngtest.Format{ColorType: 2, Depth: 16}, format(pngtest.Format{ColorType: 2, Depth: 16})},
+		{"rgba16", pngtest.Format{ColorType: 6, Depth: 16}, format(pngtest.Format{ColorType: 6, Depth: 16})},
+		{"paletted1", pngtest.Format{ColorType: 3, Depth: 1}, paletted(smallPalette(2))},
+		{"paletted2", pngtest.Format{ColorType: 3, Depth: 2}, paletted(smallPalette(4))},
+		{"paletted4", pngtest.Format{ColorType: 3, Depth: 4}, paletted(smallPalette(16))},
+		{"paletted8", pngtest.Format{ColorType: 3, Depth: 8}, paletted(apngPalette)},
 	}
 }
 
@@ -797,11 +797,11 @@ func smallPalette(n int) color.Palette {
 // default image, as images of kind k, and as an Animation for EncodeAll.
 // At 16 bits with alpha every frame is drawn with BlendSource, since
 // FFmpeg rejects OVER there.
-func kindSequence(s imagetest.Sequence, k apngEncodeKind, hidden bool) (imagetest.Sequence, *apng.Animation) {
+func kindSequence(s imagetest.Sequence, k apngEncodeKind, hidden bool) (imagetest.Sequence, *png.Animation) {
 	alpha16 := k.f.Depth == 16 && k.f.ColorType == 6
-	a := &apng.Animation{Config: image.Config{Width: s.Width, Height: s.Height}, DefaultIsFrame: !hidden}
+	a := &png.Animation{Config: image.Config{Width: s.Width, Height: s.Height}, DefaultIsFrame: !hidden}
 	if hidden {
-		a.Default = k.convert(apngtest.Gradient(s.Width, s.Height))
+		a.Default = k.convert(pngtest.Gradient(s.Width, s.Height))
 	}
 	s.Frames = append([]imagetest.SequenceFrame(nil), s.Frames...)
 	for i := range s.Frames {
@@ -810,12 +810,12 @@ func kindSequence(s imagetest.Sequence, k apngEncodeKind, hidden bool) (imagetes
 		if alpha16 {
 			f.Overwrite = true
 		}
-		fr := apng.Frame{Image: f.Image, DelayNum: uint16(f.DurationMS), DelayDen: 1000, Blend: apng.BlendOver}
+		fr := png.Frame{Image: f.Image, DelayNum: uint16(f.DurationMS), DelayDen: 1000, Blend: png.BlendOver}
 		if f.Overwrite {
-			fr.Blend = apng.BlendSource
+			fr.Blend = png.BlendSource
 		}
 		if f.DisposeBackground {
-			fr.Dispose = apng.DisposalBackground
+			fr.Dispose = png.DisposalBackground
 		}
 		a.Frames = append(a.Frames, fr)
 	}
@@ -840,11 +840,11 @@ func TestAPNGEncodeAllFFmpeg(t *testing.T) {
 					t.Run(fmt.Sprintf("%s/%s/hidden=%v/reduce=%v", s.Name, k.name, hidden, reduce), func(t *testing.T) {
 						ks, src := kindSequence(s, k, hidden)
 						var buf bytes.Buffer
-						if err := apng.EncodeAll(&buf, src, &apng.Options{ReduceFrames: reduce}); err != nil {
+						if err := png.EncodeAll(&buf, src, &png.Options{ReduceFrames: reduce}); err != nil {
 							t.Fatal(err)
 						}
 						data := buf.Bytes()
-						a, err := apng.DecodeAll(bytes.NewReader(data))
+						a, err := png.DecodeAll(bytes.NewReader(data))
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -874,7 +874,7 @@ func TestAPNGEncodeAllFFmpeg(t *testing.T) {
 // corruption reaches the chunks' fields and the image data.
 func TestAPNGDecodeAllMalformed(t *testing.T) {
 	dec := decoder{name: "apng-decode-all", decode: func(r io.Reader) (image.Image, error) {
-		a, err := apng.DecodeAll(r)
+		a, err := png.DecodeAll(r)
 		if err != nil {
 			return nil, err
 		}
@@ -895,14 +895,14 @@ func TestAPNGDecodeAllMalformed(t *testing.T) {
 				continue
 			}
 			t.Run(s.Name+"/"+pf.name, func(t *testing.T) {
-				var before []apngtest.Chunk
+				var before []pngtest.Chunk
 				if pf.f.ColorType == 3 {
 					before = apngPaletteChunks(apngPalette)
 				}
 				data := ffmpegEncodeAPNG(t, sourceCanvases(&s, pf.f), pf.name, pf.f, before)
 				variants := imagetest.Truncations(data)
 				for _, m := range imagetest.Mutations(data, 5, 300) {
-					variants = append(variants, m, apngtest.WithCRCs(m))
+					variants = append(variants, m, pngtest.WithCRCs(m))
 				}
 				for i, v := range variants {
 					if _, err := decodeSafely(dec, v); isFault(err) {
@@ -984,7 +984,7 @@ func TestAPNGEncodeAllMetadata(t *testing.T) {
 		for _, hidden := range []bool{false, true} {
 			_, a := kindSequence(s, k, hidden)
 			var buf bytes.Buffer
-			if err := apng.EncodeAll(&buf, a, nil); err != nil {
+			if err := png.EncodeAll(&buf, a, nil); err != nil {
 				t.Fatal(err)
 			}
 			want, err := ffmpegDecodeAPNG(t, buf.Bytes())
@@ -994,9 +994,12 @@ func TestAPNGEncodeAllMetadata(t *testing.T) {
 			for _, mc := range webpMetadataCases {
 				t.Run(fmt.Sprintf("%s/%s/hidden=%v/%s", s.Name, k.name, hidden, mc.name), func(t *testing.T) {
 					a := *a
-					a.ICCProfile, a.Exif, a.XMP = mc.icc, mc.exif, mc.xmp
+					a.Exif, a.XMP = mc.exif, mc.xmp
+					if len(mc.icc) != 0 {
+						a.Color = png.Color{ICCProfileName: "ICC profile", ICCProfile: mc.icc}
+					}
 					var buf bytes.Buffer
-					if err := apng.EncodeAll(&buf, &a, nil); err != nil {
+					if err := png.EncodeAll(&buf, &a, nil); err != nil {
 						t.Fatal(err)
 					}
 					data := buf.Bytes()
@@ -1044,7 +1047,7 @@ func TestAPNGDecodeAllMetadata(t *testing.T) {
 		}
 		t.Run("FFmpeg/"+s.Name+"/"+pf.name, func(t *testing.T) {
 			src := sourceCanvases(&s, pf.f)
-			var palette []apngtest.Chunk
+			var palette []pngtest.Chunk
 			if pf.f.ColorType == 3 {
 				palette = apngPaletteChunks(apngPalette)
 			}
@@ -1059,10 +1062,10 @@ func TestAPNGDecodeAllMetadata(t *testing.T) {
 			if err := zw.Close(); err != nil {
 				t.Fatal(err)
 			}
-			before := append([]apngtest.Chunk{{Type: "iCCP", Data: iccp.Bytes()}}, palette...)
-			before = append(before, apngtest.Chunk{Type: "eXIf", Data: webpTestExif})
+			before := append([]pngtest.Chunk{{Type: "iCCP", Data: iccp.Bytes()}}, palette...)
+			before = append(before, pngtest.Chunk{Type: "eXIf", Data: webpTestExif})
 			data := ffmpegEncodeAPNG(t, src, pf.name, pf.f, before)
-			a, err := apng.DecodeAll(bytes.NewReader(data))
+			a, err := png.DecodeAll(bytes.NewReader(data))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1070,15 +1073,15 @@ func TestAPNGDecodeAllMetadata(t *testing.T) {
 			if !ok {
 				t.Fatal("FFmpeg wrote no eXIf chunk")
 			}
-			if !bytes.Equal(a.ICCProfile, webpTestICCProfile) || !bytes.Equal(a.Exif, exif) || a.XMP != nil {
-				t.Errorf("DecodeAll returned the ICC profile %q, Exif %q and XMP %q, want %q, %q and none",
-					a.ICCProfile, a.Exif, a.XMP, webpTestICCProfile, exif)
+			if a.Color.ICCProfileName != "ICC profile" || !bytes.Equal(a.Color.ICCProfile, webpTestICCProfile) || !bytes.Equal(a.Exif, exif) || a.XMP != nil {
+				t.Errorf("DecodeAll returned the ICC profile %q named %q, Exif %q and XMP %q, want %q, %q and none",
+					a.Color.ICCProfile, a.Color.ICCProfileName, a.Exif, a.XMP, webpTestICCProfile, exif)
 			}
-			want, err := apng.DecodeAll(bytes.NewReader(ffmpegEncodeAPNG(t, src, pf.name, pf.f, palette)))
+			want, err := png.DecodeAll(bytes.NewReader(ffmpegEncodeAPNG(t, src, pf.name, pf.f, palette)))
 			if err != nil {
 				t.Fatalf("the file without metadata: %v", err)
 			}
-			a.ICCProfile, a.Exif = nil, nil
+			a.Color.ICCProfileName, a.Color.ICCProfile, a.Exif = "", nil, nil
 			if !reflect.DeepEqual(a, want) {
 				t.Errorf("DecodeAll returned a different animation from the file without metadata")
 			}
@@ -1093,15 +1096,15 @@ func TestAPNGDecodeAllMetadata(t *testing.T) {
 		avifenc.run(t, dir, "-s", "8", "--exif", "exif.bin", "--xmp", "xmp.xml", "in.png", "out.avif")
 		avifdec.run(t, dir, "out.avif", "out.png")
 		data := readFile(t, filepath.Join(dir, "out.png"))
-		a, err := apng.DecodeAll(bytes.NewReader(data))
+		a, err := png.DecodeAll(bytes.NewReader(data))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if a.ICCProfile != nil || !bytes.Equal(a.Exif, webpTestExif) || !bytes.Equal(a.XMP, webpTestXMP) {
+		if a.Color.ICCProfile != nil || !bytes.Equal(a.Exif, webpTestExif) || !bytes.Equal(a.XMP, webpTestXMP) {
 			t.Errorf("DecodeAll returned the ICC profile %q, Exif %q and XMP %q, want none, %q and %q",
-				a.ICCProfile, a.Exif, a.XMP, webpTestExif, webpTestXMP)
+				a.Color.ICCProfile, a.Exif, a.XMP, webpTestExif, webpTestXMP)
 		}
-		m, err := png.Decode(bytes.NewReader(data))
+		m, err := stdpng.Decode(bytes.NewReader(data))
 		if err != nil {
 			t.Fatalf("image/png: %v", err)
 		}

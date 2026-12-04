@@ -39,8 +39,8 @@
 // Animation as an image sequence, as webp.EncodeAll does. DecodeHDR and DecodeHDRConfig read
 // images of the PQ and HLG transfer functions of HDR, which Decode
 // rejects, with their colour description, and EncodeHDR writes them,
-// which Encode does not, as hdrpng.Decode, hdrpng.DecodeConfig and
-// hdrpng.Encode read and write PNG images. Importing the
+// which Encode does not, as png.DecodeHDR, png.DecodeHDRConfig and
+// png.EncodeHDR read and write PNG images. Importing the
 // package registers the "avif" format with image.RegisterFormat, for a
 // file whose 'ftyp' box has the major brand 'avif'. The AV1 decoder conforms to the Main profile, which the
 // AOMedia Patent License requires of a decoder it covers: it decodes
@@ -144,7 +144,7 @@
 // clipped or tone-mapped implicitly: LinearImage.ToneMap,
 // ConvertPrimaries and SRGB make the SDR rendition of an HDR image, step
 // by step, and PQ and HLG encode it again. The colour handling is that of
-// the hdrpng and ultrahdr packages, and is written from ITU-R BT.2100,
+// the png and ultrahdr packages, and is written from ITU-R BT.2100,
 // BT.709, Report ITU-R BT.2408, CSS Color Module Level 4 and, for the
 // tone curve, Reinhard et al. (2002). The package does not apply the
 // 'mdcv' and 'clli' metadata: it returns them, and a caller that

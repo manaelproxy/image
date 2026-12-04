@@ -57,7 +57,7 @@ const (
 
 	// maxMetadataSize is the largest ICC profile, Exif or XMP that the
 	// package writes, and the largest metadata chunk that DecodeAll reads,
-	// 16 MiB, the bound that hdrpng applies to ICC profiles.
+	// 16 MiB, the bound that the png package applies to ICC profiles.
 	maxMetadataSize = 1 << 24
 
 	vp8xPayloadSize = 10 // RFC 9649, Section 2.7, Figure 7.
