@@ -77,11 +77,12 @@ func quantizeLF(means *[3]Plane, q *quantizer) ([3]Channel, error) {
 	return out, nil
 }
 
-// writeLFGroup writes the section of LF group i of an XYB VarDCT frame of
-// layout d, whose quantised LF image of X, Y and B is lf, one sample for
-// each block of the frame, and whose varblocks, all of quantisation
-// quant, start at the blocks whose types, row by row, are not
-// noVarblock, as decodeGroup reads it (ModularFrameDecoder::
+// writeLFGroup writes the section of LF group i of a VarDCT frame of
+// layout d and chroma subsampling cs, whose quantised LF image of X, Y
+// and B, or of Cb, Y and Cr, is lf, one sample for each block of the
+// frame at the subsampling of the channel, and whose varblocks, all of
+// quantisation quant, start at the blocks whose types, row by row, are
+// not noVarblock, as decodeGroup reads it (ModularFrameDecoder::
 // DecodeVarDCTDC and DecodeAcMetadata in libjxl's lib/jxl/dec_modular.cc
 // read the streams): no extra precision; the region of the LF image as
 // a Modular stream of Y, X and B; the Modular channels of the frame
@@ -97,7 +98,7 @@ func quantizeLF(means *[3]Plane, q *quantizer) ([3]Channel, error) {
 // the frame, the transform type and the quantisation less
 // 1 of each varblock, in the raster order of their first blocks, and the
 // sharpness of each block, 0, which no filter uses.
-func writeLFGroup(w *bitWriter, d *FrameDimensions, i int, lf *[3]Channel, types []TransformType, tiles *colorTiles, quant int32) {
+func writeLFGroup(w *bitWriter, d *FrameDimensions, cs ChromaSubsampling, i int, lf *[3]Channel, types []TransformType, tiles *colorTiles, quant int32) {
 	gd := int(d.GroupDim)
 	gx, gy := i%int(d.LFGroupsX), i/int(d.LFGroupsX)
 	x0, y0 := gx*gd, gy*gd
@@ -109,9 +110,11 @@ func writeLFGroup(w *bitWriter, d *FrameDimensions, i int, lf *[3]Channel, types
 	largest := int32(0)
 	for c := range region {
 		src := &lf[c]
-		ch := Channel{Width: width, Height: height, Pix: make([]int32, width*height)}
-		for y := range height {
-			copy(ch.Pix[y*width:(y+1)*width], src.Pix[(y0+y)*src.Width+x0:])
+		hs, vs := cs.HShift(c), cs.VShift(c)
+		cw, chh := width>>hs, height>>vs
+		ch := Channel{Width: cw, Height: chh, Pix: make([]int32, cw*chh)}
+		for y := range chh {
+			copy(ch.Pix[y*cw:(y+1)*cw], src.Pix[((y0>>vs)+y)*src.Width+(x0>>hs):])
 		}
 		for _, v := range ch.Pix {
 			largest = max(largest, v, -v)

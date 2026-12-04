@@ -61,13 +61,18 @@ const permutationMargin = 2
 //
 // The orders depend only on the quantised coefficients of the whole
 // frame: they are counted once, after every varblock is chosen and
-// quantised, and no order is tried in coding. It allocates a count, a
-// permutation and its inverse for each channel of each order used, of 4
-// bytes for each coefficient of a varblock of the order.
-func permuteOrders(groups []HFGroup) *orderPermutations {
+// quantised, and no order is tried in coding. A channel that the chroma
+// subsampling cs subsamples counts only the varblocks that code it. It
+// allocates a count, a permutation and its inverse for each channel of
+// each order used, of 4 bytes for each coefficient of a varblock of the
+// order.
+func permuteOrders(groups []HFGroup, cs ChromaSubsampling) *orderPermutations {
 	var counts [numOrders][3][]uint32
-	eachVarblock(groups, func(ord int, natural []uint32, covered int, coeffs [3][]int32) {
+	eachVarblock(groups, cs, func(ord int, natural []uint32, covered int, coeffs [3][]int32) {
 		for c := range counts[ord] {
+			if coeffs[c] == nil {
+				continue
+			}
 			n := counts[ord][c]
 			if n == nil {
 				n = make([]uint32, len(natural))
@@ -110,9 +115,9 @@ func permuteOrders(groups []HFGroup) *orderPermutations {
 	// varblocks of the index of the last non-zero coefficient in the
 	// natural order less that in the permuted one.
 	var saved [numOrders][3]int
-	eachVarblock(groups, func(ord int, natural []uint32, covered int, coeffs [3][]int32) {
+	eachVarblock(groups, cs, func(ord int, natural []uint32, covered int, coeffs [3][]int32) {
 		for c, inv := range inverse[ord] {
-			if inv == nil {
+			if inv == nil || coeffs[c] == nil {
 				continue
 			}
 			last, lastPermuted := covered-1, covered-1
@@ -138,20 +143,23 @@ func permuteOrders(groups []HFGroup) *orderPermutations {
 
 // eachVarblock calls f with each varblock of groups: the index of its
 // coefficient order, the natural order of its type, the number of its
-// lowest frequencies, and its coefficients of X, Y and B.
-func eachVarblock(groups []HFGroup, f func(ord int, natural []uint32, covered int, coeffs [3][]int32)) {
+// lowest frequencies, and its coefficients of X, Y and B, nil for a
+// channel that the chroma subsampling cs does not code it in.
+func eachVarblock(groups []HFGroup, cs ChromaSubsampling, f func(ord int, natural []uint32, covered int, coeffs [3][]int32)) {
 	for i := range groups {
 		g := &groups[i]
-		offset := 0
+		var offsets [3]int
 		for _, v := range g.Varblocks {
 			bw, bh := v.Type.Blocks()
 			size := 64 * bw * bh
 			var coeffs [3][]int32
 			for c := range coeffs {
-				coeffs[c] = g.Coeffs[c][offset : offset+size]
+				if codes(cs, c, v) {
+					coeffs[c] = g.Coeffs[c][offsets[c] : offsets[c]+size]
+					offsets[c] += size
+				}
 			}
 			f(int(transformOrder[v.Type]), encoderOrder(v.Type), bw*bh, coeffs)
-			offset += size
 		}
 	}
 }

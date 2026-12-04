@@ -30,6 +30,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"manael.org/x/image/internal/jpegdata"
 )
 
 // FuzzParseHeaders checks that ParseHeaders returns an error rather than
@@ -867,6 +869,41 @@ func FuzzEncodeVarDCT(f *testing.F) {
 		checkEncodedHF(t, cs, hd, fr, &p, q, int32(quant)+1)
 	})
 }
+
+// FuzzRecompressJPEG checks that RecompressJPEG recompresses any JPEG file
+// that jpegdata.Decode parses, or returns an UnsupportedError without
+// writing anything, and that what it writes holds the file as
+// checkRecompressed checks. It starts from the JPEG files of the tests of
+// the recompression of at most 64 × 64 pixels.
+func FuzzRecompressJPEG(f *testing.F) {
+	for _, j := range testJPEGs(f, 64*64) {
+		f.Add(j.data)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		j, err := jpegdata.Decode(data, fuzzMaxJPEGBlocks)
+		if err != nil {
+			return
+		}
+		var buf bytes.Buffer
+		err = RecompressJPEG(&buf, j)
+		var ue UnsupportedError
+		if errors.As(err, &ue) {
+			if buf.Len() != 0 {
+				t.Fatalf("%d bytes written with %v", buf.Len(), err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkRecompressed(t, j, buf.Bytes())
+	})
+}
+
+// fuzzMaxJPEGBlocks bounds the JPEG files that FuzzRecompressJPEG
+// recompresses, so that it spends its time on their structure rather
+// than on large frames.
+const fuzzMaxJPEGBlocks = 1 << 14
 
 // FuzzEntropyEncode checks that writeEntropyStream writes any stream of
 // symbols, in up to 64 contexts, with or without LZ77 and special

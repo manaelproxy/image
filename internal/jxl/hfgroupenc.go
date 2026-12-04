@@ -148,39 +148,50 @@ func quantizeHF(xyb *[3]Plane, d *FrameDimensions, dq *dequantizer, lfSteps [3]f
 
 // hfSymbols returns the symbols of the HF coefficients of group g, whose
 // varblocks are of the types that the encoder writes, in the contexts of
-// the one set of histograms of a frame of the block context map bc whose
-// LF samples give every block the LF context 0, as decodeGroup reads them
-// (Sneyers et al. 2025, Section 6.4.4): for each varblock in raster
-// order, Y, X and B in turn, the number of its non-zero coefficients in
-// a context of its order and of its prediction from the blocks to the
-// left and above, and then each of its coefficients in the coefficient
-// order of its type and channel in orders, after its lowest frequencies,
-// up to the last non-zero one, in a context of its position, of the
-// non-zero coefficients left and of whether the coefficient before was
-// 0, both counted for one block of the varblock.
-func hfSymbols(g *HFGroup, bc *blockContextMap, orders *coeffOrders) []entropySymbol {
+// the one set of histograms of a frame of the block context map bc and
+// the chroma subsampling cs whose LF samples give every block the LF
+// context 0, as decodeGroup reads them (Sneyers et al. 2025, Section
+// 6.4.4): for each varblock in raster order, Y, X and B in turn, each
+// that codes the varblock, the number of its non-zero coefficients in a
+// context of its order and of its prediction from the blocks to the left
+// and above, at the subsampling of the channel, and then each of its
+// coefficients in the coefficient order of its type and channel in
+// orders, after its lowest frequencies, up to the last non-zero one, in
+// a context of its position, of the non-zero coefficients left and of
+// whether the coefficient before was 0, both counted for one block of
+// the varblock.
+func hfSymbols(g *HFGroup, bc *blockContextMap, orders *coeffOrders, cs ChromaSubsampling) []entropySymbol {
 	numCtx := bc.numContexts
 	var counts [3][]int32
+	var strides [3]int
 	for c := range counts {
-		counts[c] = make([]int32, g.Width*g.Height)
+		strides[c] = (g.Width + 1<<cs.HShift(c) - 1) >> cs.HShift(c)
+		counts[c] = make([]int32, strides[c]*((g.Height+1<<cs.VShift(c)-1)>>cs.VShift(c)))
 	}
 	var syms []entropySymbol
-	offset := 0
+	var offsets [3]int
 	for _, v := range g.Varblocks {
 		bw, bh := v.Type.Blocks()
 		covered := bw * bh
 		logCovered := uint(bits.TrailingZeros(uint(covered)))
 		size := 64 * covered
 		for _, c := range hfChannels {
+			if !codes(cs, c, v) {
+				continue
+			}
 			order := orders[transformOrder[v.Type]][c]
-			coeffs := g.Coeffs[c][offset : offset+size]
+			coeffs := g.Coeffs[c][offsets[c] : offsets[c]+size]
+			offsets[c] += size
 			nonZeros := 0
 			for _, at := range order[covered:] {
 				if coeffs[at] != 0 {
 					nonZeros++
 				}
 			}
-			nz := blockNonZeros{counts: counts[c], stride: g.Width, x: v.X - g.X0, y: v.Y - g.Y0, w: bw, h: bh}
+			nz := blockNonZeros{
+				counts: counts[c], stride: strides[c],
+				x: (v.X - g.X0) >> cs.HShift(c), y: (v.Y - g.Y0) >> cs.VShift(c), w: bw, h: bh,
+			}
 			blockCtx := bc.context(c, int(transformOrder[v.Type]), v.Quant, 0)
 			syms = append(syms, entropySymbol{
 				ctx:   uint32(nonZeroContext(nz.predict())*numCtx + blockCtx),
@@ -206,7 +217,6 @@ func hfSymbols(g *HFGroup, bc *blockContextMap, orders *coeffOrders) []entropySy
 				}
 			}
 		}
-		offset += size
 	}
 	return syms
 }

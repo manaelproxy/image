@@ -67,7 +67,7 @@ func TestPermuteOrders(t *testing.T) {
 	// lowest frequencies.
 	set(0, 8*64, natural16, 127, 2)
 
-	p := permuteOrders([]HFGroup{g})
+	p := permuteOrders([]HFGroup{g}, ChromaSubsampling{})
 	want := make([]uint32, 64)
 	want[0], want[1], want[2] = 0, 10, 5
 	k := 3
@@ -191,7 +191,7 @@ func TestEncodeHFPermutesOrders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := permuteOrders(qf.groups)
+	p := permuteOrders(qf.groups, ChromaSubsampling{})
 	for ord := range p {
 		if permutes(p, ord) {
 			return
