@@ -310,6 +310,65 @@ func TestReadMalformed(t *testing.T) {
 	}
 }
 
+// TestReadSizesPast32Bits checks 64-bit box sizes that are a valid one
+// plus 2^31, which an int of 32 bits turns negative, or plus 2^32 or
+// 2^32 + 2^31, which a size truncated to 32 bits turns back into the
+// valid one or a negative one, in each box of a file: metadata before
+// and after the codestream, a 'brob' box, 'jxlp' parts and a 'jxlc' box.
+// Each makes the box end past the end of the file, so the file ends
+// early whether the Reader keeps or skips the box. The valid sizes are
+// read, so the files differ from a valid one only in the size.
+func TestReadSizesPast32Bits(t *testing.T) {
+	// sized returns a box with a 64-bit size of extra more than its own.
+	sized := func(typ string, extra uint64, payload ...[]byte) []byte {
+		b := largeBox(typ, payload...)
+		binary.BigEndian.PutUint64(b[8:16], uint64(len(b))+extra)
+		return b
+	}
+	xml := []byte("<x:xmpmeta/>")
+	for _, tt := range []struct {
+		name string
+		file func(extra uint64) []byte
+	}{
+		{"Exif before the codestream", func(extra uint64) []byte {
+			return file(sized("Exif", extra, be32(0), []byte("II*\x00")), box("jxlc", codestream))
+		}},
+		{"xml after the codestream", func(extra uint64) []byte {
+			return file(box("jxlc", codestream), sized("xml ", extra, xml))
+		}},
+		{"brob", func(extra uint64) []byte {
+			return file(sized("brob", extra, []byte("xml "), xml), box("jxlc", codestream))
+		}},
+		{"first jxlp", func(extra uint64) []byte {
+			return file(sized("jxlp", extra, be32(0), codestream[:4]), box("jxlp", be32(1|lastPart), codestream[4:]))
+		}},
+		{"last jxlp", func(extra uint64) []byte {
+			return file(box("jxlp", be32(0), codestream[:4]), sized("jxlp", extra, be32(1|lastPart), codestream[4:]))
+		}},
+		{"jxlc", func(extra uint64) []byte {
+			return file(sized("jxlc", extra, codestream))
+		}},
+	} {
+		for _, extra := range []uint64{0, 1 << 31, 1 << 32, 1<<32 + 1<<31} {
+			for _, keep := range []bool{false, true} {
+				var cs []byte
+				z, err := NewReader(bytes.NewReader(tt.file(extra)), keep)
+				if err == nil {
+					cs, err = io.ReadAll(z)
+				}
+				switch {
+				case extra == 0 && err != nil:
+					t.Errorf("%s, keep %v: %v", tt.name, keep, err)
+				case extra == 0 && !bytes.Equal(cs, codestream):
+					t.Errorf("%s, keep %v: codestream %x, want %x", tt.name, keep, cs, codestream)
+				case extra != 0 && err != io.ErrUnexpectedEOF:
+					t.Errorf("%s, keep %v, %d bytes too many: %v, want %v", tt.name, keep, extra, err, io.ErrUnexpectedEOF)
+				}
+			}
+		}
+	}
+}
+
 func TestReadTooManyBoxes(t *testing.T) {
 	boxes := make([][]byte, MaxBoxes+1)
 	for i := range boxes {

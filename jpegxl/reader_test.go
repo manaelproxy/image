@@ -527,6 +527,9 @@ func TestDecodeAllMetadata(t *testing.T) {
 		{"exif-short", []jxlcontainer.Box{box("Exif", "\x00\x00\x00")}, "", "", FormatError("'Exif' box too short for its offset")},
 		{"exif-offset-past-end", []jxlcontainer.Box{box("Exif", "\x00\x00\x00\x05"+"abcd")}, "", "", FormatError("'Exif' box offset past its end")},
 		{"exif-offset-to-end", []jxlcontainer.Box{box("Exif", "\x00\x00\x00\x04"+"abcd")}, "", "", nil},
+		// Offsets that an int of 32 bits would turn negative.
+		{"exif-offset-2^31", []jxlcontainer.Box{box("Exif", "\x80\x00\x00\x00"+"abcd")}, "", "", FormatError("'Exif' box offset past its end")},
+		{"exif-offset-2^32-1", []jxlcontainer.Box{box("Exif", "\xff\xff\xff\xff"+"abcd")}, "", "", FormatError("'Exif' box offset past its end")},
 		{"brob-exif", []jxlcontainer.Box{box("brob", "Exif\x00")}, "", "", UnsupportedError("Brotli-compressed 'Exif' box")},
 		{"brob-xml", []jxlcontainer.Box{box("brob", "xml \x00")}, "", "", UnsupportedError("Brotli-compressed 'xml ' box")},
 		// Only the first box of a kind is read.
