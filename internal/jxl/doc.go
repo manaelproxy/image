@@ -41,7 +41,8 @@
 // encodes an image.Image lossily as an XYB VarDCT frame, at a quality from
 // 1 to 100, with its alpha coded losslessly in Modular. It recompresses a
 // JPEG file losslessly, as a VarDCT frame of its coefficients and the
-// data from which a decoder writes the file again.
+// data from which a decoder writes the file again, and writes such a JPEG
+// file again from a JPEG XL file.
 //
 // ISO/IEC 18181-1, which specifies the codestream, is not used, for the
 // reason CONTRIBUTING.md gives. The package follows the article by Sneyers
@@ -1003,4 +1004,59 @@
 // data, as large as the segments, the bytes between them and after EOI
 // that it holds, and the codestream, besides the symbols of one group at
 // a time that the VarDCT encoder allocates.
+//
+// # JPEG reconstruction
+//
+// ReconstructJPEG writes the JPEG file that a JPEG XL file of a 'jbrd'
+// box recompressed, byte for byte as libjxl's decoder writes it, whether
+// RecompressJPEG or cjxl --lossless_jpeg=1 wrote the file. It reads the
+// fields of the reconstruction data with the checks that libjxl's reader
+// makes (JPEGData::VisitFields in lib/jxl/jpeg/jpeg_data.cc), and
+// decompresses their Brotli stream with internal/brotli to exactly the
+// bytes that the fields declare (DecodeJPEGData in
+// lib/jxl/jpeg/dec_jpeg_data.cc). It decodes the LF and HF of the one
+// VarDCT frame of the codestream, without dequantising them, and takes
+// each component from the channel that codes it, as the decoder of
+// libjxl does when it decodes to a JPEG file (FrameDecoder in
+// lib/jxl/dec_frame.cc and DecodeGroupImpl in lib/jxl/dec_group.cc): the
+// DC coefficients from the quantised LF image, less 1024 divided by
+// their step in an RGB frame and clamped to ±2047, the AC coefficients
+// from the HF coefficients, transposed, and in a frame of 4:4:4 those of
+// X and B with Y times the factor of their tile added, in the fixed
+// point of 11 fractional bits that libjxl's decoder uses, which is how
+// cjxl predicts the chroma from luma. The values of each quantisation
+// table are those of the RAW table of DCT8 of the channel of a component
+// that uses it, transposed. It writes the APPn segments of the ICC
+// profile from the profile of the codestream, and those of the Exif and
+// the XMP from the first 'Exif' and 'xml ' boxes, decompressed from a
+// 'brob' box, and the file with jpegdata.Encode.
+//
+// It returns an UnsupportedError for a file without a 'jbrd' box, and
+// for reconstruction data of an ICC profile in an image that has none,
+// from which libjxl's decoder writes the profile that it makes of the
+// colour encoding. It returns a FormatError for reconstruction data that
+// libjxl's reader rejects, or that describe a file that jpegdata.Encode
+// cannot write, and for a file whose codestream cannot be the one that
+// they describe: a codestream of other than one frame, besides a
+// preview; a frame that is not VarDCT, that is XYB, upsampled, cropped
+// or of an LF frame, or larger than 65535 pixels in either direction; a
+// colour correlation other than the factors of the tiles, written out; a
+// quantisation table of DCT8 that is not RAW of the denominator 1/2040
+// and of weights below 65536; a varblock other than DCT8; two channels
+// that give one quantisation table different values; and a DCT
+// coefficient beyond ±4095. libjxl's decoder takes a frame that is
+// cropped, upsampled or of an LF frame as a JPEG file of the size of the
+// frame, which no file of cjxl has. Missing 'Exif' or 'xml ' boxes,
+// boxes or segments of sizes that differ, and more than one Exif or XMP
+// return a FormatError too. A FormatError that jpegdata.Encode finds may
+// follow part of the file written.
+//
+// Beyond what ParseHeaders, ParseFrame, DecodeLF and DecodeHF allocate,
+// ReconstructJPEG allocates for the fields of the reconstruction data as
+// they are read, for the bytes of their Brotli stream at most as many as
+// the fields declare, at most 64 KiB for each of at most 16,384 segments
+// and runs of bytes between segments and 4,260,096 bytes after EOI, for
+// a decompressed 'brob' box at most the size of its segment, 128 bytes
+// for each block of each component, and 12 for each block of the
+// quantised LF image, which it keeps.
 package jxl

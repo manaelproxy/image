@@ -26,12 +26,14 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"io"
 	"math/rand/v2"
 	"reflect"
 	"slices"
 	"testing"
 
 	"manael.org/x/image/internal/jpegdata"
+	"manael.org/x/image/internal/jxlcontainer"
 )
 
 // FuzzParseHeaders checks that ParseHeaders returns an error rather than
@@ -504,23 +506,60 @@ func varDCTSeeds(f *testing.F) [][]byte {
 
 // FuzzDecode decodes a codestream to its image, which must have a channel
 // of samples of the size of the image for each channel it has, held as
-// their bit depth says. It starts from the fixtures, lossless and lossy,
-// and the Modular and VarDCT frames that the tests write. It skips images
+// their bit depth says, and, given the payloads of a 'jbrd', an 'Exif'
+// and an 'xml ' box, reconstructs the JPEG file that it recompressed,
+// which must return nil or a documented error. It starts from the
+// fixtures, lossless and lossy, the Modular and VarDCT frames that the
+// tests write, and the files that RecompressJPEG writes of the JPEG files
+// of the tests and that cjxl recompressed jpeg-cfl.jpg to. It skips images
 // and frames of more than maxFuzzSamples samples, as FuzzDecodeModular
 // does.
 func FuzzDecode(f *testing.F) {
 	codestreams, _ := fixtureCodestreams(f)
 	for _, cs := range codestreams {
-		f.Add(cs)
+		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
 	for _, g := range groupedFrames(f) {
 		cs, _, _ := g.encode(f)
-		f.Add(cs)
+		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
 	for _, cs := range varDCTSeeds(f) {
-		f.Add(cs)
+		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
-	f.Fuzz(func(t *testing.T, data []byte) {
+	recompressed := [][]byte{readFixture(f, "jpeg-cfl.jxl")}
+	for _, j := range testJPEGs(f, 64*64) {
+		parsed, err := jpegdata.Decode(j.data, testMaxJPEGBlocks)
+		if err != nil {
+			f.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if err := RecompressJPEG(&buf, parsed); err == nil {
+			recompressed = append(recompressed, buf.Bytes())
+		}
+	}
+	for _, b := range recompressed {
+		z, err := jxlcontainer.NewReader(bytes.NewReader(b), true)
+		if err != nil {
+			f.Fatal(err)
+		}
+		cs, err := io.ReadAll(z)
+		if err != nil {
+			f.Fatal(err)
+		}
+		var payloads [3][]byte
+		for _, box := range z.Boxes() {
+			switch box.Type {
+			case jxlcontainer.TypeJPEGReconstruction:
+				payloads[0] = box.Data
+			case jxlcontainer.TypeExif:
+				payloads[1] = box.Data
+			case jxlcontainer.TypeXML:
+				payloads[2] = box.Data
+			}
+		}
+		f.Add(cs, payloads[0], payloads[1], payloads[2])
+	}
+	f.Fuzz(func(t *testing.T, data, jbrd, exif, xmp []byte) {
 		h, err := ParseHeaders(data, 5)
 		if err != nil || uint64(h.Size.Width)*uint64(h.Size.Height) > maxFuzzSamples {
 			return
@@ -539,6 +578,18 @@ func FuzzDecode(f *testing.F) {
 			}
 			offset = fr.End
 		}
+		if jbrd != nil {
+			boxes := []jxlcontainer.Box{
+				{Type: jxlcontainer.TypeJPEGReconstruction, Data: jbrd},
+				{Type: jxlcontainer.TypeExif, Data: exif},
+				{Type: jxlcontainer.TypeXML, Data: xmp},
+			}
+			if err := ReconstructJPEG(io.Discard, data, 5, boxes); err != nil {
+				if k := errorKind(err); k != "format" && k != "unsupported" && k != "eof" {
+					t.Fatalf("ReconstructJPEG returned %v", err)
+				}
+			}
+		}
 		img, err := Decode(data, h, 5)
 		if err != nil {
 			if k := errorKind(err); k != "format" && k != "unsupported" && k != "eof" {
@@ -550,19 +601,6 @@ func FuzzDecode(f *testing.F) {
 	})
 }
 
-// FuzzEncodeModular checks that EncodeModular encodes any image of up to
-// 40 × 40 pixels, greyscale or RGB, of up to 3 extra channels, which may
-// be coded at a lower resolution, and of any bit depth it writes, with
-// samples from data, and that DecodeModular decodes the codestream back
-// to them. With colors other than 0, each sample takes one of that many
-// values, so that the encoder has palettes to choose. With bit 0 or bit
-// 1 of groups set, the image is 128 pixels wider or taller, and is
-// encoded in groups of 128 × 128, so that it spans several, with a
-// global tree whenever a stream can use it if bit 2 is set too. It
-// then checks that the streams of the transforms that the encoder tries
-// decode to the channels whether it chooses them or not: the RCT of
-// rctTypes that rct selects, and a palette of the colours or, after the
-// RCT, of the values of each channel.
 func FuzzEncodeModular(f *testing.F) {
 	f.Add([]byte{}, uint8(0), uint8(0), uint8(0), uint8(7), uint8(0), uint8(0), uint8(0))
 	f.Add([]byte{0, 255, 3, 7, 128, 64}, uint8(16), uint8(12), uint8(1), uint8(7), uint8(0), uint8(3), uint8(0))

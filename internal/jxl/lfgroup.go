@@ -50,6 +50,14 @@ type LFGroup struct {
 	YToX, YToB []int8
 	TilesX     int
 
+	// quantLF is the quantised LF image of X, Y and B, each at its chroma
+	// subsampling, that the section codes, and lfShift its extra
+	// precision, by which a sample is divided by 2^lfShift. They are
+	// kept only for the reconstruction of a JPEG file, when the LF
+	// groups are decoded with keepQuantLF set.
+	quantLF [3][]int32
+	lfShift uint32
+
 	// lfContexts is the context of each block, row by row, that the
 	// ranges of the block context map give its quantised LF samples.
 	lfContexts []uint8
@@ -199,6 +207,12 @@ func (lf *LF) decodeLF(r *bitReader, g *LFGroup, f *FrameHeader, stream uint64, 
 	q, err := decodeSectionStream(r, chans[:], bitDepth, stream, lf.modular.tree, lf.modular.code)
 	if err != nil {
 		return err
+	}
+	if lf.keepQuantLF {
+		for c := range 3 {
+			g.quantLF[c] = q[lfOrder[c]].Pix
+		}
+		g.lfShift = extra
 	}
 
 	// Each sample is its quantised value times its step, and, when no
