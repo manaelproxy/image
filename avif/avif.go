@@ -52,12 +52,14 @@ func (e UnsupportedError) Error() string { return "avif: unsupported feature: " 
 // Animation is an AVIF file as DecodeAll returns it: the frames of an
 // image sequence, or the image of a still file as an animation of one
 // frame, as webp.DecodeAll returns a still WebP file, so that a caller
-// reads the metadata of every AVIF file in one way.
+// reads the metadata of every AVIF file in one way. EncodeAll writes one
+// as an image sequence.
 type Animation struct {
 	// Config is the colour model and size of the frames: those of the
 	// image that DecodeConfig returns for a still file, and for a
 	// sequence the size of the sample entry of its colour track, which
-	// every frame has.
+	// every frame has. EncodeAll ignores it, and takes the size of the
+	// frames from their images.
 	Config image.Config
 	// LoopCount is the number of times the animation is played, 0
 	// meaning without end. It is 1 for a still file, and for a sequence
@@ -112,7 +114,8 @@ type Frame struct {
 	Image image.Image
 	// Duration is how long the frame is displayed: that of its sample,
 	// in the timescale of its track, rounded to the nearest nanosecond,
-	// and 0 for a still file.
+	// and 0 for a still file. EncodeAll writes it rounded to the nearest
+	// millisecond.
 	Duration time.Duration
 }
 

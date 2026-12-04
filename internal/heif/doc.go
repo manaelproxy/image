@@ -22,8 +22,8 @@
 // a still AVIF image: the ISO base media file format (ISO/IEC 14496-12)
 // boxes that locate an AV1 image item, its alpha auxiliary image and their
 // properties, as the AV1 Image File Format v1.2.0 (AVIF) requires them.
-// It also reads the tracks of an AVIF image sequence. It does not read or
-// write the AV1 bitstream inside the items and samples.
+// It also reads and writes the tracks of an AVIF image sequence. It does
+// not read or write the AV1 bitstream inside the items and samples.
 //
 // # Reading
 //
@@ -164,4 +164,16 @@
 // Write checks the File as Read would, and returns a FormatError or an
 // UnsupportedError before writing anything if Read would not return it
 // again.
+//
+// A File with a Sequence is written as a sequence file of the 'avis'
+// brand (AVIF Section 6.3), with 'avio' too when every sample of the
+// colour track is a sync sample: its image items are the first frame of
+// the sequence, as Section 6.3 expects, and a 'moov' box after the
+// 'meta' box holds a track for the colour sequence and one for the alpha
+// sequence, each with an edit list that Read takes the loop count from.
+// The samples of each track are one chunk in the 'mdat' box, the colour
+// track's first, and the image items take their data from the first
+// sample of each, so that it is written once. Read returns the Sequence
+// that Write writes, with its ICC profile, from the sample entry of the
+// colour track, and its Exif and XMP.
 package heif

@@ -28,6 +28,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"time"
 
 	"manael.org/x/image/avif"
 )
@@ -51,6 +52,35 @@ func ExampleEncode() {
 	b := buf.Bytes()
 	fmt.Printf("%s %s\n", b[4:8], b[8:12])
 	// Output: ftyp avif
+}
+
+// EncodeAll writes an animation as an image sequence, which DecodeAll
+// reads back with its durations, rounded to the millisecond, and its loop
+// count, 0 meaning without end.
+func ExampleEncodeAll() {
+	a := &avif.Animation{LoopCount: 0}
+	for i := range 3 {
+		m := image.NewNRGBA(image.Rect(0, 0, 32, 24))
+		for p := 0; p < len(m.Pix); p += 4 {
+			m.Pix[p], m.Pix[p+1], m.Pix[p+2], m.Pix[p+3] = uint8(80*i), 0x40, 0xc0, 0xff
+		}
+		a.Frames = append(a.Frames, avif.Frame{Image: m, Duration: 100 * time.Millisecond})
+	}
+
+	var buf bytes.Buffer
+	if err := avif.EncodeAll(&buf, a, &avif.Options{Quality: 80}); err != nil {
+		log.Fatal(err)
+	}
+	b := buf.Bytes()
+	fmt.Printf("%s %s\n", b[4:8], b[8:12])
+	got, err := avif.DecodeAll(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(len(got.Frames), got.Frames[0].Duration, got.LoopCount)
+	// Output:
+	// ftyp avis
+	// 3 100ms 0
 }
 
 // Decode returns the 8-bit samples that Encode writes as they are: an

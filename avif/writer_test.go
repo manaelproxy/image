@@ -30,6 +30,7 @@ import (
 	"math"
 	"reflect"
 	"testing"
+	"time"
 
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/heif"
@@ -719,6 +720,307 @@ func TestEncodeErrors(t *testing.T) {
 type failingWriter struct{ err error }
 
 func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// corpusFrame returns the 37 × 29 pixels of the corpus image name from
+// (x, y) on, with those bounds.
+func corpusFrame(t *testing.T, name string, x, y int) image.Image {
+	t.Helper()
+	for _, c := range imagetest.Corpus() {
+		if c.Name == name {
+			return c.Image.(interface {
+				SubImage(image.Rectangle) image.Image
+			}).SubImage(image.Rect(x, y, x+37, y+29))
+		}
+	}
+	t.Fatalf("no corpus image %q", name)
+	return nil
+}
+
+// checkEncodeAll checks that data is the file that EncodeAll writes for
+// a with the options o: that its samples are the frames of a coded as
+// encode8 or encode10 code them, in the colour form and at the bit depth
+// that EncodeAll documents, each a sync sample whose sequence header is
+// not that of a still picture, with an alpha track exactly when a frame
+// is not opaque, which holds an opaque frame for each opaque one; and
+// that DecodeAll returns the reconstruction of each frame, with its
+// duration rounded to the millisecond, the loop count and the metadata
+// of a.
+func checkEncodeAll(t *testing.T, data []byte, a *Animation, o *Options) {
+	t.Helper()
+	f, err := heif.Read(bytes.NewReader(data), heif.WithSequence)
+	if err != nil || f.Sequence == nil {
+		t.Fatalf("heif.Read: %+v, %v; want a sequence", f, err)
+	}
+	s := f.Sequence
+	mono, depth := true, 8
+	for _, fr := range a.Frames {
+		mono = mono && grayModel(fr.Image)
+		depth = max(depth, bitDepth(fr.Image))
+	}
+	if c := s.Color.Config; c.Monochrome != mono || c.BitDepth() != depth || s.Color.Timescale != 1000 || s.LoopCount != a.LoopCount {
+		t.Fatalf("colour track of %+v, timescale %d, loop count %d; want monochrome %v at %d bits, 1000 and %d",
+			c, s.Color.Timescale, s.LoopCount, mono, depth, a.LoopCount)
+	}
+	md := heif.Metadata{ICCProfile: a.ICCProfile, Exif: a.Exif, XMP: a.XMP}
+	co, ao := o.av1Options(sdrTarget(md).sequence, true)
+	encode, maxSample := encode8, uint16(0xff)
+	if depth == 10 {
+		encode, maxSample = encode10, 0x3ff
+	}
+	d := ycbcr.Description{ColourPrimaries: 1, TransferCharacteristics: 13, MatrixCoefficients: ycbcr.BT601, FullRange: true}
+	if len(md.ICCProfile) != 0 {
+		d.ColourPrimaries, d.TransferCharacteristics = 2, 2
+	}
+	var want []image.Image
+	var translucent bool
+	for i, fr := range a.Frames {
+		ce, ae, err := encode(fr.Image, sampleFormat, co, ao, !mono)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sm := s.Color.Samples[i]
+		if !bytes.Equal(sm.Data, ce.Data) || !sm.Sync {
+			t.Fatalf("colour sample %d: not the coded frame, or not a sync sample", i)
+		}
+		seq := sequenceOf(t, sm.Data)
+		if seq.StillPicture || seq.ReducedStillPictureHeader {
+			t.Fatalf("colour sample %d: sequence header of a still picture", i)
+		}
+		var ap *ycbcr.Planes
+		if s.Alpha != nil {
+			if ae == nil {
+				if ae, err = encodeOpaque(fr.Image.Bounds().Size(), depth, ao); err != nil {
+					t.Fatal(err)
+				}
+				p := framePlanes(ae)
+				for y := range p.Height {
+					for _, v := range p.Y[y*p.YStride:][:p.Width] {
+						if v != maxSample {
+							t.Fatalf("opaque alpha sample %d", v)
+						}
+					}
+				}
+			}
+			if sm := s.Alpha.Samples[i]; !bytes.Equal(sm.Data, ae.Data) || !sm.Sync {
+				t.Fatalf("alpha sample %d: not the coded frame, or not a sync sample", i)
+			}
+			ap = framePlanes(ae)
+		}
+		translucent = translucent || ae != nil
+		m, err := ycbcr.ToImage(framePlanes(ce), d, ap, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, m)
+	}
+	if (s.Alpha != nil) != translucent {
+		t.Fatalf("alpha track %v for an animation translucent %v", s.Alpha != nil, translucent)
+	}
+
+	got, err := DecodeAll(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	if got.LoopCount != a.LoopCount || len(got.Frames) != len(a.Frames) {
+		t.Fatalf("DecodeAll returned %d frames, loop count %d; want %d and %d", len(got.Frames), got.LoopCount, len(a.Frames), a.LoopCount)
+	}
+	size := a.Frames[0].Image.Bounds().Size()
+	if got.Config.Width != size.X || got.Config.Height != size.Y || got.Config.ColorModel != want[0].ColorModel() {
+		t.Errorf("Config %+v, want %v with %v", got.Config, size, want[0].ColorModel())
+	}
+	for i, fr := range got.Frames {
+		if err := sameImage(fr.Image, want[i]); err != nil {
+			t.Errorf("frame %d: %v", i, err)
+		}
+		if d := a.Frames[i].Duration.Round(time.Millisecond); fr.Duration != d {
+			t.Errorf("frame %d of duration %v, want %v", i, fr.Duration, d)
+		}
+	}
+	nilIfEmpty := func(b []byte) []byte {
+		if len(b) == 0 {
+			return nil
+		}
+		return b
+	}
+	if !reflect.DeepEqual(got.ICCProfile, nilIfEmpty(a.ICCProfile)) || !reflect.DeepEqual(got.Exif, nilIfEmpty(a.Exif)) || !reflect.DeepEqual(got.XMP, nilIfEmpty(a.XMP)) {
+		t.Errorf("DecodeAll returned the metadata %q, %q and %q, want %q, %q and %q", got.ICCProfile, got.Exif, got.XMP, a.ICCProfile, a.Exif, a.XMP)
+	}
+}
+
+// sequenceOf returns the sequence header that the AV1 data starts with.
+func sequenceOf(t *testing.T, data []byte) *av1.SequenceHeader {
+	t.Helper()
+	obu, _, err := av1.ReadOBU(data)
+	if err != nil || obu.Header.Type != av1.OBUSequenceHeader {
+		t.Fatalf("first OBU of type %d, %v; want a sequence header", obu.Header.Type, err)
+	}
+	s, err := av1.ParseSequenceHeader(obu.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// TestEncodeAll encodes animations of frames of each colour form and bit
+// depth, mixed and not, opaque and with alpha, with durations that round
+// and each kind of loop count, and checks them as checkEncodeAll does.
+func TestEncodeAll(t *testing.T) {
+	frame := func(name string, x, y int) func(t *testing.T) image.Image {
+		return func(t *testing.T) image.Image { return corpusFrame(t, name, x, y) }
+	}
+	deep := func(name string, x, y int) func(t *testing.T) image.Image {
+		return func(t *testing.T) image.Image { return imagetest.Deep(corpusFrame(t, name, x, y)) }
+	}
+	// negativeGray is a grey frame whose bounds start at odd negative
+	// coordinates, whose chroma image.NewYCbCr would size by their
+	// truncated halves.
+	negativeGray := func(name string, x, y int) func(t *testing.T) image.Image {
+		return func(t *testing.T) image.Image {
+			f := corpusFrame(t, name, x, y)
+			b := f.Bounds()
+			g := image.NewGray(image.Rect(-b.Dx(), -b.Dy(), 0, 0))
+			draw.Draw(g, g.Rect, f, b.Min, draw.Src)
+			return g
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		frames    []func(t *testing.T) image.Image
+		loopCount int
+		o         *Options
+		icc       []byte
+		exif, xmp []byte
+	}{
+		{"one frame", []func(*testing.T) image.Image{frame("photo-rgba", 10, 20)}, 1, nil, nil, nil, nil},
+		{"opaque", []func(*testing.T) image.Image{
+			frame("photo-rgba", 10, 20), frame("photo-ycbcr420", 40, 30), frame("photo-ycbcr420", 41, 31), frame("illustration-paletted", 0, 0),
+		}, 0, &Options{Quality: 60}, nil, nil, nil},
+		{"alpha after opaque", []func(*testing.T) image.Image{
+			frame("photo-rgba", 10, 20), frame("alpha-ramp", 3, 5), frame("alpha-binary", 50, 40), frame("illustration-nrgba", 7, 7),
+		}, 3, &Options{Quality: 40}, nil, nil, nil},
+		{"premultiplied alpha", []func(*testing.T) image.Image{
+			frame("alpha-premultiplied", 0, 0), frame("alpha-transparent", 20, 10),
+		}, 1, &Options{Quality: 100}, nil, nil, nil},
+		{"monochrome", []func(*testing.T) image.Image{
+			frame("photo-gray", 30, 40), frame("gradient-gray-vertical", 11, 100),
+		}, 2, nil, nil, nil, nil},
+		{"grey among colour", []func(*testing.T) image.Image{
+			frame("photo-gray", 30, 40), frame("photo-rgba", 30, 40), frame("gradient-gray-vertical", 12, 101),
+		}, 1, &Options{Quality: 80}, nil, nil, nil},
+		{"grey at odd negative bounds among colour", []func(*testing.T) image.Image{
+			negativeGray("photo-gray", 30, 40), frame("photo-rgba", 30, 40),
+		}, 1, nil, nil, nil, nil},
+		{"16-bit", []func(*testing.T) image.Image{
+			deep("photo-rgba", 10, 20), deep("alpha-ramp", 3, 5),
+		}, 0, nil, nil, nil, nil},
+		{"16-bit among 8-bit", []func(*testing.T) image.Image{
+			frame("alpha-ramp", 3, 5), deep("photo-gray", 30, 40), frame("photo-ycbcr420", 40, 30),
+		}, 1, &Options{Quality: 70}, nil, nil, nil},
+		{"16-bit monochrome", []func(*testing.T) image.Image{
+			frame("photo-gray", 30, 40), deep("photo-gray", 60, 40),
+		}, 1, &Options{Quality: 100}, nil, nil, nil},
+		{"metadata", []func(*testing.T) image.Image{
+			frame("photo-rgba", 10, 20), frame("alpha-ramp", 3, 5),
+		}, 1, &Options{Quality: 50, MaxGoroutines: 1}, testICCProfile, testExif, testXMP},
+		{"empty metadata", []func(*testing.T) image.Image{frame("photo-rgba", 10, 20)}, 1, nil, []byte{}, []byte{}, []byte{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			durations := []time.Duration{40 * time.Millisecond, 1499 * time.Microsecond, 2500 * time.Microsecond, 10 * time.Second}
+			a := &Animation{LoopCount: tc.loopCount, ICCProfile: tc.icc, Exif: tc.exif, XMP: tc.xmp}
+			for i, f := range tc.frames {
+				a.Frames = append(a.Frames, Frame{Image: f(t), Duration: durations[i%len(durations)]})
+			}
+			var buf bytes.Buffer
+			if err := EncodeAll(&buf, a, tc.o); err != nil {
+				t.Fatal(err)
+			}
+			checkEncodeAll(t, buf.Bytes(), a, tc.o)
+		})
+	}
+}
+
+// TestEncodeAllMaxGoroutines checks that EncodeAll writes the same file
+// whatever Options.MaxGoroutines is, as Encode does.
+func TestEncodeAllMaxGoroutines(t *testing.T) {
+	a := &Animation{Frames: []Frame{
+		{Image: imagetest.Corpus()[1].Image, Duration: time.Second},
+		{Image: imagetest.Corpus()[2].Image, Duration: time.Second},
+	}}
+	encodeAll := func(o *Options) []byte {
+		var buf bytes.Buffer
+		if err := EncodeAll(&buf, a, o); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	want := encodeAll(nil)
+	for _, n := range []int{1, 3, -1} {
+		if got := encodeAll(&Options{Quality: DefaultQuality, MaxGoroutines: n}); !bytes.Equal(got, want) {
+			t.Errorf("EncodeAll with MaxGoroutines %d differs from EncodeAll without it", n)
+		}
+	}
+}
+
+// TestEncodeAllErrors checks that EncodeAll returns the errors that it
+// documents before writing anything, and the writer's error as it is.
+func TestEncodeAllErrors(t *testing.T) {
+	m := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+	frames := func(fs ...Frame) *Animation { return &Animation{Frames: fs, LoopCount: 1} }
+	ms := time.Millisecond
+	many := make([]Frame, 1<<16+1)
+	for i := range many {
+		many[i] = Frame{Image: m, Duration: ms}
+	}
+	large := make([]byte, 1<<24+1)
+	tests := []struct {
+		name string
+		a    *Animation
+		o    *Options
+		want error
+	}{
+		{"nil animation", nil, nil, FormatError("")},
+		{"no frames", frames(), nil, FormatError("")},
+		{"nil image", frames(Frame{Image: m, Duration: ms}, Frame{Duration: ms}), nil, FormatError("")},
+		{"empty frame", frames(Frame{Image: sized(image.Rect(2, 2, 2, 9)), Duration: ms}), nil, FormatError("")},
+		{"frame of 65536 columns", frames(Frame{Image: sized(image.Rect(0, 0, 65536, 1)), Duration: ms}), nil, FormatError("")},
+		{"frame of 65536 rows", frames(Frame{Image: sized(image.Rect(0, 0, 1, 65536)), Duration: ms}), nil, FormatError("")},
+		{"frames of two sizes", frames(Frame{Image: m, Duration: ms}, Frame{Image: sized(image.Rect(0, 0, 4, 5)), Duration: ms}), nil, FormatError("")},
+		{"negative duration", frames(Frame{Image: m, Duration: -ms}), nil, FormatError("")},
+		{"duration of 0", frames(Frame{Image: m}), nil, FormatError("")},
+		{"duration that rounds to 0", frames(Frame{Image: m, Duration: 499 * time.Microsecond}), nil, FormatError("")},
+		{"duration of 2³² ms", frames(Frame{Image: m, Duration: (1 << 32) * ms}), nil, FormatError("")},
+		{"negative loop count", &Animation{Frames: []Frame{{Image: m, Duration: ms}}, LoopCount: -1}, nil, FormatError("")},
+		{"ICC profile in the options", frames(Frame{Image: m, Duration: ms}), &Options{ICCProfile: testICCProfile}, FormatError("")},
+		{"Exif in the options", frames(Frame{Image: m, Duration: ms}), &Options{Exif: testExif}, FormatError("")},
+		{"XMP in the options", frames(Frame{Image: m, Duration: ms}), &Options{XMP: testXMP}, FormatError("")},
+		{"Exif without a byte-order mark", &Animation{Frames: []Frame{{Image: m, Duration: ms}}, Exif: []byte("Exif\x00\x00MM\x00*")}, nil, FormatError("")},
+		{"large ICC profile", &Animation{Frames: []Frame{{Image: m, Duration: ms}}, ICCProfile: large}, nil, UnsupportedError("")},
+		{"too many frames", frames(many...), nil, UnsupportedError("")},
+	}
+	if loopCount33 := uint64(1) << 33; math.MaxInt > math.MaxInt32 {
+		// A loop count of 2³³, which only a 64-bit int holds, repeats
+		// 2³² − 1 ms for longer than the 64 bits of a track header hold.
+		tests = append(tests, struct {
+			name string
+			a    *Animation
+			o    *Options
+			want error
+		}{"loop count past 64 bits", &Animation{Frames: []Frame{{Image: m, Duration: (1<<32 - 1) * ms}}, LoopCount: int(loopCount33)}, nil, FormatError("")})
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			err := EncodeAll(&buf, tc.a, tc.o)
+			if reflect.TypeOf(err) != reflect.TypeOf(tc.want) || buf.Len() != 0 {
+				t.Errorf("EncodeAll: %v (%T), %d bytes written; want a %T and none", err, err, buf.Len(), tc.want)
+			}
+		})
+	}
+	errWrite := errors.New("write failed")
+	if err := EncodeAll(failingWriter{errWrite}, frames(Frame{Image: m, Duration: ms}), nil); err != errWrite {
+		t.Errorf("EncodeAll to a failing writer: %v, want %v", err, errWrite)
+	}
+}
 
 // hdrColors are colour descriptions that EncodeHDR writes, with the
 // 'nclx' property that it writes for each: the code points of the

@@ -1006,6 +1006,48 @@ func TestEncodeHeaders(t *testing.T) {
 	}
 }
 
+// TestEncodeImageSequence checks that Options.ImageSequence writes the
+// full sequence header and frame header of a key frame of a sequence,
+// which the decoder reads back, around the same coded frame as a still
+// picture, at both bit depths.
+func TestEncodeImageSequence(t *testing.T) {
+	img := toYCbCr420(corpusImages(t, "odd-129x67")[0].Image)
+	planes10 := samplesOf(img)
+	planes10.BitDepth = 10
+	for i, v := range planes10.Y {
+		planes10.Y[i] = v << 2
+	}
+	encoders := map[string]func(o *Options) (*Encoded, error){
+		"8-bit":  func(o *Options) (*Encoded, error) { return Encode(img, o) },
+		"10-bit": func(o *Options) (*Encoded, error) { return EncodePlanes(planes10, o) },
+	}
+	for name, encode := range encoders {
+		t.Run(name, func(t *testing.T) {
+			still, err := encode(&Options{Quality: 60})
+			if err != nil {
+				t.Fatal(err)
+			}
+			seq, err := encode(&Options{Quality: 60, ImageSequence: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := seq.Sequence
+			if s.StillPicture || s.ReducedStillPictureHeader {
+				t.Errorf("still_picture %v, reduced_still_picture_header %v, want both false", s.StillPicture, s.ReducedStillPictureHeader)
+			}
+			want := *still.Sequence
+			want.StillPicture, want.ReducedStillPictureHeader = false, false
+			if !reflect.DeepEqual(s, &want) {
+				t.Errorf("sequence header %+v, want %+v", s, &want)
+			}
+			if !reflect.DeepEqual(seq.Reconstruction, still.Reconstruction) || !reflect.DeepEqual(seq.Samples, still.Samples) {
+				t.Error("the frame differs from the still picture")
+			}
+			decodeEncoded(t, seq, nil)
+		})
+	}
+}
+
 // TestEncodeColor checks that Options.Color reaches the sequence header
 // as it is read back from the output, and that a description the header
 // cannot carry is rejected.

@@ -30,8 +30,9 @@ import (
 // that a File it returns is returned again, without data too, and can be
 // written and read back unchanged, with the metadata that Read returns
 // with it, but for Uncropped, which Write ignores. WithSequence, it
-// checks that Read returns a Sequence within its limits, or for a still
-// file what it returns WithMetadata.
+// checks that Read returns a Sequence within its limits, which Write
+// writes, with its first frame as the image items, and Read returns
+// again, or for a still file what it returns WithMetadata.
 func FuzzRead(f *testing.F) {
 	for _, alpha := range []bool{false, true} {
 		file := testFile(alpha)
@@ -69,6 +70,7 @@ func FuzzRead(f *testing.F) {
 		}
 		if errSeq == nil && seq.Sequence != nil {
 			checkFuzzedSequence(t, seq.Sequence)
+			rewriteSequence(t, seq)
 			return
 		}
 		full, errFull, head, errHead := readBoth(b)
@@ -156,13 +158,53 @@ func checkFuzzedSequence(t *testing.T, s *Sequence) {
 	}
 }
 
+// rewriteSequence writes the Sequence of f, which Read returned, with
+// its first frame as the image items, and checks that Read returns it
+// again, or that Write rejects it before writing anything: Write rejects
+// a sample without data, which Read returns, and a loop count whose
+// track duration Read rounds up to more than a 'tkhd' box holds.
+func rewriteSequence(t *testing.T, f *File) {
+	t.Helper()
+	s := f.Sequence
+	file := &File{
+		Primary:       Image{Width: s.Color.Width, Height: s.Color.Height, Config: s.Color.Config, Color: s.Color.Color, Data: s.Color.Samples[0].Data},
+		Premultiplied: s.Premultiplied,
+		Metadata:      f.Metadata,
+		Sequence:      s,
+	}
+	if a := s.Alpha; a != nil {
+		file.Alpha = &Image{Width: a.Width, Height: a.Height, Config: a.Config, Data: a.Samples[0].Data}
+	}
+	var buf bytes.Buffer
+	if err := Write(&buf, file); err != nil {
+		if k := errorKind(err); k != "format" && k != "unsupported" {
+			t.Fatalf("Write returned %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Fatalf("Write wrote %d bytes before failing", buf.Len())
+		}
+		return
+	}
+	again, err := Read(&buf, WithSequence)
+	if err != nil {
+		t.Fatalf("Read of Write's output: %v", err)
+	}
+	if !reflect.DeepEqual(again, f) {
+		t.Fatalf("Read of Write's output returned\n%+v\nwant\n%+v", again, f)
+	}
+}
+
 // FuzzWrite checks that Write writes a File of any fields and metadata
 // that Read returns again WithMetadata, or returns a FormatError or an
-// UnsupportedError before writing anything.
+// UnsupportedError before writing anything. With bit 5 of opts, the File
+// holds a Sequence of two samples of the image too, the second a sync
+// sample unless bit 6 is set, repeated as many times as bits 6 and 7
+// say, which Read returns again WithSequence.
 func FuzzWrite(f *testing.F) {
 	f.Add(uint32(33), uint32(17), []byte{0x04, 0x0c, 0x00}, []byte{0x04, 0x1c, 0x00}, []byte("data"), []byte("alpha"), uint8(0), []byte{}, []byte{}, []byte{})
 	f.Add(uint32(1), uint32(1), []byte{0x3f, 0x40, 0x1f}, []byte{}, []byte{0}, []byte{}, uint8(0xff), []byte("icc"), []byte("MM\x00*exif"), []byte("<x:xmpmeta/>"))
 	f.Add(uint32(8), uint32(8), []byte{0x04, 0x0c, 0x00}, []byte{0x04, 0x1c, 0x00}, []byte("data"), []byte("alpha"), uint8(17), []byte{}, []byte("II*\x00"), []byte{})
+	f.Add(uint32(30), uint32(4), []byte{0x04, 0x0c, 0x00}, []byte{0x04, 0x1c, 0x00}, []byte("data"), []byte("alpha"), uint8(0x71), []byte("icc"), []byte("II*\x00"), []byte("xmp"))
 	f.Fuzz(func(t *testing.T, width, height uint32, primary, alpha, data, alphaData []byte, opts uint8, icc, exif, xmp []byte) {
 		file := &File{Primary: Image{Width: width, Height: height, Config: fuzzConfig(primary), Data: data}}
 		// Read returns nil for metadata that the file does not hold or
@@ -188,6 +230,24 @@ func FuzzWrite(f *testing.F) {
 			file.Alpha = &Image{Width: width, Height: height, Config: fuzzConfig(alpha), Data: alphaData}
 			file.Premultiplied = opts&16 != 0
 		}
+		want := file
+		if opts&32 != 0 {
+			s := &Sequence{
+				Color: Track{
+					Width: width, Height: height, Config: file.Primary.Config, Color: file.Primary.Color, Timescale: width,
+					Samples: []Sample{{Data: data, Duration: height, Sync: true}, {Data: data, Duration: height + 1, Sync: opts&64 == 0}},
+				},
+				Premultiplied: file.Premultiplied,
+				LoopCount:     int(opts >> 6),
+			}
+			if file.Alpha != nil {
+				a := file.Alpha
+				s.Alpha = &Track{Width: width, Height: height, Config: a.Config, Timescale: width,
+					Samples: []Sample{{Data: alphaData, Duration: height, Sync: true}, {Data: alphaData, Duration: height + 1, Sync: true}}}
+			}
+			file.Sequence = s
+			want = &File{Sequence: s, Metadata: file.Metadata}
+		}
 		var buf bytes.Buffer
 		err := Write(&buf, file)
 		if err != nil {
@@ -199,12 +259,16 @@ func FuzzWrite(f *testing.F) {
 			}
 			return
 		}
-		got, err := Read(&buf, WithMetadata)
+		d := WithMetadata
+		if file.Sequence != nil {
+			d = WithSequence
+		}
+		got, err := Read(&buf, d)
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}
-		if !reflect.DeepEqual(got, file) {
-			t.Fatalf("Read returned\n%+v\nwant\n%+v", got, file)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("Read returned\n%+v\nwant\n%+v", got, want)
 		}
 	})
 }
