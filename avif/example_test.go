@@ -229,6 +229,37 @@ func ExampleDecodeHDR() {
 	// *image.RGBA64 (0,0)-(128,96)
 }
 
+// EncodeHDR writes an HDR image: here linear light, up to twice SDR
+// white, encoded as PQ with the BT.2100 primaries by PQImage, with the
+// light levels of the content, which DecodeHDR reads back.
+func ExampleEncodeHDR() {
+	l := &avif.LinearImage{Pix: make([]float32, 64*32*3), Stride: 64 * 3, Rect: image.Rect(0, 0, 64, 32), Primaries: avif.BT2100}
+	for i := range l.Pix {
+		l.Pix[i] = float32(i%(64*3)) / (64 * 3) * 2
+	}
+	m, clipped, err := l.PQImage(avif.ReferenceWhite)
+	if err != nil {
+		log.Fatal(err)
+	}
+	m.Color.ContentLightLevel = &avif.ContentLightLevel{MaxCLL: 2 * avif.ReferenceWhite, MaxFALL: avif.ReferenceWhite}
+
+	var buf bytes.Buffer
+	if err := avif.EncodeHDR(&buf, m, &avif.Options{Quality: 90}); err != nil {
+		log.Fatal(err)
+	}
+	got, err := avif.DecodeHDR(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	p, tf, err := got.Color.Space()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%d clipped; %T %v, %v %v, %+v\n", clipped, got.Pixels, got.Pixels.Bounds(), p, tf, got.Color.CICP)
+	// Output:
+	// 0 clipped; *image.NRGBA64 (0,0)-(64,32), BT.2100 PQ, {ColorPrimaries:9 TransferCharacteristics:16 MatrixCoefficients:9 FullRange:true}
+}
+
 // Importing the package registers the "avif" format, so image.Decode
 // reads the AVIF files whose major brand is 'avif'.
 func Example_imageDecode() {

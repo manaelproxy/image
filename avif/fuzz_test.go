@@ -228,6 +228,19 @@ func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
 // does not know.
 type atOnly struct{ image.Image }
 
+// gradient returns the pixels of an *image.NRGBA of w × h pixels whose
+// red and green rise across and down it, of alpha a, as seeds for
+// fuzzImage.
+func gradient(w, h int, a uint8) []byte {
+	m := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			m.SetNRGBA(x, y, color.NRGBA{uint8(x * 255 / w), uint8(y * 255 / h), 0x80, a})
+		}
+	}
+	return m.Pix
+}
+
 // fuzzNilOptions is the quality at which FuzzEncode passes nil options.
 const fuzzNilOptions = 0xff
 
@@ -253,15 +266,6 @@ const fuzzNilOptions = 0xff
 // make and Encode codes at 10 bits, must hold the samples that
 // ycbcr.ToPlanes converts it to.
 func FuzzEncode(f *testing.F) {
-	gradient := func(w, h int, a uint8) []byte {
-		m := image.NewNRGBA(image.Rect(0, 0, w, h))
-		for y := range h {
-			for x := range w {
-				m.SetNRGBA(x, y, color.NRGBA{uint8(x * 255 / w), uint8(y * 255 / h), 0x80, a})
-			}
-		}
-		return m.Pix
-	}
 	f.Add(uint8(0), uint8(16), int8(0), int8(0), uint8(75), gradient(17, 9, 0x80), []byte{}, []byte{}, []byte{})
 	f.Add(uint8(1), uint8(8), int8(-3), int8(5), uint8(100), gradient(9, 9, 0x40), []byte{}, []byte{}, []byte{})
 	f.Add(uint8(2), uint8(0), int8(1), int8(1), uint8(1), []byte{0x00}, []byte{}, []byte{}, []byte{})
@@ -346,6 +350,116 @@ func FuzzEncode(f *testing.F) {
 		}
 		if !samePixels(planesOf(got), planesOf(converted)) {
 			t.Fatalf("lossless Decode of %T %v: samples differ from those of ycbcr.FromImage", src, src.Bounds())
+		}
+	})
+}
+
+// FuzzEncodeHDR encodes images of each type, content, origin and quality
+// with EncodeHDR, in colour descriptions of any code points, with HDR
+// metadata of any values and an ICC profile, Exif and XMP, and checks
+// what EncodeHDR documents: it returns a FormatError for Exif without a
+// byte-order mark, an UnsupportedError for colour primaries and transfer
+// characteristics that Color.Space does not convert, and a FormatError
+// for a mastering display whose maximum and minimum luminance are both
+// 50 000, before writing anything, and otherwise writes a file that
+// checkFileColor accepts, with 10-bit frames and the 'nclx' property of
+// the primaries and transfer characteristics given and of its own matrix
+// coefficients and range. DecodeHDR must return the reconstruction of
+// its frames, the colour description and HDR metadata given, but for the
+// matrix coefficients and range, and the metadata, byte for byte. At a
+// quality of 100 the frames must hold the samples that ycbcr.ToPlanes
+// converts the image to at 10 bits.
+func FuzzEncodeHDR(f *testing.F) {
+	f.Add(uint8(4), uint8(5), int8(1), int8(-1), uint8(100), uint16(9), uint16(16), uint16(0), false, uint8(3), uint32(10000000), uint32(50), uint16(1000), gradient(5, 8, 0x30), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(7), uint8(6), int8(0), int8(0), uint8(60), uint16(9), uint16(18), uint16(9), true, uint8(0), uint32(0), uint32(0), uint16(0), gradient(6, 8, 0x80), []byte{}, []byte("II*\x00"), []byte("<x:xmpmeta/>"))
+	f.Add(uint8(6), uint8(7), int8(-3), int8(2), uint8(75), uint16(1), uint16(16), uint16(1), false, uint8(2), uint32(0), uint32(0), uint16(400), gradient(7, 2, 0x10), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(0), uint8(4), int8(0), int8(0), uint8(100), uint16(12), uint16(13), uint16(6), true, uint8(1), uint32(50000), uint32(0), uint16(0), gradient(4, 4, 0xc0), []byte("icc"), []byte{}, []byte{})
+	f.Add(uint8(2), uint8(4), int8(0), int8(0), uint8(fuzzNilOptions), uint16(12), uint16(18), uint16(6), true, uint8(0), uint32(0), uint32(0), uint16(0), gradient(4, 4, 0xff), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(4), uint8(4), int8(0), int8(0), uint8(50), uint16(2), uint16(16), uint16(9), true, uint8(0), uint32(0), uint32(0), uint16(0), gradient(4, 8, 0x40), []byte{}, []byte{}, []byte{})
+	f.Add(uint8(4), uint8(4), int8(0), int8(0), uint8(50), uint16(9), uint16(16), uint16(9), true, uint8(1), uint32(50000), uint32(50000), uint16(0), gradient(4, 8, 0x40), []byte{}, []byte{}, []byte{})
+	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, quality uint8, cp, tc, mc uint16, full bool, hdr uint8, maxLum, minLum uint32, maxCLL uint16, pix, icc, exif, xmp []byte) {
+		px := fuzzImage(kind, int(width)%64+1, int(x0), int(y0), pix)
+		if px == nil {
+			return
+		}
+		src := &HDRImage{Pixels: px, Color: Color{CICP: CICP{cp, tc, mc, full}, ICCProfile: icc}, Exif: exif, XMP: xmp}
+		if hdr&1 != 0 {
+			src.Color.MasteringDisplay = &MasteringDisplay{
+				Primaries:  [3][2]uint16{{uint16(maxLum), uint16(minLum)}, {maxCLL, 1}, {2, 3}},
+				WhitePoint: [2]uint16{uint16(maxLum >> 16), uint16(minLum >> 16)}, MaxLuminance: maxLum, MinLuminance: minLum,
+			}
+		}
+		if hdr&2 != 0 {
+			src.Color.ContentLightLevel = &ContentLightLevel{MaxCLL: maxCLL, MaxFALL: maxCLL / 2}
+		}
+		o := &Options{Quality: int(quality)}
+		if quality == fuzzNilOptions {
+			o = nil
+		}
+		var buf bytes.Buffer
+		err := EncodeHDR(&buf, src, o)
+		// EncodeHDR checks the metadata, then the code points, then the
+		// mastering display.
+		_, _, spaceErr := src.Color.CICP.space()
+		var wantErr error
+		switch {
+		case len(exif) != 0 && !bytes.HasPrefix(exif, []byte("II*\x00")) && !bytes.HasPrefix(exif, []byte("MM\x00*")):
+			wantErr = FormatError("")
+		case spaceErr != nil:
+			wantErr = UnsupportedError("")
+		case hdr&1 != 0 && maxLum == 50000 && minLum == 50000:
+			wantErr = FormatError("")
+		}
+		if wantErr != nil {
+			if reflect.TypeOf(err) != reflect.TypeOf(wantErr) || buf.Len() != 0 {
+				t.Fatalf("EncodeHDR of %+v with Exif %q and mastering display %+v: %v, %d bytes written; want a %T and none",
+					src.Color.CICP, exif, src.Color.MasteringDisplay, err, buf.Len(), wantErr)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("EncodeHDR of %T %v in %+v: %v", px, px.Bounds(), src.Color.CICP, err)
+		}
+		e, err := encodeHDR(src, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		matrix := uint16(ycbcr.BT601)
+		if cp == cicpBT2020 {
+			matrix = ycbcr.BT2020NCL
+		}
+		want := checkFileColor(t, buf.Bytes(), px, e, 10, heif.NCLX{ColourPrimaries: cp, TransferCharacteristics: tc, MatrixCoefficients: matrix, FullRange: true})
+		got, err := DecodeHDR(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatalf("DecodeHDR: %v", err)
+		}
+		if err := sameImage(got.Pixels, want); err != nil {
+			t.Fatalf("DecodeHDR against the reconstruction: %v", err)
+		}
+		wantColor := src.Color
+		wantColor.CICP.MatrixCoefficients, wantColor.CICP.FullRange = matrix, true
+		if len(icc) == 0 {
+			wantColor.ICCProfile = nil
+		}
+		nilIfEmpty := func(b []byte) []byte {
+			if len(b) == 0 {
+				return nil
+			}
+			return b
+		}
+		if !reflect.DeepEqual(got.Color, wantColor) || !bytes.Equal(got.Exif, nilIfEmpty(exif)) || !bytes.Equal(got.XMP, nilIfEmpty(xmp)) {
+			t.Fatalf("DecodeHDR returned %s, Exif %q and XMP %q; want %s, %q and %q",
+				describeColor(got.Color), got.Exif, got.XMP, describeColor(wantColor), exif, xmp)
+		}
+		if quality != 100 {
+			return
+		}
+		planes, alpha, err := ycbcr.ToPlanes(px, ycbcr.Format{MatrixCoefficients: uint8(matrix), FullRange: true}, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !samePixels(framePlanes(e.color), planes) || alpha != nil && !samePixels(framePlanes(e.alpha), alpha) {
+			t.Fatalf("lossless encoding of %T %v: samples differ from those of ycbcr.ToPlanes", px, px.Bounds())
 		}
 	})
 }

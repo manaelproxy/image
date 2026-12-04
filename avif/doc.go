@@ -37,8 +37,9 @@
 // DecodeAllConfig, which reports the frames before DecodeAll decodes
 // them, as webp.DecodeAllConfig does. DecodeHDR and DecodeHDRConfig read
 // images of the PQ and HLG transfer functions of HDR, which Decode
-// rejects, with their colour description, as hdrpng.Decode and
-// hdrpng.DecodeConfig read PNG images. Importing the
+// rejects, with their colour description, and EncodeHDR writes them,
+// which Encode does not, as hdrpng.Decode, hdrpng.DecodeConfig and
+// hdrpng.Encode read and write PNG images. Importing the
 // package registers the "avif" format with image.RegisterFormat, for a
 // file whose 'ftyp' box has the major brand 'avif'. The AV1 decoder conforms to the Main profile, which the
 // AOMedia Patent License requires of a decoder it covers: it decodes
@@ -149,6 +150,24 @@
 // tone-maps can take the headroom from them, such as the MaxCLL of
 // ContentLightLevel divided by the luminance of SDR white.
 //
+// EncodeHDR writes an HDRImage: its Pixels, taken to be the signal that
+// Color.CICP describes, converted to Y′CbCr at 10 bits whatever their
+// type, since PQ and HLG at 8 bits band visibly, in the full range and by
+// the BT.2020 non-constant luminance matrix for the BT.2100 primaries and
+// the BT.601 matrix for the others, with the colour primaries and
+// transfer characteristics of Color.CICP, the 'mdcv' and 'clli'
+// properties of MasteringDisplay and ContentLightLevel, and its ICC
+// profile, Exif and XMP. The matrix and range are those of its own
+// conversion, so it writes them whatever Color.CICP says, and DecodeHDR
+// returns the same Color for the file but for them. It returns an
+// UnsupportedError for colour primaries and transfer characteristics
+// that Color.Space does not convert, before anything is written.
+// LinearImage.PQImage and LinearImage.HLGImage encode linear light as an
+// HDRImage that EncodeHDR writes, whose Color describes its samples, with
+// the matrix coefficients that EncodeHDR codes them by, so that an HDR
+// image made from linear light and one that DecodeHDR returns are written
+// alike.
+//
 // # Image sequences
 //
 // DecodeAll decodes an image sequence (AVIF Section 3) from its colour
@@ -214,8 +233,9 @@
 // to the ICC profile, and an Exif or XMP orientation is not reset.
 //
 // The file holds none of the transformative properties, such as rotation
-// or cropping. Nor does the package write image sequences ('avis'),
-// 12-bit samples, or HDR images with the PQ or HLG transfer functions.
+// or cropping. Nor does the package write image sequences ('avis') or
+// 12-bit samples. Encode writes no HDR image with the PQ or HLG transfer
+// functions, which EncodeHDR writes, as HDR and linear light describes.
 //
 // # Untrusted input
 //
@@ -344,9 +364,9 @@
 //
 // The package keeps no mutable state, so Decode, DecodeConfig,
 // DecodeFrameConfig, DecodeAll, DecodeAllConfig, DecodeHDR,
-// DecodeHDRConfig and Encode may be called from any number of goroutines
-// at once, each with its own reader or writer, and the methods of
-// HDRImage and LinearImage on different images.
+// DecodeHDRConfig, Encode and EncodeHDR may be called from any number of
+// goroutines at once, each with its own reader or writer, and the methods
+// of HDRImage and LinearImage on different images.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and like Decode runs to its end
@@ -366,5 +386,7 @@
 // allocated or written. Where an int is 32 bits it also rejects, with an
 // UnsupportedError, an image whose frame, rounded up to whole superblocks
 // of 128x128 samples, holds 2³⁰ samples or more, since its memory could
-// not be counted.
+// not be counted. EncodeHDR checks its Pixels by the same bounds, and
+// takes the time and memory of Encode for a 10-bit image, which it codes
+// whatever the type of the Pixels.
 package avif

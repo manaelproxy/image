@@ -85,6 +85,8 @@ AVIF encoding is checked on the files that `avif.Encode` writes from every corpu
 
 The 10-bit files that `avif.Encode` writes are checked on the 16-bit versions of the corpus images that `imagetest.Deep` makes, at the same qualities: `avifdec` must write 10-bit planes, which `ycbcr.ToImage` must convert, with those of the alpha image, to exactly the image that `avif.Decode` returns, and at quality 100 the planes that `ycbcr.ToPlanes` converts the image to.
 
+The HDR files that `avif.EncodeHDR` writes are checked on the same 16-bit images at qualities 75 and 100, in BT.2100 PQ with a mastering display and a content light level, BT.2100 HLG, BT.709 PQ and Display P3 with the sRGB transfer function: `avifdec --info` must report the colour description and content light level of the file, `avif.DecodeHDR` must return the colour description given and exactly the image that `ycbcr.ToHDRImage` converts the planes that `avifdec` writes to, and at quality 100 those planes must be the ones that `ycbcr.ToPlanes` converts the image to at 10 bits by the matrix that `EncodeHDR` writes.
+
 The AV1 encoder is checked on the frames that `av1.Encode` writes from every opaque corpus image converted to 8-bit planes, and `av1.EncodePlanes` from the same images converted to 10-bit planes, in 4:2:0 and monochrome, and from a frame wide enough for two tile columns, at `base_q_idx` 0, 40, 128 and 200: the planes that `avifdec` decodes must equal the encoder's reconstruction exactly, at `base_q_idx` 0 the planes encoded, and otherwise reach floors of quality against them.
 
 The ICC profile, Exif and XMP that `avif.Encode` writes are checked on an opaque corpus image and one with alpha, with each kind of metadata and all three: `avifdec` must report unspecified colour primaries and transfer characteristics for a file with an ICC profile and sRGB for one without, and read the metadata byte for byte, as it writes it into the APP segments of a JPEG file, since libpng rejects the test profile, which has no ICC header. The pixels it decodes without the profile must be those it decodes from the file without metadata.
@@ -316,9 +318,9 @@ Without the normative text, conformance to ISO 21496-1 is not claimed. Correctne
 
 `internal/hdrcolor` holds the colour handling that HDR images share, for gain maps and for native HDR codecs alike. It comes from free specifications, cited by section or table:
 
-- [ITU-R BT.2100](https://www.itu.int/rec/R-REC-BT.2100) for the PQ and HLG transfer functions and the BT.2100 primaries
+- [ITU-R BT.2100](https://www.itu.int/rec/R-REC-BT.2100) for the PQ and HLG transfer functions, the BT.2100 primaries, and the matrix of the non-constant luminance Y′C′BC′R of Table 6, by which `avif.EncodeHDR` codes images of those primaries
 - [ITU-T H.273](https://www.itu.int/rec/T-REC-H.273) for the code points of colour primaries and transfer characteristics, which `cICP` chunks of PNG and `colr` properties of AVIF carry
-- [ITU-T H.265](https://www.itu.int/rec/T-REC-H.265), Annex D, for the fields and units of the mastering display colour volume and content light level information SEI messages, which the `mdcv` and `clli` properties of AVIF hold
+- [ITU-T H.265](https://www.itu.int/rec/T-REC-H.265), Annex D, for the fields, units and constraints of the mastering display colour volume and content light level information SEI messages, which the `mdcv` and `clli` properties of AVIF hold
 - [ITU-R BT.709](https://www.itu.int/rec/R-REC-BT.709) for the BT.709 primaries
 - [Report ITU-R BT.2408](https://www.itu.int/pub/R-REP-BT.2408) for the 203 cd/m² of HDR Reference White
 - [CSS Color Module Level 4](https://www.w3.org/TR/css-color-4/) for the sRGB transfer function and the Display P3 primaries

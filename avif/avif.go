@@ -33,17 +33,18 @@ import (
 )
 
 // FormatError reports that the input is not a valid AVIF file, or that
-// Encode was given an image that AVIF cannot hold.
+// Encode or EncodeHDR was given an image or metadata that AVIF cannot
+// hold.
 type FormatError string
 
 func (e FormatError) Error() string { return "avif: invalid format: " + string(e) }
 
 // UnsupportedError reports that the input is a valid AVIF file that
 // uses a feature outside the package's scope, such as an image
-// sequence, that Encode was given an image that the package does not
-// encode, such as one too large for its memory to be counted, or that
-// Color.Space was given a colour description that the package does not
-// convert to linear light.
+// sequence, that Encode or EncodeHDR was given an image that the package
+// does not encode, such as one too large for its memory to be counted, or
+// that Color.Space or EncodeHDR was given a colour description that the
+// package does not convert to linear light.
 type UnsupportedError string
 
 func (e UnsupportedError) Error() string { return "avif: unsupported feature: " + string(e) }
@@ -165,10 +166,11 @@ func convertError(err error) error {
 	return err
 }
 
-// HDRImage is a still AVIF image as DecodeHDR reads it: its pixels, the
-// colour description and HDR metadata that describe them, and its Exif
-// and XMP. It is the way to read an image of the PQ or HLG transfer
-// characteristics, which Decode does not return.
+// HDRImage is a still AVIF image as DecodeHDR reads it and EncodeHDR
+// writes it: its pixels, the colour description and HDR metadata that
+// describe them, and its Exif and XMP. It is the way to read and write an
+// image of the PQ or HLG transfer characteristics, which Decode does not
+// return and Encode does not write.
 type HDRImage struct {
 	// Pixels is the image that Decode returns for the samples, of the
 	// types that the package documentation lists, with the alpha
@@ -177,7 +179,8 @@ type HDRImage struct {
 	// non-linear signal, R′G′B′ converted from Y′CbCr by the matrix
 	// coefficients and range of Color.CICP, and not converted to light.
 	// A 10-bit image is an *image.NRGBA64, *image.RGBA64 or
-	// *image.Gray16, which keep its precision.
+	// *image.Gray16, which keep its precision. EncodeHDR takes any
+	// image, and codes it at 10 bits.
 	Pixels image.Image
 	// Color is the colour description of the samples.
 	Color Color
@@ -371,8 +374,14 @@ func (c *Color) Space() (Primaries, Transfer, error) {
 	if len(c.ICCProfile) != 0 {
 		return 0, 0, UnsupportedError("colour space of an ICC profile")
 	}
+	return c.CICP.space()
+}
+
+// space returns the primaries and transfer function of the code points
+// of c, as Space documents them.
+func (c CICP) space() (Primaries, Transfer, error) {
 	var p Primaries
-	switch c.CICP.ColorPrimaries {
+	switch c.ColorPrimaries {
 	case cicpBT709:
 		p = BT709
 	case cicpBT2020:
@@ -380,10 +389,10 @@ func (c *Color) Space() (Primaries, Transfer, error) {
 	case cicpDisplayP3:
 		p = DisplayP3
 	default:
-		return 0, 0, UnsupportedError(fmt.Sprintf("colour primaries %d", c.CICP.ColorPrimaries))
+		return 0, 0, UnsupportedError(fmt.Sprintf("colour primaries %d", c.ColorPrimaries))
 	}
 	var t Transfer
-	switch c.CICP.TransferCharacteristics {
+	switch c.TransferCharacteristics {
 	case cicpSRGB:
 		t = TransferSRGB
 	case cicpPQ:
@@ -391,7 +400,25 @@ func (c *Color) Space() (Primaries, Transfer, error) {
 	case cicpHLG:
 		t = TransferHLG
 	default:
-		return 0, 0, UnsupportedError(fmt.Sprintf("transfer characteristics %d", c.CICP.TransferCharacteristics))
+		return 0, 0, UnsupportedError(fmt.Sprintf("transfer characteristics %d", c.TransferCharacteristics))
 	}
 	return p, t, nil
+}
+
+// codePoints returns the colour primaries of ITU-T H.273, Table 2, for
+// p, and the matrix coefficients of Table 4 by which EncodeHDR converts
+// samples in p to Y′CbCr: the BT.2020 non-constant luminance matrix (9)
+// for BT2100, as ITU-R BT.2100, Table 6, specifies it for its primaries,
+// and the BT.601 matrix (6) of Encode for the others. p is one that Space
+// returns.
+func codePoints(p Primaries) (primaries, matrix uint16) {
+	switch p {
+	case BT709:
+		return cicpBT709, ycbcr.BT601
+	case DisplayP3:
+		return cicpDisplayP3, ycbcr.BT601
+	case BT2100:
+		return cicpBT2020, ycbcr.BT2020NCL
+	}
+	panic(fmt.Sprintf("avif: primaries %d", p))
 }

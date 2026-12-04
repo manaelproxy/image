@@ -5,7 +5,7 @@
 
 Pure Go image codecs for WebP, AVIF, JPEG XL, animated PNG, HDR PNG and Ultra HDR JPEG, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, the `ultrahdr` package decodes and encodes Ultra HDR JPEG images, the `avif` package decodes and encodes still AVIF images and decodes HDR AVIF images, and the `jpegxl` package decodes and encodes still JPEG XL images. Nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, the `ultrahdr` package decodes and encodes Ultra HDR JPEG images, the `avif` package decodes and encodes still AVIF images, HDR AVIF images among them, and the `jpegxl` package decodes and encodes still JPEG XL images. Nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
@@ -92,8 +92,8 @@ The decoder is judged conformant on the AV1 Main profile streams of the [Argon c
 | Film grain synthesis                                     | Supported                 | Not in scope                                               |
 | Alpha auxiliary image                                    | Straight or premultiplied | Supported, lossless                                        |
 | Colour description (`colr` of type `nclx`)               | BT.709, BT.601, BT.2020   | sRGB or ICC profile, BT.601, full range                    |
-| HDR transfer functions (PQ, HLG)                         | Supported, `DecodeHDR`    | Later                                                      |
-| HDR metadata (`mdcv`, `clli`)                            | Returned, `DecodeHDR`     | Later                                                      |
+| HDR transfer functions (PQ, HLG)                         | Supported, `DecodeHDR`    | Supported, `EncodeHDR`: 10-bit, BT.2020 or BT.601 matrix   |
+| HDR metadata (`mdcv`, `clli`)                            | Returned, `DecodeHDR`     | Written as given, `EncodeHDR`                              |
 | Linear light from sRGB, PQ or HLG                        | Supported, `Linear`       | —                                                          |
 | AV1 High profile (4:4:4), Professional profile (12-bit)  | Later                     | Not in scope                                               |
 | Grid (`grid`) derived images                             | Later                     | Not in scope                                               |
@@ -560,17 +560,26 @@ The `avif` package reads HDR images through functions of its own besides `Decode
 ```go
 func DecodeHDR(r io.Reader) (*HDRImage, error)
 func DecodeHDRConfig(r io.Reader) (HDRConfig, error)
+func EncodeHDR(w io.Writer, m *HDRImage, o *Options) error
 func (c *Color) Space() (Primaries, Transfer, error)
 func (m *HDRImage) Linear(white, peak float64) (*LinearImage, error)
+func (m *LinearImage) PQImage(white float64) (*HDRImage, int, error)
+func (m *LinearImage) HLGImage(white, peak float64) (*HDRImage, int, error)
 ```
 
 `HDRImage.Pixels` is the image that `avif.Decode` returns for the samples, of the types under [Image types](#image-types), with the alpha auxiliary image and the transformative properties applied: the non-linear signal converted from Y′CbCr to R′G′B′ in the full range, at 10 bits in an `*image.NRGBA64`, `*image.RGBA64` or `*image.Gray16` for a 10-bit image. `HDRImage.Color` holds the colour description as the file codes it: `CICP`, the code points of the `nclx` `colr` property, or of the sequence header when there is none, as `Decode` takes them; `MasteringDisplay` and `ContentLightLevel`, the `mdcv` and `clli` properties, in the units of their fields, those of the SEI messages of ITU-T H.265, so that nothing is rounded, with the primaries of `mdcv` in the order coded; and the ICC profile. `Exif` and `XMP` are those that `avif.DecodeAll` returns. `HDRConfig` is the colour model and size of the `Pixels`, the size of the frame, which bounds what `DecodeHDR` allocates as `DecodeFrameConfig` reports it for `Decode`, and the same `Color`.
 
 A 10-bit image is not taken for an HDR one. `Color.Space` returns BT.709, Display P3 or BT.2100 primaries (colour primaries 1, 12 and 9 of ITU-T H.273) with the sRGB, PQ or HLG transfer function (transfer characteristics 13, 16 and 18), and `Transfer.HDR` reports whether that is PQ or HLG. An ICC profile, and any other code point, the unspecified 2 and the BT.709 and BT.2020 transfer characteristics among them, return an `UnsupportedError` rather than being taken for sRGB. The matrix coefficients and range describe the coding of the samples, which `DecodeHDR` undoes, so samples of the limited range are converted as those of the full range are.
 
-`HDRImage.Linear` converts the `Pixels` to a `LinearImage`, whose methods, `ConvertPrimaries`, `ToneMap`, `SRGB`, `PQ` and `HLG`, are those of `hdrpng.LinearImage`, under [HDR colour](#hdr-colour). The `mdcv` and `clli` metadata are returned, not applied; a caller that tone-maps can take its headroom from them. Writing HDR AVIF images is [#389](https://github.com/manaelproxy/image/issues/389).
+`HDRImage.Linear` converts the `Pixels` to a `LinearImage`, whose methods, `ConvertPrimaries`, `ToneMap`, `SRGB`, `PQ` and `HLG`, are those of `hdrpng.LinearImage`, under [HDR colour](#hdr-colour). The `mdcv` and `clli` metadata are returned, not applied; a caller that tone-maps can take its headroom from them.
 
-`avif.DecodeHDR` returns exactly the samples and the colour description that `avifdec` decodes, for the files that `avifenc` writes from the corpus with the PQ, HLG and sRGB transfer characteristics, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
+`avif.EncodeHDR` writes an `HDRImage`, so that `DecodeHDR` returns its `Pixels`, within the error of their coding, with the same `Color`, `Exif` and `XMP`, as `hdrpng.Encode` writes an `hdrpng.Image`; `avif.Encode` stays SDR. The `Pixels` are taken to be the signal that `Color.CICP` describes and are coded at 10 bits whatever their type, since PQ and HLG at 8 bits band visibly, in 4:2:0 or monochrome and with their alpha as `avif.Encode` codes them, in the full range, by the BT.2020 non-constant luminance matrix (9) for the BT.2100 primaries, which ITU-R BT.2100, Table 6, specifies for them, and by the BT.601 matrix (6) of `avif.Encode` for the others. The matrix and range describe the encoder's own conversion to Y′CbCr, so `EncodeHDR` writes them whatever `Color.CICP` says and takes only its colour primaries and transfer characteristics, which it writes in the `nclx` `colr` property and the sequence header.
+
+`EncodeHDR` writes `MasteringDisplay` and `ContentLightLevel` field for field in the `mdcv` and `clli` properties of the colour image, and the ICC profile, Exif and XMP of the `HDRImage` where `avif.Encode` writes those of `avif.Options`, whose own metadata must then be empty. Before it writes anything it returns an `UnsupportedError` for colour primaries or transfer characteristics that `Color.Space` does not convert, so that the file describes samples that `Linear` converts, and a `FormatError` for a mastering display whose maximum and minimum luminance are both 50 000 (5 cd/m²), which ITU-T H.265, Section D.3.28, forbids; any other value is written, since a value outside the ranges that H.265 gives a meaning, such as 0, says that it is unknown.
+
+`LinearImage.PQImage` and `LinearImage.HLGImage` encode linear light as PQ or HLG, as `PQ` and `HLG` do, and return it as an `HDRImage` whose `Color.CICP` names its primaries and transfer characteristics with the matrix coefficients and range that `EncodeHDR` codes by, as `hdrpng.LinearImage.PQImage` and `HLGImage` do for PNG, so that an HDR image made from linear light and one that `DecodeHDR` returns are written alike.
+
+`avif.DecodeHDR` returns exactly the samples and the colour description that `avifdec` decodes, for the files that `avifenc` writes from the corpus with the PQ, HLG and sRGB transfer characteristics, and `avifdec` reads every file that `avif.EncodeHDR` writes from the corpus in BT.2100 PQ and HLG, BT.709 PQ and Display P3, with the colour description and content light level given and, losslessly coded, the samples that `internal/ycbcr` converts the image to, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
 ### HDR colour
 

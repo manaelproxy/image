@@ -173,6 +173,46 @@ func (m *LinearImage) HLG(white, peak float64) (*image.RGBA64, int, error) {
 	return out, n, publicError(err)
 }
 
+// PQImage encodes m as PQ, as PQ does, and returns it as an HDRImage that
+// EncodeHDR writes as an HDR AVIF image: its Pixels are the opaque
+// *image.RGBA64 of PQ, and its Color.CICP holds the code points of ITU-T
+// H.273 for m.Primaries, Table 2, and for PQ, 16 in Table 3, with the
+// matrix coefficients that EncodeHDR codes the samples by, 9 for BT2100
+// and 6 otherwise, in the full range, so that Color.Space returns
+// m.Primaries and TransferPQ, and DecodeHDR returns the same Color for
+// the file. It returns the number of samples it clipped, as PQ does. A
+// caller that knows the mastering display or the light levels of the
+// content adds them to Color.
+func (m *LinearImage) PQImage(white float64) (*HDRImage, int, error) {
+	out, n, err := m.PQ(white)
+	if err != nil {
+		return nil, 0, err
+	}
+	return hdrImage(out, m.Primaries, cicpPQ), n, nil
+}
+
+// HLGImage encodes m as HLG, as HLG does, and returns it as an HDRImage
+// that EncodeHDR writes as an HDR AVIF image, as PQImage does, with the
+// transfer characteristics of HLG, 18 in ITU-T H.273, Table 3, so that
+// Color.Space returns m.Primaries and TransferHLG. It returns the number
+// of samples it clipped, as HLG does.
+func (m *LinearImage) HLGImage(white, peak float64) (*HDRImage, int, error) {
+	out, n, err := m.HLG(white, peak)
+	if err != nil {
+		return nil, 0, err
+	}
+	return hdrImage(out, m.Primaries, cicpHLG), n, nil
+}
+
+// hdrImage returns the samples px, in the primaries p, which PQ or HLG
+// has checked, and of the transfer characteristics tc of ITU-T H.273,
+// Table 3, as an HDRImage with the colour description that EncodeHDR
+// writes for them.
+func hdrImage(px *image.RGBA64, p Primaries, tc uint16) *HDRImage {
+	cp, mc := codePoints(p)
+	return &HDRImage{Pixels: px, Color: Color{CICP: CICP{ColorPrimaries: cp, TransferCharacteristics: tc, MatrixCoefficients: mc, FullRange: true}}}
+}
+
 // publicError returns an error of internal/hdrcolor as one of the
 // package.
 func publicError(err error) error {
