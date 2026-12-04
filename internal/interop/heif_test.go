@@ -25,7 +25,9 @@ package interop
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"manael.org/x/image/internal/heif"
@@ -89,6 +91,71 @@ func TestHEIFAvifenc(t *testing.T) {
 						t.Errorf("avifdec output of heif.Write against that of avifenc: %v %v", d, err)
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestHEIFAvifencSequence reads the image sequences that avifenc writes
+// from the canvases of the first sequence of the corpus, in each of
+// avifSequenceVariants, which have frames that are not key frames, and
+// writes each again with heif.Write, with its first frame as the image
+// items, which heif.Read must read back as it read avifenc's, and which
+// avifdec must decode to the same frames, durations and repeat count.
+func TestHEIFAvifencSequence(t *testing.T) {
+	s := imagetest.Sequences()[0]
+	canvases := s.Canvases()
+	for _, v := range avifSequenceVariants {
+		t.Run(v.name, func(t *testing.T) {
+			dir := t.TempDir()
+			args := append([]string{"-s", "8", "-q", "50"}, v.args...)
+			for i, c := range canvases {
+				if c.Opaque() {
+					c.Pix[3] = 254
+				}
+				if v.ms {
+					args = append(args, "--duration", fmt.Sprint(max(s.Frames[i].DurationMS, 1)))
+				}
+				args = append(args, writeInputPNG(t, dir, fmt.Sprintf("in-%d.png", i), c))
+			}
+			avifenc.run(t, dir, append(args, "out.avif")...)
+			data := readFile(t, filepath.Join(dir, "out.avif"))
+			f, err := heif.Read(bytes.NewReader(data), heif.WithSequence)
+			if err != nil || f.Sequence == nil {
+				t.Fatalf("Read: %+v, %v; want a sequence", f, err)
+			}
+			sq := f.Sequence
+			file := &heif.File{
+				Primary: heif.Image{
+					Width: sq.Color.Width, Height: sq.Color.Height, Config: sq.Color.Config, Color: sq.Color.Color,
+					Data: sq.Color.Samples[0].Data,
+				},
+				Premultiplied: sq.Premultiplied,
+				Metadata:      f.Metadata,
+				Sequence:      sq,
+			}
+			if a := sq.Alpha; a != nil {
+				file.Alpha = &heif.Image{Width: a.Width, Height: a.Height, Config: a.Config, Data: a.Samples[0].Data}
+			}
+			var buf bytes.Buffer
+			if err := heif.Write(&buf, file); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			again, err := heif.Read(bytes.NewReader(buf.Bytes()), heif.WithSequence)
+			if err != nil || !reflect.DeepEqual(again, f) {
+				t.Fatalf("Read of Write's output: %+v, %v; want %+v", again, err, f)
+			}
+			want, got := avifdecFrames(t, data), avifdecFrames(t, buf.Bytes())
+			if len(got) != len(want) {
+				t.Fatalf("avifdec decoded %d frames of heif.Write's output, %d of avifenc's", len(got), len(want))
+			}
+			for i := range got {
+				if !samePlanes(got[i], want[i]) {
+					t.Errorf("frame %d: avifdec output of heif.Write against that of avifenc differs", i)
+				}
+			}
+			if gi, wi := avifdecInfo(t, buf.Bytes()), avifdecInfo(t, data); !reflect.DeepEqual(gi, wi) {
+				t.Errorf("avifdec --info of heif.Write's output %+v, of avifenc's %+v", gi, wi)
 			}
 		})
 	}

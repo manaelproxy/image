@@ -32,6 +32,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"manael.org/x/image/avif"
 	"manael.org/x/image/internal/heif"
@@ -363,4 +364,55 @@ func jpegMetadata(tb testing.TB, file []byte) (icc, exif, xmp []byte) {
 func isGray(m image.Image) bool {
 	_, ok := m.(*image.Gray)
 	return ok
+}
+
+// TestAVIFEncodeAllAvifdec writes the canvases of each sequence of the
+// corpus with avif.EncodeAll, as they are, as their 16-bit versions,
+// which it codes at 10 bits, and as greyscale frames, which it codes as
+// monochrome frames, with a loop count of 1, 0 and 3, and a frame of a
+// duration of 0 a duration of 1 ms, which EncodeAll rejects, and checks
+// the file as checkAVIFSequence does: avif.DecodeAll must return, frame
+// by frame, the image that ycbcr.ToImage converts the planes that
+// avifdec --index all decodes to, and the durations and loop count that
+// avifdec --info reports, which must be those given.
+func TestAVIFEncodeAllAvifdec(t *testing.T) {
+	variants := []struct {
+		name      string
+		frame     func(m *image.NRGBA) image.Image
+		loopCount int
+	}{
+		{"8-bit", func(m *image.NRGBA) image.Image { return m }, 1},
+		{"10-bit", func(m *image.NRGBA) image.Image { return imagetest.Deep(m) }, 0},
+		{"monochrome", func(m *image.NRGBA) image.Image { return toGrayImage(m) }, 3},
+	}
+	for _, s := range imagetest.Sequences() {
+		canvases := s.Canvases()
+		for _, v := range variants {
+			t.Run(s.Name+"/"+v.name, func(t *testing.T) {
+				a := &avif.Animation{LoopCount: v.loopCount}
+				for i, c := range canvases {
+					d := time.Duration(max(s.Frames[i].DurationMS, 1)) * time.Millisecond
+					a.Frames = append(a.Frames, avif.Frame{Image: v.frame(c), Duration: d})
+				}
+				var buf bytes.Buffer
+				if err := avif.EncodeAll(&buf, a, &avif.Options{Quality: 60}); err != nil {
+					t.Fatal(err)
+				}
+				data := buf.Bytes()
+				checkAVIFSequence(t, data)
+				got, err := avif.DecodeAll(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.LoopCount != a.LoopCount {
+					t.Errorf("LoopCount %d, want %d", got.LoopCount, a.LoopCount)
+				}
+				for i, fr := range got.Frames {
+					if fr.Duration != a.Frames[i].Duration {
+						t.Errorf("frame %d of duration %v, want %v", i, fr.Duration, a.Frames[i].Duration)
+					}
+				}
+			})
+		}
+	}
 }

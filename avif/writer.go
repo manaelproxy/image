@@ -24,7 +24,11 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/color"
 	"io"
+	"math"
+	"math/bits"
+	"time"
 
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/heif"
@@ -51,10 +55,11 @@ type Options struct {
 
 	// ICCProfile, Exif and XMP are the metadata that Encode writes with
 	// the image, which an image.Image cannot carry, each nil or empty for
-	// none, as in webp.Options. EncodeHDR takes them from the HDRImage
-	// instead, and rejects Options that set them. They are written as
-	// they are given and not parsed, so a caller that rotates the pixels
-	// passes Exif and XMP whose orientation it has reset, or none.
+	// none, as in webp.Options. EncodeHDR and EncodeAll take them from
+	// the HDRImage and the Animation instead, and reject Options that set
+	// them. They are written as they are given and not parsed, so a
+	// caller that rotates the pixels passes Exif and XMP whose
+	// orientation it has reset, or none.
 	//
 	// ICCProfile is an ICC profile, written in a 'colr' property of
 	// colour_type 'prof' of the colour image, beside the 'nclx' property
@@ -113,15 +118,20 @@ var (
 	exifBigEndian    = []byte("MM\x00*")
 )
 
-// metadata returns the metadata of o, checked against the forms and
-// bounds that Options documents: Exif that does not start with a
-// byte-order mark returns a FormatError, and an item of more than 16 MiB
-// an UnsupportedError.
+// metadata returns the metadata of o, checked as checkMetadata checks
+// it.
 func (o *Options) metadata() (heif.Metadata, error) {
 	if o == nil {
 		return heif.Metadata{}, nil
 	}
-	md := heif.Metadata{ICCProfile: o.ICCProfile, Exif: o.Exif, XMP: o.XMP}
+	return checkMetadata(heif.Metadata{ICCProfile: o.ICCProfile, Exif: o.Exif, XMP: o.XMP})
+}
+
+// checkMetadata returns md, checked against the forms and bounds that
+// Options documents: Exif that does not start with a byte-order mark
+// returns a FormatError, and an item of more than 16 MiB an
+// UnsupportedError.
+func checkMetadata(md heif.Metadata) (heif.Metadata, error) {
 	// heif.MaxMetadataSize is the bound of 16 MiB, which heif.Write
 	// checks too, but only once the frames have been coded.
 	if err := md.Check(); err != nil {
@@ -333,11 +343,19 @@ func encode(m image.Image, o *Options) (*encoded, error) {
 	if err != nil {
 		return nil, err
 	}
+	return encodeImage(m, o, sdrTarget(md))
+}
+
+// sdrTarget returns the target of an image.Image with the metadata md,
+// as Encode and EncodeAll code it: sRGB, or the colour space of the ICC
+// profile of md, as Options describes, by the BT.601 matrix in the full
+// range, at the bit depth that bitDepth gives.
+func sdrTarget(md heif.Metadata) *target {
 	t := &target{sequence: sequenceColor, item: itemColor, metadata: md}
 	if len(md.ICCProfile) != 0 {
 		t.sequence, t.item = profileSequenceColor, profileItemColor
 	}
-	return encodeImage(m, o, t)
+	return t
 }
 
 // checkImage returns a FormatError for a nil image or one of a size that
@@ -360,33 +378,20 @@ func checkImage(m image.Image) error {
 // samples and its alpha image as t describes, codes both at the quality
 // of o and lays out the items of the file.
 func encodeImage(m image.Image, o *Options, t *target) (*encoded, error) {
-	quality, goroutines := DefaultQuality, 0
-	if o != nil {
-		quality = min(max(o.Quality, av1.MinQuality), av1.MaxQuality)
-		goroutines = o.MaxGoroutines
-	}
 	f := ycbcr.Format{MatrixCoefficients: t.sequence.MatrixCoefficients, FullRange: t.sequence.FullRange}
 	depth := t.bitDepth
 	if depth == 0 {
 		depth = bitDepth(m)
 	}
-
-	// The alpha image is monochrome, of the bit depth of the colour
-	// image and in the full range, which AVIF Section 4.1 requires and
-	// the AV1 encoder codes when it is given no colour description. It
-	// has no 'colr' property, which Section 4.1 says should be omitted,
-	// nor HDR metadata.
-	c := t.sequence
-	co := &av1.Options{Quality: quality, Color: &c, MaxGoroutines: goroutines}
-	ao := &av1.Options{Quality: av1.MaxQuality, MaxGoroutines: goroutines}
+	co, ao := o.av1Options(t.sequence, false)
 	var (
 		ce, ae *av1.Encoded
 		err    error
 	)
 	if depth == 10 {
-		ce, ae, err = encode10(m, f, co, ao)
+		ce, ae, err = encode10(m, f, co, ao, false)
 	} else {
-		ce, ae, err = encode8(m, f, co, ao)
+		ce, ae, err = encode8(m, f, co, ao, false)
 	}
 	if err != nil {
 		return nil, convertError(err)
@@ -401,6 +406,25 @@ func encodeImage(m image.Image, o *Options, t *target) (*encoded, error) {
 		e.file.Alpha, e.alpha = &a, ae
 	}
 	return e, nil
+}
+
+// av1Options returns the options that the colour image, of the colour
+// description c, and the alpha image are coded with, at the quality of
+// the options o, which may be nil. The alpha image is monochrome, of the
+// bit depth of the colour image and in the full range, which AVIF Section
+// 4.1 requires and the AV1 encoder codes when it is given no colour
+// description, and coded losslessly. It has no 'colr' property, which
+// Section 4.1 says should be omitted, nor HDR metadata. sequence codes
+// the frames as key frames of an image sequence.
+func (o *Options) av1Options(c av1.Color, sequence bool) (co, ao *av1.Options) {
+	quality, goroutines := DefaultQuality, 0
+	if o != nil {
+		quality = min(max(o.Quality, av1.MinQuality), av1.MaxQuality)
+		goroutines = o.MaxGoroutines
+	}
+	co = &av1.Options{Quality: quality, Color: &c, MaxGoroutines: goroutines, ImageSequence: sequence}
+	ao = &av1.Options{Quality: av1.MaxQuality, MaxGoroutines: goroutines, ImageSequence: sequence}
+	return co, ao
 }
 
 // bitDepth returns the bit depth at which Encode codes m: 10 for the
@@ -418,11 +442,16 @@ func bitDepth(m image.Image) int {
 
 // encode8 converts m to 8-bit samples of the format f and codes its
 // colour image with the options co and its alpha image, if it has one,
-// with ao.
-func encode8(m image.Image, f ycbcr.Format, co, ao *av1.Options) (ce, ae *av1.Encoded, err error) {
+// with ao. color codes an image of a greyscale colour model in colour
+// too, as grey: its luma with neutral chroma, the samples that the
+// conversion gives a grey colour, whose E′PB and E′PR are 0.
+func encode8(m image.Image, f ycbcr.Format, co, ao *av1.Options, color bool) (ce, ae *av1.Encoded, err error) {
 	planes, alpha, err := ycbcr.FromImage(m, f)
 	if err != nil {
 		return nil, nil, err
+	}
+	if g, ok := planes.(*image.Gray); ok && color {
+		planes = grayYCbCr(g)
 	}
 	if ce, err = av1.Encode(planes, co); err != nil {
 		return nil, nil, err
@@ -437,10 +466,13 @@ func encode8(m image.Image, f ycbcr.Format, co, ao *av1.Options) (ce, ae *av1.En
 
 // encode10 converts m to 10-bit samples of the format f, each rounded
 // once from the 16-bit colour values, and codes them as encode8 does.
-func encode10(m image.Image, f ycbcr.Format, co, ao *av1.Options) (ce, ae *av1.Encoded, err error) {
+func encode10(m image.Image, f ycbcr.Format, co, ao *av1.Options, color bool) (ce, ae *av1.Encoded, err error) {
 	planes, alpha, err := ycbcr.ToPlanes(m, f, 10)
 	if err != nil {
 		return nil, nil, err
+	}
+	if planes.Monochrome && color {
+		addNeutralChroma(planes)
 	}
 	if ce, err = av1.EncodePlanes(planes, co); err != nil {
 		return nil, nil, err
@@ -467,4 +499,258 @@ func item(e *av1.Encoded) heif.Image {
 		Config: av1Config(s),
 		Data:   e.Data,
 	}
+}
+
+// grayYCbCr returns g as an *image.YCbCr with 4:2:0 subsampling and the
+// size of g, at the origin: its samples as luma, and chroma of 128, which
+// is 0 for E′PB and E′PR in the full range at 8 bits (ITU-T H.273,
+// equations 37 and 38). The image starts at the origin, as
+// ycbcr.FromImage places the images it converts, since image.NewYCbCr
+// sizes the chroma of bounds that start at odd coordinates by the
+// truncated halves of those coordinates, which leaves a frame of odd
+// negative bounds without the chroma that its luma needs.
+func grayYCbCr(g *image.Gray) *image.YCbCr {
+	b := g.Bounds()
+	m := image.NewYCbCr(image.Rect(0, 0, b.Dx(), b.Dy()), image.YCbCrSubsampleRatio420)
+	for y := range b.Dy() {
+		copy(m.Y[y*m.YStride:][:b.Dx()], g.Pix[g.PixOffset(b.Min.X, b.Min.Y+y):][:b.Dx()])
+	}
+	for i := range m.Cb {
+		m.Cb[i], m.Cr[i] = 128, 128
+	}
+	return m
+}
+
+// addNeutralChroma makes the monochrome planes p 4:2:0 planes of the same
+// luma and of chroma of 1 << (BitDepth − 1), which is 0 for E′PB and E′PR
+// in the full range (ITU-T H.273, equations 37 and 38).
+func addNeutralChroma(p *ycbcr.Planes) {
+	cw, ch := (p.Width+1)/2, (p.Height+1)/2
+	p.Cb, p.Cr, p.CStride = make([]uint16, cw*ch), make([]uint16, cw*ch), cw
+	for i := range p.Cb {
+		p.Cb[i], p.Cr[i] = 1<<(p.BitDepth-1), 1<<(p.BitDepth-1)
+	}
+	p.Monochrome = false
+}
+
+// maxSequenceDimension is the largest width and height of the frames of
+// an image sequence: AV1-ISOBMFF Section 2.2.4 requires the width and
+// height of the sample entry to be those of the frames, and the
+// VisualSampleEntry codes them in 16 bits (ISO/IEC 14496-12, Section
+// 12.1.3).
+const maxSequenceDimension = 1<<16 - 1
+
+// sequenceTimescale is the timescale of the tracks that EncodeAll writes,
+// so that their durations count milliseconds.
+const sequenceTimescale = 1000
+
+// EncodeAll writes the animation a to w as an AVIF image sequence (AVIF
+// Section 3), as image/gif's EncodeAll does for GIF. A nil o encodes
+// every frame at DefaultQuality, and otherwise o applies to every frame
+// as it does to a still image in Encode, MaxGoroutines bounding the
+// goroutines of the whole animation, whose frames are coded one after
+// another.
+//
+// Each frame is a whole frame of the animation, of the size of the
+// first, from 1x1 to 65535x65535 pixels, the largest that the sample
+// entry of a track holds; the bounds of its image need not start at the
+// origin. a.Config is ignored. Each frame is converted to Y′CbCr as
+// Encode converts an image, and coded as an AV1 key frame with the
+// encoder that Encode uses, every sample a sync sample (AV1-ISOBMFF
+// Section 2.4) that holds the sequence header and the frame, so that
+// every frame can be decoded on its own. No frame is predicted from
+// another. The frames are coded in one colour form, since every sample of
+// a track has the same sequence header, as AVIF Section 3 requires: as
+// monochrome frames only when every frame's colour model is
+// color.GrayModel or color.Gray16Model, and otherwise in colour, the grey
+// frames among them with neutral chroma; and at 10 bits when any frame is
+// an *image.Gray16, *image.NRGBA64 or *image.RGBA64, which Encode codes at
+// 10 bits, so that none of them loses its precision, and otherwise at 8
+// bits. DecodeAll returns every frame in the image type of that form, so
+// that a frame of a colour sequence that was grey is returned in colour,
+// and a frame of a 10-bit sequence that was 8-bit as a 10-bit image.
+//
+// An animation with a frame that is not opaque has an alpha sequence (AVIF
+// Section 4.1), coded losslessly as the alpha image of Encode is, in
+// which the opaque frames are opaque; the colour is coded straight, as
+// Encode codes it. The first frame is also written as the primary image
+// item of the file, with its alpha image, sharing their data with the
+// first samples, as AVIF Section 6.3 expects of a sequence file, so that
+// a reader of still images shows the first frame.
+//
+// Each Duration is rounded to the nearest millisecond and written in a
+// timescale of 1000, as webp.EncodeAll rounds it, and DecodeAll returns
+// it so rounded. a.LoopCount is written in the edit list of each track
+// (ISO/IEC 14496-12, Section 8.6.6), as DecodeAll reads it back: 1 as an
+// edit list played once, 0 as one repeated for a track of indefinite
+// duration, and n as one repeated for n times its length.
+//
+// a.ICCProfile, a.Exif and a.XMP are written as Options describes them
+// for Encode, the ICC profile in the sample entry of the colour track
+// too, and o, whose metadata fields apply only to Encode, must leave them
+// empty, as in webp.EncodeAll.
+//
+// The animation is checked before anything is written. A nil animation,
+// one without frames, a frame with a nil image or of another size than
+// the first, a first frame outside 1x1 to 65535x65535, a negative
+// duration, one that rounds to 0 ms, as avifenc rejects a duration of 0,
+// or one of more than 4294967295 ms, a negative loop count, a loop count
+// whose track duration in milliseconds the 64 bits of a track header
+// cannot hold, metadata set in o, and Exif without a byte-order mark all
+// return a FormatError. More than 65536 frames, which DecodeAll does
+// not decode, an ICC profile, Exif or XMP of more than 16 MiB, and frames
+// too large for the memory the encoder needs to be counted in an int
+// return an UnsupportedError. An error from w is returned as is.
+//
+// Every frame is coded before the file is written, so EncodeAll holds the
+// coded frames, and the samples of the frame it is coding, in memory.
+func EncodeAll(w io.Writer, a *Animation, o *Options) error {
+	f, err := encodeAll(a, o)
+	if err != nil {
+		return err
+	}
+	return convertError(heif.Write(w, f))
+}
+
+// encodeAll checks a and o, codes the frames of a and lays out the file.
+func encodeAll(a *Animation, o *Options) (*heif.File, error) {
+	switch {
+	case a == nil:
+		return nil, FormatError("nil animation")
+	case len(a.Frames) == 0:
+		return nil, FormatError("animation without frames")
+	case len(a.Frames) > heif.MaxSamples:
+		return nil, UnsupportedError(fmt.Sprintf("animation of more than %d frames", heif.MaxSamples))
+	case a.LoopCount < 0:
+		return nil, FormatError(fmt.Sprintf("negative loop count %d", a.LoopCount))
+	case o != nil && (len(o.ICCProfile) != 0 || len(o.Exif) != 0 || len(o.XMP) != 0):
+		return nil, FormatError("metadata in the Options of EncodeAll, which writes that of the Animation")
+	}
+	md, err := checkMetadata(heif.Metadata{ICCProfile: a.ICCProfile, Exif: a.Exif, XMP: a.XMP})
+	if err != nil {
+		return nil, err
+	}
+	durations := make([]uint32, len(a.Frames))
+	var total uint64
+	mono, depth := true, 8
+	var size image.Point
+	for i, fr := range a.Frames {
+		if fr.Image == nil {
+			return nil, FormatError(fmt.Sprintf("frame %d: nil image", i))
+		}
+		if s := fr.Image.Bounds().Size(); i == 0 {
+			size = s
+			if s.X < 1 || s.Y < 1 || s.X > maxSequenceDimension || s.Y > maxSequenceDimension {
+				return nil, FormatError(fmt.Sprintf("frame size %dx%d is outside 1x1 to %dx%d", s.X, s.Y, maxSequenceDimension, maxSequenceDimension))
+			}
+		} else if s != size {
+			return nil, FormatError(fmt.Sprintf("frame %d of %dx%d, not the size of the first frame, %dx%d", i, s.X, s.Y, size.X, size.Y))
+		}
+		ms := fr.Duration.Round(time.Millisecond) / time.Millisecond
+		switch {
+		case fr.Duration < 0:
+			return nil, FormatError(fmt.Sprintf("frame %d: negative duration %v", i, fr.Duration))
+		case ms == 0:
+			return nil, FormatError(fmt.Sprintf("frame %d: duration %v rounds to 0 ms", i, fr.Duration))
+		case ms > math.MaxUint32:
+			return nil, FormatError(fmt.Sprintf("frame %d: duration %v is more than %d ms", i, fr.Duration, uint32(math.MaxUint32)))
+		}
+		durations[i] = uint32(ms)
+		total += uint64(ms)
+		mono = mono && grayModel(fr.Image)
+		depth = max(depth, bitDepth(fr.Image))
+	}
+	// The track header holds the duration of the repeated tracks, n
+	// times theirs, in 64 bits, all ones meaning an indefinite duration.
+	if n := uint64(a.LoopCount); n > 1 {
+		if hi, lo := bits.Mul64(total, n); hi != 0 || lo == math.MaxUint64 {
+			return nil, FormatError(fmt.Sprintf("loop count %d of an animation of %d ms, longer than a track header holds", a.LoopCount, total))
+		}
+	}
+	if err := av1.CheckSize(size.X, size.Y); err != nil {
+		return nil, convertError(err)
+	}
+
+	t := sdrTarget(md)
+	format := ycbcr.Format{MatrixCoefficients: t.sequence.MatrixCoefficients, FullRange: t.sequence.FullRange}
+	co, ao := o.av1Options(t.sequence, true)
+	n := &t.item
+	encode := encode8
+	if depth == 10 {
+		encode = encode10
+	}
+	seq := &heif.Sequence{LoopCount: a.LoopCount}
+	// alphas holds the alpha sample of each frame, nil for an opaque
+	// frame, and only the coded data of each frame is kept.
+	alphas := make([][]byte, len(a.Frames))
+	var alphaFrame *av1.Encoded
+	for i, fr := range a.Frames {
+		ce, ae, err := encode(fr.Image, format, co, ao, !mono)
+		if err != nil {
+			return nil, convertError(err)
+		}
+		if i == 0 {
+			it := item(ce)
+			seq.Color = heif.Track{Width: it.Width, Height: it.Height, Config: it.Config, Color: n, Timescale: sequenceTimescale}
+		}
+		seq.Color.Samples = append(seq.Color.Samples, heif.Sample{Data: ce.Data, Duration: durations[i], Sync: true})
+		if ae != nil {
+			alphas[i] = ae.Data
+			alphaFrame = ae
+		}
+	}
+	f := &heif.File{Primary: heif.Image{
+		Width: seq.Color.Width, Height: seq.Color.Height, Config: seq.Color.Config, Color: n,
+		Data: seq.Color.Samples[0].Data,
+	}, Metadata: md, Sequence: seq}
+	if alphaFrame == nil {
+		return f, nil
+	}
+	var opaque []byte
+	it := item(alphaFrame)
+	seq.Alpha = &heif.Track{Width: it.Width, Height: it.Height, Config: it.Config, Timescale: sequenceTimescale}
+	for i, data := range alphas {
+		if data == nil {
+			if opaque == nil {
+				// Every opaque frame has the same alpha frame, which is
+				// coded once.
+				e, err := encodeOpaque(size, depth, ao)
+				if err != nil {
+					return nil, convertError(err)
+				}
+				opaque = e.Data
+			}
+			data = opaque
+		}
+		seq.Alpha.Samples = append(seq.Alpha.Samples, heif.Sample{Data: data, Duration: durations[i], Sync: true})
+	}
+	f.Alpha = &heif.Image{Width: it.Width, Height: it.Height, Config: it.Config, Data: seq.Alpha.Samples[0].Data}
+	return f, nil
+}
+
+// grayModel reports whether m's colour model is greyscale, which Encode
+// codes as a monochrome frame.
+func grayModel(m image.Image) bool {
+	model := m.ColorModel()
+	return model == color.GrayModel || model == color.Gray16Model
+}
+
+// encodeOpaque codes the alpha frame of an opaque frame of the given
+// size and bit depth, every sample the maximum, with the options ao.
+func encodeOpaque(size image.Point, depth int, ao *av1.Options) (*av1.Encoded, error) {
+	if depth == 8 {
+		g := image.NewGray(image.Rectangle{Max: size})
+		for i := range g.Pix {
+			g.Pix[i] = 0xff
+		}
+		return av1.Encode(g, ao)
+	}
+	p := &ycbcr.Planes{
+		Width: size.X, Height: size.Y, BitDepth: depth, Monochrome: true, SubsamplingX: true, SubsamplingY: true,
+		Y: make([]uint16, size.X*size.Y), YStride: size.X,
+	}
+	for i := range p.Y {
+		p.Y[i] = 1<<depth - 1
+	}
+	return av1.EncodePlanes(p, ao)
 }

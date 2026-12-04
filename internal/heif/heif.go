@@ -105,7 +105,8 @@ type File struct {
 	// Sequence is the image sequence of a file with a 'moov' box, which
 	// Read returns only WithSequence, and then in place of Primary,
 	// Alpha, Premultiplied and Uncropped, which are left unset. Write
-	// ignores it.
+	// writes it with the image items, which must then be its first
+	// frame, as Write describes.
 	Sequence *Sequence
 }
 

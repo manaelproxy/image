@@ -32,14 +32,18 @@ import (
 // largest that frame_width_minus_1 and frame_height_minus_1 can code.
 const maxEncodeSize = 1 << 16
 
-// Encoded is an AV1 still picture as Encode returns it.
+// Encoded is an AV1 still picture, or a key frame of an image sequence,
+// as Encode returns it.
 type Encoded struct {
 	// Sequence is the sequence header, which an AV1 image item also
-	// carries in its 'av1C' property (AVIF, Section 2.2.1).
+	// carries in its 'av1C' property (AVIF, Section 2.2.1), and the
+	// sample entry of an image sequence in its 'av1C' box (AV1-ISOBMFF,
+	// Section 2.3).
 	Sequence *SequenceHeader
 	// Data holds the OBUs of the temporal unit, each with obu_size: the
 	// sequence header and one frame OBU, as an AV1 image item holds them
-	// (AVIF, Section 2.1).
+	// (AVIF, Section 2.1), and as a sync sample of an image sequence
+	// holds them (AV1-ISOBMFF, Section 2.4).
 	Data []byte
 	// Reconstruction is the image that the decoding process outputs for
 	// Data, for an 8-bit frame: an *image.YCbCr with 4:2:0 subsampling,
@@ -81,6 +85,17 @@ type Options struct {
 	// min(MaxGoroutines, GOMAXPROCS) goroutines at most. The output is
 	// the same whatever the value.
 	MaxGoroutines int
+	// ImageSequence codes the frame as a key frame of an image
+	// sequence rather than as a still picture: the sequence header has
+	// still_picture 0 and its full syntax, without the reduced still
+	// picture header, and the frame header the full syntax of a shown
+	// key frame (Sections 5.5 and 5.9). still_picture 1 says that the
+	// coded video sequence holds one coded frame (Section 6.4), which
+	// does not hold for the samples of a track, whose sequence headers
+	// AVIF Section 3 requires to be identical, so that they form one
+	// coded video sequence. The frame is coded with the same choices
+	// either way, and so is the same picture.
+	ImageSequence bool
 }
 
 // Color is a colour description of the color_config syntax (Section
@@ -135,7 +150,8 @@ func (c *Color) apply(cc *ColorConfig) {
 // Walsh-Hadamard transforms and the image is reproduced exactly.
 //
 // The frame is a shown key frame behind a reduced still picture header
-// (Section 5.5), at the maximum parameters level, seq_level_idx 31,
+// (Section 5.5), or behind a full sequence header with Options.ImageSequence,
+// at the maximum parameters level, seq_level_idx 31,
 // which constrains nothing (Annex A.3). The smaller levels limit the
 // compressed size and the frame dimensions as well as the picture size,
 // which the encoder does not check yet. Every block is intra predicted,
@@ -202,7 +218,7 @@ func (o *Options) params() (encodeParams, error) {
 			return encodeParams{}, err
 		}
 	}
-	p := encodeParams{baseQIdx: baseQIdxForQuality(o.Quality), color: o.Color}
+	p := encodeParams{baseQIdx: baseQIdxForQuality(o.Quality), color: o.Color, imageSequence: o.ImageSequence}
 	if o.MaxGoroutines > 0 {
 		p.workers = min(o.MaxGoroutines, runtime.GOMAXPROCS(0))
 	}
@@ -322,6 +338,8 @@ type encodeParams struct {
 	// levels of every transform block whose coefficients are coded.
 	trace  *[]int
 	levels *[]int32
+	// imageSequence is Options.ImageSequence.
+	imageSequence bool
 }
 
 // source is the image being encoded, as planes of 8-bit samples or of
@@ -464,6 +482,9 @@ func encode(img image.Image, p encodeParams) (*Encoded, error) {
 // encodeSource encodes src with the parameters p.
 func encodeSource(src *source, p encodeParams) (*Encoded, error) {
 	seq := encoderSequence(src)
+	if p.imageSequence {
+		seq.StillPicture, seq.ReducedStillPictureHeader = false, false
+	}
 	seq.ColorConfig.BitDepth = src.bitDepth
 	if p.bitDepth != 0 {
 		seq.ColorConfig.BitDepth = p.bitDepth

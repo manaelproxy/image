@@ -29,6 +29,7 @@ import (
 	"io"
 	"reflect"
 	"testing"
+	"time"
 
 	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/ycbcr"
@@ -464,6 +465,71 @@ func FuzzEncodeHDR(f *testing.F) {
 	})
 }
 
+// FuzzEncodeAll encodes animations of up to four frames of the kinds of
+// image that fuzzImage makes, mixed, cropped to the height of the
+// shortest, with durations in steps of 0.1 ms, each loop count from 0 to
+// 3, each quality and an ICC profile, with EncodeAll, and checks that it
+// returns a FormatError before writing anything for frames of two sizes
+// or a duration that rounds to 0 ms, and otherwise writes the file that
+// checkEncodeAll checks: the frames that encode8 or encode10 code, in the
+// colour form and at the bit depth that EncodeAll documents, which
+// DecodeAll returns with their durations, the loop count and the
+// profile.
+func FuzzEncodeAll(f *testing.F) {
+	f.Add([]byte{0, 1}, uint8(16), int8(0), int8(0), uint8(75), uint8(1), bytes.Repeat([]byte{0x10, 0x80, 0xf0, 0x40, 0xc0}, 80), []byte{100, 41}, []byte{})
+	f.Add([]byte{2, 2, 6}, uint8(9), int8(-3), int8(5), uint8(100), uint8(0), bytes.Repeat([]byte{0x03, 0xff, 0x00, 0x7f}, 60), []byte{5, 255, 30}, []byte("icc"))
+	f.Add([]byte{3, 9, 1, 7}, uint8(10), int8(2), int8(1), uint8(fuzzNilOptions), uint8(3), bytes.Repeat([]byte{0x20, 0x90, 0x55}, 90), []byte{10, 20, 30, 40}, []byte{})
+	f.Add([]byte{4, 0}, uint8(7), int8(0), int8(-1), uint8(30), uint8(2), bytes.Repeat([]byte{0x01, 0xfe, 0x80}, 50), []byte{4, 50}, []byte{})
+	f.Fuzz(func(t *testing.T, kinds []byte, width uint8, x0, y0 int8, quality, loop uint8, pix, durations, icc []byte) {
+		if len(kinds) == 0 || len(pix) == 0 {
+			return
+		}
+		w := int(width)%32 + 1
+		a := &Animation{LoopCount: int(loop % 4), ICCProfile: icc}
+		h := 64
+		for i, k := range kinds[:min(len(kinds), 4)] {
+			r := i * 7 % len(pix)
+			m := fuzzImage(k, w, int(x0)+i, int(y0)-i, append(pix[r:len(pix):len(pix)], pix[:r]...))
+			if m == nil {
+				return
+			}
+			h = min(h, m.Bounds().Dy())
+			var d time.Duration
+			if i < len(durations) {
+				d = time.Duration(durations[i]) * 100 * time.Microsecond
+			}
+			a.Frames = append(a.Frames, Frame{Image: m, Duration: d})
+		}
+		var invalid bool
+		for i, fr := range a.Frames {
+			b := fr.Image.Bounds()
+			if s, ok := fr.Image.(interface {
+				SubImage(image.Rectangle) image.Image
+			}); ok {
+				a.Frames[i].Image = s.SubImage(image.Rect(b.Min.X, b.Min.Y, b.Max.X, b.Min.Y+h))
+			}
+			invalid = invalid || a.Frames[i].Image.Bounds().Size() != image.Pt(w, h) || fr.Duration < 500*time.Microsecond
+		}
+		o := &Options{Quality: int(quality)}
+		if quality == fuzzNilOptions {
+			o = nil
+		}
+		var buf bytes.Buffer
+		err := EncodeAll(&buf, a, o)
+		if invalid {
+			var fe FormatError
+			if !errors.As(err, &fe) || buf.Len() != 0 {
+				t.Fatalf("EncodeAll of frames of two sizes or a duration of 0: %v, %d bytes written; want a FormatError and none", err, buf.Len())
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("EncodeAll: %v", err)
+		}
+		checkEncodeAll(t, buf.Bytes(), a, o)
+	})
+}
+
 // maxFuzzPixels is the most pixels of a frame that FuzzDecode decodes,
 // as a caller with a budget checks what DecodeFrameConfig reports before
 // it calls Decode, so that a small input cannot make an iteration take
@@ -663,8 +729,8 @@ func FuzzDecodeHDR(f *testing.F) {
 	})
 }
 
-// addDecodeSeeds adds the fixtures and files that Encode writes to the
-// corpus of a decoding fuzz target.
+// addDecodeSeeds adds the fixtures and files that Encode and EncodeAll
+// write to the corpus of a decoding fuzz target.
 func addDecodeSeeds(f *testing.F) {
 	for _, fx := range fixtures {
 		f.Add(readFixture(f, fx.name))
@@ -683,6 +749,16 @@ func addDecodeSeeds(f *testing.F) {
 		}
 		f.Add(buf.Bytes())
 	}
+	// A sequence that EncodeAll writes, with alpha and repeated.
+	a := &Animation{LoopCount: 2, Frames: []Frame{
+		{Image: fuzzImage(0, 6, 0, 0, bytes.Repeat([]byte{0x10, 0x80, 0xf0, 0x40}, 6*4)), Duration: 40 * time.Millisecond},
+		{Image: fuzzImage(1, 6, 0, 0, bytes.Repeat([]byte{0x30, 0x20, 0x10, 0x40}, 6*4)), Duration: 60 * time.Millisecond},
+	}}
+	var buf bytes.Buffer
+	if err := EncodeAll(&buf, a, &Options{Quality: 60}); err != nil {
+		f.Fatal(err)
+	}
+	f.Add(buf.Bytes())
 }
 
 // checkDecodeError fails t when err is not nil and not one of the errors

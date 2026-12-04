@@ -24,7 +24,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -455,5 +457,342 @@ func TestWriteWriterError(t *testing.T) {
 		if w.after != 0 {
 			t.Errorf("failing after %d bytes: Write wrote %d more times", n, w.after)
 		}
+	}
+}
+
+// maxUint64 is a variable, so that the loop counts made from it compile
+// where an int is 32 bits, where the tests that use them do not run.
+var maxUint64 uint64 = math.MaxUint64
+
+// testSequenceFile returns a File of a Sequence of n samples of
+// durations 40, 50, 60 and so on in a timescale of 1000, every one a sync
+// sample, with an alpha track if alpha, whose image items are its first
+// frame.
+func testSequenceFile(n int, alpha bool) *File {
+	f := testFile(alpha)
+	s := &Sequence{
+		Color:     Track{Width: 33, Height: 17, Config: opaque420, Color: f.Primary.Color, Timescale: 1000},
+		LoopCount: 1,
+	}
+	for i := range n {
+		s.Color.Samples = append(s.Color.Samples, Sample{Data: testData(60+i, byte(i)), Duration: uint32(40 + 10*i), Sync: true})
+	}
+	f.Primary.Data = s.Color.Samples[0].Data
+	if alpha {
+		s.Alpha = &Track{Width: 33, Height: 17, Config: mono8, Timescale: 1000}
+		for i := range n {
+			s.Alpha.Samples = append(s.Alpha.Samples, Sample{Data: testData(20+i, byte(100+i)), Duration: uint32(40 + 10*i), Sync: true})
+		}
+		f.Alpha.Data = s.Alpha.Samples[0].Data
+	}
+	f.Sequence = s
+	return f
+}
+
+// itemsOf returns what Read returns for the items of the sequence file
+// b, WithMetadata, which it reads once the 'avis' brand and the 'moov'
+// box are hidden from it.
+func itemsOf(t *testing.T, b []byte) *File {
+	t.Helper()
+	tree := parseTree(t, b)
+	tree[0].data = bytes.ReplaceAll(tree[0].data, []byte("avis"), []byte("avif"))
+	find(t, tree, "moov").typ = "free"
+	f, err := Read(bytes.NewReader(treeBytes(tree)), WithMetadata)
+	if err != nil {
+		t.Fatalf("Read of the items: %v", err)
+	}
+	return f
+}
+
+// TestWriteSequenceRoundTrip checks that Read returns the Sequence that
+// Write writes, with the metadata of the File, and the image items that
+// it writes beside it.
+func TestWriteSequenceRoundTrip(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(f *File)
+	}{
+		{"one sample", func(f *File) {
+			f.Sequence.Color.Samples = f.Sequence.Color.Samples[:1]
+			f.Sequence.Alpha.Samples = f.Sequence.Alpha.Samples[:1]
+		}},
+		{"opaque", func(f *File) { f.Alpha, f.Sequence.Alpha = nil, nil }},
+		{"alpha", func(*File) {}},
+		{"premultiplied", func(f *File) { f.Premultiplied, f.Sequence.Premultiplied = true, true }},
+		{"monochrome", func(f *File) {
+			f.Primary.Config, f.Sequence.Color.Config = mono8, mono8
+			f.Alpha, f.Sequence.Alpha = nil, nil
+		}},
+		{"no colour information", func(f *File) { f.Primary.Color, f.Sequence.Color.Color = nil, nil }},
+		{"equal durations", func(f *File) {
+			for _, tr := range []*Track{&f.Sequence.Color, f.Sequence.Alpha} {
+				for i := range tr.Samples {
+					tr.Samples[i].Duration = 33
+				}
+			}
+		}},
+		{"durations of 0", func(f *File) {
+			for _, tr := range []*Track{&f.Sequence.Color, f.Sequence.Alpha} {
+				for i := range tr.Samples {
+					tr.Samples[i].Duration = 0
+				}
+			}
+		}},
+		{"infinite loop", func(f *File) { f.Sequence.LoopCount = 0 }},
+		{"infinite loop of no duration", func(f *File) {
+			f.Sequence.LoopCount = 0
+			for _, tr := range []*Track{&f.Sequence.Color, f.Sequence.Alpha} {
+				for i := range tr.Samples {
+					tr.Samples[i].Duration = 0
+				}
+			}
+		}},
+		{"loop count 5", func(f *File) { f.Sequence.LoopCount = 5 }},
+		{"not every sample a sync sample", func(f *File) {
+			f.Sequence.Color.Samples[1].Sync = false
+			f.Sequence.Alpha.Samples[2].Sync = false
+		}},
+		{"alpha in another timescale", func(f *File) {
+			a := f.Sequence.Alpha
+			a.Timescale = 3000
+			for i := range a.Samples {
+				a.Samples[i].Duration *= 3
+			}
+		}},
+		{"10-bit", func(f *File) {
+			for _, c := range []*AV1Config{&f.Primary.Config, &f.Alpha.Config, &f.Sequence.Color.Config, &f.Sequence.Alpha.Config} {
+				c.HighBitdepth = true
+			}
+		}},
+		{"largest size", func(f *File) {
+			for _, tr := range []*Track{&f.Sequence.Color, f.Sequence.Alpha} {
+				tr.Width, tr.Height = 65535, 65535
+			}
+		}},
+		{"metadata", func(f *File) { f.Metadata = testMetadata }},
+		{"ICC profile alone", func(f *File) { f.Metadata = Metadata{ICCProfile: testMetadata.ICCProfile} }},
+		{"64-bit durations", func(f *File) {
+			for _, tr := range []*Track{&f.Sequence.Color, f.Sequence.Alpha} {
+				for i := range tr.Samples {
+					tr.Samples[i].Duration = math.MaxUint32
+				}
+			}
+			f.Sequence.LoopCount = 7
+		}},
+		{"track duration of 2³² − 1", func(f *File) {
+			for _, tr := range []*Track{&f.Sequence.Color, f.Sequence.Alpha} {
+				tr.Samples = tr.Samples[:1]
+				tr.Samples[0].Duration = math.MaxUint32
+			}
+		}},
+		{"largest loop count", func(f *File) {
+			// 3 × 5 × 17 × 257 × 65537 = 2⁶⁴ − 1, which means an
+			// indefinite duration, and one less is the largest.
+			for _, tr := range []*Track{&f.Sequence.Color, f.Sequence.Alpha} {
+				tr.Samples = tr.Samples[:1]
+				tr.Samples[0].Duration = 3
+			}
+			f.Sequence.LoopCount = int(maxUint64/3 - 1)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if strings.Contains(tt.name, "loop count") && math.MaxInt == math.MaxInt32 {
+				t.Skip("loop count larger than an int holds")
+			}
+			f := testSequenceFile(3, true)
+			tt.change(f)
+			b := mustWrite(t, f)
+			got, err := Read(bytes.NewReader(b), WithSequence)
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if want := (&File{Sequence: f.Sequence, Metadata: f.Metadata}); !reflect.DeepEqual(got, want) {
+				t.Errorf("Read returned\n%+v\nwant\n%+v", got, want)
+			}
+			items := itemsOf(t, b)
+			want := *f
+			want.Sequence = nil
+			if !reflect.DeepEqual(items, &want) {
+				t.Errorf("Read of the items returned\n%+v\nwant\n%+v", items, &want)
+			}
+		})
+	}
+}
+
+// TestWriteSequenceLayout checks the boxes and the brands of a sequence
+// file, and the 'mdat' box, which holds the samples of the colour track,
+// then those of the alpha track, then the data of the metadata items.
+func TestWriteSequenceLayout(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(f *File)
+		brands string
+	}{
+		{"Main profile", func(*File) {}, "avis\x00\x00\x00\x00avifavisaviomsf1miafmif1MA1B"},
+		{"level 5.2", func(f *File) { f.Primary.Config.SeqLevelIdx0, f.Sequence.Color.Config.SeqLevelIdx0 = 14, 14 }, "avis\x00\x00\x00\x00avifavisaviomsf1miafmif1"},
+		{"High profile", func(f *File) {
+			c := AV1Config{SeqProfile: 1, SeqLevelIdx0: 13}
+			f.Primary.Config, f.Sequence.Color.Config = c, c
+		}, "avis\x00\x00\x00\x00avifavisaviomsf1miafmif1MA1A"},
+		{"High profile level 6.0", func(f *File) {
+			c := AV1Config{SeqProfile: 1, SeqLevelIdx0: 16}
+			f.Primary.Config, f.Sequence.Color.Config = c, c
+		}, "avis\x00\x00\x00\x00avifavisaviomsf1miafmif1"},
+		{"not every sample a sync sample", func(f *File) { f.Sequence.Color.Samples[2].Sync = false }, "avis\x00\x00\x00\x00avifavismsf1miafmif1MA1B"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := testSequenceFile(3, true)
+			f.Metadata = testMetadata
+			tt.change(f)
+			tree := parseTree(t, mustWrite(t, f))
+			var top []string
+			for _, n := range tree {
+				top = append(top, n.typ)
+			}
+			if want := []string{"ftyp", "meta", "moov", "mdat"}; !reflect.DeepEqual(top, want) {
+				t.Errorf("boxes %q, want %q", top, want)
+			}
+			if got := string(tree[0].data); got != tt.brands {
+				t.Errorf("'ftyp' %q, want %q", got, tt.brands)
+			}
+			var data []byte
+			for _, tr := range []*Track{&f.Sequence.Color, f.Sequence.Alpha} {
+				for _, s := range tr.Samples {
+					data = append(data, s.Data...)
+				}
+			}
+			data = cat(data, u32(0), testMetadata.Exif, testMetadata.XMP)
+			if !bytes.Equal(tree[3].data, data) {
+				t.Error("'mdat' does not hold the samples and the metadata in order")
+			}
+			moov := parseTree(t, tree[2].data)
+			var types []string
+			for _, n := range moov {
+				types = append(types, n.typ)
+			}
+			if want := []string{"mvhd", "trak", "trak"}; !reflect.DeepEqual(types, want) {
+				t.Errorf("boxes in 'moov' %q, want %q", types, want)
+			}
+			for i, want := range [][]string{{"tkhd", "edts", "mdia"}, {"tkhd", "tref", "edts", "mdia"}} {
+				types = nil
+				for _, n := range parseTree(t, moov[1+i].data) {
+					types = append(types, n.typ)
+				}
+				if !reflect.DeepEqual(types, want) {
+					t.Errorf("boxes in 'trak' %d %q, want %q", i, types, want)
+				}
+			}
+		})
+	}
+}
+
+// TestWriteSequenceSampleEntry checks the sample entries of the tracks
+// that Write writes: the compressorname that AV1-ISOBMFF recommends, and
+// the boxes after the fields, the colour information and the ICC profile
+// of the colour track and the 'auxi' box of the alpha track.
+func TestWriteSequenceSampleEntry(t *testing.T) {
+	f := testSequenceFile(2, true)
+	f.Metadata = testMetadata
+	moov := parseTree(t, find(t, parseTree(t, mustWrite(t, f)), "moov").data)
+	for i, want := range [][]string{{"av1C", "colr", "colr"}, {"av1C", "auxi"}} {
+		trak := parseTree(t, moov[1+i].data)
+		mdia := parseTree(t, find(t, trak, "mdia").data)
+		minf := parseTree(t, find(t, mdia, "minf").data)
+		stbl := parseTree(t, find(t, minf, "stbl").data)
+		stsd := find(t, stbl, "stsd").data
+		entry := parseTree(t, stsd[8:])
+		if len(entry) != 1 || entry[0].typ != "av01" {
+			t.Fatalf("track %d: sample entries %+v", i, entry)
+		}
+		e := entry[0].data
+		if name := e[42 : 42+32]; !bytes.Equal(name, compressorName[:]) {
+			t.Errorf("track %d: compressorname %q", i, name)
+		}
+		var types []string
+		for _, n := range parseTree(t, e[visualSampleEntrySize:]) {
+			types = append(types, n.typ)
+		}
+		if !reflect.DeepEqual(types, want) {
+			t.Errorf("track %d: boxes in the sample entry %q, want %q", i, types, want)
+		}
+	}
+}
+
+func TestWriteSequenceErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(f *File)
+		kind   string
+	}{
+		{"alpha image without alpha track", func(f *File) { f.Sequence.Alpha = nil }, "format"},
+		{"alpha track without alpha image", func(f *File) { f.Alpha = nil }, "format"},
+		{"premultiplied image item", func(f *File) { f.Premultiplied = true }, "format"},
+		{"premultiplied sequence", func(f *File) { f.Sequence.Premultiplied = true }, "format"},
+		{"negative loop count", func(f *File) { f.Sequence.LoopCount = -1 }, "format"},
+		{"primary item data", func(f *File) { f.Primary.Data = testData(60, 9) }, "format"},
+		{"alpha image data", func(f *File) { f.Alpha.Data = testData(20, 9) }, "format"},
+		{"zero width", func(f *File) { f.Sequence.Color.Width = 0 }, "format"},
+		{"width of 65536", func(f *File) { f.Sequence.Color.Width, f.Sequence.Alpha.Width = 65536, 65536 }, "format"},
+		{"height of 65536", func(f *File) { f.Sequence.Color.Height, f.Sequence.Alpha.Height = 65536, 65536 }, "format"},
+		{"timescale of 0", func(f *File) { f.Sequence.Color.Timescale = 0 }, "format"},
+		{"reserved profile", func(f *File) { f.Sequence.Color.Config.SeqProfile = 3 }, "unsupported"},
+		{"no samples", func(f *File) { f.Sequence.Color.Samples = nil }, "format"},
+		{"too many samples", func(f *File) {
+			s := f.Sequence.Color.Samples[0]
+			f.Sequence.Color.Samples = make([]Sample, MaxSamples+1)
+			for i := range f.Sequence.Color.Samples {
+				f.Sequence.Color.Samples[i] = s
+			}
+		}, "unsupported"},
+		{"sample without data", func(f *File) { f.Sequence.Color.Samples[1].Data = nil }, "format"},
+		{"alpha sample without data", func(f *File) { f.Sequence.Alpha.Samples[2].Data = nil }, "format"},
+		{"alpha not monochrome", func(f *File) { f.Sequence.Alpha.Config = opaque420 }, "format"},
+		{"alpha with colour information", func(f *File) { f.Sequence.Alpha.Color = &NCLX{} }, "format"},
+		{"alpha bit depth", func(f *File) { f.Sequence.Alpha.Config.HighBitdepth = true }, "format"},
+		{"alpha size", func(f *File) { f.Sequence.Alpha.Width++ }, "unsupported"},
+		{"alpha samples", func(f *File) { f.Sequence.Alpha.Samples = f.Sequence.Alpha.Samples[:2] }, "unsupported"},
+		{"alpha durations", func(f *File) { f.Sequence.Alpha.Samples[1].Duration++ }, "unsupported"},
+		{"repeated sequence of no duration", func(f *File) {
+			for _, tr := range []*Track{&f.Sequence.Color, f.Sequence.Alpha} {
+				for i := range tr.Samples {
+					tr.Samples[i].Duration = 0
+				}
+			}
+			f.Sequence.LoopCount = 2
+		}, "format"},
+		{"loop count past 64 bits", func(f *File) {
+			if math.MaxInt == math.MaxInt32 {
+				f.Sequence.LoopCount = -1
+				return
+			}
+			f.Sequence.LoopCount = int(maxUint64/120 + 1)
+		}, "format"},
+		{"loop count of an indefinite duration", func(f *File) {
+			for _, tr := range []*Track{&f.Sequence.Color, f.Sequence.Alpha} {
+				tr.Samples = tr.Samples[:1]
+				tr.Samples[0].Duration = 3
+			}
+			if math.MaxInt == math.MaxInt32 {
+				f.Sequence.LoopCount = -1
+				return
+			}
+			f.Sequence.LoopCount = int(maxUint64 / 3)
+		}, "format"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := testSequenceFile(3, true)
+			tt.change(f)
+			var buf bytes.Buffer
+			err := Write(&buf, f)
+			if got := errorKind(err); got != tt.kind {
+				t.Fatalf("Write returned %v (%s), want %s", err, got, tt.kind)
+			}
+			if buf.Len() != 0 {
+				t.Errorf("Write wrote %d bytes before failing", buf.Len())
+			}
+		})
 	}
 }

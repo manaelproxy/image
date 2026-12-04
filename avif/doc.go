@@ -23,8 +23,8 @@
 // AVIF stores AV1 intra frames in a HEIF (ISO/IEC 23008-12) container and
 // is specified by the AV1 Image File Format; the coded image is specified
 // by the AV1 Bitstream & Decoding Process Specification. The package
-// decodes and encodes still images, and decodes image sequences, whose
-// frames are the samples of a track, with DecodeAll. The decoder and the
+// decodes and encodes still images, and image sequences, whose frames are
+// the samples of a track, with DecodeAll and EncodeAll. The decoder and the
 // encoder are written from the specifications, for the container, the
 // AV1 bitstream and the colour conversion alike, and the package imports
 // nothing outside the standard library.
@@ -35,7 +35,8 @@
 // sequence, or a still file as an Animation of one frame, with the ICC
 // profile, Exif and XMP metadata, as webp.DecodeAll does, and
 // DecodeAllConfig, which reports the frames before DecodeAll decodes
-// them, as webp.DecodeAllConfig does. DecodeHDR and DecodeHDRConfig read
+// them, as webp.DecodeAllConfig does, and EncodeAll, which writes an
+// Animation as an image sequence, as webp.EncodeAll does. DecodeHDR and DecodeHDRConfig read
 // images of the PQ and HLG transfer functions of HDR, which Decode
 // rejects, with their colour description, and EncodeHDR writes them,
 // which Encode does not, as hdrpng.Decode, hdrpng.DecodeConfig and
@@ -233,9 +234,27 @@
 // to the ICC profile, and an Exif or XMP orientation is not reset.
 //
 // The file holds none of the transformative properties, such as rotation
-// or cropping. Nor does the package write image sequences ('avis') or
-// 12-bit samples. Encode writes no HDR image with the PQ or HLG transfer
-// functions, which EncodeHDR writes, as HDR and linear light describes.
+// or cropping. Nor does the package write 12-bit samples. Encode writes
+// no HDR image with the PQ or HLG transfer functions, which EncodeHDR
+// writes, as HDR and linear light describes.
+//
+// EncodeAll writes an Animation as an image sequence of the 'avis' brand
+// (AVIF Sections 3 and 6.3): a colour track and, when a frame is not
+// opaque, an alpha track, whose samples are the frames coded as Encode
+// codes an image, each an AV1 key frame that is a sync sample, so that
+// the file also has the 'avio' brand of sequences of intra frames alone.
+// No frame is predicted from another, so a sequence takes about as many
+// bytes as its frames as still images. Every frame has the size of the
+// first, up to 65535x65535, and the frames share one colour form and bit
+// depth, as every sample of a track has the same sequence header: colour
+// unless every frame is greyscale, and 10 bits when any frame is an
+// *image.Gray16, *image.NRGBA64 or *image.RGBA64. The durations are
+// written in milliseconds, and the loop count in the edit list of each
+// track, as DecodeAll reads it. The first frame is also the primary image
+// item, with its alpha image, sharing their data with the first samples,
+// as Section 6.3 expects, and the ICC profile, Exif and XMP of the
+// Animation are written as Encode writes those of Options, the ICC
+// profile in the sample entry of the colour track too.
 //
 // # Untrusted input
 //
@@ -364,9 +383,9 @@
 //
 // The package keeps no mutable state, so Decode, DecodeConfig,
 // DecodeFrameConfig, DecodeAll, DecodeAllConfig, DecodeHDR,
-// DecodeHDRConfig, Encode and EncodeHDR may be called from any number of
-// goroutines at once, each with its own reader or writer, and the methods
-// of HDRImage and LinearImage on different images.
+// DecodeHDRConfig, Encode, EncodeAll and EncodeHDR may be called from any
+// number of goroutines at once, each with its own reader or writer, and
+// the methods of HDRImage and LinearImage on different images.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and like Decode runs to its end
@@ -389,4 +408,13 @@
 // not be counted. EncodeHDR checks its Pixels by the same bounds, and
 // takes the time and memory of Encode for a 10-bit image, which it codes
 // whatever the type of the Pixels.
+//
+// EncodeAll codes the frames one after another, each as Encode codes an
+// image, with its search in as many goroutines, so that what it holds
+// besides the frames it is given is the coded frames, which are written
+// once all are coded, and what coding one frame allocates. It checks the
+// animation before it codes any frame, and rejects with a FormatError
+// what Encode rejects of a frame and an animation that the file cannot
+// hold as its documentation lists, and with an UnsupportedError more
+// than 65536 frames, which DecodeAll does not decode.
 package avif
