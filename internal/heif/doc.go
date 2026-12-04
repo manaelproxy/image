@@ -37,6 +37,19 @@
 // 'clap', 'irot' and 'imir' in their order of association, and the item
 // data, which is the AV1 image item data of Section 2.1.
 //
+// The primary item and its alpha image may also be grid derived images
+// ('grid', ISO/IEC 23008-12, Section 6.6.2.3), which AVIF Section 4.2.1
+// allows. Read returns the ImageGrid of each with its tiles, the AV1
+// image items that its 'dimg' reference lists, read as an AV1 image item
+// is. The tiles must be of one size and one 'av1C' configuration, cover
+// the output of the grid without a row or column of tiles wholly outside
+// it, and carry no transformative properties of their own: those equal
+// to the grid's, which libavif writes on the tiles as well, are ignored,
+// and others return an UnsupportedError. An alpha image only on the
+// tiles of a grid, without one of the grid, returns an UnsupportedError.
+// Tiles may share their item data, as libavif writes identical tiles
+// once.
+//
 // Read takes untrusted input. A malformed file returns a FormatError, a
 // truncated one io.ErrUnexpectedEOF, and a valid file that uses a feature
 // outside the scope below an UnsupportedError. Read keeps the 'meta' box,
@@ -99,8 +112,9 @@
 //     of another codec.
 //   - Image sequences, below WithSequence: a file with the 'avis' brand
 //     or a 'moov' box, so that it is not mistaken for its first frame.
-//   - A primary item that is not an AV1 image item, such as a grid
-//     ('grid') or other derived image, and an alpha image that is not one.
+//   - A primary item that is neither an AV1 image item nor a grid
+//     ('grid'), such as another derived image, and an alpha image that
+//     is not one either.
 //   - Layered images, whose 'a1op' and 'lsel' properties are essential.
 //   - Item data in another file (a 'dref' entry other than the file
 //     itself), at an item offset (construction_method 2), of zero length,

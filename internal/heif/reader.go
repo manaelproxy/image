@@ -30,6 +30,7 @@ import (
 	"iter"
 	"math"
 	"math/bits"
+	"reflect"
 	"slices"
 	"strconv"
 )
@@ -72,7 +73,10 @@ const maxEntries = 4096
 // makes of them add up to no more than the file: the data of an image
 // in several extents, which it joins into one, and the metadata, which
 // it copies out of the file. Data overlapping returns a FormatError. The
-// data of an image in one extent aliases the file.
+// data of an image in one extent aliases the file, and is not copied, so
+// the data of a tile of a grid in one extent, and the ImageGrid of a
+// grid, may overlap other data: libavif writes identical tiles, and the
+// ImageGrids of a grid and of its alpha grid, once.
 //
 // What Read allocates besides the file is bounded whatever the size of
 // the 'meta' box, as maxEntries describes.
@@ -393,11 +397,16 @@ type meta struct {
 	auxl     []reference
 	prem     []reference
 	cdsc     []reference
+	dimg     []reference
 	nrefs    int
 	idat     []byte
 	hasIdat  bool
 	idatOff  int    // The offset of the payload of 'idat' in that of 'meta'.
 	metaPos  uint64 // The offset of the payload of 'meta' in the file.
+
+	// tiles are the tiles of the grids read so far, by the item ID of
+	// their grid.
+	tiles map[uint32][]uint32
 
 	// used is the bytes of the file that the items read so far take,
 	// which no other item read may take, so that the copies Read makes
@@ -471,6 +480,22 @@ type reference struct {
 	wide bool
 }
 
+// refersToAny reports whether r refers to any item of ids.
+func (r *reference) refersToAny(ids map[uint32]bool) bool {
+	for b := r.to; len(b) > 0; {
+		var x uint32
+		if r.wide {
+			x, b = binary.BigEndian.Uint32(b), b[4:]
+		} else {
+			x, b = uint32(binary.BigEndian.Uint16(b)), b[2:]
+		}
+		if ids[x] {
+			return true
+		}
+	}
+	return false
+}
+
 // refersTo reports whether r refers to the item id.
 func (r *reference) refersTo(id uint32) bool {
 	for b := r.to; len(b) > 0; {
@@ -528,6 +553,7 @@ func parseMeta(b []byte) (*meta, error) {
 		infos:  make(map[uint32]itemInfo),
 		locs:   make(map[uint32]location),
 		assocs: make(map[uint32]associations),
+		tiles:  make(map[uint32][]uint32),
 	}
 	for i := range found {
 		bx := &found[i]
@@ -735,7 +761,7 @@ func (m *meta) parseLocations(b []byte) error {
 }
 
 // parseReferences parses an ItemReferenceBox (ISO/IEC 14496-12, Section
-// 8.11.12), keeping the 'auxl', 'prem' and 'cdsc' references.
+// 8.11.12), keeping the 'auxl', 'prem', 'cdsc' and 'dimg' references.
 func (m *meta) parseReferences(b []byte) error {
 	c := cursor{b: b}
 	v, _ := c.fullBox()
@@ -758,6 +784,8 @@ func (m *meta) parseReferences(b []byte) error {
 			list = &m.prem
 		case cc("cdsc"):
 			list = &m.cdsc
+		case cc("dimg"):
+			list = &m.dimg
 		default:
 			return nil
 		}
@@ -866,7 +894,7 @@ func (m *meta) parseAssociations(b []byte) error {
 // resolve returns the primary item and its alpha image. file is the
 // whole file when data is set.
 func (m *meta) resolve(file []byte, data bool) (*File, error) {
-	if err := m.checkItem(m.primary, "primary item"); err != nil {
+	if err := m.checkItem(m.primary, "primary item", true); err != nil {
 		return nil, err
 	}
 	if m.infos[m.primary].hidden {
@@ -874,7 +902,7 @@ func (m *meta) resolve(file []byte, data bool) (*File, error) {
 	}
 	f := new(File)
 	var err error
-	if f.Primary, err = m.image(m.primary, false, file, data); err != nil {
+	if f.Primary, err = m.imageItem(m.primary, false, file, data); err != nil {
 		return nil, err
 	}
 	for _, t := range f.Primary.Transforms {
@@ -916,12 +944,17 @@ func (m *meta) resolve(file []byte, data bool) (*File, error) {
 		alpha, found = r.from, true
 	}
 	if !found {
+		if f.Primary.Grid != nil {
+			if err := m.tileAlpha(m.tiles[m.primary], auxTypes); err != nil {
+				return nil, err
+			}
+		}
 		return f, nil
 	}
-	if err := m.checkItem(alpha, "alpha image"); err != nil {
+	if err := m.checkItem(alpha, "alpha image", true); err != nil {
 		return nil, err
 	}
-	a, err := m.image(alpha, true, file, data)
+	a, err := m.imageItem(alpha, true, file, data)
 	if err != nil {
 		return nil, err
 	}
@@ -979,15 +1012,15 @@ func (m *meta) premultiplied(alpha uint32) bool {
 }
 
 // checkItem reports an item that Read cannot use as what: one that is
-// not an AV1 image item, or is protected.
-func (m *meta) checkItem(id uint32, what string) error {
+// not an AV1 image item, or with grid a grid, or is protected.
+func (m *meta) checkItem(id uint32, what string, grid bool) error {
 	info, ok := m.infos[id]
 	switch {
 	case !ok:
 		return FormatError(what + " has no 'infe' box")
 	case info.version < 2 || info.version > 3:
 		return UnsupportedError(what + " with an 'infe' box version other than 2 or 3")
-	case info.typ != cc("av01"):
+	case info.typ != cc("av01") && (!grid || info.typ != cc("grid")):
 		return UnsupportedError(what + " of type " + info.typ.String())
 	case info.protected:
 		return UnsupportedError("protected " + what)
@@ -1022,6 +1055,246 @@ func (m *meta) auxType(id uint32, cache map[uint16]string) (string, error) {
 	return "", nil
 }
 
+// imageItem returns the Image of an image item that checkItem has
+// accepted: an AV1 image item, or a grid of them.
+func (m *meta) imageItem(id uint32, alpha bool, file []byte, data bool) (Image, error) {
+	if m.infos[id].typ == cc("grid") {
+		return m.grid(id, alpha, file, data)
+	}
+	return m.image(id, alpha, false, file, data)
+}
+
+// imageGridSize is the size of an ImageGrid with 32-bit output_width and
+// output_height, the larger of its two sizes.
+const imageGridSize = 12
+
+// grid returns the Image of a 'grid' derived image item (ISO/IEC
+// 23008-12, Section 6.6.2.3), from its properties, its ImageGrid and the
+// AV1 image items that its 'dimg' reference lists, which it reads as
+// image reads an AV1 image item, with their data if data is set. alpha
+// reads it as an alpha image, of alpha tiles.
+//
+// The ImageGrid is the item data of the grid, which grid reads whatever
+// data says when it is in the 'idat' box. Without data, the ImageGrid of
+// a grid in the rest of the file is not read, and the Grid is returned
+// with Rows and Columns 0, its tiles unchecked against them.
+func (m *meta) grid(id uint32, alpha bool, file []byte, data bool) (Image, error) {
+	var img Image
+	var p properties
+	for a := range m.assocs[id].all() {
+		if a.index == 0 {
+			continue
+		}
+		bx := m.props[a.index-1]
+		ok, err := img.property(&p, bx, alpha)
+		if err != nil {
+			return Image{}, err
+		}
+		if !ok && a.essential {
+			return Image{}, UnsupportedError("essential property " + bx.typ.String())
+		}
+	}
+	// HEIF requires an 'ispe' property of every image item, and AVIF
+	// Section 9.1.1 lists it without exception; a grid has no 'av1C' of
+	// its own, but writers may copy that of its tiles.
+	switch {
+	case !p.ispe:
+		return Image{}, FormatError("image item without an 'ispe' property")
+	case p.auxC && !alpha:
+		return Image{}, FormatError("colour image is an auxiliary image")
+	case img.Width > MaxGridSize || img.Height > MaxGridSize:
+		return Image{}, UnsupportedError(fmt.Sprintf("grid larger than %dx%d", MaxGridSize, MaxGridSize))
+	}
+	gridConfig := img.Config
+
+	g := new(Grid)
+	readGrid := data || m.locs[id].method == 1
+	b, err := m.itemData(id, file, readGrid, imageGridSize, false, true)
+	if err == errItemTooLarge {
+		return Image{}, FormatError(fmt.Sprintf("ImageGrid of more than %d bytes", imageGridSize))
+	}
+	if err != nil {
+		return Image{}, err
+	}
+	if readGrid {
+		var w, h uint32
+		if g.Rows, g.Columns, w, h, err = parseImageGrid(b); err != nil {
+			return Image{}, err
+		}
+		if w != img.Width || h != img.Height {
+			return Image{}, FormatError("'ispe' of a grid other than its output size")
+		}
+	}
+
+	ids, err := m.inputs(id)
+	if err != nil {
+		return Image{}, err
+	}
+	// Section 6.6.2.3.1: the reference_count of the 'dimg' reference is
+	// rows × columns.
+	if readGrid && len(ids) != g.Rows*g.Columns {
+		return Image{}, FormatError("'dimg' reference of a grid to other than rows × columns items")
+	}
+	g.Tiles = make([]Image, len(ids))
+	for i, tile := range ids {
+		if err := m.checkItem(tile, "grid tile", false); err != nil {
+			return Image{}, err
+		}
+		t, err := m.image(tile, alpha, true, file, data)
+		if err != nil {
+			return Image{}, err
+		}
+		// AVIF Section 7 forbids transformative properties on the inputs
+		// of a grid, which apply to the grid item alone, but libavif
+		// writes those of the grid on its tiles too. Such copies are
+		// ignored; others would place the tiles differently.
+		if len(t.Transforms) > 0 {
+			if !slices.Equal(t.Transforms, img.Transforms) {
+				return Image{}, UnsupportedError("grid tile with transformative properties other than the grid's")
+			}
+			t.Transforms = nil
+		}
+		// Section 6.6.2.3.1 requires the input images to be of one size,
+		// and so that they line up, the tiles share a configuration:
+		// their AV1 data differs in its frames alone.
+		if first := &g.Tiles[0]; i > 0 {
+			if t.Width != first.Width || t.Height != first.Height {
+				return Image{}, FormatError("grid tiles of different sizes")
+			}
+			if !sameConfig(&t.Config, &first.Config) {
+				return Image{}, FormatError("grid tiles of different 'av1C' properties")
+			}
+		}
+		g.Tiles[i] = t
+	}
+	tw, th := uint64(g.Tiles[0].Width), uint64(g.Tiles[0].Height)
+	if p.av1C && !sameConfig(&gridConfig, &g.Tiles[0].Config) {
+		return Image{}, FormatError("'av1C' of a grid other than that of its tiles")
+	}
+	img.Config = g.Tiles[0].Config
+	if err := p.checkPixi(&img.Config); err != nil {
+		return Image{}, err
+	}
+	// Section 6.6.2.3.1: the tiles cover the output of the grid, which is
+	// the image they make up cropped on the right and at the bottom, so
+	// that the last column and row of tiles overlap it.
+	if readGrid {
+		cols, rows := uint64(g.Columns), uint64(g.Rows)
+		w, h := uint64(img.Width), uint64(img.Height)
+		if tw*cols < w || th*rows < h {
+			return Image{}, FormatError("grid tiles that do not cover its output")
+		}
+		if tw*(cols-1) >= w || th*(rows-1) >= h {
+			return Image{}, FormatError("grid tiles past its output")
+		}
+	}
+	if err := checkImage(&img, alpha); err != nil {
+		return Image{}, err
+	}
+	img.Grid = g
+	m.tiles[id] = ids
+	return img, nil
+}
+
+// sameConfig reports whether a and b are the same configuration but for
+// their ConfigOBUs.
+func sameConfig(a, b *AV1Config) bool {
+	x, y := *a, *b
+	x.ConfigOBUs, y.ConfigOBUs = nil, nil
+	return reflect.DeepEqual(x, y)
+}
+
+// parseImageGrid parses an ImageGrid (ISO/IEC 23008-12, Section
+// 6.6.2.3.2): a version, flags whose lowest bit gives the size of the
+// output fields, 32 bits rather than 16, the number of rows and of
+// columns less one, and output_width and output_height, which may not be
+// 0.
+func parseImageGrid(b []byte) (rows, cols int, w, h uint32, err error) {
+	if len(b) < 4 {
+		return 0, 0, 0, 0, FormatError("ImageGrid too short")
+	}
+	if b[0] != 0 {
+		return 0, 0, 0, 0, UnsupportedError("ImageGrid version")
+	}
+	c := cursor{b: b[4:]}
+	if b[1]&1 != 0 {
+		w, h = c.u32(), c.u32()
+	} else {
+		w, h = uint32(c.u16()), uint32(c.u16())
+	}
+	switch {
+	case c.short:
+		return 0, 0, 0, 0, FormatError("ImageGrid too short")
+	case len(c.b) > 0:
+		return 0, 0, 0, 0, FormatError("ImageGrid with bytes after output_height")
+	case w == 0 || h == 0:
+		return 0, 0, 0, 0, FormatError("ImageGrid with a zero output_width or output_height")
+	}
+	return int(b[2]) + 1, int(b[3]) + 1, w, h, nil
+}
+
+// inputs returns the items that the 'dimg' reference of a derived image
+// item lists, in its order. ISO/IEC 14496-12, Section 8.11.12.1, allows
+// an item at most one reference box of a type and lists an item at most
+// once in it, and HEIF requires a derived image to have one.
+func (m *meta) inputs(id uint32) ([]uint32, error) {
+	var r *reference
+	for i := range m.dimg {
+		if m.dimg[i].from != id {
+			continue
+		}
+		if r != nil {
+			return nil, FormatError("more than one 'dimg' reference box for an item")
+		}
+		r = &m.dimg[i]
+	}
+	if r == nil || len(r.to) == 0 {
+		return nil, FormatError("derived image without a 'dimg' reference")
+	}
+	// The box holds the references, so their number is bounded by its
+	// size.
+	ids := make([]uint32, 0, len(r.to)/2)
+	seen := make(map[uint32]bool)
+	for b := r.to; len(b) > 0; {
+		var x uint32
+		if r.wide {
+			x, b = binary.BigEndian.Uint32(b), b[4:]
+		} else {
+			x, b = uint32(binary.BigEndian.Uint16(b)), b[2:]
+		}
+		if seen[x] {
+			return nil, FormatError("'dimg' reference that lists an item more than once")
+		}
+		seen[x] = true
+		ids = append(ids, x)
+	}
+	return ids, nil
+}
+
+// tileAlpha returns an UnsupportedError if an alpha image refers to a
+// tile of a grid that has none of its own: alpha images of the tiles,
+// which Read does not compose, rather than the alpha of the grid. cache
+// is that of auxType.
+func (m *meta) tileAlpha(tiles []uint32, cache map[uint16]string) error {
+	set := make(map[uint32]bool, len(tiles))
+	for _, id := range tiles {
+		set[id] = true
+	}
+	for _, r := range m.auxl {
+		if _, ok := m.infos[r.from]; !ok || !r.refersToAny(set) {
+			continue
+		}
+		t, err := m.auxType(r.from, cache)
+		if err != nil {
+			return err
+		}
+		if t == AlphaAuxType {
+			return UnsupportedError("alpha images of the tiles of a grid without one of the grid")
+		}
+	}
+	return nil
+}
+
 // properties collects the properties of an item as image reads them.
 type properties struct {
 	ispe, av1C, pixi, nclx, icc, auxC, mdcv, clli bool
@@ -1029,8 +1302,9 @@ type properties struct {
 }
 
 // image returns the Image of an AV1 image item, from its properties
-// and, with data, its item data.
-func (m *meta) image(id uint32, alpha bool, file []byte, data bool) (Image, error) {
+// and, with data, its item data. A tile of a grid may share its data, as
+// itemData describes.
+func (m *meta) image(id uint32, alpha, tile bool, file []byte, data bool) (Image, error) {
 	var img Image
 	var p properties
 	for a := range m.assocs[id].all() {
@@ -1054,24 +1328,34 @@ func (m *meta) image(id uint32, alpha bool, file []byte, data bool) (Image, erro
 	case !p.av1C:
 		return Image{}, FormatError("AV1 image item without an 'av1C' property")
 	case p.auxC && !alpha:
-		return Image{}, FormatError("primary item is an auxiliary image")
+		return Image{}, FormatError("colour image is an auxiliary image")
 	}
-	if p.pixi {
-		if len(p.bits) != img.Config.NumPlanes() {
-			return Image{}, FormatError("'pixi' number of channels differs from 'av1C'")
-		}
-		for _, b := range p.bits {
-			if int(b) != img.Config.BitDepth() {
-				return Image{}, FormatError("'pixi' bit depth differs from 'av1C'")
-			}
-		}
+	if err := p.checkPixi(&img.Config); err != nil {
+		return Image{}, err
 	}
 	if err := checkImage(&img, alpha); err != nil {
 		return Image{}, err
 	}
 	var err error
-	img.Data, err = m.itemData(id, file, data, math.MaxUint64, false)
+	img.Data, err = m.itemData(id, file, data, math.MaxUint64, false, tile)
 	return img, err
+}
+
+// checkPixi checks a 'pixi' property, if the item has one, against the
+// configuration of its AV1 data.
+func (p *properties) checkPixi(c *AV1Config) error {
+	if !p.pixi {
+		return nil
+	}
+	if len(p.bits) != c.NumPlanes() {
+		return FormatError("'pixi' number of channels differs from 'av1C'")
+	}
+	for _, b := range p.bits {
+		if int(b) != c.BitDepth() {
+			return FormatError("'pixi' bit depth differs from 'av1C'")
+		}
+	}
+	return nil
 }
 
 // property applies one property box to img, and reports whether it was
@@ -1297,8 +1581,11 @@ var errItemTooLarge = errors.New("heif: item data larger than its limit")
 // before, which itemData claims for the item, so that the copies that
 // Read makes of the items it reads add up to no more than the file.
 // Without data, extents in the file are not checked, against it or each
-// other.
-func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64, fresh bool) ([]byte, error) {
+// other. With shared, the data of an item in one extent that is not
+// fresh, which itemData returns without copying it, is not claimed, so
+// that it may be shared: libavif writes the identical tiles of a grid,
+// and the ImageGrids of a grid and of its alpha grid, once.
+func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64, fresh, shared bool) ([]byte, error) {
 	loc, ok := m.locs[id]
 	if !ok {
 		return nil, FormatError("item without an 'iloc' entry")
@@ -1360,7 +1647,7 @@ func (m *meta) itemData(id uint32, file []byte, data bool, limit uint64, fresh b
 		}
 		spans = append(spans, span{start, end})
 	}
-	if check {
+	if check && (!shared || fresh || len(spans) > 1) {
 		// An extent within src, which lies within the file, cannot
 		// overflow once moved to file offsets.
 		inFile := make([]span, len(spans))
@@ -1490,7 +1777,7 @@ func (m *meta) metadata(file []byte, icc bool) (Metadata, error) {
 		if what == "Exif" {
 			limit += 4
 		}
-		b, err := m.itemData(id, file, true, limit, true)
+		b, err := m.itemData(id, file, true, limit, true, false)
 		if err == errItemTooLarge {
 			return Metadata{}, UnsupportedError(fmt.Sprintf("%s item of more than %d bytes", what, MaxMetadataSize))
 		}

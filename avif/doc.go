@@ -70,6 +70,15 @@
 //   - Colour premultiplied by alpha, which a 'prem' reference signals:
 //     an *image.RGBA, or an *image.RGBA64 for 10-bit samples.
 //
+// The primary item may be a grid derived image ('grid'), whose image is
+// its tiles, AV1 image items of one size and configuration, laid out row
+// by row from the top left and cropped to its output size, as HEIF
+// defines it, with an alpha image that is a grid of the same size or one
+// AV1 image item. Decode decodes the tiles one at a time into the image,
+// so that it holds besides the image what decoding one tile allocates,
+// and DecodeFrameConfig reports the size of the tiles together, before
+// they are cropped.
+//
 // The transformative properties of the primary item, 'clap', 'irot' and
 // 'imir', crop, rotate and mirror the image in their order of
 // association, as HEIF defines them, and its alpha image with it, whether
@@ -100,7 +109,10 @@
 // rather than an image they would misread or misplace: an image sequence
 // (a file with the 'avis' brand or a 'moov' box), which DecodeAll
 // decodes, so that a caller of Decode can tell it from a still image, a
-// grid or other derived image, a layered image, a
+// derived image other than a grid, a grid whose tiles differ in their
+// colour configuration, or with subsampled chroma are of an odd size in
+// a direction in which one follows another, a grid with an alpha image
+// only on its tiles, a layered image, a
 // 'clap' property whose size or edges are not whole pixels, an alpha
 // image with transformative properties other than the primary item's,
 // 12-bit, 4:4:4 and 4:2:2 samples, the PQ and HLG transfer

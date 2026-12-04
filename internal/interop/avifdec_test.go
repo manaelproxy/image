@@ -116,6 +116,115 @@ func TestAVIFDecodeFixtures(t *testing.T) {
 	}
 }
 
+// avifGridVariants are the avifenc settings that TestAVIFDecodeGrid
+// encodes the corpus with as grids: 4:2:0 at 8 and 10 bits, and
+// monochrome, with alpha where the image has it.
+var avifGridVariants = []struct {
+	name string
+	args []string
+}{
+	{"8-bit", []string{"-d", "8", "-y", "420"}},
+	{"10-bit", []string{"-d", "10", "-y", "420"}},
+	{"monochrome", []string{"-d", "8", "-y", "400"}},
+}
+
+// TestAVIFDecodeGrid encodes the corpus with avifenc in each of
+// avifGridVariants as a grid derived image, split into two columns or
+// rows where the image splits into tiles that MIAF allows, at least 64
+// pixels of even size, and checks each file as checkAVIFDecode does,
+// against the grid that avifdec composes. It checks each file again
+// with the output size of the grid cropped by 2 pixels in each
+// direction in which it has more than one tile, or with a monochrome
+// image by 1, which avifdec crops the last column and row of tiles to.
+func TestAVIFDecodeGrid(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		b := c.Image.Bounds()
+		cols, rows := gridSplit(b.Dx()), gridSplit(b.Dy())
+		if cols*rows == 1 {
+			continue
+		}
+		for _, v := range avifGridVariants {
+			t.Run(c.Name+"/"+v.name, func(t *testing.T) {
+				data := avifencEncode(t, c.Image, append([]string{"-q", "75", "--qalpha", "75", "-s", "10", "--grid", fmt.Sprintf("%dx%d", cols, rows)}, v.args...)...)
+				f, err := heif.Read(bytes.NewReader(data), heif.WithData)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if g := f.Primary.Grid; g == nil || g.Columns != cols || g.Rows != rows {
+					t.Fatalf("grid %+v, want %d × %d tiles", g, cols, rows)
+				}
+				checkAVIFDecode(t, data)
+				crop := 2
+				if f.Primary.Config.Monochrome {
+					crop = 1
+				}
+				w, h := b.Dx(), b.Dy()
+				if cols > 1 {
+					w -= crop
+				}
+				if rows > 1 {
+					h -= crop
+				}
+				t.Run("cropped", func(t *testing.T) {
+					checkAVIFDecode(t, cropAVIFGrid(t, data, f, w, h))
+				})
+			})
+		}
+	}
+}
+
+// gridSplit returns 2 for a size that splits into two tiles of an even
+// size of at least 64 pixels, as MIAF requires of a grid of 4:2:0
+// images, and 1 otherwise.
+func gridSplit(n int) int {
+	if n%4 == 0 && n/2 >= 64 {
+		return 2
+	}
+	return 1
+}
+
+// cropAVIFGrid returns a copy of data, a file f with a grid as its
+// primary item that avifenc wrote, with the output size of its grids, in
+// their ImageGrid and their 'ispe' property, set to w × h: those of the
+// colour image and of the alpha image, which avifenc writes as grids of
+// the same size, sharing the item data of one ImageGrid
+// (ISO/IEC 23008-12, Section 6.6.2.3.2).
+func cropAVIFGrid(tb testing.TB, data []byte, f *heif.File, w, h int) []byte {
+	tb.Helper()
+	g := f.Primary.Grid
+	ow, oh := int(f.Primary.Width), int(f.Primary.Height)
+	if ow > 0xffff || oh > 0xffff {
+		tb.Fatal("an ImageGrid of 32-bit fields")
+	}
+	grid := []byte{0, 0, byte(g.Rows - 1), byte(g.Columns - 1), byte(ow >> 8), byte(ow), byte(oh >> 8), byte(oh)}
+	ispe := []byte{'i', 's', 'p', 'e', 0, 0, 0, 0, 0, 0, byte(ow >> 8), byte(ow), 0, 0, byte(oh >> 8), byte(oh)}
+	out := bytes.Clone(data)
+	for _, r := range []struct {
+		old []byte
+		at  int
+	}{{grid, 4}, {ispe, 10}} {
+		n := bytes.Count(out, r.old)
+		if n == 0 || n > 2 {
+			tb.Fatalf("%d copies of % x, want 1 or 2", n, r.old)
+		}
+		for i := 0; ; {
+			j := bytes.Index(out[i:], r.old)
+			if j < 0 {
+				break
+			}
+			k := i + j + r.at
+			out[k], out[k+1] = byte(w>>8), byte(w)
+			if r.at == 4 {
+				out[k+2], out[k+3] = byte(h>>8), byte(h)
+			} else {
+				out[k+4], out[k+5] = byte(h>>8), byte(h)
+			}
+			i += j + len(r.old)
+		}
+	}
+	return out
+}
+
 // avifHDRVariants are the avifenc settings that TestAVIFDecodeHDR encodes
 // the corpus with: the PQ and HLG transfer characteristics with the
 // BT.2100 primaries and the BT.2020 non-constant luminance matrix at 10
@@ -469,10 +578,16 @@ func checkAVIFDecode(t *testing.T, data []byte) {
 	if b := got.Bounds(); cfg.Width != b.Dx() || cfg.Height != b.Dy() || cfg.ColorModel != got.ColorModel() {
 		t.Errorf("DecodeConfig %d × %d with %v, want %d × %d with the colour model of %T", cfg.Width, cfg.Height, cfg.ColorModel, b.Dx(), b.Dy(), got)
 	}
-	if fc, err := avif.DecodeFrameConfig(bytes.NewReader(data)); err != nil || fc.Width != want.Bounds().Dx() || fc.Height != want.Bounds().Dy() || fc.ColorModel != cfg.ColorModel {
-		t.Errorf("DecodeFrameConfig %d × %d with %v, %v; want the %v of avifdec's planes with %v", fc.Width, fc.Height, fc.ColorModel, err, want.Bounds(), cfg.ColorModel)
+	// The frame of a grid is its tiles together, before they are cropped
+	// to its output size.
+	fw, fh := want.Bounds().Dx(), want.Bounds().Dy()
+	if g := f.Primary.Grid; g != nil {
+		fw, fh = g.Columns*int(g.Tiles[0].Width), g.Rows*int(g.Tiles[0].Height)
 	}
-	m, err := av1.ParseImage(f.Primary.Data)
+	if fc, err := avif.DecodeFrameConfig(bytes.NewReader(data)); err != nil || fc.Width != fw || fc.Height != fh || fc.ColorModel != cfg.ColorModel {
+		t.Errorf("DecodeFrameConfig %d × %d with %v, %v; want %d × %d with %v", fc.Width, fc.Height, fc.ColorModel, err, fw, fh, cfg.ColorModel)
+	}
+	m, err := av1.ParseImage(itemData(&f.Primary))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,23 +730,14 @@ func TestAVIFDecodeTransforms(t *testing.T) {
 // otherwise. It first checks the model against avifdec, which applies
 // the properties when it writes a PNG file but not a Y4M file: the PNG
 // file avifdec writes for data must be the one it writes for f without
-// its properties, placed as the model places it.
+// its properties, placed as the model places it. That check is left out
+// for a grid, which heif.Write does not write, and whose properties the
+// model places as those of any other image item.
 func checkAVIFTransforms(t *testing.T, data []byte, f *heif.File, got, want image.Image) {
 	t.Helper()
 	ref := avifTransformRef(t, f)
-	plain := *f
-	plain.Primary.Transforms = nil
-	if plain.Alpha != nil {
-		a := *plain.Alpha
-		a.Transforms = nil
-		plain.Alpha = &a
-	}
-	var buf bytes.Buffer
-	if err := heif.Write(&buf, &plain); err != nil {
-		t.Fatal(err)
-	}
-	if err := sameImage(rgba64(avifdecDecode(t, data)), ref.apply(avifdecDecode(t, buf.Bytes()))); err != nil {
-		t.Fatalf("model against avifdec: %v", err)
+	if f.Primary.Grid == nil {
+		checkAVIFTransformRef(t, data, f, ref)
 	}
 	if fmt.Sprintf("%T", got) != fmt.Sprintf("%T", want) {
 		t.Errorf("%T, want %T", got, want)
@@ -654,6 +760,28 @@ func checkAVIFTransforms(t *testing.T, data []byte, f *heif.File, got, want imag
 	}
 	if r != ratio {
 		t.Errorf("%T of %v, want %v", got, r, ratio)
+	}
+}
+
+// checkAVIFTransformRef checks ref, the model of the transformative
+// properties of f, against avifdec: the PNG file avifdec writes for data
+// must be the one it writes for f without its properties, placed as ref
+// places it.
+func checkAVIFTransformRef(t *testing.T, data []byte, f *heif.File, ref avifTransform) {
+	t.Helper()
+	plain := *f
+	plain.Primary.Transforms = nil
+	if plain.Alpha != nil {
+		a := *plain.Alpha
+		a.Transforms = nil
+		plain.Alpha = &a
+	}
+	var buf bytes.Buffer
+	if err := heif.Write(&buf, &plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := sameImage(rgba64(avifdecDecode(t, data)), ref.apply(avifdecDecode(t, buf.Bytes()))); err != nil {
+		t.Fatalf("model against avifdec: %v", err)
 	}
 }
 
