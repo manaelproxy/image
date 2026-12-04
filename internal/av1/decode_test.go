@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/ycbcr"
 )
 
 // TestParseImage checks that ParseImage and Image.Decode return the
@@ -381,6 +382,59 @@ func TestStreamMemory(t *testing.T) {
 			n := int64(after.HeapAlloc) - int64(before.HeapAlloc)
 			if n > int64(numRefFrames*(maxRefBytes*samples+maxRefFixed)) {
 				t.Errorf("Stream holds %d bytes in %d reference frames of %d samples rounded up to superblocks, want at most %d per sample and %d more for each", n, numRefFrames, samples, maxRefBytes, maxRefFixed)
+			}
+		})
+	}
+}
+
+// TestStreamDecodeSample checks that Stream.DecodeSample returns the one
+// frame that a temporal unit shows, after a frame that is not shown, and
+// rejects a unit that shows no frame or two before it decodes any of
+// them, so that the slots of the stream hold no decoded frame.
+func TestStreamDecodeSample(t *testing.T) {
+	seq, fr := codedFrames(t, 2, func(*SequenceHeader) {})
+	a, b := fr[0], fr[1]
+	key, intra := KeyFrame, IntraOnlyFrame
+	for _, tc := range []struct {
+		name  string
+		steps []func(*unitBuilder)
+		want  *ycbcr.Planes
+		err   error
+	}{
+		{"shown key frame", []func(*unitBuilder){a.frame(seq, frameOpts{typ: key, show: true})}, a.want, nil},
+		{"frame shown after a hidden frame", []func(*unitBuilder){
+			a.frame(seq, frameOpts{typ: key, showable: true, refresh: 0x01}),
+			b.frame(seq, frameOpts{typ: intra, show: true, refresh: 0x02}),
+		}, b.want, nil},
+		{"no frame shown", []func(*unitBuilder){
+			a.frame(seq, frameOpts{typ: key, showable: true, refresh: 0x01}),
+		}, nil, FormatError("")},
+		{"two frames shown", []func(*unitBuilder){
+			a.frame(seq, frameOpts{typ: key, show: true}),
+			b.frame(seq, frameOpts{typ: intra, show: true, refresh: 0x01}),
+		}, nil, UnsupportedError("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &unitBuilder{t: t}
+			for _, step := range tc.steps {
+				step(u)
+			}
+			var s Stream
+			got, err := s.DecodeSample(u.data)
+			if tc.err != nil {
+				checkStreamError(t, err, tc.err)
+				for i, f := range s.d.frames {
+					if f.planes != nil {
+						t.Errorf("slot %d holds a decoded frame", i)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := diffPlanes(got, tc.want); d != "" {
+				t.Error(d)
 			}
 		})
 	}

@@ -171,13 +171,13 @@
 // 'clap', 'irot' or 'imir' box in the sample entry or a track matrix
 // other than the identity, which no reference encoder writes, an edit
 // list other than one edit of the whole media at the normal rate, a
-// sample that outputs more than one frame or a frame of another size
+// sample that shows more than one frame or a frame of another size
 // than its sample entry, and an alpha track whose samples differ from
 // the colour track's in number or in duration, or whose edit list does. It returns a FormatError
 // for a sequence that breaks what AV1-ISOBMFF requires of an AV1 track:
 // a first sample that is not a sync sample, a sync sample without a
 // sequence header and a shown key frame, a sequence header that differs
-// from the first or from the 'av1C' box, a sample that outputs no frame,
+// from the first or from the 'av1C' box, a sample that shows no frame,
 // and composition offsets ('ctts').
 //
 // # Encoding
@@ -321,12 +321,14 @@
 // every sample against the file, and returns an UnsupportedError for more
 // than 65536 samples, and samples that overlap a FormatError, so that a
 // file cannot make it decode the same bytes more than once. It checks the
-// sequence headers of each sample against the first before it decodes the
-// sample, so that no frame is larger than the sample entry. A sample of a
-// few bytes can still show a frame again, so a small file can make
-// DecodeAll return up to 65536 frames of 2²⁶ pixels each. Where an int is
-// 32 bits, DecodeAll and DecodeAllConfig return an UnsupportedError for a
-// sequence whose frames hold more pixels together than an int counts.
+// sequence headers of each sample against the first, and that its frame
+// headers show one frame, before it decodes the sample, so that no frame
+// is larger than the sample entry and a sample adds one frame at most. A
+// sample of a few bytes can still show a frame again, so a small file can
+// make DecodeAll return up to 65536 frames of 2²⁶ pixels each. Where an
+// int is 32 bits, DecodeAll and DecodeAllConfig return an UnsupportedError
+// for a sequence whose frames hold more pixels together than an int
+// counts.
 //
 // A program that decodes image sequences from untrusted sources therefore
 // calls DecodeAllConfig first, as the example for sequences shows. It

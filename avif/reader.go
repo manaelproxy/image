@@ -213,13 +213,13 @@ func DecodeHDRConfig(r io.Reader) (HDRConfig, error) {
 // counts, for a sample entry with a 'clap', 'irot' or 'imir' box or a
 // track header with a matrix other than the identity, for an edit list
 // other than one edit of the whole media at the normal rate, for a sample
-// that outputs more than one frame or a frame of another size than its
+// that shows more than one frame or a frame of another size than its
 // sample entry, and for an alpha track whose samples differ in number or
 // in duration from the colour track's, or whose edit list does. It returns
 // a FormatError for a first sample that is not a sync sample, a sync
 // sample that does not start with a sequence header and a shown key frame,
 // a sequence header that differs from the first or from the 'av1C' box, a
-// sample that outputs no frame, and a 'ctts' box, which AV1-ISOBMFF
+// sample that shows no frame, and a 'ctts' box, which AV1-ISOBMFF
 // Section 2.4 forbids.
 //
 // DecodeAll holds every frame it returns, besides the reference frames of
@@ -272,7 +272,7 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 // of samples, whatever the size of the frames. DecodeAll may still fail
 // on a file that DecodeAllConfig reads, on a frame that only decoding
 // finds malformed or unsupported, such as a sample after the first that
-// outputs no frame or one of another size.
+// shows no frame or one of another size.
 func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 	h, err := heif.Read(r, heif.WithSequence)
 	if err != nil {
@@ -516,19 +516,14 @@ func (t *track) next(i int) (*ycbcr.Planes, error) {
 			return nil, err
 		}
 	}
-	out, err := t.stream.Decode(sm.Data)
+	// AV1-ISOBMFF Section 2.4: a sample is a temporal unit, of which
+	// one frame is presented. DecodeSample rejects a sample that shows
+	// another number before it decodes a frame, so that a sample that
+	// repeats a frame header cannot make it hold many frames.
+	p, err := t.stream.DecodeSample(sm.Data)
 	if err != nil {
 		return nil, sampleError(err)
 	}
-	// AV1-ISOBMFF Section 2.4: a sample is a temporal unit, of which
-	// one frame is presented.
-	switch {
-	case len(out) == 0:
-		return nil, FormatError("AV1 sample that outputs no frame")
-	case len(out) > 1:
-		return nil, UnsupportedError("AV1 sample that outputs more than one frame")
-	}
-	p := out[0]
 	if err := checkFrameSize(t.tr, p.Width, p.Height); err != nil {
 		return nil, err
 	}

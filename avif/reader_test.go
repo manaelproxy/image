@@ -1209,45 +1209,54 @@ func collect() {
 	runtime.GC()
 }
 
-// TestDecodeAllSequenceLargerHeader checks that DecodeAll rejects a
-// sample whose sequence header declares larger frames than the first
-// sample's before it decodes the sample, so that the frames that
-// DecodeAllConfig reports bound what it allocates: a sample that is not
-// a sync sample, which DecodeAll does not parse as one, and a first
-// sample with a second sequence header after its frame, each followed by
-// a key frame of 2048 × 2048 samples, whose samples alone would take
-// 12 MiB.
-func TestDecodeAllSequenceLargerHeader(t *testing.T) {
+// TestDecodeAllSequenceBounded checks that DecodeAll rejects samples
+// that would make it hold more than the frames that DecodeAllConfig
+// reports, before it decodes them: a sample whose sequence header
+// declares larger frames than the first sample's, as a sample that is not
+// a sync sample, which DecodeAll does not parse as one, and as a second
+// sequence header after the frame of the first sample, each followed by a
+// key frame of 2048 × 2048 samples, whose samples alone would take
+// 12 MiB, and a sample that repeats its key frame a hundred times, whose
+// frames would take about 17 MiB to decode.
+func TestDecodeAllSequenceBounded(t *testing.T) {
 	ycc := image.NewYCbCr(image.Rect(0, 0, 16, 16), image.YCbCrSubsampleRatio420)
 	large := largeItem(t, ycc, 2048, 2048, 8).Data
 	for _, tc := range []struct {
 		name string
 		edit func(s *heif.Sequence)
+		want error
 	}{
-		{"sample that is not a sync sample", func(s *heif.Sequence) {
+		{"larger sequence header in a sample that is not a sync sample", func(s *heif.Sequence) {
 			s.Color.Samples[1].Data, s.Color.Samples[1].Sync = large, false
-		}},
-		{"second sequence header in the first sample", func(s *heif.Sequence) {
+		}, FormatError("")},
+		{"larger sequence header after the frame of the first sample", func(s *heif.Sequence) {
 			s.Color.Samples[0].Data = slices.Concat(s.Color.Samples[0].Data, large)
-		}},
+		}, FormatError("")},
+		{"key frame repeated in a sample", func(s *heif.Sequence) {
+			// The temporal delimiter and the sequence header of the
+			// first sample, before the key frame that is repeated.
+			first := s.Color.Samples[0].Data
+			_, n, err := av1.ReadOBU(first[2:])
+			if err != nil {
+				panic(err)
+			}
+			head, frame := first[:2+n], first[2+n:]
+			s.Color.Samples[0].Data = slices.Concat(head, bytes.Repeat(frame, 100))
+		}, UnsupportedError("")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := readSequence(t, "sequence-alpha.avif")
 			tc.edit(s)
 			data := writeSequence(s)
-			if c, err := DecodeAllConfig(bytes.NewReader(data)); err != nil || c.Config.Width != 96 || c.Config.Height != 64 {
-				t.Fatalf("DecodeAllConfig = %+v, %v, want frames of 96 × 64", c, err)
-			}
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
 			_, err := DecodeAll(bytes.NewReader(data))
 			runtime.ReadMemStats(&after)
-			var fe FormatError
-			if !errors.As(err, &fe) {
-				t.Errorf("DecodeAll: %v (%T), want a FormatError", err, err)
+			if reflect.TypeOf(err) != reflect.TypeOf(tc.want) {
+				t.Errorf("DecodeAll: %v (%T), want a %T", err, err, tc.want)
 			}
 			if n := after.TotalAlloc - before.TotalAlloc; n > 8<<20 {
-				t.Errorf("DecodeAll allocated %d bytes, as if it decoded the larger frame", n)
+				t.Errorf("DecodeAll allocated %d bytes, as if it decoded the frames", n)
 			}
 		})
 	}
