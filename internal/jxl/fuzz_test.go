@@ -22,6 +22,7 @@ package jxl
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"image"
 	"image/color"
@@ -121,8 +122,11 @@ func FuzzParseFrame(f *testing.F) {
 				t.Fatalf("%d sections, want %d", len(fr.Sections), n)
 			}
 			// The sections follow one another in some order, which a
-			// permutation sets.
-			sorted := slices.SortedFunc(slices.Values(fr.Sections), func(a, b Section) int { return a.Start - b.Start })
+			// permutation sets. A section can be empty, and so start where
+			// the next one does: ordering by End as well puts it first.
+			sorted := slices.SortedFunc(slices.Values(fr.Sections), func(a, b Section) int {
+				return cmp.Or(a.Start-b.Start, a.End-b.End)
+			})
 			at := sorted[0].Start
 			if at <= offset {
 				t.Fatalf("sections start at %d, the frame at %d", at, offset)

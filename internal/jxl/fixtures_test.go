@@ -22,6 +22,7 @@ package jxl
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -312,8 +313,12 @@ func TestFixtures(t *testing.T) {
 					f.Header.Type, f.Header.Encoding, f.Header.Upsampling, len(f.Sections), fx.encoding, fx.upsampling, fx.sections)
 			}
 			// The sections lie one after another in some order, which is
-			// that of the table of contents unless it is permuted.
-			sorted := slices.SortedFunc(slices.Values(f.Sections), func(a, b Section) int { return a.Start - b.Start })
+			// that of the table of contents unless it is permuted. An
+			// empty section starts where the next one does, so End orders
+			// the two.
+			sorted := slices.SortedFunc(slices.Values(f.Sections), func(a, b Section) int {
+				return cmp.Or(a.Start-b.Start, a.End-b.End)
+			})
 			if slices.Equal(sorted, f.Sections) == fx.reordered {
 				t.Errorf("sections %v, reordered %v", f.Sections, fx.reordered)
 			}
