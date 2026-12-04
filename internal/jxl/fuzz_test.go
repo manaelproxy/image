@@ -894,7 +894,7 @@ func FuzzWriteICC(f *testing.F) {
 			return
 		}
 		r := newBitReader(w.b)
-		if got := readICC(r); r.err != nil || !bytes.Equal(got, profile) {
+		if got := readICC(r, maxICCSize); r.err != nil || !bytes.Equal(got, profile) {
 			t.Fatalf("read back with error %v", r.err)
 		}
 	})

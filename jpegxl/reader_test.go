@@ -1,0 +1,644 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package jpegxl
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"io"
+	"slices"
+	"strings"
+	"testing"
+
+	"manael.org/x/image/internal/jxl"
+	"manael.org/x/image/internal/jxlcontainer"
+)
+
+// baseHeaders returns the headers that the encoder writes for an RGB
+// image of w × h pixels with an alpha channel, in 8 bits, for a test to
+// change before it codes channels with modularFile.
+func baseHeaders(tb testing.TB, w, h int) *jxl.Headers {
+	tb.Helper()
+	m := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for i := range m.Pix {
+		m.Pix[i] = uint8(i)
+	}
+	codestream, level, err := jxl.EncodeImageCodestream(m, nil, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	hd, err := jxl.ParseHeaders(codestream, level)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	hd.ICC = nil
+	return hd
+}
+
+// modularFile returns a file of the headers hd and a lossless Modular
+// frame of the samples of chans, each of the size of the image, in a
+// container when the codestream needs level 10.
+func modularFile(tb testing.TB, hd *jxl.Headers, chans [][]int32) []byte {
+	tb.Helper()
+	cs := make([]jxl.Channel, len(chans))
+	for i, pix := range chans {
+		cs[i] = jxl.Channel{Width: int(hd.Size.Width), Height: int(hd.Size.Height), Pix: slices.Clone(pix)}
+	}
+	codestream, level, err := jxl.EncodeModular(hd, cs, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if level == 5 {
+		return codestream
+	}
+	var buf bytes.Buffer
+	if err := jxlcontainer.Write(&buf, codestream, &jxlcontainer.WriteOptions{Level: level}); err != nil {
+		tb.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// extraChannel returns the description of an extra channel of type typ
+// and bits bits, associated with the colour if it is an alpha channel and
+// associated is set, with the defaults of the other fields that the
+// encoder writes for alpha.
+func extraChannel(tb testing.TB, typ jxl.ExtraChannelType, bits uint32, associated bool) jxl.ExtraChannelInfo {
+	e := baseHeaders(tb, 1, 1).Metadata.ExtraChannels[0]
+	e.Type, e.BitDepth.BitsPerSample, e.AlphaAssociated = typ, bits, associated
+	return e
+}
+
+// ramp returns n samples that run through the values of the bit depth
+// bits, from offset on.
+func ramp(n int, bits uint32, offset int) []int32 {
+	p := make([]int32, n)
+	for i := range p {
+		p[i] = int32((i*37 + offset) % (1 << bits))
+	}
+	return p
+}
+
+// scaled returns sample v of a bit depth of bits scaled to 8 bits, or to
+// 16 if deep is set, rounded to the nearest, computed in floating point
+// as a check of the integer arithmetic of scale.of.
+func scaled(v int32, bits uint32, deep bool) uint32 {
+	out := 255.0
+	if deep {
+		out = 65535
+	}
+	return uint32(float64(v)*out/float64(int(1)<<bits-1) + 0.5)
+}
+
+// TestDecodeSamples codes images of each layout that Decode returns, and
+// of bit depths from 1 to 16, with the Modular encoder, and checks the
+// colour model, the type and every sample of the image that Decode
+// returns, and that DecodeConfig and DecodeAll agree with it.
+func TestDecodeSamples(t *testing.T) {
+	const w, h = 7, 5
+	n := w * h
+	alpha := func(bits uint32, associated bool) jxl.ExtraChannelInfo {
+		return extraChannel(t, jxl.Alpha, bits, associated)
+	}
+	other := extraChannel(t, jxl.Depth, 12, false)
+	for _, c := range []struct {
+		name      string
+		gray      bool
+		bits      uint32
+		extra     []jxl.ExtraChannelInfo
+		wantModel color.Model
+		wantType  string
+	}{
+		{"gray-8", true, 8, nil, color.GrayModel, "*image.Gray"},
+		{"gray-1", true, 1, nil, color.GrayModel, "*image.Gray"},
+		{"gray-5", true, 5, nil, color.GrayModel, "*image.Gray"},
+		{"gray-12", true, 12, nil, color.Gray16Model, "*image.Gray16"},
+		{"gray-16", true, 16, nil, color.Gray16Model, "*image.Gray16"},
+		{"rgb-8", false, 8, nil, color.RGBAModel, "*image.RGBA"},
+		{"rgb-10", false, 10, nil, color.RGBA64Model, "*image.RGBA64"},
+		{"rgb-16", false, 16, nil, color.RGBA64Model, "*image.RGBA64"},
+		{"rgba-8", false, 8, []jxl.ExtraChannelInfo{alpha(8, false)}, color.NRGBAModel, "*image.NRGBA"},
+		{"rgba-3", false, 3, []jxl.ExtraChannelInfo{alpha(3, false)}, color.NRGBAModel, "*image.NRGBA"},
+		{"rgba-16", false, 16, []jxl.ExtraChannelInfo{alpha(16, false)}, color.NRGBA64Model, "*image.NRGBA64"},
+		{"rgba-8-alpha-12", false, 8, []jxl.ExtraChannelInfo{alpha(12, false)}, color.NRGBA64Model, "*image.NRGBA64"},
+		{"rgba-associated", false, 8, []jxl.ExtraChannelInfo{alpha(8, true)}, color.RGBAModel, "*image.RGBA"},
+		{"rgba-associated-16", false, 16, []jxl.ExtraChannelInfo{alpha(16, true)}, color.RGBA64Model, "*image.RGBA64"},
+		{"gray-alpha", true, 8, []jxl.ExtraChannelInfo{alpha(8, false)}, color.NRGBAModel, "*image.NRGBA"},
+		{"gray-alpha-associated-16", true, 16, []jxl.ExtraChannelInfo{alpha(16, true)}, color.RGBA64Model, "*image.RGBA64"},
+		// The first alpha channel is the alpha of the image, and other
+		// extra channels are left out.
+		{"depth-alpha-alpha", false, 8, []jxl.ExtraChannelInfo{other, alpha(8, false), alpha(4, false)}, color.NRGBAModel, "*image.NRGBA"},
+		{"gray-depth", true, 8, []jxl.ExtraChannelInfo{other}, color.GrayModel, "*image.Gray"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hd := baseHeaders(t, w, h)
+			md := &hd.Metadata
+			md.BitDepth.BitsPerSample = c.bits
+			md.ExtraChannels = c.extra
+			numColor := 3
+			if c.gray {
+				md.Color.ColorSpace = jxl.Gray
+				numColor = 1
+			}
+			var chans [][]int32
+			for i := range numColor {
+				chans = append(chans, ramp(n, c.bits, 11*i))
+			}
+			alphaIndex := -1
+			for i, e := range c.extra {
+				// Associated alpha is at least the colour, which the
+				// samples of the ramp of alpha, the largest, are not;
+				// Decode clamps the colour to it.
+				chans = append(chans, ramp(n, e.BitDepth.BitsPerSample, 5+i))
+				if e.Type == jxl.Alpha && alphaIndex < 0 {
+					alphaIndex = numColor + i
+				}
+			}
+			data := modularFile(t, hd, chans)
+
+			m, err := Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprintf("%T", m); got != c.wantType || m.ColorModel() != c.wantModel {
+				t.Fatalf("Decode returned %s, want %s", got, c.wantType)
+			}
+			if m.Bounds() != image.Rect(0, 0, w, h) {
+				t.Fatalf("bounds %v", m.Bounds())
+			}
+			cfg, err := DecodeConfig(bytes.NewReader(data))
+			if err != nil || cfg.ColorModel != c.wantModel || cfg.Width != w || cfg.Height != h {
+				t.Errorf("DecodeConfig = %+v, %v", cfg, err)
+			}
+			a, err := DecodeAll(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.Config != cfg || a.LoopCount != 1 || len(a.Frames) != 1 || a.Frames[0].Duration != 0 ||
+				!sameSamples(a.Frames[0].Image, m) || a.ICCProfile != nil || a.Exif != nil || a.XMP != nil {
+				t.Errorf("DecodeAll = %+v, which differs from Decode and DecodeConfig", a)
+			}
+
+			deep := c.wantModel == color.Gray16Model || c.wantModel == color.RGBA64Model || c.wantModel == color.NRGBA64Model
+			associated := c.wantModel == color.RGBAModel && alphaIndex >= 0 || c.wantModel == color.RGBA64Model && alphaIndex >= 0
+			for y := range h {
+				for x := range w {
+					i := y*w + x
+					var want [4]uint32
+					for k := range 3 {
+						want[k] = scaled(chans[min(k, numColor-1)][i], c.bits, deep)
+					}
+					want[3] = 255
+					if deep {
+						want[3] = 65535
+					}
+					if alphaIndex >= 0 {
+						want[3] = scaled(chans[alphaIndex][i], c.extra[alphaIndex-numColor].BitDepth.BitsPerSample, deep)
+					}
+					if associated {
+						for k := range 3 {
+							want[k] = min(want[k], want[3])
+						}
+					}
+					if got := samples(m, x, y); got != want {
+						t.Fatalf("pixel (%d, %d) = %v, want %v", x, y, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// samples returns the samples of the pixel at (x, y) of m, as m's type
+// holds them: red, green, blue and alpha, grey in each of the first three
+// and alpha at the most for a greyscale image.
+func samples(m image.Image, x, y int) [4]uint32 {
+	switch m := m.(type) {
+	case *image.Gray:
+		v := uint32(m.GrayAt(x, y).Y)
+		return [4]uint32{v, v, v, 0xff}
+	case *image.Gray16:
+		v := uint32(m.Gray16At(x, y).Y)
+		return [4]uint32{v, v, v, 0xffff}
+	case *image.RGBA:
+		c := m.RGBAAt(x, y)
+		return [4]uint32{uint32(c.R), uint32(c.G), uint32(c.B), uint32(c.A)}
+	case *image.NRGBA:
+		c := m.NRGBAAt(x, y)
+		return [4]uint32{uint32(c.R), uint32(c.G), uint32(c.B), uint32(c.A)}
+	case *image.RGBA64:
+		c := m.RGBA64At(x, y)
+		return [4]uint32{uint32(c.R), uint32(c.G), uint32(c.B), uint32(c.A)}
+	case *image.NRGBA64:
+		c := m.NRGBA64At(x, y)
+		return [4]uint32{uint32(c.R), uint32(c.G), uint32(c.B), uint32(c.A)}
+	}
+	panic(fmt.Sprintf("image of type %T", m))
+}
+
+// sameSamples reports whether a and b are of the same type and bounds and
+// hold the same samples.
+func sameSamples(a, b image.Image) bool {
+	if fmt.Sprintf("%T", a) != fmt.Sprintf("%T", b) || a.Bounds() != b.Bounds() {
+		return false
+	}
+	r := a.Bounds()
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			if samples(a, x, y) != samples(b, x, y) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// TestScale checks scale.of against the rounding of v / (2^bits − 1)
+// times the largest sample of 8 or 16 bits, for every sample of each bit
+// depth.
+func TestScale(t *testing.T) {
+	for bits := uint32(1); bits <= 16; bits++ {
+		for _, deep := range []bool{false, true} {
+			if bits > 8 && !deep {
+				continue
+			}
+			s := newScale(bits, deep)
+			for v := range 1 << bits {
+				if got, want := s.of(uint16(v)), scaled(int32(v), bits, deep); got != want {
+					t.Fatalf("%d bits to deep %v: %d gives %d, want %d", bits, deep, v, got, want)
+				}
+			}
+		}
+	}
+}
+
+// TestDecodeUnsupported checks that Decode, DecodeConfig and DecodeAll
+// return the same UnsupportedError for an image whose samples the
+// package does not return, before they decode a frame.
+func TestDecodeUnsupported(t *testing.T) {
+	const w, h = 4, 3
+	for _, c := range []struct {
+		name string
+		set  func(*jxl.Headers)
+		want string
+	}{
+		{"spot", func(hd *jxl.Headers) {
+			hd.Metadata.ExtraChannels[0].Type = jxl.SpotColor
+			hd.Metadata.ExtraChannels[0].SpotColor = [4]float32{1, 0, 0, 1}
+		}, "spot colour channel"},
+		{"black", func(hd *jxl.Headers) { hd.Metadata.ExtraChannels[0].Type = jxl.Black }, "black channel of CMYK"},
+		{"pq", func(hd *jxl.Headers) { hd.Metadata.Color.TransferFunction = jxl.PQ }, "PQ or HLG transfer function"},
+		{"hlg", func(hd *jxl.Headers) { hd.Metadata.Color.TransferFunction = jxl.HLG }, "PQ or HLG transfer function"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hd := baseHeaders(t, w, h)
+			c.set(hd)
+			chans := [][]int32{ramp(w*h, 8, 0), ramp(w*h, 8, 1), ramp(w*h, 8, 2), ramp(w*h, 8, 3)}
+			data := modularFile(t, hd, chans)
+			want := UnsupportedError(c.want)
+			if _, err := Decode(bytes.NewReader(data)); err != want {
+				t.Errorf("Decode: %v, want %v", err, want)
+			}
+			if _, err := DecodeConfig(bytes.NewReader(data)); err != want {
+				t.Errorf("DecodeConfig: %v, want %v", err, want)
+			}
+			if _, err := DecodeAll(bytes.NewReader(data)); err != want {
+				t.Errorf("DecodeAll: %v, want %v", err, want)
+			}
+		})
+	}
+}
+
+// TestLayoutUnsupported checks the headers that layoutOf rejects that the
+// encoder does not write.
+func TestLayoutUnsupported(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		set  func(*jxl.Headers)
+		want string
+	}{
+		{"animation", func(hd *jxl.Headers) { hd.Metadata.Animation = &jxl.AnimationHeader{} }, "animation"},
+		{"float", func(hd *jxl.Headers) {
+			hd.Metadata.BitDepth = jxl.BitDepth{FloatingPoint: true, BitsPerSample: 32, ExponentBits: 8}
+		}, "floating-point colour samples"},
+		{"24-bit", func(hd *jxl.Headers) { hd.Metadata.BitDepth.BitsPerSample = 24 }, "colour samples of 24 bits"},
+		{"float-alpha", func(hd *jxl.Headers) {
+			hd.Metadata.ExtraChannels[0].BitDepth = jxl.BitDepth{FloatingPoint: true, BitsPerSample: 16, ExponentBits: 5}
+		}, "floating-point alpha samples"},
+		{"unknown", func(hd *jxl.Headers) {
+			hd.Metadata.Color.ColorSpace = jxl.UnknownColorSpace
+		}, "colour space other than RGB and greyscale"},
+		{"xyb-colour-space", func(hd *jxl.Headers) {
+			hd.Metadata.Color.ColorSpace = jxl.XYB
+		}, "colour space other than RGB and greyscale"},
+		{"xyb-icc", func(hd *jxl.Headers) {
+			hd.Metadata.XYBEncoded = true
+			hd.Metadata.Color.WantICC = true
+		}, "XYB image of an ICC profile"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hd := baseHeaders(t, 4, 3)
+			c.set(hd)
+			if _, err := layoutOf(hd); err != UnsupportedError(c.want) {
+				t.Errorf("layoutOf: %v, want an UnsupportedError for %s", err, c.want)
+			}
+		})
+	}
+	if _, err := layoutOf(baseHeaders(t, 4, 3)); err != nil {
+		t.Errorf("layoutOf: %v for the headers of the encoder", err)
+	}
+}
+
+// TestDecodeMalformed checks that every prefix of a file, naked and in a
+// container, and the file with each byte changed, returns from Decode,
+// DecodeConfig and DecodeAll an error of the kinds that they document,
+// or an image, without a panic.
+func TestDecodeMalformed(t *testing.T) {
+	m := image.NewNRGBA(image.Rect(0, 0, 9, 7))
+	for i := range m.Pix {
+		m.Pix[i] = uint8(i * 13)
+	}
+	files := map[string]*Options{
+		"lossy":     nil,
+		"lossless":  {Lossless: true},
+		"container": {Lossless: true, ICCProfile: []byte("profile"), Exif: []byte("II*\x00exif"), XMP: []byte("<x/>")},
+	}
+	for name, o := range files {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := Encode(&buf, m, o); err != nil {
+				t.Fatal(err)
+			}
+			data := buf.Bytes()
+			for n := range len(data) {
+				for _, d := range [][]byte{data[:n], flip(data, n)} {
+					for fn, err := range decodeErrors(d) {
+						if err != nil && !documented(err) {
+							t.Fatalf("%s of %d bytes: %v", fn, n, err)
+						}
+					}
+				}
+				// DecodeConfig reads only the headers, which a prefix
+				// may hold.
+				for fn, err := range decodeErrors(data[:n]) {
+					if err == nil && fn != "DecodeConfig" {
+						t.Fatalf("%s of the first %d bytes of %d returned no error", fn, n, len(data))
+					}
+				}
+			}
+		})
+	}
+}
+
+// flip returns a copy of data with byte i inverted.
+func flip(data []byte, i int) []byte {
+	d := slices.Clone(data)
+	d[i] ^= 0xff
+	return d
+}
+
+// decodeErrors returns the errors of Decode, DecodeConfig and DecodeAll
+// on data.
+func decodeErrors(data []byte) map[string]error {
+	_, de := Decode(bytes.NewReader(data))
+	_, ce := DecodeConfig(bytes.NewReader(data))
+	_, ae := DecodeAll(bytes.NewReader(data))
+	return map[string]error{"Decode": de, "DecodeConfig": ce, "DecodeAll": ae}
+}
+
+// documented reports whether err is of a kind that the decoders
+// document: a FormatError, an UnsupportedError or io.ErrUnexpectedEOF.
+func documented(err error) bool {
+	var (
+		fe FormatError
+		ue UnsupportedError
+	)
+	return errors.As(err, &fe) || errors.As(err, &ue) || err == io.ErrUnexpectedEOF
+}
+
+// errReader returns its error after the bytes of r.
+type errReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err == io.EOF {
+		return n, e.err
+	}
+	return n, err
+}
+
+// TestDecodeReaderError checks that the decoders return an error of the
+// reader as it is.
+func TestDecodeReaderError(t *testing.T) {
+	var buf bytes.Buffer
+	if err := Encode(&buf, image.NewGray(image.Rect(0, 0, 3, 3)), nil); err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("reader error")
+	for _, n := range []int{0, 1, 5, buf.Len()} {
+		r := func() io.Reader { return &errReader{bytes.NewReader(buf.Bytes()[:n]), want} }
+		if _, err := Decode(r()); err != want {
+			t.Errorf("Decode after %d bytes: %v", n, err)
+		}
+		if _, err := DecodeAll(r()); err != want {
+			t.Errorf("DecodeAll after %d bytes: %v", n, err)
+		}
+		if _, err := DecodeConfig(r()); n < buf.Len() && err != want {
+			t.Errorf("DecodeConfig after %d bytes: %v", n, err)
+		}
+	}
+}
+
+// TestDecodeConfigReadsHeaders checks that DecodeConfig reads no more of
+// a file than the headers need, besides what it reads at a time: the
+// first part of a large file and of one whose ICC profile ends past it.
+func TestDecodeConfigReadsHeaders(t *testing.T) {
+	m := image.NewNRGBA(image.Rect(0, 0, 300, 200))
+	for i := range m.Pix {
+		m.Pix[i] = uint8(i * 7 % 251)
+	}
+	profile := bytes.Repeat([]byte("a profile of several kilobytes "), 300)
+	for _, o := range []*Options{{Lossless: true}, {Lossless: true, ICCProfile: profile}} {
+		var buf bytes.Buffer
+		if err := Encode(&buf, m, o); err != nil {
+			t.Fatal(err)
+		}
+		r := bytes.NewReader(buf.Bytes())
+		c, err := DecodeConfig(r)
+		if err != nil || c.Width != 300 || c.Height != 200 {
+			t.Fatalf("DecodeConfig = %+v, %v", c, err)
+		}
+		read := buf.Len() - r.Len()
+		if read >= buf.Len() || read > 2*(len(o.ICCProfile)+headerChunk) {
+			t.Errorf("DecodeConfig read %d bytes of %d", read, buf.Len())
+		}
+	}
+}
+
+// TestDecodeAllMetadata checks the Exif and XMP that DecodeAll returns
+// from the boxes of a file, and its errors for those it does not return.
+func TestDecodeAllMetadata(t *testing.T) {
+	var cs bytes.Buffer
+	if err := Encode(&cs, image.NewGray(image.Rect(0, 0, 2, 2)), &Options{Lossless: true}); err != nil {
+		t.Fatal(err)
+	}
+	codestream := cs.Bytes()
+	box := func(typ string, data string) jxlcontainer.Box {
+		return jxlcontainer.Box{Type: jxlcontainer.BoxType([]byte(typ)), Data: []byte(data)}
+	}
+	exif := "MM\x00*\x00\x00\x00\x08"
+	for _, c := range []struct {
+		name      string
+		boxes     []jxlcontainer.Box
+		exif, xmp string
+		err       error
+	}{
+		{"none", nil, "", "", nil},
+		{"exif-xmp", []jxlcontainer.Box{box("Exif", "\x00\x00\x00\x00"+exif), box("xml ", "<x/>")}, exif, "<x/>", nil},
+		// The offset skips what comes before the TIFF header, such as
+		// the identifier that JPEG puts before Exif.
+		{"exif-offset", []jxlcontainer.Box{box("Exif", "\x00\x00\x00\x06Exif\x00\x00"+exif)}, exif, "", nil},
+		{"first", []jxlcontainer.Box{box("xml ", "<a/>"), box("Exif", "\x00\x00\x00\x00II*\x00"), box("xml ", "<b/>"), box("Exif", "\x00\x00\x00\x00"+exif)}, "II*\x00", "<a/>", nil},
+		{"empty", []jxlcontainer.Box{box("Exif", "\x00\x00\x00\x00"), box("xml ", "")}, "", "", nil},
+		{"other-boxes", []jxlcontainer.Box{box("jumb", "x"), box("brob", "jumbxx"), box("abcd", "")}, "", "", nil},
+		{"exif-short", []jxlcontainer.Box{box("Exif", "\x00\x00\x00")}, "", "", FormatError("'Exif' box too short for its offset")},
+		{"exif-offset-past-end", []jxlcontainer.Box{box("Exif", "\x00\x00\x00\x05"+"abcd")}, "", "", FormatError("'Exif' box offset past its end")},
+		{"exif-offset-to-end", []jxlcontainer.Box{box("Exif", "\x00\x00\x00\x04"+"abcd")}, "", "", nil},
+		{"brob-exif", []jxlcontainer.Box{box("brob", "Exif\x00")}, "", "", UnsupportedError("Brotli-compressed 'Exif' box")},
+		{"brob-xml", []jxlcontainer.Box{box("brob", "xml \x00")}, "", "", UnsupportedError("Brotli-compressed 'xml ' box")},
+		// Only the first box of a kind is read.
+		{"brob-after", []jxlcontainer.Box{box("Exif", "\x00\x00\x00\x00"+exif), box("brob", "Exif\x00")}, exif, "", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := jxlcontainer.Write(&buf, codestream, &jxlcontainer.WriteOptions{Boxes: c.boxes}); err != nil {
+				t.Fatal(err)
+			}
+			a, err := DecodeAll(bytes.NewReader(buf.Bytes()))
+			if err != c.err {
+				t.Fatalf("DecodeAll: %v, want %v", err, c.err)
+			}
+			if _, derr := Decode(bytes.NewReader(buf.Bytes())); derr != nil {
+				t.Errorf("Decode: %v", derr)
+			}
+			if err != nil {
+				return
+			}
+			if string(a.Exif) != c.exif || (a.Exif == nil) != (c.exif == "") || string(a.XMP) != c.xmp || (a.XMP == nil) != (c.xmp == "") {
+				t.Errorf("Exif %q and XMP %q, want %q and %q", a.Exif, a.XMP, c.exif, c.xmp)
+			}
+		})
+	}
+}
+
+// TestDecodeAllMetadataSize checks that DecodeAll returns an
+// UnsupportedError for Exif or XMP of more than 16 MiB, and the metadata
+// of 16 MiB.
+func TestDecodeAllMetadataSize(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes files of 16 MiB")
+	}
+	var cs bytes.Buffer
+	if err := Encode(&cs, image.NewGray(image.Rect(0, 0, 2, 2)), &Options{Lossless: true}); err != nil {
+		t.Fatal(err)
+	}
+	exif := append([]byte("\x00\x00\x00\x00MM\x00*"), make([]byte, maxMetadataSize-4)...)
+	xmp := make([]byte, maxMetadataSize)
+	for _, c := range []struct {
+		name string
+		box  jxlcontainer.Box
+		err  error
+	}{
+		{"exif", jxlcontainer.Box{Type: jxlcontainer.TypeExif, Data: exif}, nil},
+		{"exif-large", jxlcontainer.Box{Type: jxlcontainer.TypeExif, Data: append(exif, 0)}, UnsupportedError("Exif of 16777217 bytes, more than 16 MiB")},
+		{"xmp", jxlcontainer.Box{Type: jxlcontainer.TypeXML, Data: xmp}, nil},
+		{"xmp-large", jxlcontainer.Box{Type: jxlcontainer.TypeXML, Data: append(xmp, 0)}, UnsupportedError("XMP of 16777217 bytes, more than 16 MiB")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := jxlcontainer.Write(&buf, cs.Bytes(), &jxlcontainer.WriteOptions{Boxes: []jxlcontainer.Box{c.box}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := DecodeAll(&buf); err != c.err {
+				t.Errorf("DecodeAll: %v, want %v", err, c.err)
+			}
+		})
+	}
+}
+
+// TestDecodeICCSize checks that the decoders return an UnsupportedError
+// for an ICC profile of more than 16 MiB, and DecodeAll the profile of
+// 16 MiB, which the encoder writes into the codestream.
+func TestDecodeICCSize(t *testing.T) {
+	if testing.Short() {
+		t.Skip("encodes ICC profiles of 16 MiB")
+	}
+	m := image.NewGray(image.Rect(0, 0, 2, 2))
+	for _, n := range []int{maxMetadataSize, maxMetadataSize + 1} {
+		profile := make([]byte, n)
+		codestream, level, err := jxl.EncodeImageCodestream(m, profile, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if err := jxlcontainer.Write(&buf, codestream, &jxlcontainer.WriteOptions{Level: level}); err != nil {
+			t.Fatal(err)
+		}
+		a, err := DecodeAll(bytes.NewReader(buf.Bytes()))
+		_, cerr := DecodeConfig(bytes.NewReader(buf.Bytes()))
+		if n == maxMetadataSize {
+			if err != nil || len(a.ICCProfile) != n || cerr != nil {
+				t.Errorf("DecodeAll of a profile of %d bytes: %v, DecodeConfig: %v", n, err, cerr)
+			}
+			continue
+		}
+		want := "ICC profile of 16777217 bytes, more than 16777216"
+		if err != UnsupportedError(want) || cerr != UnsupportedError(want) {
+			t.Errorf("DecodeAll: %v, DecodeConfig: %v, want an UnsupportedError for the profile", err, cerr)
+		}
+	}
+}
+
+// TestRegister checks that image.Decode and image.DecodeConfig read a
+// naked codestream and a file in the container format as "jxl".
+func TestRegister(t *testing.T) {
+	m := image.NewGray(image.Rect(0, 0, 3, 2))
+	for _, o := range []*Options{nil, {XMP: []byte("<x/>")}} {
+		var buf bytes.Buffer
+		if err := Encode(&buf, m, o); err != nil {
+			t.Fatal(err)
+		}
+		if _, format, err := image.Decode(bytes.NewReader(buf.Bytes())); err != nil || format != "jxl" {
+			t.Errorf("image.Decode: %q, %v", format, err)
+		}
+		if c, format, err := image.DecodeConfig(bytes.NewReader(buf.Bytes())); err != nil || format != "jxl" || c.Width != 3 {
+			t.Errorf("image.DecodeConfig: %+v, %q, %v", c, format, err)
+		}
+		if prefix := buf.String()[:2]; o != nil != strings.HasPrefix(buf.String(), containerSignature) || o == nil && prefix != codestreamSignature {
+			t.Errorf("file starts with %q", buf.Bytes()[:12])
+		}
+	}
+}

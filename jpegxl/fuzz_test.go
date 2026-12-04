@@ -1,0 +1,315 @@
+// Copyright (c) 2026 Yamagishi Kazutoshi <ykzts@desire.sh>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package jpegxl
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"io"
+	"testing"
+
+	"manael.org/x/image/internal/jxl"
+	"manael.org/x/image/internal/jxlcontainer"
+)
+
+// maxFuzzSamples bounds the pixels of the image and of each frame that
+// FuzzDecode decodes, as a caller with a budget bounds them, so that a
+// small file that declares a large image does not stall the fuzzer.
+const maxFuzzSamples = 1 << 18
+
+// withinFuzzBudget reports whether the image of data and each of its
+// frames that Decode reads have at most maxFuzzSamples pixels. It parses
+// the frames with internal/jxl, since a frame may be larger than the
+// image that DecodeConfig reports.
+func withinFuzzBudget(data []byte) bool {
+	z, err := jxlcontainer.NewReader(bytes.NewReader(data), false)
+	if err != nil {
+		return true
+	}
+	codestream, err := io.ReadAll(z)
+	if err != nil {
+		return true
+	}
+	h, err := jxl.ParseHeaders(codestream, z.Level())
+	if err != nil {
+		return true
+	}
+	if uint64(h.Size.Width)*uint64(h.Size.Height) > maxFuzzSamples {
+		return false
+	}
+	for offset := h.Len; ; {
+		fr, err := jxl.ParseFrame(codestream, offset, h, z.Level())
+		if err != nil {
+			return true
+		}
+		if d := &fr.Dimensions; uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight) > maxFuzzSamples {
+			return false
+		}
+		if fr.Header.IsLast && !fr.Preview {
+			return true
+		}
+		offset = fr.End
+	}
+}
+
+// fuzzSeeds returns files that Encode writes, of each layout that Decode
+// returns, lossy and lossless, with metadata, and with an orientation.
+func fuzzSeeds(tb testing.TB) [][]byte {
+	tb.Helper()
+	nrgba := image.NewNRGBA(image.Rect(0, 0, 13, 9))
+	for i := range nrgba.Pix {
+		nrgba.Pix[i] = uint8(i * 29)
+	}
+	rgba64 := image.NewRGBA64(image.Rect(0, 0, 9, 5))
+	for i := range rgba64.Pix {
+		rgba64.Pix[i] = uint8(i * 31)
+	}
+	for i := 0; i < len(rgba64.Pix); i += 8 {
+		rgba64.Pix[i+6] = 0xff
+	}
+	gray := image.NewGray(image.Rect(0, 0, 11, 6))
+	for i := range gray.Pix {
+		gray.Pix[i] = uint8(i * 17)
+	}
+	var seeds [][]byte
+	for _, m := range []image.Image{nrgba, rgba64, gray} {
+		for _, o := range []*Options{nil, {Lossless: true}, {Lossless: true, ICCProfile: []byte("icc"), Exif: []byte("II*\x00"), XMP: []byte("<x/>")}} {
+			var buf bytes.Buffer
+			if err := Encode(&buf, m, o); err != nil {
+				tb.Fatal(err)
+			}
+			seeds = append(seeds, buf.Bytes())
+		}
+	}
+	hd := baseHeaders(tb, 3, 2)
+	hd.Metadata.Orientation = 6
+	seeds = append(seeds, modularFile(tb, hd, [][]int32{{1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}, {0, 0, 0, 0, 0, 0}, {255, 0, 255, 0, 255, 0}}))
+	return seeds
+}
+
+// FuzzDecode checks that Decode, DecodeConfig and DecodeAll return only
+// the errors that they document, without a panic, for any input; that
+// Decode fails where DecodeConfig does, since it reads the same headers;
+// and that whenever Decode returns an image, DecodeConfig reports its
+// colour model and size, and DecodeAll returns it unless the metadata
+// makes it fail.
+func FuzzDecode(f *testing.F) {
+	for _, s := range fuzzSeeds(f) {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if !withinFuzzBudget(data) {
+			return
+		}
+		c, cerr := DecodeConfig(bytes.NewReader(data))
+		m, err := Decode(bytes.NewReader(data))
+		a, aerr := DecodeAll(bytes.NewReader(data))
+		for fn, e := range map[string]error{"DecodeConfig": cerr, "Decode": err, "DecodeAll": aerr} {
+			if e != nil && !documented(e) {
+				t.Fatalf("%s returned %v", fn, e)
+			}
+		}
+		if cerr != nil && err == nil {
+			t.Fatalf("Decode returned an image, but DecodeConfig %v", cerr)
+		}
+		if err != nil {
+			if aerr == nil {
+				t.Fatalf("DecodeAll returned an image, but Decode %v", err)
+			}
+			return
+		}
+		if b := m.Bounds(); b.Min != (image.Point{}) || b.Dx() != c.Width || b.Dy() != c.Height || m.ColorModel() != c.ColorModel {
+			t.Fatalf("%T of bounds %v, but DecodeConfig %d × %d with %v", m, b, c.Width, c.Height, c.ColorModel)
+		}
+		if aerr != nil {
+			var fe FormatError
+			var ue UnsupportedError
+			if !errors.As(aerr, &fe) && !errors.As(aerr, &ue) {
+				t.Fatalf("DecodeAll returned %v for a file that Decode reads", aerr)
+			}
+			return
+		}
+		if a.Config != c || len(a.Frames) != 1 || !sameSamples(a.Frames[0].Image, m) {
+			t.Fatalf("DecodeAll returned %+v, unlike Decode and DecodeConfig", a)
+		}
+	})
+}
+
+// fuzzImage returns an image of kind kind%9, w pixels wide and as tall as
+// pix fills, at least 1, with its bounds at (x0, y0), its samples taken
+// from pix in turn.
+func fuzzImage(kind uint8, w, x0, y0 int, pix []byte) image.Image {
+	bpp := []int{1, 2, 4, 8, 4, 8, 1, 3, 4}[kind%9]
+	h := max(1, min(len(pix)/(bpp*w), 32))
+	r := image.Rect(x0, y0, x0+w, y0+h)
+	next := func(i int) uint8 {
+		if len(pix) == 0 {
+			return uint8(i)
+		}
+		return pix[i%len(pix)]
+	}
+	var buf []uint8
+	var m image.Image
+	switch kind % 9 {
+	case 0:
+		g := image.NewGray(r)
+		buf, m = g.Pix, g
+	case 1:
+		g := image.NewGray16(r)
+		buf, m = g.Pix, g
+	case 2:
+		g := image.NewRGBA(r)
+		buf, m = g.Pix, g
+	case 3:
+		g := image.NewRGBA64(r)
+		buf, m = g.Pix, g
+	case 4:
+		g := image.NewNRGBA(r)
+		buf, m = g.Pix, g
+	case 5:
+		g := image.NewNRGBA64(r)
+		buf, m = g.Pix, g
+	case 6:
+		g := image.NewPaletted(r, color.Palette{color.NRGBA{1, 2, 3, 0}, color.NRGBA{200, 100, 50, 128}, color.Gray{77}, color.RGBA{10, 20, 30, 40}})
+		for i := range g.Pix {
+			g.Pix[i] = next(i) % 4
+		}
+		return g
+	case 7:
+		g := image.NewYCbCr(r, image.YCbCrSubsampleRatio420)
+		for _, p := range [][]uint8{g.Y, g.Cb, g.Cr} {
+			for i := range p {
+				p[i] = next(i)
+			}
+		}
+		return g
+	default:
+		g := image.NewNYCbCrA(r, image.YCbCrSubsampleRatio444)
+		for i, p := range [][]uint8{g.Y, g.Cb, g.Cr, g.A} {
+			for j := range p {
+				p[j] = next(i + j)
+			}
+		}
+		return g
+	}
+	for i := range buf {
+		buf[i] = next(i)
+	}
+	// Premultiplied colour is at most its alpha.
+	switch g := m.(type) {
+	case *image.RGBA:
+		for i := 0; i < len(g.Pix); i += 4 {
+			for k := range 3 {
+				g.Pix[i+k] = min(g.Pix[i+k], g.Pix[i+3])
+			}
+		}
+	case *image.RGBA64:
+		for i := 0; i < len(g.Pix); i += 8 {
+			a := uint16(g.Pix[i+6])<<8 | uint16(g.Pix[i+7])
+			for k := 0; k < 6; k += 2 {
+				v := min(uint16(g.Pix[i+k])<<8|uint16(g.Pix[i+k+1]), a)
+				g.Pix[i+k], g.Pix[i+k+1] = uint8(v>>8), uint8(v)
+			}
+		}
+	}
+	return m
+}
+
+// FuzzEncode checks that Encode writes any image of each type, size and
+// bounds, with any options, or returns the error that it documents for
+// them, and that DecodeAll returns its metadata and its pixels: exactly
+// for a lossless file, and with its alpha exactly for a lossy one.
+func FuzzEncode(f *testing.F) {
+	f.Add(uint8(0), uint8(7), int8(0), int8(0), uint8(75), uint8(0), []byte{1, 2, 3}, []byte{}, []byte{}, []byte{})
+	for kind := range uint8(9) {
+		f.Add(kind, uint8(5+kind), int8(kind)-4, int8(3), uint8(10*kind), uint8(kind%2), bytes.Repeat([]byte{9, 200, 31, 0, 255, 77}, 20), []byte{}, []byte{}, []byte{})
+	}
+	f.Add(uint8(4), uint8(6), int8(1), int8(-1), uint8(90), uint8(1), []byte{1, 2, 3, 4, 5}, []byte("icc"), []byte("MM\x00*exif"), []byte("<x/>"))
+	f.Add(uint8(2), uint8(6), int8(0), int8(0), uint8(90), uint8(0), []byte{1, 2, 3, 4, 5}, []byte("icc"), []byte{}, []byte{})
+	f.Add(uint8(2), uint8(6), int8(0), int8(0), uint8(90), uint8(2), []byte{1, 2, 3, 4, 5}, []byte{}, []byte("Exif\x00\x00MM\x00*"), []byte{})
+	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, quality, flags uint8, pix, icc, exif, xmp []byte) {
+		m := fuzzImage(kind, int(width)%32+1, int(x0), int(y0), pix)
+		o := &Options{Quality: int(quality), Lossless: flags&1 != 0, ICCProfile: icc, Exif: exif, XMP: xmp}
+		if flags&2 != 0 {
+			o = nil
+			icc, exif, xmp = nil, nil, nil
+		}
+		var buf bytes.Buffer
+		err := Encode(&buf, m, o)
+		switch {
+		case len(exif) != 0 && !bytes.HasPrefix(exif, exifLittleEndian) && !bytes.HasPrefix(exif, exifBigEndian):
+			if _, ok := err.(FormatError); !ok {
+				t.Fatalf("Encode: %v for Exif without a byte-order mark", err)
+			}
+			return
+		case len(icc) != 0 && !o.Lossless:
+			if _, ok := err.(UnsupportedError); !ok {
+				t.Fatalf("Encode: %v for an ICC profile without Lossless", err)
+			}
+			return
+		case err != nil:
+			t.Fatalf("Encode: %v", err)
+		}
+		a, err := DecodeAll(&buf)
+		if err != nil {
+			t.Fatalf("DecodeAll: %v", err)
+		}
+		for _, md := range [][2][]byte{{a.ICCProfile, icc}, {a.Exif, exif}, {a.XMP, xmp}} {
+			if !bytes.Equal(md[0], md[1]) || (md[0] == nil) != (len(md[1]) == 0) {
+				t.Fatalf("DecodeAll returned metadata %q, want %q", md[0], md[1])
+			}
+		}
+		got := a.Frames[0].Image
+		if want := wantModel(m); got.ColorModel() != want {
+			t.Fatalf("colour model %v, want %v", got.ColorModel(), want)
+		}
+		b := m.Bounds()
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				want, have := m.At(x, y), got.At(x-b.Min.X, y-b.Min.Y)
+				_, _, _, wa := want.RGBA()
+				_, _, _, ha := have.RGBA()
+				if wa != ha {
+					t.Fatalf("alpha %d at (%d, %d), want %d", ha, x, y, wa)
+				}
+				if o == nil || !o.Lossless {
+					continue
+				}
+				if isStraight(m) {
+					if w, h := nrgba64(want), nrgba64(have); w != h {
+						t.Fatalf("pixel (%d, %d) is %v, want %v", x, y, h, w)
+					}
+				} else if fmt.Sprint(rgba(want)) != fmt.Sprint(rgba(have)) {
+					t.Fatalf("pixel (%d, %d) is %v, want %v", x, y, have, want)
+				}
+			}
+		}
+	})
+}
+
+// rgba returns the RGBA of c.
+func rgba(c color.Color) [4]uint32 {
+	r, g, b, a := c.RGBA()
+	return [4]uint32{r, g, b, a}
+}

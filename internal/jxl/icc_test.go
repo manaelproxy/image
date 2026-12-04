@@ -158,7 +158,7 @@ func TestUnpredictICC(t *testing.T) {
 func TestReadICCBounds(t *testing.T) {
 	read := func(w *bitWriter) error {
 		r := newBitReader(w.b)
-		readICC(r)
+		readICC(r, maxICCSize)
 		return r.err
 	}
 	var w bitWriter

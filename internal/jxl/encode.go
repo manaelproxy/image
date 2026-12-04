@@ -103,18 +103,34 @@ func EncodeModular(h *Headers, chans []Channel, opts *ModularOptions) ([]byte, i
 // than an int counts the bytes of, which only a 32-bit platform reaches
 // within that size, and the errors of EncodeModular and of w.
 func EncodeImage(w io.Writer, m image.Image, opts *ModularOptions) error {
-	if m == nil {
-		return errEmptyImage
-	}
-	h, chans, err := fromImage(m)
-	if err != nil {
-		return err
-	}
-	codestream, level, err := EncodeModular(h, chans, opts)
+	codestream, level, err := EncodeImageCodestream(m, nil, opts)
 	if err != nil {
 		return err
 	}
 	return writeFile(w, codestream, level)
+}
+
+// EncodeImageCodestream returns the codestream that EncodeImage writes of
+// m, and the level, 5 or 10, that it needs, with the ICC profile icc
+// embedded in it if icc is not empty (Sneyers et al. 2025, Section
+// 4.1.3). The colour encoding then wants an ICC profile, and the profile
+// gives the colour space of the samples, which are coded as they are.
+// With a profile, m is coded as greyscale only when its colour model is
+// color.GrayModel or color.Gray16Model, rather than whenever every pixel
+// is grey, so that the caller can tell which kind of profile the
+// colour encoding takes, as the colour space of the profile must be that
+// of the colour channels. The profile is not parsed: it is checked only
+// against the size of 1 to 2^28 bytes that the format codes. It returns
+// the errors of EncodeImage.
+func EncodeImageCodestream(m image.Image, icc []byte, opts *ModularOptions) ([]byte, int, error) {
+	if m == nil {
+		return nil, 0, errEmptyImage
+	}
+	h, chans, err := fromImage(m, icc)
+	if err != nil {
+		return nil, 0, err
+	}
+	return EncodeModular(h, chans, opts)
 }
 
 // DefaultQuality is the quality of EncodeLossyImage with nil options.
@@ -152,16 +168,27 @@ type LossyOptions struct {
 // pixels and for one beyond the size that level 5 allows or of more
 // samples than an int counts the bytes of, and those of w.
 func EncodeLossyImage(w io.Writer, m image.Image, opts *LossyOptions) error {
+	codestream, level, err := EncodeLossyImageCodestream(m, opts)
+	if err != nil {
+		return err
+	}
+	return writeFile(w, codestream, level)
+}
+
+// EncodeLossyImageCodestream returns the codestream that EncodeLossyImage
+// writes of m, and the level, 5 or 10, that it needs, with the errors of
+// EncodeLossyImage.
+func EncodeLossyImageCodestream(m image.Image, opts *LossyOptions) ([]byte, int, error) {
 	if m == nil {
-		return errEmptyImage
+		return nil, 0, errEmptyImage
 	}
 	quality := DefaultQuality
 	if opts != nil {
 		quality = min(max(opts.Quality, 1), 100)
 	}
-	h, chans, err := fromImage(m)
+	h, chans, err := fromImage(m, nil)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	md := &h.Metadata
 	numColor := numColorChannels(md)
@@ -176,9 +203,9 @@ func EncodeLossyImage(w io.Writer, m image.Image, opts *LossyOptions) error {
 	q, quant := qualityQuantizer(quality)
 	codestream, err := encodeXYBImage(h, &rgb, chans[numColor:], q, quant)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	return writeFile(w, codestream, encodedLevel(h))
+	return codestream, encodedLevel(h), nil
 }
 
 // writeFile writes to w the codestream of the given level: the bare

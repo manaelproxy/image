@@ -22,6 +22,7 @@ package jxl
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 )
 
@@ -48,7 +49,9 @@ const (
 )
 
 // readICC reads the stream of an embedded ICC profile and returns the
-// profile, or nil when it records an error.
+// profile, or nil when it records an error. A profile of more than
+// maxProfile bytes, at most maxICCSize, records an UnsupportedError once
+// the first bytes of the stream give its size.
 //
 // Its size, up to 2^28 bytes, is checked before anything is allocated
 // from it, and the bytes are kept as they are decoded, so that what is
@@ -56,7 +59,7 @@ const (
 // for no bits, so the number of bytes is also bounded, as libjxl's
 // ICCReader::Process bounds it, by 256 per byte of the stream, checked
 // every 2^16 bytes.
-func readICC(r *bitReader) []byte {
+func readICC(r *bitReader, maxProfile uint64) []byte {
 	start := r.pos
 	size := r.u64()
 	if r.err == nil && size > maxICCSize {
@@ -72,7 +75,7 @@ func readICC(r *bitReader) []byte {
 	d := newSymbolDecoder(r, code, 0)
 	enc := make([]byte, 0, min(size, 1<<10))
 	for i := range size {
-		if i == iccPreambleSize && size > iccPreambleSize && !checkICCPreamble(r, enc, size) {
+		if i == iccPreambleSize && size > iccPreambleSize && !checkICCPreamble(r, enc, size, maxProfile) {
 			return nil
 		}
 		if i > 0 && i%(1<<16) == 0 && i > (r.pos-start)*32 {
@@ -97,6 +100,12 @@ func readICC(r *bitReader) []byte {
 	profile, err := unpredictICC(enc)
 	if err != nil {
 		r.fail(err)
+		return nil
+	}
+	// A stream too short to have its sizes checked as they are decoded
+	// may still give a profile of more than maxProfile bytes.
+	if uint64(len(profile)) > maxProfile {
+		r.fail(UnsupportedError(fmt.Sprintf("ICC profile of %d bytes, more than %d", len(profile), maxProfile)))
 		return nil
 	}
 	return profile
@@ -149,8 +158,9 @@ const iccPreambleSize = 20
 // most 2^28 bytes and not more than 2^16 bytes smaller than the stream.
 // libjxl checks that the commands lie within the first 1024 bytes of the
 // stream at this point, or within the stream if it is shorter, and so
-// does this.
-func checkICCPreamble(r *bitReader, enc []byte, size uint64) bool {
+// does this. A profile of more than maxProfile bytes that is otherwise
+// valid records an UnsupportedError.
+func checkICCPreamble(r *bitReader, enc []byte, size, maxProfile uint64) bool {
 	s := iccStream{b: enc, end: len(enc)}
 	osize, ok1 := s.varint32()
 	csize, ok2 := s.varint32()
@@ -163,6 +173,8 @@ func checkICCPreamble(r *bitReader, enc []byte, size uint64) bool {
 		r.invalid("ICC profile of %d bytes from a stream of %d", osize, size)
 	case osize > maxICCSize:
 		r.invalid("ICC profile of %d bytes", osize)
+	case osize > maxProfile:
+		r.fail(UnsupportedError(fmt.Sprintf("ICC profile of %d bytes, more than %d", osize, maxProfile)))
 	}
 	return r.err == nil
 }

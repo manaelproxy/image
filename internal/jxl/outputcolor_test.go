@@ -220,6 +220,17 @@ func TestXYBOutput(t *testing.T) {
 			if _, err := newXYBOutput(h); err != UnsupportedError(tt.want) {
 				t.Fatalf("returned %v, want an UnsupportedError for %s", err, tt.want)
 			}
+			if err := CheckXYBOutput(h); err != UnsupportedError(tt.want) {
+				t.Errorf("CheckXYBOutput returned %v, want an UnsupportedError for %s", err, tt.want)
+			}
+			// An image that is not XYB encoded is not converted.
+			h.Metadata.XYBEncoded = false
+			if err := CheckXYBOutput(h); err != nil {
+				t.Errorf("CheckXYBOutput returned %v for an image that is not XYB encoded", err)
+			}
 		})
+	}
+	if err := CheckXYBOutput(h); err != nil {
+		t.Errorf("CheckXYBOutput returned %v for sRGB", err)
 	}
 }

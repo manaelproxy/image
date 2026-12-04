@@ -3,9 +3,9 @@
 [![Go Reference](https://pkg.go.dev/badge/manael.org/x/image.svg)](https://pkg.go.dev/manael.org/x/image)
 [![CI](https://github.com/manaelproxy/image/actions/workflows/ci.yml/badge.svg)](https://github.com/manaelproxy/image/actions/workflows/ci.yml)
 
-Pure Go image codecs for WebP, AVIF, animated PNG, HDR PNG and Ultra HDR JPEG, written from the format specifications.
+Pure Go image codecs for WebP, AVIF, JPEG XL, animated PNG, HDR PNG and Ultra HDR JPEG, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, the `ultrahdr` package decodes and encodes Ultra HDR JPEG images, and the `avif` package decodes and encodes still AVIF images. Nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `apng` package decodes and encodes animated PNG images, the `hdrpng` package decodes and encodes PNG images with HDR colour signalling, the `ultrahdr` package decodes and encodes Ultra HDR JPEG images, the `avif` package decodes and encodes still AVIF images, and the `jpegxl` package decodes and encodes still JPEG XL images. Nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
@@ -13,6 +13,7 @@ Pure Go image codecs for WebP, AVIF, animated PNG, HDR PNG and Ultra HDR JPEG, w
 | ----------------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `manael.org/x/image/webp`     | WebP           | [RFC 9649](https://www.rfc-editor.org/rfc/rfc9649.html)                                                                                                                          |
 | `manael.org/x/image/avif`     | AVIF           | [AV1 Image File Format](https://aomediacodec.github.io/av1-avif/), [AV1 Bitstream](https://aomediacodec.github.io/av1-spec/), [ITU-T H.273](https://www.itu.int/rec/T-REC-H.273) |
+| `manael.org/x/image/jpegxl`   | JPEG XL        | [The JPEG XL Image Coding System](https://arxiv.org/abs/2506.05987) and [libjxl](https://github.com/libjxl/libjxl), in place of ISO/IEC 18181; see below                         |
 | `manael.org/x/image/apng`     | APNG           | [PNG Specification (Third Edition)](https://www.w3.org/TR/png-3/)                                                                                                                |
 | `manael.org/x/image/hdrpng`   | HDR PNG        | [PNG Specification (Third Edition)](https://www.w3.org/TR/png-3/), [ITU-T H.273](https://www.itu.int/rec/T-REC-H.273), [ITU-R BT.2100](https://www.itu.int/rec/R-REC-BT.2100)    |
 | `manael.org/x/image/ultrahdr` | Ultra HDR JPEG | [Ultra HDR Image Format v1.1](https://developer.android.com/media/platform/hdr-image-format), [ITU-T T.81](https://www.itu.int/rec/T-REC-T.81)                                   |
@@ -23,7 +24,7 @@ All live in a single module, `manael.org/x/image`, and are versioned together. C
 
 - **Specification first.** Each codec is developed from its specification. Existing codecs may be consulted to understand behaviour or to cross-check output, but are not translated wholesale; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-  JPEG XL, which is being written under `internal/` and has no package yet, is the exception: the licence terms of its specification, ISO/IEC 18181, forbid using it with AI models, so it is written from [an article describing the format](https://arxiv.org/abs/2506.05987) and from [libjxl](https://github.com/libjxl/libjxl), and checked against libjxl and its [conformance suite](https://github.com/libjxl/conformance) rather than against the specification.
+  JPEG XL, which the `jpegxl` package decodes and encodes, is the exception: the licence terms of its specification, ISO/IEC 18181, forbid using it with AI models, so it is written from [an article describing the format](https://arxiv.org/abs/2506.05987) and from [libjxl](https://github.com/libjxl/libjxl), and checked against libjxl and its [conformance suite](https://github.com/libjxl/conformance) rather than against the specification.
 
   HDR gain maps, which the `ultrahdr` package applies and generates, are an exception for the same reason: ISO's licence terms forbid using ISO 21496-1 with AI models, so they are written from the [Ultra HDR Image Format](https://developer.android.com/media/platform/hdr-image-format) and from [libultrahdr](https://github.com/google/libultrahdr), and checked against libultrahdr rather than against ISO 21496-1.
 - **Portable Go.** Production code builds with `CGO_ENABLED=0` on every platform Go supports: no cgo, WASM runtimes, external executables, handwritten assembly, or experimental SIMD packages. Dependencies are limited to the standard library and maintained `golang.org/x` packages.
@@ -156,6 +157,71 @@ Where the encoder falls behind, and the time it takes, follow from choices the p
 - **The rate-distortion search has fixed bounds.** Each choice is the one that costs least by the squared error plus a multiple of the bits, among a fixed number of candidates: the four partitions of every block from 64 × 64 down to 16 × 16 and three of an 8 × 8 block, the two luma modes and the one chroma mode whose predictions cost least, the angle deltas of one directional mode, and every transform type for the chosen mode only. The work per pixel therefore does not depend on the image, and the documentation of `rdChooser` in `internal/av1` states what each bound saves and costs. The search takes most of the time, and `Options` offers no setting that trades size for speed.
 - **No handwritten assembly or experimental SIMD.** The encoder is portable Go, whereas libaom has SIMD versions of its inner loops. Part of the difference in time is that, and it is not meant to be closed.
 
+### JPEG XL
+
+The decoder and the encoder are written from [the article by the authors of the format](https://arxiv.org/abs/2506.05987) and from libjxl, as the [design principles](#design-principles) explain, and checked against `cjxl`, `djxl` and `jxlinfo` from libjxl 0.13.0 and the files of its conformance suite, as [CONTRIBUTING.md](CONTRIBUTING.md) describes; conformance to ISO/IEC 18181 is not claimed. The package exposes `Decode`, `DecodeConfig`, `DecodeAll` and `Encode`, and registers `"jxl"` with `image.RegisterFormat`.
+
+| Feature                                                          | Decode                    | Encode                                 |
+| ---------------------------------------------------------------- | ------------------------- | -------------------------------------- |
+| Lossless Modular, greyscale and RGB, integers of 1 to 16 bits    | Supported                 | 8 and 16 bits                          |
+| Lossy VarDCT in XYB, with restoration filters and LF frames      | Supported                 | Supported, with restricted tools       |
+| Lossy Modular, progressive passes                                | Supported                 | Not written                            |
+| Alpha                                                            | Straight or premultiplied | Supported, lossless                    |
+| Container (`jxlc`, `jxlp`, `jxll`), levels 5 and 10              | Supported                 | Supported                              |
+| Orientation of the image header                                  | Applied                   | Not written                            |
+| Colour encoding                                                  | Enumerated or ICC profile | sRGB, or ICC profile when lossless     |
+| Metadata (ICC profile, `Exif` and `xml ` boxes)                  | Returned, not `brob`      | Written as given, not compressed       |
+| Animation, layers, patches, splines, noise                       | Later                     | Later                                  |
+| Upsampled colour channels, YCbCr in Modular frames               | Later                     | Not in scope                           |
+| Floating-point samples, more than 16 bits, PQ and HLG            | Later                     | Later                                  |
+| Spot colour and black (CMYK) channels                            | Later                     | Not in scope                           |
+| Reconstruction of a recompressed JPEG file (`jbrd`)              | Later                     | Not written                            |
+
+`jpegxl.Decode` reads the container with `internal/jxlcontainer` and decodes the codestream with `internal/jxl`: a still image of one frame, Modular or VarDCT, besides a preview frame and the LF frames that code its LF image, which it decodes to the samples that `djxl` decodes, within the rounding of float32 where libjxl computes in floating point. It returns the image turned by the orientation of the image header, as libjxl's decoder turns it by default, and `jpegxl.DecodeConfig` reports the size after it. The image types are those described under [Image types](#image-types).
+
+`jpegxl.Decode` and `jpegxl.DecodeConfig` return an `UnsupportedError` for what is outside that scope rather than an image they would misread: an animation or an image of several displayed frames, such as the reference frame of patches that `cjxl` may write at effort 9; patches, splines and noise; colour channels that the frame upsamples, YCbCr in a Modular frame, floating-point samples and integers of more than 16 bits, the PQ and HLG transfer functions, spot colour and black channels, colour spaces other than RGB and greyscale, an XYB image of an ICC profile or of a colour encoding that libjxl converts to only with a colour management system, and `jxlp` boxes out of order. Extra channels other than the first alpha channel are not returned.
+
+`jpegxl.Encode` writes one frame. By default it is a lossy VarDCT frame in XYB, at `Options.Quality`, coded with the restricted set of tools that the package documentation lists and [PATENTS.md](PATENTS.md) explains: no adaptive quantisation, AFV, restoration filter or patches. With `Options.Lossless` it is a lossless Modular frame, from which `jpegxl.Decode` returns the samples exactly, the colour of transparent pixels included. The colour values are taken to be sRGB, or to be in the colour space of the ICC profile that `Options` gives, which only a lossless frame can carry, since the package has no colour management system to convert the colour to XYB; an image is coded in greyscale when every pixel is grey, or with a profile when its colour model is greyscale, and in 8 or 16 bits per sample. The file is the naked codestream, or a container when it holds Exif or XMP or needs level 10, which a Modular channel of more than 12 bits does.
+
+`djxl` decodes every file that `jpegxl.Encode` writes from the corpus to the samples that it encodes, for a lossless file, and to those that `jpegxl.Decode` returns, for a lossy one, as [CONTRIBUTING.md](CONTRIBUTING.md) describes. How the encoders compare with `cjxl` in size, speed and memory is described below.
+
+#### Compression
+
+`jpegxl.Encode` codes losslessly with `jxl.EncodeImage`, as one Modular frame, and lossily with `jxl.EncodeLossyImage`, as one VarDCT frame in XYB with any alpha coded losslessly. The encoders were measured against `cjxl` from libjxl 0.13.0, the pinned reference, on 3 December 2026, over the 14 images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 13 generated images of at most 256 × 192. `cjxl` runs at its default effort, 7, and at effort 3, on one thread (`--num_threads=0`), as the encoders, which use one goroutine, run. Each figure is that of the encoder divided by that of `cjxl`, so 1.10 means 10% larger or slower.
+
+| Relative to `cjxl`                             | Lossless, `-e 7` | Lossless, `-e 3` | Lossy, `-e 7` | Lossy, `-e 3` |
+| ---------------------------------------------- | ---------------- | ---------------- | ------------- | ------------- |
+| Size, geometric mean of the corpus             | 0.88             | 0.56             | 1.15          | 0.83          |
+| Size, geometric mean without the gradients     | 1.09             | 0.87             | 1.18          | 0.90          |
+| Size, photograph                               | 1.05             | 0.98             | 1.15          | 1.07          |
+| Encode time, total of the corpus               | 11               | 46               | 2.0           | 6.1           |
+| Encode time, photograph                        | 8.6              | 54               | 2.1           | 10            |
+| Peak memory, photograph                        | 4.7              | 5.4              | 1.8           | 2.5           |
+
+- **Size** comes from `BenchmarkJXLSize`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes. Lossless files are compared with `cjxl -d 0` given the same samples. Lossy files are compared at equal SSIM, over the range of SSIM that both encoders reach as `Quality` and `-q` run from 5 to 100.
+
+  The four gradients move the mean over the corpus more than the other images do, so the table also gives it without them. Losslessly, the encoder codes them in 0.34 to 1.06 times the size of `cjxl` at effort 7 and 0.04 to 0.55 times at effort 3. Lossily, they range from 0.38 to 3.1 times the size at effort 7 and from 0.36 to 0.90 times at effort 3.
+
+  Losslessly, the photographs and the images with graded alpha are 0.87 to 1.06 times the size of `cjxl` at effort 7, and the two illustrations and the image with binary alpha 1.24 to 1.37 times. At effort 3, all of them are 0.41 to 1.02 times.
+
+  Lossily, the photographs are 1.15 to 1.25 times the size of `cjxl` at effort 7, the illustrations 1.02 and 1.09 times, and the images with alpha 1.06 to 1.57 times. At effort 3, the same images are 0.69 to 1.07 times.
+
+  SSIM is the only measure of quality taken, and it is computed on luma, so the ratio at equal PSNR, with the chroma weighed, or by a perceptual metric such as the Butteraugli distance that `cjxl` aims at, is not known.
+- **Encode time** is the median of six runs of `BenchmarkJXLEncode` on an Intel Core Ultra 5 125H. Lossy figures are at quality 75; over the corpus, quality 50 takes 1.9 times as long as `cjxl` at effort 7 and 6.2 times as at effort 3, and quality 90 2.4 and 6.9 times. The time of `cjxl` is that of its whole process, including starting it and reading a PAM file, so the ratios understate the difference, most for the small generated images.
+- **Peak memory** is the peak resident set size of a process that reads the PNG file of the photograph and encodes it once, measured outside the benchmarks: 131 MiB losslessly, against 28 MiB for `cjxl` at effort 7 and 24 MiB at effort 3, and 60 MiB at quality 75, against 33 MiB and 24 MiB. A process that only reads the PNG file peaks at 5 MiB. `BenchmarkJXLEncode` reports the bytes allocated per encode instead, 534 MiB losslessly and 89 MiB at quality 75 for the photograph, which is the figure a change to an encoder reports.
+
+Where the encoders fall behind, and the time and memory they take, follow from choices the project makes on purpose:
+
+- **Coding tools that [PATENTS.md](PATENTS.md) leaves out.** The lossy encoder writes no AFV varblocks and no transforms smaller than 8 × 8 or larger than 32 × 32, gives every varblock of a frame the same quantisation instead of an adaptive quantisation field, codes no patches, and asks for neither of the restoration filters, the edge-preserving filter and the Gabor-like transform.
+
+  At its default effort, `cjxl` coded the photograph with AFV varblocks, the identity transform and DCTs of 2 × 2, 4 × 8 and up to 64 × 64, an adaptive quantisation field and both filters, and at quality 50 with patches too. At effort 3 it coded it with DCT8 alone and one quantisation for the frame, which the encoder has too, and with the edge-preserving filter, which it does not. Turned off in `cjxl`, the restoration filters make its files 4% larger at effort 3 at equal SSIM, over the corpus without the gradients, and the same size at effort 7; on the photograph, 3% larger at effort 3 and 8% at effort 7.
+
+  The lossless encoder takes its MA trees from a fixed set in the code and keeps the one that makes each stream smallest, instead of learning a tree from the image as `cjxl` does. It codes the indices of a palette in a context of their own, whatever the indices around them. The illustrations and the image with binary alpha are coded with a palette, so nearly all of their streams are indices, whose contexts no choice of a fixed tree changes, and no fixed tree tried brought them closer to `cjxl`.
+
+  PATENTS.md records, for each of these tools, the claims that it may meet, and adds one only after they are compared again.
+- **Compression and maintainability come before peak speed.** The choices of each encoder are made by trying every candidate and keeping the smallest or the one of least rate-distortion cost, not by detecting what the image holds. The Modular encoder compares each RCT of a fixed set by the exact size of the stream, and each palette and fixed tree by the exact size with every tree, which builds an entropy code for each candidate: on the photograph that takes about 80% of the time of a lossless encode, and those codes and the channels of each RCT tried are about half of what it allocates. The VarDCT encoder tries every partition of each 32 × 32 area into varblocks. Neither offers a setting that trades size for speed, as the effort of `cjxl` does.
+- **No handwritten assembly or experimental SIMD.** The encoders are scalar, portable Go, whereas libjxl has SIMD versions of its inner loops. Part of the difference in time is that, and it is not meant to be closed until a stable, portable SIMD API exists in Go, which [#17](https://github.com/manaelproxy/image/issues/17) waits for.
+
 ### APNG
 
 | Feature                                                                     | Decode    | Encode                                        |
@@ -218,51 +284,12 @@ The encoder writes the colour chunks as they are given between the `IHDR` chunk 
 
 The decoder and the encoder are checked against FFmpeg's `png` encoder and decoder, and the decoder also against `avifdec`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
-### JPEG XL
-
-JPEG XL is being written in `internal/jxl` and has no package yet, so nothing in this section can be imported. Its two encoders of still images are measured here so that what a package will offer is known, and so that later work knows what is left: `jxl.EncodeImage` codes an image losslessly as one Modular frame, and `jxl.EncodeLossyImage` codes it lossily as one VarDCT frame in XYB, with any alpha coded losslessly.
-
-#### Compression
-
-The encoders were measured against `cjxl` from libjxl 0.13.0, the pinned reference, on 3 December 2026, over the 14 images of the benchmark corpus in `internal/imagetest`: one photograph of 750 × 562 pixels and 13 generated images of at most 256 × 192. `cjxl` runs at its default effort, 7, and at effort 3, on one thread (`--num_threads=0`), as the encoders, which use one goroutine, run. Each figure is that of the encoder divided by that of `cjxl`, so 1.10 means 10% larger or slower.
-
-| Relative to `cjxl`                             | Lossless, `-e 7` | Lossless, `-e 3` | Lossy, `-e 7` | Lossy, `-e 3` |
-| ---------------------------------------------- | ---------------- | ---------------- | ------------- | ------------- |
-| Size, geometric mean of the corpus             | 0.88             | 0.56             | 1.15          | 0.83          |
-| Size, geometric mean without the gradients     | 1.09             | 0.87             | 1.18          | 0.90          |
-| Size, photograph                               | 1.05             | 0.98             | 1.15          | 1.07          |
-| Encode time, total of the corpus               | 11               | 46               | 2.0           | 6.1           |
-| Encode time, photograph                        | 8.6              | 54               | 2.1           | 10            |
-| Peak memory, photograph                        | 4.7              | 5.4              | 1.8           | 2.5           |
-
-- **Size** comes from `BenchmarkJXLSize`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes. Lossless files are compared with `cjxl -d 0` given the same samples. Lossy files are compared at equal SSIM, over the range of SSIM that both encoders reach as `Quality` and `-q` run from 5 to 100.
-
-  The four gradients move the mean over the corpus more than the other images do, so the table also gives it without them. Losslessly, the encoder codes them in 0.34 to 1.06 times the size of `cjxl` at effort 7 and 0.04 to 0.55 times at effort 3. Lossily, they range from 0.38 to 3.1 times the size at effort 7 and from 0.36 to 0.90 times at effort 3.
-
-  Losslessly, the photographs and the images with graded alpha are 0.87 to 1.06 times the size of `cjxl` at effort 7, and the two illustrations and the image with binary alpha 1.24 to 1.37 times. At effort 3, all of them are 0.41 to 1.02 times.
-
-  Lossily, the photographs are 1.15 to 1.25 times the size of `cjxl` at effort 7, the illustrations 1.02 and 1.09 times, and the images with alpha 1.06 to 1.57 times. At effort 3, the same images are 0.69 to 1.07 times.
-
-  SSIM is the only measure of quality taken, and it is computed on luma, so the ratio at equal PSNR, with the chroma weighed, or by a perceptual metric such as the Butteraugli distance that `cjxl` aims at, is not known.
-- **Encode time** is the median of six runs of `BenchmarkJXLEncode` on an Intel Core Ultra 5 125H. Lossy figures are at quality 75; over the corpus, quality 50 takes 1.9 times as long as `cjxl` at effort 7 and 6.2 times as at effort 3, and quality 90 2.4 and 6.9 times. The time of `cjxl` is that of its whole process, including starting it and reading a PAM file, so the ratios understate the difference, most for the small generated images.
-- **Peak memory** is the peak resident set size of a process that reads the PNG file of the photograph and encodes it once, measured outside the benchmarks: 131 MiB losslessly, against 28 MiB for `cjxl` at effort 7 and 24 MiB at effort 3, and 60 MiB at quality 75, against 33 MiB and 24 MiB. A process that only reads the PNG file peaks at 5 MiB. `BenchmarkJXLEncode` reports the bytes allocated per encode instead, 534 MiB losslessly and 89 MiB at quality 75 for the photograph, which is the figure a change to an encoder reports.
-
-Where the encoders fall behind, and the time and memory they take, follow from choices the project makes on purpose:
-
-- **Coding tools that [PATENTS.md](PATENTS.md) leaves out.** The lossy encoder writes no AFV varblocks and no transforms smaller than 8 × 8 or larger than 32 × 32, gives every varblock of a frame the same quantisation instead of an adaptive quantisation field, codes no patches, and asks for neither of the restoration filters, the edge-preserving filter and the Gabor-like transform.
-
-  At its default effort, `cjxl` coded the photograph with AFV varblocks, the identity transform and DCTs of 2 × 2, 4 × 8 and up to 64 × 64, an adaptive quantisation field and both filters, and at quality 50 with patches too. At effort 3 it coded it with DCT8 alone and one quantisation for the frame, which the encoder has too, and with the edge-preserving filter, which it does not. Turned off in `cjxl`, the restoration filters make its files 4% larger at effort 3 at equal SSIM, over the corpus without the gradients, and the same size at effort 7; on the photograph, 3% larger at effort 3 and 8% at effort 7.
-
-  The lossless encoder takes its MA trees from a fixed set in the code and keeps the one that makes each stream smallest, instead of learning a tree from the image as `cjxl` does. It codes the indices of a palette in a context of their own, whatever the indices around them. The illustrations and the image with binary alpha are coded with a palette, so nearly all of their streams are indices, whose contexts no choice of a fixed tree changes, and no fixed tree tried brought them closer to `cjxl`.
-
-  PATENTS.md records, for each of these tools, the claims that it may meet, and adds one only after they are compared again.
-- **Compression and maintainability come before peak speed.** The choices of each encoder are made by trying every candidate and keeping the smallest or the one of least rate-distortion cost, not by detecting what the image holds. The Modular encoder compares each RCT of a fixed set by the exact size of the stream, and each palette and fixed tree by the exact size with every tree, which builds an entropy code for each candidate: on the photograph that takes about 80% of the time of a lossless encode, and those codes and the channels of each RCT tried are about half of what it allocates. The VarDCT encoder tries every partition of each 32 × 32 area into varblocks. Neither offers a setting that trades size for speed, as the effort of `cjxl` does.
-- **No handwritten assembly or experimental SIMD.** The encoders are scalar, portable Go, whereas libjxl has SIMD versions of its inner loops. Part of the difference in time is that, and it is not meant to be closed until a stable, portable SIMD API exists in Go, which [#17](https://github.com/manaelproxy/image/issues/17) waits for.
-
 ### Limitations
 
 - `Decode` and `DecodeConfig` reject animated WebP and AVIF image sequences with an unsupported-feature error rather than decode them as their first frame, so callers can tell them apart from a still image. Animated WebP is decoded by `webp.DecodeAll` instead, and AVIF image sequences by `avif.DecodeAll`.
 - `avif.DecodeAll` offers no way yet to learn the number and size of the frames of an image sequence before it decodes them, which [#384](https://github.com/manaelproxy/image/issues/384) adds, and the `avif` package does not encode image sequences, which [#385](https://github.com/manaelproxy/image/issues/385) adds.
+- `jpegxl.Decode` and `jpegxl.DecodeConfig` reject animated JPEG XL images with an unsupported-feature error, and the `jpegxl` package decodes and encodes neither animations nor high bit depth and HDR images yet, which [#30](https://github.com/manaelproxy/image/issues/30) and [#31](https://github.com/manaelproxy/image/issues/31) add.
+- `jpegxl.DecodeAll` returns an unsupported-feature error for Exif and XMP in Brotli-compressed `brob` boxes, which is how `cjxl` writes them by default, since neither the standard library nor `golang.org/x` has a Brotli decoder, which [#400](https://github.com/manaelproxy/image/issues/400) adds; `jpegxl.Decode` still reads the image.
 - A binary that includes the `avif` package must carry [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE) in its legal notices, as Section 1.2.1 of that licence requires.
 - Colour management is limited to what HDR renditions need, described under [HDR colour](#hdr-colour): ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space.
 
@@ -271,6 +298,7 @@ Where the encoders fall behind, and the time and memory they take, follow from c
   The `ultrahdr` package returns the primary image's ICC profile and the primaries it names, which an HDR rendition shares, and on request converts an HDR rendition between BT.709, Display P3 and BT.2100 primaries, tone-maps it to SDR and encodes it as sRGB, PQ or HLG, but applies no profile.
 - The WebP encoders' size, speed and memory against `cwebp`, and the trade-offs behind them, are described under [Compression](#compression).
 - The AVIF encoder targets correct, conformant output first; compression efficiency and speed come after.
+- The JPEG XL encoders write an ICC profile only losslessly, since the lossy one codes XYB and the package has no colour management system to convert the colour to it, and leave out the coding tools that [PATENTS.md](PATENTS.md) lists, so their lossy files are larger than those of `cjxl` at its default effort, as [Compression](#compression-2) under JPEG XL gives.
 
 ## API conventions
 
@@ -289,6 +317,8 @@ The `avif` package adds `DecodeFrameConfig`, which returns the colour model and 
 Importing `webp` registers its format with `image.RegisterFormat`, so a blank import makes `image.Decode` understand it. The `avif` package registers `"avif"` in its own `init` with the `ftyp` box of a file whose major brand is `avif`, which is how `avifenc` and `avif.Encode` write a still image; `avif.Decode` also reads a file that lists `avif` only among its compatible brands, which `image.Decode` does not recognise. The `webp` package registers `"webp"` in its own `init`, so `image.Decode` reads WebP with `webp.Decode`, with the checks and errors below.
 
 `golang.org/x/image/webp` registers the same name and magic, and `image.Decode` uses the first registered format whose magic matches. A program that links both therefore gets whichever registration comes first, which by the Go specification's initialization order is that of `golang.org/x/image/webp`. Such a program calls `webp.Decode` directly where the checks matter.
+
+The `jpegxl` package registers `"jxl"`, the subtype of its media type `image/jxl`, in its own `init`, twice: with the signature of a naked codestream, `0xFF 0x0A`, and with the signature box that starts a file in the container format (Sneyers et al. 2025, Section 2.1.2), so `image.Decode` reads both with `jpegxl.Decode`.
 
 The `apng` package registers nothing: an APNG file starts with the PNG signature, which `image/png` registers as `"png"`, and `image.Decode` reads its default image, which is what a caller that asks for one image should get.
 
@@ -317,9 +347,11 @@ The conversion inverts the equations of ITU-T H.273, Section 8.3, for BT.709, BT
 
 `avif.Encode` chooses the bit depth from the type of the image, as `image/png` does, so that `Decode` gives back the type of image it was given: `*image.Gray16`, `*image.NRGBA64` and `*image.RGBA64` are coded at 10 bits and returned as `*image.Gray16` and `*image.NRGBA64`, the colour of an `*image.RGBA64` divided by its alpha, and every other type at 8 bits.
 
+`jpegxl.Decode` returns the type that holds the samples of the image without loss, as `image/png` does: `*image.Gray` or `*image.Gray16` for greyscale without alpha, `*image.RGBA` or `*image.RGBA64` for an opaque image and for colour that an associated alpha channel premultiplies, and `*image.NRGBA` or `*image.NRGBA64` for an alpha channel that is not associated, the 16-bit types when a channel has more than 8 bits. Samples of other bit depths are scaled to 8 or 16 bits and rounded, and colour premultiplied by alpha is clamped to the alpha, so that the colour is valid for the type.
+
 ### Options
 
-`Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP additionally offers `Lossless`, which ignores `Quality`. `webp.Options` and `avif.Options` hold the metadata fields described under [Metadata](#metadata). `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
+`Encode` and `EncodeAll` accept a nil `*Options` for defaults, which is lossy at `DefaultQuality`, 75, as in `image/jpeg`. `Quality` ranges from 1 to 100 as in `jpeg.Options`, and out-of-range values are clamped, so a zero `Quality` means 1. WebP and JPEG XL additionally offer `Lossless`, which ignores `Quality`. `webp.Options`, `avif.Options` and `jpegxl.Options` hold the metadata fields described under [Metadata](#metadata). `EncodeAll` applies the options to every frame, as `Encode` does to a still image.
 
 APNG is lossless, so `apng.Options` has no quality. It holds the `CompressionLevel` of `png.Encoder`, applied to every image and to the ICC profile, and `ReduceFrames`, described with `apng.EncodeAll` below; a nil `*Options` means `png.DefaultCompression` with frames written as they are given.
 
@@ -339,9 +371,9 @@ Lossless WebP also keeps the colour of fully transparent pixels, as `image/png` 
 
 ### Metadata
 
-The `webp`, `apng`, `hdrpng`, `ultrahdr` and `avif` encoders write the ICC profile, Exif and XMP metadata that the caller gives, and `webp.DecodeAll`, `apng.DecodeAll`, `hdrpng.Decode`, `ultrahdr.DecodeAll` and `avif.DecodeAll` return those that a file holds, so that an image converted to WebP, APNG, HDR PNG, Ultra HDR or AVIF keeps its colours and its metadata, and a file read is written again with them. Keeping the metadata is the library's job and dropping it the caller's choice: a caller leaves out what it does not want.
+The `webp`, `apng`, `hdrpng`, `ultrahdr`, `avif` and `jpegxl` encoders write the ICC profile, Exif and XMP metadata that the caller gives, and `webp.DecodeAll`, `apng.DecodeAll`, `hdrpng.Decode`, `ultrahdr.DecodeAll`, `avif.DecodeAll` and `jpegxl.DecodeAll` return those that a file holds, so that an image converted to WebP, APNG, HDR PNG, Ultra HDR, AVIF or JPEG XL keeps its colours and its metadata, and a file read is written again with them. Keeping the metadata is the library's job and dropping it the caller's choice: a caller leaves out what it does not want.
 
-Each item is a `[]byte` field named `ICCProfile`, `Exif` or `XMP`, as `hdrpng` and `ultrahdr` name the ICC profile. `webp.Options` holds them for `Encode`, whose `image.Image` cannot carry them, and `webp.Animation` for `EncodeAll`, which returns a `FormatError` when they are set in its `Options`, so that an animation has one source of metadata. `apng.Animation` holds them for `apng.DecodeAll` and `apng.EncodeAll`, and `apng.Options` has no such fields. `hdrpng.Image` holds `Exif` and `XMP` for `hdrpng.Decode` and `hdrpng.Encode` beside `Pixels` and `Color`, whose `ICCProfile` is the profile of the `iCCP` colour chunk, and `hdrpng.Config` has neither. `ultrahdr.Image` holds `Exif` and `XMP` for `ultrahdr.DecodeAll` and `ultrahdr.EncodeAll` beside `ICCProfile`. `avif.Animation` holds them for `avif.DecodeAll`, which returns an image sequence with the ICC profile of the sample entry of its colour track and the Exif and XMP of its primary item, and a still AVIF file as an animation of one frame, as `webp.DecodeAll` does, with the image that `avif.Decode` returns and the colour model and size that `avif.DecodeConfig` returns. `avif.Options` holds them for `avif.Encode`, as `webp.Options` does, since the package writes no animation; a file that `avif.DecodeAll` read is written again by passing the frame to `avif.Encode` with the metadata of the `Animation` in its `Options`.
+Each item is a `[]byte` field named `ICCProfile`, `Exif` or `XMP`, as `hdrpng` and `ultrahdr` name the ICC profile. `webp.Options` holds them for `Encode`, whose `image.Image` cannot carry them, and `webp.Animation` for `EncodeAll`, which returns a `FormatError` when they are set in its `Options`, so that an animation has one source of metadata. `apng.Animation` holds them for `apng.DecodeAll` and `apng.EncodeAll`, and `apng.Options` has no such fields. `hdrpng.Image` holds `Exif` and `XMP` for `hdrpng.Decode` and `hdrpng.Encode` beside `Pixels` and `Color`, whose `ICCProfile` is the profile of the `iCCP` colour chunk, and `hdrpng.Config` has neither. `ultrahdr.Image` holds `Exif` and `XMP` for `ultrahdr.DecodeAll` and `ultrahdr.EncodeAll` beside `ICCProfile`. `avif.Animation` holds them for `avif.DecodeAll`, which returns an image sequence with the ICC profile of the sample entry of its colour track and the Exif and XMP of its primary item, and a still AVIF file as an animation of one frame, as `webp.DecodeAll` does, with the image that `avif.Decode` returns and the colour model and size that `avif.DecodeConfig` returns. `avif.Options` holds them for `avif.Encode`, as `webp.Options` does, since the package writes no animation; a file that `avif.DecodeAll` read is written again by passing the frame to `avif.Encode` with the metadata of the `Animation` in its `Options`. `jpegxl.Animation` and `jpegxl.Options` hold them in the same way.
 
 `webp.DecodeAll` returns the metadata in the `Animation`, of a still file as of an animated one, and `Decode` and `DecodeConfig` skip it, since an `image.Image` cannot carry it. It reads a still file to its end for the `EXIF` and `XMP ` chunks that follow the image data, so a file cut short after its image data returns `io.ErrUnexpectedEOF` from `DecodeAll` though `Decode` reads it. The chunks are taken as the file holds them, wherever they are and whatever the `VP8X` flags say, as the `ALPH` chunk is. A second chunk of a kind returns a `FormatError`, and a chunk of more than 16 MiB an `UnsupportedError`, before anything is allocated for it.
 
@@ -385,6 +417,8 @@ An `Exif` item starts with a 4-byte `exif_tiff_header_offset`, the number of byt
 
 `avif.DecodeAll` checks each item against the bound of 16 MiB before it allocates anything for it, the Exif item without its 4-byte offset, and returns an `UnsupportedError` for a larger one, as it does for a protected metadata item and for an XMP item with a content encoding, which it does not undo. Since `avif.Decode` does not read the metadata, `avif.DecodeAll` can fail on a file that `avif.Decode` reads.
 
+`jpegxl.Encode` embeds the ICC profile in the codestream as the colour encoding of the image, which it does only for a lossless image, as described under [JPEG XL](#jpeg-xl), and writes the Exif and XMP in an `Exif` and an `xml ` box of the container, uncompressed, the `Exif` box with a 4-byte offset of 0 before the Exif. `jpegxl.DecodeAll` returns the embedded profile and the first `Exif` and `xml ` boxes, the Exif from the offset that its box gives, and `jpegxl.Decode` and `jpegxl.DecodeConfig` skip the boxes. `jpegxl.DecodeAll` returns an `UnsupportedError` for an `Exif` or `xml ` box compressed into a `brob` box, which `cjxl` writes by default, and for an item larger than 16 MiB, the ICC profile once the start of its stream gives its size and before it is decoded, so it can fail on a file that `jpegxl.Decode` reads. With a profile, `jpegxl.Encode` codes the image in greyscale exactly when its colour model is `color.GrayModel` or `color.Gray16Model`, so giving a profile that matches is the caller's part, as it is for `apng.EncodeAll` below.
+
 Section 11.3.2.3 requires the profile of an `iCCP` chunk to be an RGB profile in a colour file and a greyscale one in a greyscale file. `apng.EncodeAll` does not read the profile, so giving one that matches is the caller's part: the file is greyscale exactly when every image has `color.GrayModel` or `color.Gray16Model`, as described for `apng.EncodeAll` under [Animation](#animation).
 
 ### Errors
@@ -411,6 +445,8 @@ func (a *Animation) Canvases() iter.Seq2[int, *image.NRGBA]
 `EncodeAll` takes an `Animation` of the same form and writes each frame as it is given, with its rectangle, duration, blending and disposal, so that `DecodeAll` returns it again, and the metadata of the `Animation`, described under [Metadata](#metadata). It returns a `FormatError`, before writing anything, for an animation without frames, a frame outside the canvas or at an odd offset, a canvas larger than the format's maximum, or a duration or loop count that its field cannot hold. Durations are rounded to the nearest millisecond.
 
 `EncodeAll` makes no choice of its own: it does not compare frames, reduce them to the rectangle that changes, or choose their blending, disposal or format. An encoder such as `img2webp` searches for those, and the specification leaves them to the encoder.
+
+`jpegxl.DecodeAll` returns a still JPEG XL file as a `jpegxl.Animation` of one frame of the same form, with a loop count of 1, since the package does not decode animations yet.
 
 `avif.DecodeAll` returns an `avif.Animation` of the same form where AVIF has the same fields: each `Frame` holds its image and its duration, and the `Animation` the colour model and size of the frames and the loop count, 0 meaning without end and 1 for a still file. The frames of an AVIF image sequence have no rectangle, blending or disposal, and each is a whole frame of the size of the sequence, so the package has no `Canvases`. A duration is that of the sample in the timescale of its track, rounded to the nearest nanosecond.
 
@@ -524,7 +560,7 @@ The colour handling that HDR renditions share, whatever format holds them, is in
 
 ### Resource limits
 
-`DecodeConfig` reads only the headers; for WebP it reads past, without keeping, the chunks that precede the bitstream. `Decode` checks the dimensions from the headers before allocating the image, and rejects ones that would overflow or exceed the format's maximum: 16383 × 16383 for WebP, with an `UnsupportedError` for a larger `VP8X` canvas or `VP8L` image, and for AVIF a frame of 2<sup>26</sup> luma samples, such as 8192 × 8192, with an `UnsupportedError` for a larger one.
+`DecodeConfig` reads only the headers; for WebP it reads past, without keeping, the chunks that precede the bitstream. `Decode` checks the dimensions from the headers before allocating the image, and rejects ones that would overflow or exceed the format's maximum: 16383 × 16383 for WebP, with an `UnsupportedError` for a larger `VP8X` canvas or `VP8L` image, and for AVIF a frame of 2<sup>26</sup> luma samples, such as 8192 × 8192, with an `UnsupportedError` for a larger one. JPEG XL bounds the size by the level of the codestream: 2<sup>18</sup> pixels on a side and 2<sup>28</sup> in all at level 5, which a file without a `jxll` box has, and 2<sup>30</sup> and 2<sup>40</sup> at level 10.
 
 Memory use is proportional to the size of the input and of the image, and no allocation is sized from a field of the stream before the data it describes has been read: WebP's `Decode` reads the compressed data into memory as it arrives, and decodes it only once it is complete. Its lossless decoder also bounds the prefix code tables that a stream can ask for, at 4 bytes per pixel plus 16 MiB, and returns an `UnsupportedError` for a stream that needs more; `cwebp` output stays far below that.
 
@@ -586,6 +622,10 @@ For an image sequence, `avif.DecodeAll` reads and checks the sample tables befor
 
 The AV1 encoder lays the frame out in whole superblocks of 16-bit samples, so where an `int` is 32 bits `avif.Encode` returns an `UnsupportedError`, before allocating anything, for an image whose sides, rounded up to multiples of 128, hold 2<sup>30</sup> samples or more; nothing is rejected where an `int` is 64 bits.
 
+`jpegxl.Decode` and `jpegxl.DecodeAll` read the file to its end and keep the codestream in memory, and `jpegxl.DecodeConfig` reads only up to the end of the headers of the codestream. A file of a few dozen bytes can declare an image of 2<sup>28</sup> pixels, and a container of level 10 far more, so a caller decoding untrusted input limits the bytes it reads and checks the size from `jpegxl.DecodeConfig` against its budget, as for the other formats. Decoding the files that `cjxl` and `jpegxl.Encode` write from the corpus, lossy and lossless, of 8 and 16 bits, allocates at most 160 bytes per pixel and 1 MiB besides twice the file, which the interop tests check; that is a measure of those files rather than a bound for every file, and the package documentation gives the budget that its example uses. The embedded ICC profile, which a few bytes of entropy-coded stream can expand, is bounded at 16 MiB as the other metadata is.
+
+`jpegxl.Encode` rejects a nil image or one of no pixels with a `FormatError`, and one beyond level 5 with an `UnsupportedError`, before it allocates anything, and takes time and memory in proportion to the pixels of the image.
+
 ### Concurrency and cancellation
 
 The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, may run in any number of goroutines at once, each with its own reader or writer. `ultrahdr.Image.HDR`, `ultrahdr.GenerateGainMap` and `ultrahdr.EncodeAll` only read the `Image` and `LinearImage` they are given, so several goroutines may call them on the same ones as long as none of them changes them.
@@ -598,7 +638,7 @@ Every other encoder and decoder runs in the goroutine that calls it.
 
 A server that encodes many images at once bounds how many encodes run, as it bounds decodes, and the Go scheduler shares the cores among their goroutines. Bounding AVIF encodes to K does not bound them to K cores, since each may search in up to `GOMAXPROCS` goroutines, so such a server also sets `MaxGoroutines` to keep each encode to fewer goroutines, and so to fewer cores and less scratch space, without lowering `GOMAXPROCS` for the whole program. When every core is already busy with other encodes, searching one image in several goroutines adds no throughput, only the synchronisation of the wavefront and its scratch space, and `MaxGoroutines` 1 keeps each encode to the goroutine that calls it. The option plays the part of libavif's `maxThreads` and `avifenc`'s `-j`.
 
-As in `image/jpeg` and `image/png`, they take no context. A reader that returns an error stops `Decode` or `DecodeAll` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation. `ultrahdr.DecodeAll` and `avif.Decode` read their input to the end before they decode either image, so such a reader stops them before they decode anything, and `ultrahdr.Image.HDR` and `ultrahdr.GenerateGainMap` run to their end once called. `ultrahdr.EncodeAll` compresses both images before it writes the file, so an error from its writer does not stop it early.
+As in `image/jpeg` and `image/png`, they take no context. A reader that returns an error stops `Decode` or `DecodeAll` while it is reading, but not once it is decoding, so a server bounds how many decodes run at once rather than relying on cancellation. `ultrahdr.DecodeAll`, `avif.Decode` and `jpegxl.Decode` read their input to the end before they decode an image, so such a reader stops them before they decode anything, and `ultrahdr.Image.HDR` and `ultrahdr.GenerateGainMap` run to their end once called. `ultrahdr.EncodeAll` compresses both images before it writes the file, so an error from its writer does not stop it early.
 
 `Canvases` is an iterator, so a caller stops it between frames by leaving its loop. It only reads the `Animation`, so several goroutines may call it on the same `Animation` as long as none of them changes it.
 

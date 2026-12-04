@@ -47,6 +47,20 @@ type xybOutput struct {
 	encode func(float32) float32
 }
 
+// CheckXYBOutput returns the UnsupportedError that Decode returns for the
+// colour encoding of the image of headers h, when the image is XYB
+// encoded and libjxl's decoder converts its colours to that encoding
+// only with a colour management system, as newXYBOutput describes, or
+// it is of the PQ or HLG transfer function; and nil otherwise, without
+// decoding a frame.
+func CheckXYBOutput(h *Headers) error {
+	if !h.Metadata.XYBEncoded {
+		return nil
+	}
+	_, err := newXYBOutput(h)
+	return err
+}
+
 // newXYBOutput returns the conversion of the X, Y and B of a frame of the
 // image of headers h to its colour encoding. It returns an
 // UnsupportedError for a colour encoding that libjxl's decoder converts

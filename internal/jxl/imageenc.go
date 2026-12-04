@@ -37,8 +37,9 @@ var errEmptyImage = errors.New("jxl: empty image")
 const maxImageSamples = math.MaxInt / 4
 
 // fromImage returns the headers and the channels of m that
-// EncodeImage encodes.
-func fromImage(m image.Image) (*Headers, []Channel, error) {
+// EncodeImage encodes, with the ICC profile icc if it is not empty, as
+// EncodeImageCodestream describes.
+func fromImage(m image.Image, icc []byte) (*Headers, []Channel, error) {
 	b := m.Bounds()
 	if b.Empty() {
 		return nil, nil, errEmptyImage
@@ -72,6 +73,12 @@ func fromImage(m image.Image) (*Headers, []Channel, error) {
 	md := &h.Metadata
 	if deep {
 		md.BitDepth.BitsPerSample = 16
+	}
+	if len(icc) != 0 {
+		md.Color.WantICC = true
+		h.ICC = icc
+		cm := m.ColorModel()
+		gray = cm == color.GrayModel || cm == color.Gray16Model
 	}
 	pix := [][]int32{s.pix[0], s.pix[1], s.pix[2]}
 	if gray {

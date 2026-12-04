@@ -30,7 +30,7 @@ import "errors"
 // codestream that ParseHeaders rejects or that has no embedded profile,
 // and for a profile that cannot be embedded.
 func ReplaceICC(codestream []byte, level int, profile []byte) ([]byte, error) {
-	h, iccPos, err := parseHeaders(codestream, level)
+	h, iccPos, err := parseHeaders(codestream, level, maxICCSize)
 	if err != nil {
 		return nil, err
 	}

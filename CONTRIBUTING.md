@@ -213,6 +213,15 @@ Lossy still images are decoded to their samples by `jxl.Decode`, whose colour sa
 
 Truncated and corrupted copies of files that `cjxl` writes, lossless, VarDCT, with an LF frame and lossy Modular, must return the documented errors.
 
+The `jpegxl` package is checked against `djxl` and `jxlinfo` on these files:
+
+- The files that `cjxl` writes from every corpus image and the 16-bit copies above, lossless, VarDCT, lossy Modular and in a container: `jpegxl.Decode` must return the samples that `djxl` decodes, rounded to 8 or 16 bits, the colour of a lossy file within 10^-4 of the range and 1 for rounding, and the alpha exactly, and `jpegxl.DecodeConfig` and `image.Decode` must agree with it.
+- The files that `jxl.EncodeModular` writes from three corpus images with each of the eight orientations of the image header: `jpegxl.Decode` must turn the image as `djxl` turns it.
+- The files that `cjxl` writes with Exif and XMP, uncompressed and in its default `brob` boxes, and with an ICC profile that `djxl` writes for Display P3: `jpegxl.DecodeAll` must return the metadata given, or an `UnsupportedError` for the compressed boxes, which `jpegxl.Decode` still reads.
+- The files that `jpegxl.Encode` writes from every corpus image and the 16-bit copies, lossless and lossy, and losslessly with the ICC profiles that `djxl` writes for Display P3 and greyscale sRGB, Exif and XMP: `jxlinfo` must read each as the Go packages read it, and `djxl` must decode the samples that `jxl.EncodeImage` documents from a lossless file and those that `jpegxl.Decode` returns from a lossy one, and read the profile given.
+
+`TestJPEGXLDecodeAllocations` checks the budget that the package documentation gives for `jpegxl.Decode`, 160 bytes per pixel and 1 MiB besides twice the file, on the files that `cjxl` and `jpegxl.Encode` write from the corpus and from 16-bit copies of the photograph, lossy, lossless, progressive, with an LF frame and lossy Modular.
+
 ### Running the tests
 
 These tests run external executables, so they build only with the `interop` build tag and are not part of `go test ./...`.
