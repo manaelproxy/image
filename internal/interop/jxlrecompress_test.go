@@ -250,3 +250,48 @@ func TestJXLRecompressJPEGDjxl(t *testing.T) {
 		t.Logf("%d bytes of JPEG recompressed to %d (%.1f%%), by cjxl to %d (%.1f%%)", j, g, 100*float64(g)/float64(j), c, 100*float64(c)/float64(j))
 	}
 }
+
+// TestJXLRecompressJPEGDefaultCorrelation reconstructs the colour
+// channels of the VarDCT frames of YCbCr that
+// jxl.RecompressJPEGDefaultCorrelation writes of the JPEG files of 4:2:0
+// that image/jpeg writes from the colour corpus images, whose colour
+// correlation is the default, so that B is predicted from Y, and
+// compares them with the samples that djxl decodes them to, within the
+// tolerance of TestJXLVarDCTColorJPEG.
+func TestJXLRecompressJPEGDefaultCorrelation(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		t.Run(c.Name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := jpeg.Encode(&buf, c.Image, &jpeg.Options{Quality: 90}); err != nil {
+				t.Fatal(err)
+			}
+			j, err := jpegdata.Decode(buf.Bytes(), jpegMaxBlocks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(j.Components) != 3 {
+				t.Skipf("JPEG file of %d components", len(j.Components))
+			}
+			buf.Reset()
+			if err := jxl.RecompressJPEGDefaultCorrelation(&buf, j); err != nil {
+				t.Fatal(err)
+			}
+			data := buf.Bytes()
+			p, err := parseJXL(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fr := p.frames[len(p.frames)-1]
+			h := &fr.Header
+			cs := h.ChromaSubsampling
+			if h.ColorTransform != jxl.ColorTransformYCbCr || cs.HShift(1) != 0 || cs.VShift(1) != 0 || cs.HShift(0) != 1 || cs.VShift(0) != 1 || cs.HShift(2) != 1 || cs.VShift(2) != 1 {
+				t.Fatalf("frame of colour transform %v and chroma subsampling %v", h.ColorTransform, cs)
+			}
+			got, err := reconstructColor(p, fr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkColor(t, got, djxlColor(t, data), 2e-5)
+		})
+	}
+}

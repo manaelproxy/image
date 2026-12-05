@@ -264,6 +264,39 @@ func TestDecodeLFOneSection(t *testing.T) {
 	}
 }
 
+// TestDecodeLFYCbCrDefaultCorrelation decodes a frame of YCbCr without
+// XYB whose colour correlation is the default, which predicts B from Y
+// as in an XYB frame, as libjxl's decoder does.
+func TestDecodeLFYCbCrDefaultCorrelation(t *testing.T) {
+	h, _ := varDCTHeaders(17, 13)
+	h.Metadata.XYBEncoded = false
+	f := defaultFrameHeader(&h.Metadata, h.Size)
+	f.ColorTransform = ColorTransformYCbCr
+	g := dct8Group(3, 2)
+	g.lf[1].Pix = []int32{1, 2, 3, 4, 5, 6}
+	g.lf[2].Pix = []int32{-3, 0, 1, 7, -2, 4}
+	v := &testVarDCT{h: h, f: f, quant: quantizer{globalScale: 1, quantLF: 1}, groups: []testLFGroup{g}}
+	cs, parsed, fr := v.encode(t)
+	if fr.Header.ColorTransform != ColorTransformYCbCr {
+		t.Fatalf("frame of colour transform %v", fr.Header.ColorTransform)
+	}
+	lf, err := DecodeLF(cs, parsed, fr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (colorCorrelation{colorFactor: 84, baseB: 1, allDefault: true}); lf.cfl != want {
+		t.Errorf("colour correlation %+v, want %+v", lf.cfl, want)
+	}
+	// Y is 65536 / 512 times its quantised value and B 65536 / 256 times
+	// its own, with Y added to it.
+	for j := range g.lf[1].Pix {
+		y, b := float32(g.lf[1].Pix[j])*128, float32(g.lf[2].Pix[j])*256
+		if got := lf.Groups[0].LF; got[1].Pix[j] != y || got[2].Pix[j] != b+y || got[0].Pix[j] != 0 {
+			t.Errorf("LF samples of block %d: %g, %g, %g, want 0, %g, %g", j, got[0].Pix[j], got[1].Pix[j], got[2].Pix[j], y, b+y)
+		}
+	}
+}
+
 // TestDecodeLFMalformed checks the errors that DecodeLF returns for
 // malformed and unsupported frames, each a change to a valid frame of
 // 8 × 8 blocks, or of 40 × 1 blocks for the edges of groups.

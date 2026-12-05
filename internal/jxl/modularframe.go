@@ -157,7 +157,7 @@ func readLFGlobal(codestream []byte, h *Headers, fr *Frame) (*lfGlobal, error) {
 	}
 	m := &h.Metadata
 	if f.Encoding == VarDCT {
-		g.readVarDCT(r, f.ColorTransform == ColorTransformXYB)
+		g.readVarDCT(r)
 	}
 	if r.err != nil {
 		return nil, r.err

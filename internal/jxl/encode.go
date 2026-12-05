@@ -237,7 +237,14 @@ func EncodeLossyImageCodestream(m image.Image, opts *LossyOptions) ([]byte, int,
 // profile in chunks out of order, or beyond the limits of the fields of
 // the reconstruction data. Errors from w are returned as they are.
 func RecompressJPEG(w io.Writer, j *jpegdata.JPEG) error {
-	codestream, level, boxes, err := encodeJPEG(j)
+	return recompressJPEG(w, j, false)
+}
+
+// recompressJPEG writes to w what RecompressJPEG writes of j, with the
+// colour correlation of the frame its default if defaultCorrelation is
+// true, as encodeJPEG writes it.
+func recompressJPEG(w io.Writer, j *jpegdata.JPEG, defaultCorrelation bool) error {
+	codestream, level, boxes, err := encodeJPEG(j, defaultCorrelation)
 	if err != nil {
 		return err
 	}
