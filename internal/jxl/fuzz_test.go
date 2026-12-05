@@ -714,7 +714,7 @@ func FuzzEncodeModular(f *testing.F) {
 		_, got := decodeEncoded(t, out, level)
 		checkEncoded(t, got, chans)
 
-		shapes, err := frameChannels(hd, chans)
+		shapes, err := frameChannels(hd, hd.Size, chans)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -919,8 +919,11 @@ func FuzzEncodeLossyImage(f *testing.F) {
 // every pixel of every frame is grey, alpha exactly when a pixel of a
 // frame is not opaque, associated with the colour exactly when no frame
 // has straight colour, and 16 bits exactly when a sample of a frame
-// needs them. The samples of a lossless frame decode exactly, and the
-// alpha of a lossy one.
+// needs them. Each frame codes the region that wantRegion gives, the
+// whole image for the first, which it replaces on the canvas that the
+// frame before leaves. The samples of a lossless frame decode exactly,
+// and of a lossy one the alpha, and the samples outside its region as
+// those of the frame before.
 func FuzzEncodeAnimationCodestream(f *testing.F) {
 	f.Add([]byte{}, []byte{}, uint8(0), uint8(0), false)
 	f.Add([]byte{0, 255, 3, 7, 128, 64}, []byte{0, 2}, uint8(16), uint8(12), true)
@@ -928,6 +931,9 @@ func FuzzEncodeAnimationCodestream(f *testing.F) {
 	f.Add([]byte{9, 9, 9, 0, 0, 0, 255}, []byte{3, 3}, uint8(5), uint8(20), true)
 	f.Add([]byte{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5}, []byte{4, 1, 6}, uint8(20), uint8(20), true)
 	f.Add([]byte{7, 0, 200, 13, 99, 42, 1}, []byte{5, 7}, uint8(3), uint8(17), false)
+	// Frames of a single repeated byte, which change nothing.
+	f.Add([]byte{77}, []byte{2, 2, 2}, uint8(9), uint8(6), false)
+	f.Add([]byte{77}, []byte{3, 3}, uint8(9), uint8(6), true)
 	f.Fuzz(func(t *testing.T, data, kinds []byte, w, h uint8, lossless bool) {
 		width, height := int(w)%24+1, int(h)%24+1
 		n := min(max(len(kinds), 1), 3)
@@ -977,15 +983,40 @@ func FuzzEncodeAnimationCodestream(f *testing.F) {
 			alpha && md.ExtraChannels[0].AlphaAssociated == straight {
 			t.Fatalf("metadata %+v for greyscale %v, alpha %v, straight %v and %d bits", md, gray, alpha, straight, bits)
 		}
+		regions := make([]image.Rectangle, n)
+		offset := hd.Len
+		for i := range n {
+			regions[i] = image.Rect(0, 0, width, height)
+			if i > 0 {
+				regions[i] = wantRegion(wants[i-1], wants[i], width)
+			}
+			fr, err := ParseFrame(codestream, offset, hd, level)
+			if err != nil {
+				t.Fatalf("frame %d: %v", i, err)
+			}
+			checkRegionHeader(t, i, &fr.Header, image.Pt(width, height), regions[i])
+			offset = fr.End
+		}
 		scale := uint16(1)
 		if bits == 8 {
 			scale = 257
 		}
+		var prev *Image
 		i := 0
 		err = DecodeFrames(codestream, hd, level, func(img *Image, d uint32) error {
 			if d != durations[i] {
 				t.Errorf("frame %d of duration %d, want %d", i, d, durations[i])
 			}
+			if !lossless && prev != nil {
+				for c, ch := range img.Channels {
+					for j, v := range ch.Int {
+						if x, y := j%width, j/width; !image.Pt(x, y).In(regions[i]) && v != prev.Channels[c].Int[j] {
+							t.Fatalf("frame %d: channel %d: sample %d at (%d, %d) outside %v, want %d of the frame before", i, c, v, x, y, regions[i], prev.Channels[c].Int[j])
+						}
+					}
+				}
+			}
+			prev = img
 			want := wants[i]
 			chans := want[:3]
 			if gray {

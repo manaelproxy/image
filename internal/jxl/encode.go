@@ -191,18 +191,18 @@ func EncodeLossyImageCodestream(m image.Image, opts *LossyOptions) ([]byte, int,
 	if err != nil {
 		return nil, 0, err
 	}
-	return encodeXYBFrames(h, []uint32{0}, func(int) []Channel { return chans }, quality)
+	return encodeXYBFrames(h, []uint32{0}, wholeFrame(chans, h.Size), quality)
 }
 
 // encodeXYBFrames returns a bare codestream of the headers h, set to
 // those of an XYB image, and of a lossy VarDCT frame for each of
-// durations, each shown for its duration in ticks if h describes an
-// animation, the last flagged as the last: frame i codes the channels
-// frame(i) returns, those that fromImage returns of an image of the
-// headers h, at quality, clamped to 1 to 100, as EncodeLossyImage codes
+// durations, placed by placeFrame: frame i codes the channels that
+// frame(i) returns of the region of the image that it returns, those
+// that fromImage returns of an image of the headers h cut to that
+// region, at quality, clamped to 1 to 100, as EncodeLossyImage codes
 // them. It returns the level, 5 or 10, that the codestream needs, and
 // the errors of writeVarDCTFrame.
-func encodeXYBFrames(h *Headers, durations []uint32, frame func(i int) []Channel, quality int) ([]byte, int, error) {
+func encodeXYBFrames(h *Headers, durations []uint32, frame frameSource, quality int) ([]byte, int, error) {
 	md := &h.Metadata
 	numColor := numColorChannels(md)
 	md.XYBEncoded = true
@@ -216,10 +216,10 @@ func encodeXYBFrames(h *Headers, durations []uint32, frame func(i int) []Channel
 	var w bitWriter
 	writeXYBHeaders(&w, h)
 	for i, d := range durations {
-		chans := frame(i)
+		chans, rect := frame(i)
 		rgb := linearRGB(md, chans[:numColor])
-		f := vardctFrameHeader(md, h.Size)
-		f.Duration, f.IsLast = d, i == len(durations)-1
+		f := vardctFrameHeader(md, rectDimensions(rect))
+		placeFrame(&f, md, rect, h.Size, d, i == len(durations)-1)
 		if err := writeXYBFrame(&w, h, &f, &rgb, chans[numColor:], q, quant); err != nil {
 			return nil, 0, err
 		}
@@ -254,11 +254,22 @@ type AnimationOptions struct {
 // 10, that it needs, with the options opts, which may be nil for lossy
 // frames at DefaultQuality played for ever. The animation header has
 // 1000 ticks per second, one for each millisecond, and the loop count of
-// opts (Sneyers et al. 2025, Section 3.1.3), and every frame is a frame
-// of the whole image that replaces the one before it, with neither crop
-// nor reference slot, its duration in ticks, and the last flagged as the
-// last (Section 3.2). A duration of 0 makes a frame a layer of the next
-// rather than a frame of its own, which the caller avoids.
+// opts (Sneyers et al. 2025, Section 3.1.3), and every frame has its
+// duration in ticks, and the last is flagged as the last (Section 3.2). A
+// duration of 0 makes a frame a layer of the next rather than a frame of
+// its own, which the caller avoids.
+//
+// The first frame covers the whole image, and each frame after it the
+// region that changedRect returns of its samples and those of the frame
+// before it, as they are coded: the bounding rectangle of the pixels
+// whose colour or alpha differs, or the pixel at the top left when none
+// does. Each is blended by replacing onto the canvas that the frame
+// before leaves, which placeFrame keeps in animationSlot, so that the
+// pixels outside the region are those of the frames before, as a decoder
+// reconstructs them. The region is chosen by this rule alone, for the
+// reason PATENTS.md gives: never by the size that a frame codes to, nor
+// by a count of the pixels that change, and a frame has one region and
+// no other blend mode or reference.
 //
 // Every frame has the size of the first, and its bounds are moved to the
 // origin. The image header holds one colour form for all of them, which
@@ -314,13 +325,120 @@ func EncodeAnimationCodestream(frames []image.Image, durations []uint32, opts *A
 		TicksPerSecondDenominator: animationTicksDenominator,
 		NumLoops:                  opts.NumLoops,
 	}
-	frame := func(i int) []Channel {
-		return form.channels(frameSamples(frames[i], form.straight), size)
+	var prev []Channel
+	frame := func(i int) ([]Channel, image.Rectangle) {
+		chans := form.channels(frameSamples(frames[i], form.straight), size)
+		rect := image.Rectangle{Max: size}
+		if i > 0 {
+			rect = changedRect(prev, chans)
+		}
+		prev = chans
+		return cropChannels(chans, rect), rect
 	}
 	if opts.Lossless {
 		return encodeModularFrames(h, true, durations, frame, encodeOptions{groupShift: -1, noRCT: true})
 	}
 	return encodeXYBFrames(h, durations, frame, opts.Quality)
+}
+
+// A frameSource returns the channels that frame i of a codestream codes,
+// each of the size of the region of the image that it also returns, as
+// fromImage returns those of an image cut to that region. The encoders
+// call it once for each frame, in order.
+type frameSource func(i int) ([]Channel, image.Rectangle)
+
+// wholeFrame returns the frameSource of a codestream whose every frame
+// codes chans, which cover the whole image of the given size.
+func wholeFrame(chans []Channel, size Dimensions) frameSource {
+	rect := image.Rect(0, 0, int(size.Width), int(size.Height))
+	return func(int) ([]Channel, image.Rectangle) { return chans, rect }
+}
+
+// rectDimensions returns the size of r.
+func rectDimensions(r image.Rectangle) Dimensions {
+	return Dimensions{Width: uint32(r.Dx()), Height: uint32(r.Dy())}
+}
+
+// animationSlot is the reference slot in which the encoder keeps each
+// frame of an animation but the last, once blended, so that the next
+// frame is blended onto the canvas that it leaves (Sneyers et al. 2025,
+// Section 3.2.4). A frame that has a duration is kept only in a slot
+// other than 0, as canBeReferenced decides.
+const animationSlot = 1
+
+// placeFrame sets in f, the header of a frame of an image of metadata m
+// and the given size whose frame header gives the size of the region
+// rect, what places the frame in the codestream: an origin and a size of
+// its own when rect is not the whole image, with every channel blended,
+// by replacing, onto the canvas that animationSlot keeps (Sneyers et al.
+// 2025, Section 3.2.4); its duration d in ticks and whether it is the
+// last; and, for a frame of an animation that is not the last,
+// animationSlot as the slot in which it is kept once blended.
+func placeFrame(f *FrameHeader, m *ImageMetadata, rect image.Rectangle, size Dimensions, d uint32, last bool) {
+	if rect != image.Rect(0, 0, int(size.Width), int(size.Height)) {
+		f.CustomSizeOrOrigin = true
+		f.X0, f.Y0 = int32(rect.Min.X), int32(rect.Min.Y)
+		f.Blending.Source = animationSlot
+		for i := range f.ExtraChannelBlending {
+			f.ExtraChannelBlending[i].Source = animationSlot
+		}
+	}
+	f.Duration, f.IsLast = d, last
+	if m.Animation != nil && !last {
+		f.SaveAsReference = animationSlot
+	}
+}
+
+// changedRect returns the region that a frame of an animation whose
+// channels are cur codes after the frame whose channels are prev, of the
+// same sizes: the bounding rectangle of the pixels at which a sample of
+// any channel differs, or the pixel at the top left when none does,
+// since a frame codes at least one pixel. Every channel has the size of
+// the image.
+func changedRect(prev, cur []Channel) image.Rectangle {
+	w, h := cur[0].Width, cur[0].Height
+	r := image.Rectangle{Min: image.Point{X: w, Y: h}}
+	for y := range h {
+		for c := range cur {
+			p, q := prev[c].Pix[y*w:(y+1)*w], cur[c].Pix[y*w:(y+1)*w]
+			x0 := 0
+			for x0 < w && p[x0] == q[x0] {
+				x0++
+			}
+			if x0 == w {
+				continue
+			}
+			x1 := w
+			for p[x1-1] == q[x1-1] {
+				x1--
+			}
+			r.Min.X, r.Max.X = min(r.Min.X, x0), max(r.Max.X, x1)
+			r.Min.Y, r.Max.Y = min(r.Min.Y, y), y+1
+		}
+	}
+	if r.Empty() {
+		return image.Rect(0, 0, 1, 1)
+	}
+	return r
+}
+
+// cropChannels returns the channels chans, each of the size of the
+// image, cut to the region r of it: chans itself when r is the whole
+// image, and copies of their samples in r otherwise.
+func cropChannels(chans []Channel, r image.Rectangle) []Channel {
+	w, h := chans[0].Width, chans[0].Height
+	if r == image.Rect(0, 0, w, h) {
+		return chans
+	}
+	out := make([]Channel, len(chans))
+	for c, ch := range chans {
+		pix := make([]int32, 0, r.Dx()*r.Dy())
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			pix = append(pix, ch.Pix[y*w+r.Min.X:y*w+r.Max.X]...)
+		}
+		out[c] = Channel{Width: r.Dx(), Height: r.Dy(), Pix: pix}
+	}
+	return out
 }
 
 // RecompressJPEG writes to w the JPEG file j, as jpegdata.Decode parses

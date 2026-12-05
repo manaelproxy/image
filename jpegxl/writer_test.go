@@ -588,6 +588,97 @@ func TestEncodeAllLossy(t *testing.T) {
 	}
 }
 
+// TestEncodeAllRegions writes with EncodeAll, losslessly and at quality
+// 90, an animation of frames made from the first canvas of the first
+// sequence of the corpus that change nothing, one pixel, only the alpha
+// of a block and two opposite corners, which EncodeAll codes over the
+// pixel at the top left, that pixel, that block and the whole image, and
+// checks that DecodeAll returns the reconstruction that the frames leave
+// on the canvas: the pixels of every frame exactly when lossless; and
+// when lossy, the alpha exactly, a PSNR of at least 25 dB against the
+// frame, and outside the region that changed, the pixels of the frame
+// before as DecodeAll returned them.
+func TestEncodeAllRegions(t *testing.T) {
+	s := imagetest.Sequences()[0]
+	base := s.Canvases()[0]
+	w, h := base.Rect.Dx(), base.Rect.Dy()
+	if w < 8 || h < 8 {
+		t.Fatalf("canvas of %dx%d", w, h)
+	}
+	a := &Animation{}
+	add := func(edit func(m *image.NRGBA)) {
+		m := image.NewNRGBA(base.Rect)
+		copy(m.Pix, base.Pix)
+		if edit != nil {
+			edit(m)
+		}
+		base = m
+		a.Frames = append(a.Frames, Frame{Image: m, Duration: 50 * time.Millisecond})
+	}
+	px := image.Pt(w/2, h/3)
+	block := image.Rect(1, h/2, w/4+1, h/2+3)
+	regions := []image.Rectangle{
+		base.Rect,
+		image.Rect(0, 0, 1, 1),
+		{Min: px, Max: px.Add(image.Pt(1, 1))},
+		block,
+		base.Rect,
+	}
+	add(nil)
+	add(nil)
+	add(func(m *image.NRGBA) { m.Pix[m.PixOffset(px.X, px.Y)] ^= 0x80 })
+	add(func(m *image.NRGBA) {
+		for y := block.Min.Y; y < block.Max.Y; y++ {
+			for x := block.Min.X; x < block.Max.X; x++ {
+				m.Pix[m.PixOffset(x, y)+3] ^= 0x40
+			}
+		}
+	})
+	add(func(m *image.NRGBA) {
+		m.Pix[m.PixOffset(0, 0)+1] ^= 1
+		m.Pix[m.PixOffset(w-1, h-1)+2] ^= 1
+	})
+	for _, lossless := range []bool{true, false} {
+		t.Run(map[bool]string{true: "lossless", false: "lossy"}[lossless], func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			if err := EncodeAll(&buf, a, &Options{Lossless: lossless, Quality: 90}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := DecodeAll(bytes.NewReader(buf.Bytes()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Frames) != len(a.Frames) {
+				t.Fatalf("%d frames, want %d", len(got.Frames), len(a.Frames))
+			}
+			for i, f := range got.Frames {
+				m := a.Frames[i].Image
+				for y := range h {
+					for x := range w {
+						want, have := nrgba64(m.At(x, y)), nrgba64(f.Image.At(x, y))
+						switch {
+						case lossless:
+							if have != want {
+								t.Fatalf("frame %d: pixel (%d, %d) is %v, want %v", i, x, y, have, want)
+							}
+						case have.A != want.A:
+							t.Fatalf("frame %d: alpha %d at (%d, %d), want %d", i, have.A, x, y, want.A)
+						case i > 0 && !image.Pt(x, y).In(regions[i]):
+							if before := nrgba64(got.Frames[i-1].Image.At(x, y)); have != before {
+								t.Fatalf("frame %d: pixel (%d, %d) outside %v is %v, want %v of the frame before", i, x, y, regions[i], have, before)
+							}
+						}
+					}
+				}
+				if psnr, err := imagetest.PSNR(m, f.Image); err != nil || psnr < 25 {
+					t.Errorf("frame %d: PSNR %.1f dB, %v", i, psnr, err)
+				}
+			}
+		})
+	}
+}
+
 // TestEncodeAllDurations checks that EncodeAll rounds each duration to the
 // nearest millisecond, which DecodeAll returns, and writes the largest
 // duration and loop count that the codestream holds.
