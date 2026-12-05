@@ -40,8 +40,9 @@ func (e FormatError) Error() string { return "jpegxl: invalid format: " + string
 // UnsupportedError reports that the input is a valid JPEG XL file that
 // uses a feature outside the package's scope, such as an animation, that
 // Encode was given an image or options that the package does not
-// encode, such as an ICC profile with lossy coding, or that
-// RecompressJPEG was given a JPEG file that it does not recompress.
+// encode, such as an ICC profile with lossy coding, that RecompressJPEG
+// was given a JPEG file that it does not recompress, or that
+// ReconstructJPEG was given a JPEG XL file that holds no JPEG file.
 type UnsupportedError string
 
 func (e UnsupportedError) Error() string { return "jpegxl: unsupported feature: " + string(e) }
