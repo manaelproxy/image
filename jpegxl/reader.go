@@ -58,7 +58,7 @@ func init() {
 // package's scope, which the package documentation lists, such as an
 // animation.
 func Decode(r io.Reader) (image.Image, error) {
-	f, err := read(r, false)
+	f, err := read(r, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +83,7 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 	if err != nil {
 		return image.Config{}, err
 	}
-	l, err := layoutOf(h)
+	l, err := layoutOf(h, false)
 	if err != nil {
 		return image.Config{}, err
 	}
@@ -104,7 +104,7 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 // UnsupportedError, a compressed box once it decompresses to more. It
 // returns the other errors of Decode.
 func DecodeAll(r io.Reader) (*Animation, error) {
-	f, err := read(r, true)
+	f, err := read(r, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +215,7 @@ func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 	if err != nil {
 		return AnimationConfig{}, err
 	}
-	l, err := layoutOf(h)
+	l, err := layoutOf(h, false)
 	if err != nil {
 		return AnimationConfig{}, err
 	}
@@ -262,6 +262,58 @@ func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 	}
 	// DecodeAll returns a still image as one frame.
 	return AnimationConfig{Config: l.config(), Frames: 1, FramePixels: int(pixels)}, nil
+}
+
+// DecodeHDR reads a still JPEG XL image from r and returns it as an
+// HDRImage: its samples at the precision that the codestream decodes
+// them to, the colour encoding of its image header and its Exif and XMP,
+// as the package documentation describes. Unlike Decode, it returns the
+// images of floating-point samples and of integers of more than 16 bits,
+// as a *FloatImage, and those of the PQ and HLG transfer functions, as
+// their signal; it returns those of 16 bits or fewer and of any other
+// colour encoding in the types that Decode returns, with the same samples.
+//
+// It returns the errors that DecodeAll returns, and an UnsupportedError
+// for what neither decodes, such as an animation or an XYB image of the
+// PQ or HLG transfer function, whose colour libjxl's decoder converts
+// from XYB for a display of the intensity target of the image.
+func DecodeHDR(r io.Reader) (*HDRImage, error) {
+	f, err := read(r, true, true)
+	if err != nil {
+		return nil, err
+	}
+	exif, xmp, err := metadata(f.boxes)
+	if err != nil {
+		return nil, err
+	}
+	m, err := f.decode()
+	if err != nil {
+		return nil, err
+	}
+	return &HDRImage{Pixels: m, Color: colorOf(f.h), Exif: exif, XMP: xmp}, nil
+}
+
+// DecodeHDRConfig returns the colour model and size of the Pixels that
+// DecodeHDR returns for a JPEG XL image, whether they are a *FloatImage,
+// and the colour encoding, without decoding the image. It reads the file
+// only up to the end of the headers of its codestream, as DecodeConfig
+// does, and returns the errors that DecodeHDR returns for them. It returns
+// no Exif or XMP, whose boxes may follow the codestream.
+func DecodeHDRConfig(r io.Reader) (HDRConfig, error) {
+	z, err := jxlcontainer.NewReader(r, false)
+	if err != nil {
+		return HDRConfig{}, convertError(err)
+	}
+	z.StopAtCodestreamEnd()
+	h, _, err := readHeaders(z)
+	if err != nil {
+		return HDRConfig{}, err
+	}
+	l, err := layoutOf(h, true)
+	if err != nil {
+		return HDRConfig{}, err
+	}
+	return HDRConfig{Config: l.config(), Float: l.float, Color: colorOf(h)}, nil
 }
 
 // skip reads n bytes of the codestream from z and drops them, and returns
@@ -386,8 +438,9 @@ type file struct {
 }
 
 // read reads the file from r to its end, keeping its boxes if keep is
-// set, and parses and checks the headers of its codestream.
-func read(r io.Reader, keep bool) (*file, error) {
+// set, and parses and checks the headers of its codestream, for DecodeHDR
+// if hdr is set, as layoutOf checks them.
+func read(r io.Reader, keep, hdr bool) (*file, error) {
 	z, err := jxlcontainer.NewReader(r, keep)
 	if err != nil {
 		return nil, convertError(err)
@@ -400,7 +453,7 @@ func read(r io.Reader, keep bool) (*file, error) {
 	if err != nil {
 		return nil, err
 	}
-	l, err := layoutOf(h)
+	l, err := layoutOf(h, hdr)
 	if err != nil {
 		return nil, err
 	}
@@ -495,17 +548,25 @@ type layout struct {
 	alpha      int
 	associated bool
 	// colorBits and alphaBits are the bit depths of the colour channels
-	// and of the alpha channel, from 1 to 16.
+	// and of the alpha channel, from 1 to 16 for integers that toImage
+	// returns in the types of image/color.
 	colorBits, alphaBits uint32
 	// deep reports whether the image has 16 bits per sample, because a
 	// channel has more than 8, rather than 8.
 	deep bool
+	// float reports whether the image is returned as a *FloatImage,
+	// because its colour or alpha samples are floating-point numbers or
+	// integers of more than 16 bits, which only DecodeHDR returns.
+	float bool
 }
 
 // layoutOf returns the layout of the image of headers h, and an
 // UnsupportedError for an image whose samples the package does not
-// return or that has more samples than jxl.Decode counts.
-func layoutOf(h *jxl.Headers) (layout, error) {
+// return or that has more samples than jxl.Decode counts. Unless hdr is
+// set, for DecodeHDR, the samples that only DecodeHDR returns are
+// unsupported too: the PQ and HLG transfer functions, floating-point
+// samples and integers of more than 16 bits.
+func layoutOf(h *jxl.Headers, hdr bool) (layout, error) {
 	md := &h.Metadata
 	c := &md.Color
 	l := layout{
@@ -526,10 +587,10 @@ func layoutOf(h *jxl.Headers) (layout, error) {
 	switch {
 	case md.Animation != nil:
 		return l, UnsupportedError("animation")
-	case !c.WantICC && !c.HaveGamma && (c.TransferFunction == jxl.PQ || c.TransferFunction == jxl.HLG):
+	case !hdr && !c.WantICC && !c.HaveGamma && (c.TransferFunction == jxl.PQ || c.TransferFunction == jxl.HLG):
 		return l, UnsupportedError("PQ or HLG transfer function")
 	}
-	if err := checkBitDepth(md.BitDepth, "colour"); err != nil {
+	if err := l.checkBitDepth(md.BitDepth, "colour", hdr); err != nil {
 		return l, err
 	}
 	for i, e := range md.ExtraChannels {
@@ -538,7 +599,7 @@ func layoutOf(h *jxl.Headers) (layout, error) {
 			if l.alpha >= 0 {
 				continue
 			}
-			if err := checkBitDepth(e.BitDepth, "alpha"); err != nil {
+			if err := l.checkBitDepth(e.BitDepth, "alpha", hdr); err != nil {
 				return l, err
 			}
 			l.alpha = l.numColor + i
@@ -557,19 +618,28 @@ func layoutOf(h *jxl.Headers) (layout, error) {
 		return l, convertError(err)
 	}
 	l.deep = l.colorBits > 8 || l.alphaBits > 8
+	// A FloatImage holds 4 samples of 4 bytes for each pixel, which an
+	// int counts where CheckImageSize counts 3 samples of the image.
+	if l.float && uint64(l.width)*uint64(l.height) > math.MaxInt/16 {
+		return l, UnsupportedError("image too large for the address space")
+	}
 	return l, nil
 }
 
-// checkBitDepth returns an UnsupportedError for samples that are not
-// integers of 1 to 16 bits.
-func checkBitDepth(d jxl.BitDepth, what string) error {
+// checkBitDepth sets l.float for samples of bit depth d that are not
+// integers of 1 to 16 bits, and returns an UnsupportedError for them
+// unless hdr is set.
+func (l *layout) checkBitDepth(d jxl.BitDepth, what string, hdr bool) error {
 	switch {
+	case !d.FloatingPoint && d.BitsPerSample <= 16:
+		return nil
+	case hdr:
+		l.float = true
+		return nil
 	case d.FloatingPoint:
 		return UnsupportedError("floating-point " + what + " samples")
-	case d.BitsPerSample > 16:
-		return UnsupportedError(fmt.Sprintf("%s samples of %d bits", what, d.BitsPerSample))
 	}
-	return nil
+	return UnsupportedError(fmt.Sprintf("%s samples of %d bits", what, d.BitsPerSample))
 }
 
 // config returns the colour model and the size of the image that
@@ -592,6 +662,10 @@ func (l *layout) orientedSize() (int, int) {
 // colorModel returns the colour model of the image that toImage returns.
 func (l *layout) colorModel() color.Model {
 	switch {
+	case l.float && l.alpha >= 0 && l.associated:
+		return color.RGBA64Model
+	case l.float:
+		return color.NRGBA64Model
 	case l.numColor == 1 && l.alpha < 0 && l.deep:
 		return color.Gray16Model
 	case l.numColor == 1 && l.alpha < 0:
@@ -610,6 +684,9 @@ func (l *layout) colorModel() color.Model {
 // image of this layout, as an image.Image of the colour model of the
 // layout, turned by its orientation.
 func (l *layout) toImage(m *jxl.Image) image.Image {
+	if l.float {
+		return l.toFloatImage(m)
+	}
 	w, h := l.orientedSize()
 	r := image.Rect(0, 0, w, h)
 	gray := m.Channels[0].Int
@@ -682,6 +759,73 @@ func (l *layout) toImage(m *jxl.Image) image.Image {
 		}
 	}
 	return out
+}
+
+// toFloatImage returns the samples of m, which jxl.Decode decoded from an
+// image of this layout, as a *FloatImage turned by the orientation of the
+// layout. Floating-point samples and integers of more than 16 bits are
+// those that jxl.Decode returns in floating point; integers of at most 16
+// bits, of the colour or the alpha channel when the other is in floating
+// point, are multiplied by 1 / (2^bits − 1) in float32, as libjxl's
+// decoder converts them to floating-point output.
+func (l *layout) toFloatImage(m *jxl.Image) *FloatImage {
+	w, h := l.orientedSize()
+	out := NewFloatImage(image.Rect(0, 0, w, h))
+	out.Premultiplied = l.alpha >= 0 && l.associated
+	var ch [4][]float32
+	accurate := l.colorBits >= 23
+	for c := range l.numColor {
+		ch[c] = floatSamples(m.Channels[c], l.colorBits, accurate)
+	}
+	if l.alpha >= 0 {
+		ch[3] = floatSamples(m.Channels[l.alpha], l.alphaBits, accurate)
+	}
+	i := 0
+	for y := range h {
+		for x := range w {
+			sx, sy := orientSource(x, y, l.width, l.height, l.orientation)
+			j := sy*l.width + sx
+			p := out.Pix[i : i+4 : i+4]
+			i += 4
+			p[0] = ch[0][j]
+			if l.numColor == 3 {
+				p[1], p[2] = ch[1][j], ch[2][j]
+			} else {
+				p[1], p[2] = p[0], p[0]
+			}
+			p[3] = 1
+			if ch[3] != nil {
+				p[3] = ch[3][j]
+			}
+		}
+	}
+	return out
+}
+
+// floatSamples returns the samples s of a channel in floating point: as
+// they are, or integers of bits bits multiplied by 1 / (2^bits − 1), as
+// internal/jxl converts those of more bits and libjxl's decoder converts
+// every channel (ModularFrameDecoder::ModularImageToDecodedRect in
+// lib/jxl/dec_modular.cc): in float32, or in float64 when accurate, which
+// libjxl is for every channel of an image whose colour channels have 23
+// bits or more.
+func floatSamples(s jxl.Samples, bits uint32, accurate bool) []float32 {
+	if s.Float != nil {
+		return s.Float
+	}
+	f := make([]float32, len(s.Int))
+	k := 1 / float64(uint32(1)<<bits-1)
+	if accurate {
+		for i, v := range s.Int {
+			f[i] = float32(float64(v) * k)
+		}
+		return f
+	}
+	k32 := float32(k)
+	for i, v := range s.Int {
+		f[i] = float32(v) * k32
+	}
+	return f
 }
 
 // put stores v at byte i of p, in one byte, or in two big-endian bytes,

@@ -28,6 +28,7 @@ import (
 	"image/jpeg"
 	"io"
 	"log"
+	"os"
 
 	"manael.org/x/image/jpegxl"
 )
@@ -235,4 +236,72 @@ func Example_imageDecode() {
 	}
 	fmt.Println(format, m.Bounds())
 	// Output: jxl (0,0)-(4,3)
+}
+
+// DecodeHDR reads an HDR image, here of the PQ transfer function, whose
+// size DecodeHDRConfig reports for the caller to check against its budget
+// first, as DecodeConfig does before Decode. The SDR rendition is made
+// step by step: Linear converts the signal to linear light, ToneMap
+// compresses it from the intensity target of the image, ConvertPrimaries
+// takes it to the primaries of sRGB, and SRGB encodes it, clipping what
+// remains outside the gamut.
+func ExampleDecodeHDR() {
+	data, err := os.ReadFile("testdata/hdr-pq-lossless.jxl")
+	if err != nil {
+		log.Fatal(err)
+	}
+	c, err := jpegxl.DecodeHDRConfig(bytes.NewReader(data))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if c.Width*c.Height > 4096*4096 {
+		log.Fatalf("image of %dx%d pixels is over the limit", c.Width, c.Height)
+	}
+	m, err := jpegxl.DecodeHDR(bytes.NewReader(data))
+	if err != nil {
+		log.Fatal(err)
+	}
+	p, tf, err := m.Color.Space()
+	if err != nil {
+		log.Fatal(err)
+	}
+	target := m.Color.ToneMapping.IntensityTarget
+	fmt.Printf("%T %v, %v %v, HDR %t, intensity target %v cd/m²\n", m.Pixels, m.Pixels.Bounds(), p, tf, tf.HDR(), target)
+
+	l, err := m.Linear(jpegxl.ReferenceWhite, jpegxl.DefaultHLGPeak)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := l.ToneMap(float64(target) / jpegxl.ReferenceWhite); err != nil {
+		log.Fatal(err)
+	}
+	if err := l.ConvertPrimaries(jpegxl.BT709); err != nil {
+		log.Fatal(err)
+	}
+	sdr, _, err := l.SRGB()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%T %v\n", sdr, sdr.Bounds())
+	// Output:
+	// *image.RGBA64 (0,0)-(17,13), BT.2100 PQ, HDR true, intensity target 10000 cd/m²
+	// *image.RGBA64 (0,0)-(17,13)
+}
+
+// DecodeHDR returns an image of floating-point samples as a FloatImage,
+// whose samples keep the values above 1 that the file codes, which At
+// clamps to the range of image/color.
+func ExampleDecodeHDR_float() {
+	data, err := os.ReadFile("testdata/hdr-float-lossless.jxl")
+	if err != nil {
+		log.Fatal(err)
+	}
+	m, err := jpegxl.DecodeHDR(bytes.NewReader(data))
+	if err != nil {
+		log.Fatal(err)
+	}
+	f := m.Pixels.(*jpegxl.FloatImage)
+	r, g, b, a := f.FloatAt(0, 0)
+	fmt.Printf("%T %v: %.4f %.4f %.4f %.4f, %v\n", f, f.Bounds(), r, g, b, a, f.At(0, 0))
+	// Output: *jpegxl.FloatImage (0,0)-(17,13): 0.6275 0.5804 1.5059 1.0000, {41120 38036 65535 65535}
 }

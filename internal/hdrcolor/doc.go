@@ -23,10 +23,10 @@
 // relative to, the SDR white point and its luminance, the sRGB, PQ and HLG
 // transfer functions, conversion between primaries, and tone mapping to
 // SDR. It is internal, for the codecs of the module: internal/gainmap
-// applies and generates gain maps on its images, and the ultrahdr and
-// png packages expose them as their LinearImage. It knows no file
-// format; a codec converts its own colour description, such as an ICC
-// profile or the code points of ITU-T H.273, into Primaries and a
+// applies and generates gain maps on its images, and the ultrahdr, png,
+// avif and jpegxl packages expose them as their LinearImage. It knows no
+// file format; a codec converts its own colour description, such as an
+// ICC profile or the code points of ITU-T H.273, into Primaries and a
 // transfer function.
 //
 // The package is written from free specifications, cited by section or
@@ -95,6 +95,14 @@
 // samples by interpolation in a table whose error is below 3e-8. Image.SRGB, Image.PQ and Image.HLG quantise to 16 bits, and
 // FromPQ and FromHLG invert them to within that quantisation: the tests
 // check a relative error of 2e-4 on a round trip.
+//
+// FromFunc converts samples that a codec holds in floating point, such as
+// those of a JPEG XL image, which lie outside [0, 1] where they code
+// colours outside the gamut or brighter than its range: it takes each
+// pixel from a function, in the transfer function given, and converts
+// linear and sRGB samples unclamped, sRGB by the odd extension of its
+// curve that SRGBToLinear gives, so that those samples keep their values.
+// PQ and HLG signals are clamped to the domain of their functions.
 //
 // # Alpha
 //

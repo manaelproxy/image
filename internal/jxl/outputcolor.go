@@ -149,15 +149,20 @@ func (o *xybOutput) convert(p *[3]Plane) {
 
 // encodeSRGB applies the transfer function of sRGB to linear light v
 // (CSS Color 4, Section 19, gam_sRGB; the FromLinear stage of libjxl's
-// lib/jxl/render_pipeline/stage_from_linear.cc). As in libjxl, a value
-// below 0.0031308, negative ones included, is multiplied by 12.92. libjxl
-// approximates the power by a polynomial, FastLinearToSRGB in
-// lib/jxl/cms/transfer_functions-inl.h, which this computes exactly.
+// lib/jxl/render_pipeline/stage_from_linear.cc). As in libjxl, which
+// builds that stage with JXL_HIGH_PRECISION unless told otherwise, the
+// function is odd: a negative value is encoded as its magnitude is, and
+// keeps its sign, which only floating-point samples show, since integers
+// clamp it to 0. A magnitude of at most 0.0031308 is multiplied by 12.92.
+// libjxl approximates the power by a rational polynomial,
+// TF_SRGB::EncodedFromDisplay in lib/jxl/cms/transfer_functions-inl.h,
+// which this computes exactly.
 func encodeSRGB(v float32) float32 {
-	if v < 0.0031308 {
+	a := math.Abs(float64(v))
+	if a <= 0.0031308 {
 		return v * 12.92
 	}
-	return float32(1.055*math.Pow(float64(v), 1/2.4) - 0.055)
+	return float32(math.Copysign(1.055*math.Pow(a, 1/2.4)-0.055, float64(v)))
 }
 
 // encodeBT709 applies the transfer function of ITU-R BT.709, Table 1, item

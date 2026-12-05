@@ -36,7 +36,9 @@
 // DecodeAllConfig reports, from the headers of the codestream and of its
 // frames, what Decode and DecodeAll decode, so that a caller can check it
 // against its budget, as webp.DecodeAllConfig and avif.DecodeAllConfig
-// let it.
+// let it. DecodeHDR returns high bit depth and HDR images, which Decode
+// rejects, with their colour encoding, as avif.DecodeHDR and
+// png.DecodeHDR do.
 // RecompressJPEG writes a JPEG file as a JPEG XL file that holds it
 // losslessly, beside Encode, which encodes pixels, and ReconstructJPEG
 // writes that JPEG file again, beside Decode, which decodes pixels.
@@ -100,7 +102,8 @@
 //     cjxl --resampling writes, and YCbCr in a Modular frame.
 //   - Floating-point samples and integers of more than 16 bits, in the
 //     colour channels or the alpha channel, and the PQ and HLG transfer
-//     functions, of high bit depth and HDR images.
+//     functions, of high bit depth and HDR images, which DecodeHDR
+//     returns.
 //   - A spot colour or black channel, which libjxl renders into the
 //     colour channels or which makes the image CMYK, a colour space other
 //     than RGB and greyscale, and an XYB image of an ICC profile or of
@@ -118,6 +121,61 @@
 // DecodeAll return for them, those of the frames above included, but not
 // those of the sections of the frames, which it skips, or of the boxes
 // after the codestream.
+//
+// # HDR and linear light
+//
+// A high bit depth is not what makes an image HDR: its transfer function
+// does. Decode returns an UnsupportedError for the PQ and HLG transfer
+// functions, rather than signal values that a caller would read as SDR
+// pixels, and for samples that no type of image/color holds:
+// floating-point samples and integers of more than 16 bits. DecodeHDR
+// returns those images, and those that Decode returns, as an HDRImage:
+// the Pixels, the colour encoding of the image header in Color, and the
+// Exif and XMP that DecodeAll returns. DecodeHDRConfig returns the size,
+// the colour model and the Color without decoding the image.
+//
+// The Pixels of an image of floating-point samples, or of integers of
+// more than 16 bits in its colour or alpha channel, are a *FloatImage:
+// four float32 samples for each pixel, red, green, blue and alpha, grey
+// in the first three for a greyscale image and an alpha of 1 for an
+// opaque one, premultiplied when the alpha channel is associated. The
+// floating-point samples are those that libjxl's decoder returns, which
+// lie outside [0, 1] where the image codes them so, such as HDR values
+// of linear light or colours outside the gamut of the primaries, and an
+// integer of n bits is v / (2^n − 1), as libjxl converts it. Every other
+// image, PQ and HLG of 16 bits or fewer among them, is in the types and
+// with the samples that Decode returns: their non-linear signal.
+//
+// Color holds the colour encoding of the image header as it codes it:
+// the colour space, white point, primaries and transfer function, or the
+// ICC profile embedded in their place, the rendering intent, and the
+// tone mapping fields, such as the intensity target, the upper bound of
+// the luminance of the image in cd/m². Color.Space returns the colour
+// space of the samples, and Transfer.HDR reports whether it is PQ or
+// HLG. HDRImage.Linear converts the Pixels to a LinearImage of linear
+// light, relative to SDR white, from sRGB, PQ, HLG or linear light with
+// the BT.709, Display P3 or BT.2100 primaries and the D65 white point;
+// an ICC profile, and any other colour encoding, are an UnsupportedError
+// rather than taken for sRGB. The linear and sRGB samples of a
+// FloatImage are converted without clamping, so its out-of-gamut colours
+// and values above 1 are kept, and its PQ and HLG signals are clamped to
+// [0, 1], the domain of their functions. Nothing is
+// clipped or tone-mapped implicitly: LinearImage.ToneMap,
+// ConvertPrimaries and SRGB make the SDR rendition of an HDR image, step
+// by step, and PQ and HLG encode it again. The colour handling is that of
+// the avif and png packages, and is written from ITU-R BT.2100, BT.709,
+// Report ITU-R BT.2408, CSS Color Module Level 4 and, for the tone curve,
+// Reinhard et al. (2002). The package does not apply the tone mapping
+// fields: it returns them, and a caller that tone-maps can take the
+// headroom from them, such as the intensity target divided by the
+// luminance of SDR white.
+//
+// An XYB image of the PQ or HLG transfer function, which cjxl writes of
+// an HDR image unless it is lossless, returns an UnsupportedError from
+// DecodeHDR too, since libjxl's decoder converts its colour from XYB for
+// a display of the intensity target of the image, which the package
+// does not do yet. The package does not encode high bit depth and HDR
+// images either.
 //
 // # Metadata
 //
@@ -291,8 +349,8 @@
 //
 // # Untrusted input
 //
-// Decode, DecodeConfig, DecodeAll and DecodeAllConfig are written to be
-// fed arbitrary bytes: malformed input returns an error rather than a
+// Decode, DecodeConfig, DecodeAll, DecodeAllConfig, DecodeHDR and
+// DecodeHDRConfig are written to be fed arbitrary bytes: malformed input returns an error rather than a
 // panic, and no allocation is sized from a field of the file before it
 // is checked against the limits of the format and the bytes it describes
 // are known to be present.
@@ -301,7 +359,8 @@
 // in memory, and DecodeAll the boxes of the container besides, which add
 // up to no more than the file, and the Exif and XMP that it decompresses
 // from 'brob' boxes, of up to 16 MiB each, which a few bytes of Brotli
-// can expand to. DecodeConfig reads past the boxes before
+// can expand to. DecodeHDR reads and keeps what DecodeAll does.
+// DecodeConfig and DecodeHDRConfig read past the boxes before
 // the codestream without keeping them, and the codestream up to the end
 // of its headers, the embedded ICC profile included,
 // and at most 1 KiB or twice their bytes, whichever is more, and
@@ -336,7 +395,11 @@
 // of the images of the corpus of the tests, of 8 and 16 bits, with and
 // without alpha, lossy and lossless, takes in all at most 160 bytes for
 // each of these pixels and 1 MiB besides about twice the file, with
-// Decode and with DecodeAll alike, as the interop tests check. That is a
+// Decode and with DecodeAll alike, as the interop tests check, and so
+// does decoding with DecodeHDR the files that cjxl writes of them as
+// 32-bit floating-point samples, lossy and lossless, and as 16-bit PQ,
+// of whose pixels the *FloatImage holds 16 bytes each. HDRImage.Linear
+// allocates 12 bytes for each pixel besides. That is a
 // measure of those files, not a bound: the internal/jxl package
 // documents the bounds of each part of the decoder for any file.
 //
@@ -352,6 +415,9 @@
 //     DecodeAll, giving them the bytes that DecodeAllConfig read rather
 //     than reading the input twice. DecodeAllConfig reads the codestream
 //     to the end of its last frame, so those bytes are about the file.
+//     Before DecodeHDR, whose images DecodeAllConfig may reject, it calls
+//     DecodeHDRConfig, whose size bounds the frames that DecodeHDR
+//     decodes as that of DecodeConfig bounds those of Decode.
 //   - It bounds how many decodes run at once. Like image/jpeg and
 //     image/png, Decode takes no context: a reader that returns an error,
 //     such as one that checks a context, stops Decode only while it is
@@ -389,9 +455,10 @@
 // budget first, as the example of ReconstructJPEG shows.
 //
 // The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll,
-// DecodeAllConfig, Encode, RecompressJPEG and ReconstructJPEG may be
-// called from any number of goroutines at once, each with its own reader
-// or writer, and each runs in the goroutine that calls it.
+// DecodeAllConfig, DecodeHDR, DecodeHDRConfig, Encode, RecompressJPEG and
+// ReconstructJPEG may be called from any number of goroutines at once,
+// each with its own reader or writer, and each runs in the goroutine that
+// calls it.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and runs to its end once called.
