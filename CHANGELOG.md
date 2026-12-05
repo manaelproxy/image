@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.1](https://github.com/manaelproxy/image/compare/v0.2.0...v0.2.1) (2026-12-05)
+
+
+### Features
+
+* **jpegxl:** decode animated JPEG XL images ([#469](https://github.com/manaelproxy/image/issues/469)) ([a061694](https://github.com/manaelproxy/image/commit/a061694f13ee2bd194969a7ca4292a138b8e0d20)), closes [#419](https://github.com/manaelproxy/image/issues/419)
+* **jpegxl:** decode CMYK JPEG XL images ([#475](https://github.com/manaelproxy/image/issues/475)) ([fb623fb](https://github.com/manaelproxy/image/commit/fb623fb284f370699981cbf9e4888211bb4a2657)), closes [#428](https://github.com/manaelproxy/image/issues/428)
+* **jpegxl:** decode frames that upsample their colour channels ([#474](https://github.com/manaelproxy/image/issues/474)) ([f05d6db](https://github.com/manaelproxy/image/commit/f05d6dbc7b9f1d598bf40bc2a7cd9538aa5b4efd)), closes [#425](https://github.com/manaelproxy/image/issues/425)
+* **jpegxl:** decode JPEG XL patches ([#477](https://github.com/manaelproxy/image/issues/477)) ([cb90423](https://github.com/manaelproxy/image/commit/cb90423f0f8f900e8e4178bd30a092594d7adca0)), closes [#422](https://github.com/manaelproxy/image/issues/422)
+* **jpegxl:** decode YCbCr in Modular frames ([#473](https://github.com/manaelproxy/image/issues/473)) ([339dea7](https://github.com/manaelproxy/image/commit/339dea7588c4bc4db113674d7aaa4944ed7ce4f2)), closes [#426](https://github.com/manaelproxy/image/issues/426)
+* **jpegxl:** encode animated JPEG XL images with EncodeAll ([#470](https://github.com/manaelproxy/image/issues/470)) ([22d65e7](https://github.com/manaelproxy/image/commit/22d65e76d2a02b1e9161932aaabd7791b8ee6ca0)), closes [#420](https://github.com/manaelproxy/image/issues/420)
+* **jpegxl:** render spot colour channels into the colour ([#476](https://github.com/manaelproxy/image/issues/476)) ([4a86f9a](https://github.com/manaelproxy/image/commit/4a86f9a1652f216512a2171fc2609caa26af9e18)), closes [#427](https://github.com/manaelproxy/image/issues/427)
+* **jpegxl:** write animation frames over the region that changes ([#472](https://github.com/manaelproxy/image/issues/472)) ([ce884be](https://github.com/manaelproxy/image/commit/ce884be8bc90660716fbabb597f07bef878dc1ac)), closes [#429](https://github.com/manaelproxy/image/issues/429)
+
 ## [0.2.0](https://github.com/manaelproxy/image/compare/v0.1.6...v0.2.0) (2026-12-05)
 
 
