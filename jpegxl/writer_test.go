@@ -597,10 +597,8 @@ func TestEncodeAllDurations(t *testing.T) {
 		time.Millisecond / 2, 1499999 * time.Nanosecond, 1500 * time.Microsecond,
 		time.Hour, math.MaxUint32*time.Millisecond + time.Millisecond/2 - 1,
 	}
-	a := &Animation{LoopCount: math.MaxUint32}
-	if strconv.IntSize == 32 {
-		a.LoopCount = math.MaxInt32
-	}
+	// The largest loop count that both JPEG XL and int hold.
+	a := &Animation{LoopCount: int(min(uint64(math.MaxUint32), uint64(math.MaxInt)))}
 	for _, d := range durations {
 		a.Frames = append(a.Frames, Frame{Image: m, Duration: d})
 	}
@@ -713,7 +711,9 @@ func TestEncodeAllErrors(t *testing.T) {
 		{"frames", &Animation{Frames: make([]Frame, maxEncodedFrames+1)}, nil, UnsupportedError("animation of more than 65536 frames")},
 	}
 	if strconv.IntSize == 64 {
-		cases = append(cases, errorCase{"large-loops", &Animation{Frames: []Frame{f}, LoopCount: math.MaxUint32 + 1}, nil, FormatError("loop count 4294967296 outside 0 to 4294967295")})
+		// A variable, since the constant overflows int where it is 32 bits.
+		loops := uint64(math.MaxUint32) + 1
+		cases = append(cases, errorCase{"large-loops", &Animation{Frames: []Frame{f}, LoopCount: int(loops)}, nil, FormatError("loop count 4294967296 outside 0 to 4294967295")})
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
