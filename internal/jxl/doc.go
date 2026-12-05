@@ -275,7 +275,8 @@
 // are undone.
 //
 // DecodeModular returns an UnsupportedError for a VarDCT frame and one
-// with patches, splines or noise. The decoder takes untrusted input, and
+// with patches, splines or noise: Decode draws the patches, from the
+// frames kept before, which DecodeModular does not have. The decoder takes untrusted input, and
 // returns a FormatError for a malformed stream:
 //
 //   - An MA tree with a property above 255, a predictor above 13, a
@@ -352,8 +353,8 @@
 //
 // DecodeLF returns an UnsupportedError for a frame with patches, splines
 // or noise, as DecodeModular does, and for one whose LF image an LF
-// frame codes, which Decode decodes with the LF frame. It takes untrusted input, and returns a FormatError for a
-// malformed frame:
+// frame codes, which Decode decodes with the LF frame. It takes untrusted
+// input, and returns a FormatError for a malformed frame:
 //
 //   - A block context map with more than 64 combinations of the ranges
 //     of the quantisation and of the LF samples, or that maps them to
@@ -554,6 +555,54 @@
 // libjxl's stages, adding some terms in another order, and so differ
 // from libjxl's results by the rounding of float32.
 //
+// # Patches
+//
+// A frame with patches (Sneyers et al. 2025, Section 7.1.2) codes a
+// dictionary of them first in LfGlobal, which readPatches reads as
+// PatchDictionary::Decode in libjxl's lib/jxl/dec_patch_dictionary.cc
+// reads it: an entropy-coded stream of 10 contexts, of the number of
+// rectangles, and for each its reference slot, its corner, its size, the
+// number of patches drawn from it and their positions, the first coded
+// as it is and the others as signed offsets from the one before, and
+// for each patch a blending of the colour channels and of each extra
+// channel: one of 8 modes, the alpha channel that the modes that weigh by
+// alpha use, coded only when the image has more than one extra channel,
+// and whether they clamp that alpha, or the factor of a multiplication,
+// to [0, 1].
+//
+// The slot must hold a frame kept before its colour transform, and the
+// rectangle must lie within that frame and each patch within the frame
+// being decoded, at the size at which it codes its channels, rounded up
+// to whole blocks for a VarDCT frame; a malformed dictionary is a
+// FormatError, as libjxl's decoder rejects it. The rectangles and the
+// patches are bounded as libjxl bounds them, by 1024 and a quarter of the
+// pixels of the frame, and 4 times that. libjxl bounds their blendings
+// by 4 times the patches by a count that doubles once for each rectangle
+// and may fall behind them, so that a rectangle of many patches stores
+// more; the package returns an UnsupportedError for more blendings than
+// that bound. The pixels that the patches draw, clipped to the frame, may be at most 16
+// times those of the frame, beyond which readPatches returns an
+// UnsupportedError: libjxl draws as many as the bounds of the patches
+// allow, each up to the size of the frame, which makes the work of a
+// small file grow with the square of the size of the frame, while the
+// patches that cjxl writes do not overlap and draw fewer pixels than the
+// frame has.
+//
+// Patches are drawn where the render pipeline of libjxl's decoder draws
+// them (PatchDictionaryStage in lib/jxl/render_pipeline/stage_patches.cc,
+// added by PassesDecoderState::PreparePipeline in lib/jxl/dec_cache.cc):
+// onto the colour channels once the restoration filters have applied,
+// and onto the extra channels once they are upsampled to the size of the
+// colour channels, at the size at which the frame codes its colour
+// channels, before it upsamples them and before its colour transform. A
+// frame whose colour channels are upsampled must upsample every extra
+// channel by as much, as libjxl's decoder requires. Each patch is drawn
+// in the order of the dictionary, blended as libjxl's PerformBlending in
+// lib/jxl/blending.cc blends a pixel, with the modes of blending frames
+// and, for each mode that weighs by alpha, one that swaps the patch and
+// the frame. The samples of the patch are those of the frame of the slot
+// before its colour transform: in XYB, or in YCbCr, as it decoded them.
+//
 // # Pixels
 //
 // Decode decodes a still image, whose codestream holds one frame or
@@ -718,7 +767,9 @@
 //
 // The package returns an UnsupportedError for what it cannot decode yet:
 // more than 65536 frames, more than one LF frame of a level before the
-// frame that uses it, and patches, splines and noise. It returns one too
+// frame that uses it, splines and noise, and patches that draw more than
+// 16 times the pixels of their frame or that hold more blendings than
+// libjxl's bound. It returns one too
 // for an XYB image whose colour libjxl's decoder converts only with a
 // colour management system, which the package does not have: one of an
 // ICC profile, of greyscale of another white point than D65, or of
@@ -748,7 +799,14 @@
 // for each sample of the canvas while it is converted. Each of the four
 // reference slots that a later frame blends onto holds 4 bytes for each
 // sample of each channel of the frame it keeps, at the size of the image
-// or of that frame, until another frame replaces it. The colour channels
+// or of that frame, until another frame replaces it, and 12 bytes more
+// for each pixel of a frame kept before its colour transform that a later
+// frame may draw patches from, for its colour channels before that
+// transform. The extra channels of a frame with patches take 4 bytes for
+// each sample at the size at which the colour channels are coded while
+// patches are drawn onto them, and the patch dictionary 12 bytes for each
+// of its blendings, at most 16 times 1024 and a quarter of the pixels of
+// the frame. The colour channels
 // of a frame with restoration filters, of a VarDCT frame and of an XYB
 // Modular one take 12 bytes for each pixel of the frame, rounded up to
 // whole blocks, and 12 more while they are filtered, and 4 bytes for each
@@ -763,7 +821,8 @@
 // for each sample of the frames and of the canvas, of at most 25
 // multiply-adds to upsample one, about 200 additions for each iteration of
 // the edge-preserving filter, and the inverse transforms of
-// ReconstructColor. An image of more samples than an int can count on the
+// ReconstructColor, and to draw patches, a blending of each sample for
+// each of at most 16 times the pixels of the frame. An image of more samples than an int can count on the
 // platform, which only a 32-bit platform reaches within a level, is
 // unsupported.
 //

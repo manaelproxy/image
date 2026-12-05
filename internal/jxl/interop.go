@@ -72,9 +72,95 @@ func RecompressJPEGDefaultCorrelation(w io.Writer, j *jpegdata.JPEG) error {
 // 2^DimShift, rounded up. The colour channels of a frame in YCbCr are
 // Cb, Y and Cr, three of them in a greyscale image too, each of the size
 // of the frame divided by its chroma subsampling, rounded up.
+//
+// A frame with patches, of the flag FlagPatches and of a single group,
+// draws Patches, which LfGlobal codes first.
 type Layer struct {
 	Header   FrameHeader
 	Channels []Channel
+	Patches  []Patch
+}
+
+// A Patch is a rectangle of a reference slot that a Layer copies at each
+// of Positions: the slot, and the corner, width and height of the
+// rectangle in the frame that the slot holds. It is built only with the
+// interop build tag.
+type Patch struct {
+	Slot                  uint32
+	X0, Y0, Width, Height uint32
+	Positions             []PatchPosition
+}
+
+// A PatchPosition is the top left corner of a patch in the frame, and
+// how it is blended onto the colour channels and onto each extra
+// channel, in that order. It is built only with the interop build tag.
+type PatchPosition struct {
+	X, Y      uint32
+	Blendings []PatchBlending
+}
+
+// A PatchBlending is how a patch is blended onto a channel: Mode, one of
+// the values of libjxl's PatchBlendMode, from 0 for none to 7 for an
+// alpha-weighted add below, the extra channel that is its alpha, and
+// whether the alpha, or the factor of a product, is clamped. It is built
+// only with the interop build tag.
+type PatchBlending struct {
+	Mode         uint8
+	AlphaChannel uint32
+	Clamp        bool
+}
+
+// writePatches writes ps as the patch dictionary of a frame of an image
+// of numExtra extra channels, as readPatches reads it. The alpha channel
+// of a mode that uses one is written only for several extra channels,
+// and the clamp only for a mode that uses it.
+func writePatches(ps []Patch, numExtra int) (*bitWriter, error) {
+	var syms []entropySymbol
+	add := func(ctx int, v uint32) { syms = append(syms, entropySymbol{ctx: uint32(ctx), value: v}) }
+	add(patchNumSourcesContext, uint32(len(ps)))
+	for _, p := range ps {
+		if len(p.Positions) == 0 || p.Width == 0 || p.Height == 0 {
+			return nil, fmt.Errorf("jxl: empty patch")
+		}
+		add(patchSlotContext, p.Slot)
+		add(patchSourcePositionContext, p.X0)
+		add(patchSourcePositionContext, p.Y0)
+		add(patchSizeContext, p.Width-1)
+		add(patchSizeContext, p.Height-1)
+		add(patchCountContext, uint32(len(p.Positions)-1))
+		for i, pos := range p.Positions {
+			if i == 0 {
+				add(patchPositionContext, pos.X)
+				add(patchPositionContext, pos.Y)
+			} else {
+				last := p.Positions[i-1]
+				add(patchOffsetContext, packSigned(int32(pos.X)-int32(last.X)))
+				add(patchOffsetContext, packSigned(int32(pos.Y)-int32(last.Y)))
+			}
+			if len(pos.Blendings) != numExtra+1 {
+				return nil, fmt.Errorf("jxl: %d blendings of a patch of an image of %d extra channels", len(pos.Blendings), numExtra)
+			}
+			for _, b := range pos.Blendings {
+				m := patchMode(b.Mode)
+				add(patchModeContext, uint32(m))
+				if m.usesAlpha() && numExtra > 1 {
+					add(patchAlphaContext, b.AlphaChannel)
+				}
+				if m.usesClamp() {
+					c := uint32(0)
+					if b.Clamp {
+						c = 1
+					}
+					add(patchClampContext, c)
+				}
+			}
+		}
+	}
+	w := new(bitWriter)
+	if err := writeEntropyStream(w, numPatchContexts, syms, entropyOptions{}); err != nil {
+		return nil, err
+	}
+	return w, nil
 }
 
 // EncodeLayers returns a codestream of the headers h and of a lossless
@@ -88,9 +174,10 @@ type Layer struct {
 // size. It returns the errors of EncodeModular for the other headers,
 // and an error for a frame header that does not survive coding, for an
 // XYB or upsampled frame, for channels that do not match the frame or
-// have samples outside the range of their bit depth, and for a frame of
+// have samples outside the range of their bit depth, for a frame of
 // several groups whose first channel, Cb subsampled, fits in a group,
-// which a decoder would take from LfGlobal. It is built only with the
+// which a decoder would take from LfGlobal, and for patches in a frame of
+// several groups or that have no position. It is built only with the
 // interop build tag.
 func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
 	out, parsed, level, err := encodeModularHeaders(h, true)
@@ -101,7 +188,12 @@ func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
 	for i := range layers {
 		f := &layers[i].Header
 		chans := layers[i].Channels
-		if f.Encoding != Modular || f.ColorTransform == ColorTransformXYB || f.Upsampling != 1 || f.Flags != 0 {
+		patches := layers[i].Patches
+		flags := uint64(0)
+		if patches != nil {
+			flags = FlagPatches
+		}
+		if f.Encoding != Modular || f.ColorTransform == ColorTransformXYB || f.Upsampling != 1 || f.Flags != flags {
 			return nil, 0, fmt.Errorf("jxl: frame %d is not a plain Modular frame", i)
 		}
 		numColor := numColorChannels(m)
@@ -143,6 +235,11 @@ func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
 		}
 		start := len(out)
 		opts := encodeOptions{groupShift: -1, noRCT: !f.ChromaSubsampling.Is444()}
+		if patches != nil {
+			if opts.patches, err = writePatches(patches, len(m.ExtraChannels)); err != nil {
+				return nil, 0, err
+			}
+		}
 		if out, err = appendModularFrame(out, parsed, f, shapes, opts); err != nil {
 			return nil, 0, err
 		}

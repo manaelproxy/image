@@ -70,12 +70,13 @@ const maxDecodedSamples = math.MaxInt / 8
 // when it ends early, and an UnsupportedError for one that the package
 // cannot decode yet: an animation of more than one displayed frame,
 // which DecodeFrames decodes, more than 65536 frames, more than one
-// LF frame of a level before the same frame, a frame with patches,
-// splines or noise, and an XYB image of a colour encoding that libjxl
-// converts to only with a colour management system. An image or a frame of more samples
-// than an int counts, or frames of more pixels together, which only a
-// 32-bit platform reaches within the limits of a level, are unsupported
-// too.
+// LF frame of a level before the same frame, a frame with splines or
+// noise or whose patches draw more than 16 times its pixels or hold more
+// blendings than libjxl's bound, and an XYB
+// image of a colour encoding that libjxl converts to only with a colour
+// management system. An image or a frame of more samples than an int
+// counts, or frames of more pixels together, which only a 32-bit platform
+// reaches within the limits of a level, are unsupported too.
 func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 	return decode(codestream, h, level, false)
 }
@@ -163,7 +164,7 @@ func decodeFrames(codestream []byte, h *Headers, level int, float, anim bool, yi
 			// in lib/jxl/dec_cache.cc adds for a frame of a dc_level),
 			// until another LF frame of its level replaces it. Its extra
 			// channels are decoded and dropped.
-			color, _, err := frameColor(codestream, h, fr, &lf)
+			color, _, _, err := frameColor(codestream, h, fr, &lf, &c.refs)
 			if err != nil {
 				return err
 			}
@@ -171,7 +172,7 @@ func decodeFrames(codestream []byte, h *Headers, level int, float, anim bool, yi
 			continue
 		}
 		// A frame that is shown returns its image, and the others nil.
-		img, err := c.decodeFrame(codestream, fr, &lf, out, s.keep)
+		img, err := c.decodeFrame(codestream, fr, &lf, out, s.keep, s.keepPreCT)
 		if err != nil {
 			return err
 		}
@@ -186,14 +187,17 @@ func decodeFrames(codestream []byte, h *Headers, level int, float, anim bool, yi
 
 // decodeFrame decodes frame fr, which is not an LF frame, and renders it
 // with c.render, the LF image of the frame, if it uses one, being that of
-// lf and the XYB colour being converted by out.
-func (c *compositor) decodeFrame(codestream []byte, fr *Frame, lf *lfImages, out *xybOutput, save bool) (*Image, error) {
+// lf and the XYB colour being converted by out. If keepPreCT is set, the
+// reference slot of the frame keeps its colour channels before its
+// colour transform too, for the patches of later frames.
+func (c *compositor) decodeFrame(codestream []byte, fr *Frame, lf *lfImages, out *xybOutput, save, keepPreCT bool) (*Image, error) {
 	h := c.h
 	f := &fr.Header
 	// The colour channels of a Modular frame that is neither XYB nor
-	// YCbCr are converted as they are rendered, unless they are upsampled,
-	// which frameColor does first.
-	if f.Encoding == Modular && f.ColorTransform == ColorTransformNone && f.Upsampling == 1 {
+	// YCbCr are converted as they are rendered, unless they are upsampled
+	// or patches are drawn onto them or from them, which frameColor and
+	// keepPreCT need first.
+	if f.Encoding == Modular && f.ColorTransform == ColorTransformNone && f.Upsampling == 1 && f.Flags&FlagPatches == 0 && !keepPreCT {
 		if _, err := lf.of(fr); err != nil {
 			return nil, err
 		}
@@ -201,12 +205,18 @@ func (c *compositor) decodeFrame(codestream []byte, fr *Frame, lf *lfImages, out
 		if err != nil {
 			return nil, err
 		}
-		return c.render(fr, chans, nil, nil, save)
+		return c.render(fr, chans, frameFloat{}, nil, save)
 	}
 
-	color, extra, err := frameColor(codestream, h, fr, lf)
+	color, extra, extraFloat, err := frameColor(codestream, h, fr, lf, &c.refs)
 	if err != nil {
 		return nil, err
+	}
+	var preCT [3][]float32
+	if keepPreCT {
+		for ch := range preCT {
+			preCT[ch] = slices.Clone(color[ch].Pix)
+		}
 	}
 	// render converts the colour of an XYB frame, so that it renders spot
 	// colours into its linear light where libjxl's render pipeline does.
@@ -222,7 +232,10 @@ func (c *compositor) decodeFrame(codestream []byte, fr *Frame, lf *lfImages, out
 		numColor = 1
 	}
 	chans := append(make([]Channel, numColor, numColor+len(extra)), extra...)
-	return c.render(fr, chans, &color, xyb, save)
+	if extraFloat != nil {
+		chans = make([]Channel, numColor+len(extraFloat))
+	}
+	return c.render(fr, chans, frameFloat{color: &color, extra: extraFloat, preCT: preCT}, xyb, save)
 }
 
 // ReconstructJPEG writes to w the JPEG file that a JPEG XL file
@@ -308,43 +321,51 @@ func numChannels(h *Headers) uint64 {
 }
 
 // frameColor decodes frame fr, a VarDCT frame, a Modular frame in XYB or
-// YCbCr, an upsampled Modular frame or an LF frame, and returns its
-// colour channels at the upsampled size of the frame, in floating point,
-// Cb and Cr of a YCbCr frame upsampled from their chroma subsampling,
-// filtered by the restoration filters of the frame at the size at which
-// they are coded, then upsampled, and before its colour transform, and
-// its extra channels. The LF image of a frame that uses an LF frame is
-// that of lfImages.
-func frameColor(codestream []byte, h *Headers, fr *Frame, lfImages *lfImages) ([3]Plane, []Channel, error) {
+// YCbCr, an upsampled Modular frame, a Modular frame with patches or an
+// LF frame, and returns its colour channels at the upsampled size of the
+// frame, in floating point, Cb and Cr of a YCbCr frame upsampled from
+// their chroma subsampling, filtered by the restoration filters of the
+// frame at the size at which they are coded, then upsampled, and before
+// its colour transform, and its extra channels. The LF image of a frame
+// that uses an LF frame is that of lfImages.
+//
+// The patches of a frame are drawn from the frames that refs holds, after
+// the restoration filters and before the channels are upsampled (the
+// order of the stages of libjxl's PassesDecoderState::PreparePipeline in
+// lib/jxl/dec_cache.cc), onto the extra channels too, which are then
+// returned in floating point at the upsampled size of the frame, as the
+// third result, rather than as they are decoded, as the second.
+func frameColor(codestream []byte, h *Headers, fr *Frame, lfImages *lfImages, refs *[4]reference) ([3]Plane, []Channel, []Plane, error) {
 	var color [3]Plane
 	lfImage, err := lfImages.of(fr)
 	if err != nil {
-		return color, nil, err
+		return color, nil, nil, err
 	}
 	f := &fr.Header
 	if f.Encoding == VarDCT {
-		lf, err := decodeLF(codestream, h, fr, lfImage, false)
+		lf, err := decodeLF(codestream, h, fr, lfImage, false, refs)
 		if err != nil {
-			return color, nil, err
+			return color, nil, nil, err
 		}
 		hf, err := DecodeHF(codestream, h, fr, lf)
 		if err != nil {
-			return color, nil, err
+			return color, nil, nil, err
 		}
 		if color, err = lf.reconstruct(h, fr, hf); err != nil {
-			return color, nil, err
+			return color, nil, nil, err
 		}
+		extra, extraFloat := drawPatches(h, fr, &color, hf.Channels, lf.patches, refs)
 		upsampleColor(&color, fr, &h.Transform)
-		return color, hf.Channels, nil
+		return color, extra, extraFloat, nil
 	}
 
-	chans, factors, err := decodeModularFrame(codestream, h, fr)
+	chans, g, err := decodeModularFrame(codestream, h, fr, refs)
 	if err != nil {
-		return color, nil, err
+		return color, nil, nil, err
 	}
 	numColor := len(chans) - len(h.Metadata.ExtraChannels)
 	if f.ColorTransform == ColorTransformXYB {
-		color = modularXYB(chans, &factors)
+		color = modularXYB(chans, &g.lfFactors)
 	} else {
 		// The colour channels of a frame that is not XYB encoded are
 		// converted as the render pipeline converts them, the channel of
@@ -382,8 +403,57 @@ func frameColor(codestream []byte, h *Headers, fr *Frame, lfImages *lfImages) ([
 		}
 		restore(&color, fl, invSigma, blocksX)
 	}
+	extra, extraFloat := drawPatches(h, fr, &color, chans[numColor:], g.patches, refs)
 	upsampleColor(&color, fr, &h.Transform)
-	return color, chans[numColor:], nil
+	return color, extra, extraFloat, nil
+}
+
+// drawPatches draws the patches p, if the frame fr has them, from the
+// frames that refs holds onto color, its colour channels at the size at
+// which they are coded, and onto its extra channels extra. It returns the
+// extra channels: extra, as they are, for a frame without patches, and
+// otherwise nil and the extra channels in floating point, as patches are
+// drawn onto them, which it releases, at the upsampled size of the frame.
+//
+// libjxl's render pipeline draws patches onto every channel at the size
+// at which the colour channels are coded (PassesDecoderState::
+// PreparePipeline in lib/jxl/dec_cache.cc): the extra channels are
+// upsampled first if the colour channels are not, and are otherwise
+// upsampled after, as the colour channels are, by the same factor, which
+// checkPatchUpsampling checked. They are converted to floating point as
+// libjxl converts them (ModularImageToDecodedRect in
+// lib/jxl/dec_modular.cc).
+func drawPatches(h *Headers, fr *Frame, color *[3]Plane, extra []Channel, p *patchDictionary, refs *[4]reference) ([]Channel, []Plane) {
+	if p == nil {
+		return extra, nil
+	}
+	f := &fr.Header
+	d := &fr.Dimensions
+	r := &renderer{h: h}
+	width, height := color[0].Width, color[0].Height
+	planes := make([]Plane, len(extra))
+	for i := range extra {
+		ch := &extra[i]
+		pix := make([]float32, len(ch.Pix))
+		r.toFloat(pix, ch.Pix, h.Metadata.ExtraChannels[i].BitDepth)
+		ch.Pix = nil
+		if up := f.ExtraChannelUpsampling[i]; f.Upsampling == 1 && up != 1 {
+			shift := bits.Len32(up) - 1
+			pix = upsample(pix, ch.Width, ch.Height, shift, upsamplingKernels(shift, &h.Transform), 0, 0, width, height)
+		}
+		planes[i] = Plane{Width: width, Height: height, Pix: pix}
+	}
+	p.draw(color, planes, refs, newBlender(&h.Metadata, 3))
+	if up := f.Upsampling; up != 1 {
+		shift := bits.Len32(up) - 1
+		kernels := upsamplingKernels(shift, &h.Transform)
+		w, ht := int(d.UpsampledWidth), int(d.UpsampledHeight)
+		for i := range planes {
+			pl := &planes[i]
+			*pl = Plane{Width: w, Height: ht, Pix: upsample(pl.Pix, pl.Width, pl.Height, shift, kernels, 0, 0, w, ht)}
+		}
+	}
+	return nil, planes
 }
 
 // upsampleColor upsamples color, the colour channels of frame fr at the

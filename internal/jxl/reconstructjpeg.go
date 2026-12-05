@@ -133,7 +133,7 @@ func checkJPEGFrame(h *Headers, fr *Frame) error {
 // each component, are bounded by the size of the frame, besides what
 // DecodeLF and DecodeHF allocate.
 func (rec *jpegReconstruction) readFrame(codestream []byte, h *Headers, fr *Frame) error {
-	lf, err := decodeLF(codestream, h, fr, nil, true)
+	lf, err := decodeLF(codestream, h, fr, nil, true, nil)
 	if err != nil {
 		return err
 	}

@@ -406,7 +406,7 @@ func TestJXLDecodeUpsampledCjxl(t *testing.T) {
 					name = "modular-" + name
 				}
 				t.Run(name, func(t *testing.T) {
-					opts := []string{"-d", "1", "--patches=0", fmt.Sprintf("--resampling=%d", uc.up), fmt.Sprintf("--ec_resampling=%d", uc.alphaUp)}
+					opts := []string{"-d", "1", fmt.Sprintf("--resampling=%d", uc.up), fmt.Sprintf("--ec_resampling=%d", uc.alphaUp)}
 					if uc.lossless {
 						opts[1] = "0"
 					} else if uc.modular {
@@ -438,6 +438,147 @@ func TestJXLDecodeUpsampledCjxl(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stamped returns an image of 256 × 192 pixels of a flat background, of
+// the colour bg, onto which squares of 12 × 12 pixels, six of them taken
+// from the top of src side by side, are stamped in turn, 8 pixels apart:
+// repeated content, such as text, that cjxl codes with patches. The image
+// is greyscale if src is.
+func stamped(src image.Image, bg color.Color) image.Image {
+	const size, gap, kinds = 12, 8, 6
+	r := image.Rect(0, 0, 256, 192)
+	var m draw.Image = image.NewNRGBA(r)
+	if _, ok := src.(*image.Gray); ok {
+		m = image.NewGray(r)
+	}
+	draw.Draw(m, r, image.NewUniform(bg), image.Point{}, draw.Src)
+	b := src.Bounds()
+	i := 0
+	for y := gap; y+size <= r.Dy()-gap; y += size + gap {
+		for x := gap; x+size <= r.Dx()-gap; x += size + gap {
+			k := i * 5 % kinds
+			i++
+			draw.Draw(m, image.Rect(x, y, x+size, y+size), src, b.Min.Add(image.Pt(k*size, 0)), draw.Src)
+		}
+	}
+	return m
+}
+
+// jxlPatchCases are the options with which TestJXLDecodePatchesCjxl has
+// cjxl code the images of stamped, each of which it codes with patches:
+// lossless and lossy, VarDCT and Modular, upsampled and with an LF frame.
+var jxlPatchCases = []struct {
+	name     string
+	lossless bool
+	opts     []string
+}{
+	{"lossless", true, []string{"-d", "0"}},
+	{"lossless-e9", true, []string{"-d", "0", "-e", "9"}},
+	{"lossless-upsampled", true, []string{"-d", "0", "--resampling=2"}},
+	{"d1", false, []string{"-d", "1"}},
+	{"q50", false, []string{"-q", "50"}},
+	{"modular-d1", false, []string{"-d", "1", "-m", "1"}},
+	{"upsampled-d1", false, []string{"-d", "1", "--resampling=2", "--ec_resampling=2"}},
+	{"modular-upsampled-d1", false, []string{"-d", "1", "-m", "1", "--resampling=2"}},
+	{"lf-frame", false, []string{"-d", "1", "--progressive_dc=1"}},
+}
+
+// TestJXLDecodePatchesCjxl decodes the files that cjxl writes, with the
+// options of jxlPatchCases, from the images that stamped makes of corpus
+// images, greyscale, RGB and with alpha, in 8 and 16 bits, whose last
+// frame draws patches from a reference-only frame, with jxl.Decode, and
+// compares them with what djxl decodes: every sample of a lossless file
+// exactly, and a lossy file within the tolerance of checkLossy, its
+// alpha exactly. jpegxl.Decode must return the samples of djxl too, the
+// colour of a lossy file within 1.
+func TestJXLDecodePatchesCjxl(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+		bg        color.Color
+		// lossless reports whether cjxl codes only a lossless file of the
+		// image with patches.
+		lossless bool
+	}{
+		{"rgb", "photo-rgba", color.White, false},
+		{"gray", "photo-gray", color.White, false},
+		{"alpha", "photo-rgba", color.Transparent, true},
+		{"alpha-ramp", "alpha-ramp", color.Transparent, true},
+	} {
+		var src image.Image
+		for _, c := range imagetest.Corpus() {
+			if c.Name == tc.src {
+				src = c.Image
+			}
+		}
+		m := stamped(src, tc.bg)
+		t.Run(tc.name, func(t *testing.T) {
+			for _, deep := range []bool{false, true} {
+				in := stampedInput(t, m, deep)
+				for _, pc := range jxlPatchCases {
+					if tc.lossless && !pc.lossless {
+						continue
+					}
+					t.Run(fmt.Sprintf("%d-bit/%s", map[bool]int{false: 8, true: 16}[deep], pc.name), func(t *testing.T) {
+						data := cjxlEncode(t, t.TempDir(), in, pc.opts...)
+						p, img, err := decodeJXL(t, data)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if p.frames[len(p.frames)-1].Header.Flags&jxl.FlagPatches == 0 {
+							t.Fatal("cjxl wrote no patches")
+						}
+						if pc.lossless {
+							checkAgainstDjxl(t, data, p.headers, img, 0)
+							checkJPEGXLDecode(t, data, p.headers, 0)
+							return
+						}
+						checkLossy(t, data, p.headers, img, jxlLossyTolerance)
+						checkJPEGXLDecode(t, data, p.headers, 1)
+					})
+				}
+			}
+		})
+	}
+}
+
+// stampedInput returns the PNG file that cjxl encodes for m, an image of
+// stamped: as jxlModularInput writes it, or with 16-bit samples, each
+// 8-bit one given low bits that depend on it alone, so that the squares
+// stamped stay repeated, when deep is set.
+func stampedInput(tb testing.TB, m image.Image, deep bool) []byte {
+	tb.Helper()
+	if !deep {
+		return jxlModularInput(tb, m, false)
+	}
+	b := m.Bounds()
+	low := func(v uint16) uint16 { return v&0xff00 | (v >> 8) ^ 0x5a }
+	var out image.Image
+	if g, ok := m.(*image.Gray); ok {
+		d := image.NewGray16(b)
+		for i, v := range g.Pix {
+			d.Pix[2*i], d.Pix[2*i+1] = v, v^0x5a
+		}
+		out = d
+	} else {
+		d := image.NewNRGBA64(b)
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				c := color.NRGBA64Model.Convert(m.At(x, y)).(color.NRGBA64)
+				c.R, c.G, c.B = low(c.R), low(c.G), low(c.B)
+				if c.A != 0 && c.A != 0xffff {
+					c.A = low(c.A)
+				}
+				d.SetNRGBA64(x, y, c)
+			}
+		}
+		out = d
+	}
+	var buf bytes.Buffer
+	if err := stdpng.Encode(&buf, out); err != nil {
+		tb.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 // pfm returns the PFM file of the floating-point samples of m, the 8-bit
@@ -558,17 +699,21 @@ var jxlLayerConformance = []string{
 	"mul_no_extra_channels", // 8 bits, a layer multiplied without alpha
 	"sunset_logo",           // 10 bits with alpha, layers larger than the image, oriented
 	"spot",                  // 16 bits with alpha and two spot colours, a cropped layer
+	"patches_lossless",      // 8 bits with alpha, patches of a reference-only frame
 }
 
 // jxlLossyConformance are the test cases of the conformance suite whose
 // lossy frame jxl.Decode decodes. Each is 8 bits. The others hold
-// several frames, patches or noise, or are XYB images of an ICC profile,
-// as grayscale is, which only a colour management system converts to.
+// several frames or noise, or are XYB images of an ICC profile, as
+// grayscale, patches and patches_5 are, which only a colour management
+// system converts to.
 var jxlLossyConformance = []string{
 	"alpha_premultiplied",  // VarDCT in XYB, with premultiplied alpha
 	"bench_oriented_brg",   // a recompressed JPEG file of YCbCr, oriented
 	"bench_oriented_brg_5", // the same at level 5
 	"bicycles",             // lossy Modular in XYB
+	"bike",                 // VarDCT in XYB, with patches
+	"bike_5",               // the same at level 5
 	"cafe",                 // a recompressed JPEG file of YCbCr
 	"cafe_5",               // the same at level 5
 	"grayscale_jpeg",       // a recompressed JPEG file of grey
@@ -1130,7 +1275,7 @@ func TestJXLDecodeLossyCjxl(t *testing.T) {
 				for _, lc := range jxlLossyCases {
 					name := fmt.Sprintf("%d-bit/%s", map[bool]int{false: 8, true: 16}[deep], lc.name)
 					t.Run(name, func(t *testing.T) {
-						data := cjxlEncode(t, t.TempDir(), in, append([]string{"--patches=0"}, lc.opts...)...)
+						data := cjxlEncode(t, t.TempDir(), in, lc.opts...)
 						p, img, err := decodeJXL(t, data)
 						if err != nil {
 							t.Fatal(err)
@@ -1495,6 +1640,270 @@ func TestJXLDecodeLayers(t *testing.T) {
 				if img.bits == 8 {
 					// jpegxl.Decode scales 12-bit samples to 16 bits,
 					// which djxl does not.
+					checkJPEGXLDecode(t, data, p.headers, 0)
+				}
+			})
+		}
+	}
+}
+
+// TestJXLDecodePatchLayers decodes images of lossless Modular frames that
+// jxl.EncodeLayers writes, whose frames draw patches from frames kept
+// before their colour transform, with jxl.Decode, and compares them with
+// what djxl decodes, sample for sample: each blend mode of patches, the
+// clamped ones clamped and not, onto every channel and with the colour
+// and the extra channels blended differently; patches that overlap, which
+// are drawn in order, and that reach the edge of the frame; patches from
+// two slots; a frame with patches that is a layer, blended onto the
+// canvas and kept; and a frame of patches kept for the patches of a
+// later frame. The images are of 8-bit RGB with alpha, premultiplied or
+// not, of 12-bit grey with alpha, of RGB without alpha, and of RGB with
+// alpha and a depth channel, whose blendings may name either as the
+// alpha. Patches from an empty slot, from a frame kept after its colour
+// transform and outside the frame of the slot or the frame drawn onto
+// must give a FormatError, and djxl must refuse them.
+func TestJXLDecodePatchLayers(t *testing.T) {
+	const w, h = 40, 30
+	type layer struct {
+		set  func(*jxl.FrameHeader)
+		seed int
+		// patches returns the patches of the frame, for an image of n − 1
+		// extra channels, or nil.
+		patches func(n int) []jxl.Patch
+	}
+	keep := func(slot uint32, set func(*jxl.FrameHeader)) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.IsLast, f.SaveAsReference = false, slot
+			if set != nil {
+				set(f)
+			}
+		}
+	}
+	crop := func(x0, y0 int32, cw, ch uint32, set func(*jxl.FrameHeader)) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.CustomSizeOrOrigin = true
+			f.X0, f.Y0, f.Width, f.Height = x0, y0, cw, ch
+			if set != nil {
+				set(f)
+			}
+		}
+	}
+	reference := func(set func(*jxl.FrameHeader)) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.Type = jxl.ReferenceOnly
+			if set != nil {
+				set(f)
+			}
+		}
+	}
+	before := func(f *jxl.FrameHeader) { f.SaveBeforeColorTransform = true }
+	// source is a frame of 20 × 15 kept in slot before its colour
+	// transform.
+	source := func(slot uint32, seed int) layer {
+		return layer{reference(keep(slot, crop(0, 0, 20, 15, before))), seed, nil}
+	}
+	// same returns, for an image of n − 1 extra channels, the blendings
+	// of a patch blended by b onto every channel.
+	same := func(b jxl.PatchBlending) func(n int) []jxl.PatchBlending {
+		return func(n int) []jxl.PatchBlending {
+			bs := make([]jxl.PatchBlending, n)
+			for i := range bs {
+				bs[i] = b
+			}
+			return bs
+		}
+	}
+	// patches returns the patches of a rectangle of 12 × 8 at 2, 3 of
+	// slot, drawn at 5, 4, overlapping at 10, 9 and at the bottom right
+	// corner of the frame, each blended as blendings says.
+	patches := func(slot uint32, blendings func(n int) []jxl.PatchBlending) func(n int) []jxl.Patch {
+		return func(n int) []jxl.Patch {
+			b := blendings(n)
+			return []jxl.Patch{{Slot: slot, X0: 2, Y0: 3, Width: 12, Height: 8, Positions: []jxl.PatchPosition{
+				{X: 5, Y: 4, Blendings: b}, {X: 10, Y: 9, Blendings: b}, {X: w - 12, Y: h - 8, Blendings: b},
+			}}}
+		}
+	}
+	type testCase struct {
+		name   string
+		layers []layer
+		// extra is the number of extra channels the case needs, at least.
+		extra int
+		bad   bool
+	}
+	var cases []testCase
+	modes := []string{"none", "replace", "add", "multiply", "blend above", "blend below", "alpha-weighted add above", "alpha-weighted add below"}
+	for m, name := range modes {
+		for _, clamp := range []bool{false, true} {
+			if clamp && m < 3 {
+				continue
+			}
+			if clamp {
+				name += " clamped"
+			}
+			b := jxl.PatchBlending{Mode: uint8(m), Clamp: clamp}
+			cases = append(cases, testCase{name: name, layers: []layer{
+				source(1, 1),
+				{nil, 2, patches(1, same(b))},
+			}})
+		}
+	}
+	// colourAnd returns blendings of colour by c and of each extra
+	// channel by e.
+	colourAnd := func(c, e jxl.PatchBlending) func(n int) []jxl.PatchBlending {
+		return func(n int) []jxl.PatchBlending {
+			return append([]jxl.PatchBlending{c}, same(e)(n-1)...)
+		}
+	}
+	cases = append(cases,
+		testCase{name: "colour blended above, alpha added", layers: []layer{
+			source(1, 1),
+			{nil, 2, patches(1, colourAnd(jxl.PatchBlending{Mode: 4}, jxl.PatchBlending{Mode: 2}))},
+		}},
+		testCase{name: "colour added, alpha blended below", layers: []layer{
+			source(1, 1),
+			{nil, 2, patches(1, colourAnd(jxl.PatchBlending{Mode: 2}, jxl.PatchBlending{Mode: 5, Clamp: true}))},
+		}},
+		testCase{name: "colour multiplied, alpha left", layers: []layer{
+			source(1, 1),
+			{nil, 2, patches(1, colourAnd(jxl.PatchBlending{Mode: 3, Clamp: true}, jxl.PatchBlending{Mode: 0}))},
+		}},
+		// Added twice, the alpha of the frame exceeds 1, which the
+		// clamped modes below clamp.
+		testCase{name: "added then weighted below", layers: []layer{
+			source(1, 1),
+			{nil, 2, func(n int) []jxl.Patch {
+				add := same(jxl.PatchBlending{Mode: 2})(n)
+				below := same(jxl.PatchBlending{Mode: 7, Clamp: true})(n)
+				return []jxl.Patch{
+					{Slot: 1, X0: 0, Y0: 0, Width: 20, Height: 15, Positions: []jxl.PatchPosition{{X: 3, Y: 2, Blendings: add}, {X: 6, Y: 5, Blendings: add}}},
+					{Slot: 1, X0: 4, Y0: 4, Width: 10, Height: 10, Positions: []jxl.PatchPosition{{X: 8, Y: 6, Blendings: below}, {X: 30, Y: 20, Blendings: below}}},
+				}
+			}},
+		}},
+		testCase{name: "two slots", layers: []layer{
+			source(1, 1),
+			source(2, 3),
+			{nil, 2, func(n int) []jxl.Patch {
+				return append(patches(2, same(jxl.PatchBlending{Mode: 4}))(n), patches(1, same(jxl.PatchBlending{Mode: 6, Clamp: true}))(n)...)
+			}},
+		}},
+		testCase{name: "patched layer blended and kept", layers: []layer{
+			source(1, 1),
+			{crop(-4, 6, 36, 20, keep(2, func(f *jxl.FrameHeader) {
+				f.Blending = jxl.BlendingInfo{Mode: jxl.BlendBlend}
+				for i := range f.ExtraChannelBlending {
+					f.ExtraChannelBlending[i] = jxl.BlendingInfo{Mode: jxl.BlendAdd}
+				}
+			})), 2, func(n int) []jxl.Patch {
+				return []jxl.Patch{{Slot: 1, X0: 1, Y0: 1, Width: 16, Height: 12, Positions: []jxl.PatchPosition{
+					{X: 0, Y: 0, Blendings: same(jxl.PatchBlending{Mode: 4})(n)},
+					{X: 20, Y: 8, Blendings: same(jxl.PatchBlending{Mode: 1})(n)},
+				}}}
+			}},
+			{crop(10, 2, 20, 20, func(f *jxl.FrameHeader) {
+				f.Blending = jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 2}
+				for i := range f.ExtraChannelBlending {
+					f.ExtraChannelBlending[i] = jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 2}
+				}
+			}), 3, nil},
+		}},
+		testCase{name: "patches of patches", layers: []layer{
+			source(1, 1),
+			{reference(keep(2, crop(0, 0, 30, 20, before))), 3, func(n int) []jxl.Patch {
+				return []jxl.Patch{{Slot: 1, X0: 0, Y0: 0, Width: 20, Height: 15, Positions: []jxl.PatchPosition{
+					{X: 9, Y: 4, Blendings: same(jxl.PatchBlending{Mode: 5})(n)},
+				}}}
+			}},
+			{nil, 2, patches(2, same(jxl.PatchBlending{Mode: 1}))},
+		}},
+		testCase{name: "colour by the depth channel", extra: 2, layers: []layer{
+			source(1, 1),
+			{nil, 2, patches(1, func(n int) []jxl.PatchBlending {
+				bs := same(jxl.PatchBlending{Mode: 4, AlphaChannel: 1, Clamp: true})(n)
+				bs[1] = jxl.PatchBlending{Mode: 7, AlphaChannel: 1}
+				return bs
+			})},
+		}},
+		testCase{name: "empty slot", bad: true, layers: []layer{
+			source(1, 1),
+			{nil, 2, patches(3, same(jxl.PatchBlending{Mode: 2}))},
+		}},
+		testCase{name: "kept after the colour transform", bad: true, layers: []layer{
+			{reference(keep(1, nil)), 1, nil},
+			{nil, 2, patches(1, same(jxl.PatchBlending{Mode: 2}))},
+		}},
+		testCase{name: "outside the frame of the slot", bad: true, layers: []layer{
+			source(1, 1),
+			{nil, 2, func(n int) []jxl.Patch {
+				return []jxl.Patch{{Slot: 1, X0: 10, Y0: 3, Width: 12, Height: 8, Positions: []jxl.PatchPosition{{X: 0, Y: 0, Blendings: same(jxl.PatchBlending{Mode: 2})(n)}}}}
+			}},
+		}},
+		testCase{name: "outside the frame", bad: true, layers: []layer{
+			source(1, 1),
+			{nil, 2, func(n int) []jxl.Patch {
+				return []jxl.Patch{{Slot: 1, X0: 2, Y0: 3, Width: 12, Height: 8, Positions: []jxl.PatchPosition{{X: w - 11, Y: 0, Blendings: same(jxl.PatchBlending{Mode: 2})(n)}}}}
+			}},
+		}},
+	)
+	for _, img := range []struct {
+		name          string
+		bits          uint32
+		gray, alpha   bool
+		premultiplied bool
+		extra         []jxl.ExtraChannelInfo
+	}{
+		{"rgba", 8, false, true, false, nil},
+		{"premultiplied", 8, false, true, true, nil},
+		{"gray-12", 12, true, true, false, nil},
+		{"rgb", 8, false, false, false, nil},
+		{"rgba-depth", 8, false, true, false, []jxl.ExtraChannelInfo{{Type: jxl.Depth, BitDepth: jxl.BitDepth{BitsPerSample: 8}, CFAChannel: 1}}},
+	} {
+		hd := jxlEncodeHeaders(w, h, img.bits, img.gray, img.alpha, img.extra...)
+		if img.alpha {
+			hd.Metadata.ExtraChannels[0].AlphaAssociated = img.premultiplied
+		}
+		n := 1 + len(hd.Metadata.ExtraChannels)
+		for _, tt := range cases {
+			if n-1 < tt.extra {
+				continue
+			}
+			t.Run(img.name+"/"+tt.name, func(t *testing.T) {
+				var ls []jxl.Layer
+				for _, l := range tt.layers {
+					f := jxl.LayerHeader(hd)
+					if l.set != nil {
+						l.set(&f)
+					}
+					var ps []jxl.Patch
+					if l.patches != nil {
+						ps = l.patches(n)
+						f.Flags = jxl.FlagPatches
+					}
+					ls = append(ls, jxl.Layer{Header: f, Channels: jxlLayerSamples(hd, int(f.Width), int(f.Height), l.seed), Patches: ps})
+				}
+				data, _, err := jxl.EncodeLayers(hd, ls)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p, got, err := decodeJXL(t, data)
+				if tt.bad {
+					var fe jxl.FormatError
+					if !errors.As(err, &fe) {
+						t.Errorf("returned %v, want a FormatError", err)
+					}
+					dir := t.TempDir()
+					writeFile(t, dir, "in.jxl", data)
+					if _, err := djxl.tryRun(t, dir, "--quiet", "in.jxl", "out.npy"); err == nil {
+						t.Error("djxl decoded the file")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkAgainstDjxl(t, data, p.headers, got, 0)
+				if img.bits == 8 && len(img.extra) == 0 {
 					checkJPEGXLDecode(t, data, p.headers, 0)
 				}
 			})

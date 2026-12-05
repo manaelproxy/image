@@ -64,12 +64,20 @@ type testLayer struct {
 // of a single section, and the headers that ParseHeaders reads of it.
 func layers(tb testing.TB, h *Headers, ls ...testLayer) ([]byte, *Headers) {
 	tb.Helper()
+	return patchedLayers(tb, h, nil, ls...)
+}
+
+// patchedLayers returns what layers returns, but with the values of a
+// patch dictionary, which patchStream writes, at the start of LfGlobal of
+// each frame i for which patches[i] is not nil.
+func patchedLayers(tb testing.TB, h *Headers, patches [][]uint32, ls ...testLayer) ([]byte, *Headers) {
+	tb.Helper()
 	in := encodeHeaders(h)
 	parsed, err := ParseHeaders(in, 5)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	for _, l := range ls {
+	for i, l := range ls {
 		var res []residual
 		for _, c := range l.chans {
 			res = append(res, residuals(0, c...)...)
@@ -77,6 +85,9 @@ func layers(tb testing.TB, h *Headers, ls ...testLayer) ([]byte, *Headers) {
 		// LZ77 distances count rows of the widest channel, that of the
 		// frame.
 		var sec bitWriter
+		if i < len(patches) && patches[i] != nil {
+			sec.patchStream(patches[i])
+		}
 		sec.bool(true)  // default LF dequantisation factors
 		sec.bool(false) // no global tree
 		sec.modularStream(tb, nil, []testNode{leaf(predictorZero)}, res, l.f.Width)

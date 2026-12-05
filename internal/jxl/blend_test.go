@@ -349,8 +349,32 @@ func TestMarkReferenced(t *testing.T) {
 	markReferenced(frames)
 	want := []bool{false, true, true, false, false, false, false}
 	for i, s := range frames {
-		if s.keep != want[i] {
-			t.Errorf("frame %d: keep = %v, want %v", i, s.keep, want[i])
+		if s.keep != want[i] || s.keepPreCT {
+			t.Errorf("frame %d: keep = %v, keepPreCT = %v, want %v and false", i, s.keep, s.keepPreCT, want[i])
+		}
+	}
+
+	// A frame with patches may draw them from any slot that holds a
+	// frame kept before its colour transform, whose colour channels are
+	// kept too, and not from a frame kept after it.
+	before := func(slot uint32) func(*FrameHeader) {
+		return kept(slot, func(f *FrameHeader) { f.SaveBeforeColorTransform = true })
+	}
+	patches := func(f *FrameHeader) { f.Flags |= FlagPatches }
+	frames = []plannedFrame{
+		frame(before(1)),    // replaced in slot 1 before the patches
+		frame(before(1)),    // may be drawn from by frames 4 and 5
+		frame(before(2)),    // may be drawn from by frame 4, which replaces it
+		frame(kept(3, nil)), // kept after its colour transform
+		frame(kept(2, func(f *FrameHeader) { patches(f); f.SaveBeforeColorTransform = true })), // may be drawn from by frame 5
+		frame(patches),
+	}
+	markReferenced(frames)
+	wantKeep := []bool{false, true, true, false, true, false}
+	wantPreCT := []bool{false, true, true, false, true, false}
+	for i, s := range frames {
+		if s.keep != wantKeep[i] || s.keepPreCT != wantPreCT[i] {
+			t.Errorf("with patches, frame %d: keep = %v, keepPreCT = %v, want %v and %v", i, s.keep, s.keepPreCT, wantKeep[i], wantPreCT[i])
 		}
 	}
 }

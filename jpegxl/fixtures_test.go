@@ -355,6 +355,88 @@ var animationFixtures = []struct {
 	{"anim-lossy.jxl", 6},
 }
 
+// stamped17x13 returns the image of the corpus that the fixtures of
+// patches under testdata were encoded from, as THIRD_PARTY.md describes
+// it: 64 × 48 opaque white pixels onto which the two squares of 8 × 8
+// pixels at the top left of odd-17x13, side by side, are stamped in turn,
+// 6 pixels apart, which cjxl codes with patches.
+func stamped17x13(tb testing.TB) *image.NRGBA {
+	tb.Helper()
+	src := odd17x13(tb)
+	m := image.NewNRGBA(image.Rect(0, 0, 64, 48))
+	draw.Draw(m, m.Rect, image.White, image.Point{}, draw.Src)
+	i := 0
+	for y := 6; y+8 <= 42; y += 14 {
+		for x := 6; x+8 <= 58; x += 14 {
+			draw.Draw(m, image.Rect(x, y, x+8, y+8), src, image.Pt(i%2*8, 0), draw.Src)
+			i++
+		}
+	}
+	return m
+}
+
+// patchFixtures are the fixtures under testdata whose last frame draws
+// patches from a reference-only frame, which cjxl wrote from the image
+// of stamped17x13, and the most that a sample decoded of each may differ
+// from that image.
+var patchFixtures = []struct {
+	name      string
+	tolerance int
+}{
+	{"patches-lossless.jxl", 0},
+	{"patches-lossy.jxl", 6},
+}
+
+// TestDecodePatchFixtures decodes the fixtures of patchFixtures, which
+// must decode, with Decode and DecodeAll, to the image that cjxl coded,
+// within their tolerance, and checks that every prefix of each, and each
+// with a byte inverted, returns from every decoding function an error of
+// the kinds that they document, or an image.
+func TestDecodePatchFixtures(t *testing.T) {
+	want := stamped17x13(t)
+	for _, fx := range patchFixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			data := readFixture(t, fx.name)
+			m, err := Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := DecodeAll(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(a.Frames) != 1 || !reflect.DeepEqual(a.Frames[0].Image, m) {
+				t.Fatal("DecodeAll returned another image than Decode")
+			}
+			if m.Bounds() != want.Rect {
+				t.Fatalf("decoded %v, want %v", m.Bounds(), want.Rect)
+			}
+			worst := 0
+			for y := range want.Rect.Dy() {
+				for x := range want.Rect.Dx() {
+					g := color.NRGBAModel.Convert(m.At(x, y)).(color.NRGBA)
+					w := want.NRGBAAt(x, y)
+					for _, d := range []int{int(g.R) - int(w.R), int(g.G) - int(w.G), int(g.B) - int(w.B), int(g.A) - int(w.A)} {
+						worst = max(worst, d, -d)
+					}
+				}
+			}
+			if worst > fx.tolerance {
+				t.Errorf("a sample differs by %d, more than %d", worst, fx.tolerance)
+			}
+			for n := range len(data) {
+				for _, d := range [][]byte{data[:n], flip(data, n)} {
+					for fn, err := range decodeErrors(d) {
+						if err != nil && !documented(err) {
+							t.Fatalf("%s of %d bytes: %v", fn, n, err)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 // anim17x13 returns the APNG animation of the odd-17x13 image of the
 // corpus that the animations under testdata were encoded from, as
 // THIRD_PARTY.md describes it, and the indices of its frames that are

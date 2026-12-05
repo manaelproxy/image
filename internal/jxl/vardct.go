@@ -49,15 +49,16 @@ type LF struct {
 //
 // It returns a FormatError for a malformed section, io.ErrUnexpectedEOF
 // when one ends early, and an UnsupportedError for a frame that the
-// package cannot decode yet: one with patches, splines or noise, and one
-// whose LF image is coded in an LF frame.
+// package cannot decode yet: one with patches, which are drawn from
+// earlier frames, splines or noise, and one whose LF image is coded in an
+// LF frame.
 //
 // Nothing is allocated for an LF group before its section is decoded:
 // the samples of its streams as each channel is decoded, and its LF
 // image, the metadata of its blocks and its varblocks, at most 43 bytes
 // for each block of 64 pixels, once its streams are.
 func DecodeLF(codestream []byte, h *Headers, fr *Frame) (*LF, error) {
-	return decodeLF(codestream, h, fr, nil, false)
+	return decodeLF(codestream, h, fr, nil, false, nil)
 }
 
 // decodeLF decodes the LfGlobal and LF group sections of the VarDCT
@@ -68,8 +69,10 @@ func DecodeLF(codestream []byte, h *Headers, fr *Frame) (*LF, error) {
 // lib/jxl/dec_frame.cc and InitializePassesSharedState in
 // lib/jxl/passes_state.cc). With keepQuantLF, each LF group keeps its
 // quantised LF image too, 4 bytes for each sample, from which a JPEG file
-// is reconstructed.
-func decodeLF(codestream []byte, h *Headers, fr *Frame, lfImage *[3]Plane, keepQuantLF bool) (*LF, error) {
+// is reconstructed. The patch dictionary of a frame with patches is read
+// and checked against the frames that refs holds, and is unsupported if
+// refs is nil, as readLFGlobal says.
+func decodeLF(codestream []byte, h *Headers, fr *Frame, lfImage *[3]Plane, keepQuantLF bool, refs *[4]reference) (*LF, error) {
 	f := &fr.Header
 	d := &fr.Dimensions
 	if f.Encoding != VarDCT {
@@ -90,7 +93,7 @@ func decodeLF(codestream []byte, h *Headers, fr *Frame, lfImage *[3]Plane, keepQ
 			}
 		}
 	}
-	g, err := readLFGlobal(codestream, h, fr)
+	g, err := readLFGlobal(codestream, h, fr, refs)
 	if err != nil {
 		return nil, err
 	}

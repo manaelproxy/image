@@ -69,6 +69,10 @@ type encodeOptions struct {
 	// noRCT leaves every stream without an RCT, as the frames of an
 	// animation are coded, for the reason PATENTS.md gives.
 	noRCT bool
+	// patches, if not nil, is the patch dictionary that LfGlobal codes
+	// first, of a frame of a single group with patches, which only the
+	// test writer EncodeLayers writes.
+	patches *bitWriter
 }
 
 // encodeModular is EncodeModular with the choices of opts.
@@ -163,6 +167,9 @@ func appendModularFrame(out []byte, h *Headers, f *FrameHeader, shapes []Channel
 		// LfGlobal: the default LF dequantisation factors, no global
 		// tree, and the Modular stream that codes every channel.
 		var sec bitWriter
+		if opts.patches != nil {
+			sec.append(opts.patches)
+		}
 		sec.bool(true)
 		sec.bool(false)
 		stream, _ := chooseStream(shapes, numColor, 0, bits, !opts.noRCT)
@@ -170,6 +177,9 @@ func appendModularFrame(out []byte, h *Headers, f *FrameHeader, shapes []Channel
 		sec.pad()
 		sections = [][]byte{sec.b}
 	} else {
+		if opts.patches != nil {
+			return nil, errors.New("jxl: patches in a frame of several groups")
+		}
 		e := &groupEncoder{chans: shapes, numColor: numColor, bits: bits, preferGlobal: opts.preferGlobal, noRCT: opts.noRCT}
 		sections = e.encode(&d)
 	}
