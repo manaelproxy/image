@@ -1081,3 +1081,279 @@ func checkRecompressUnsupported(t *testing.T, j *jpegdata.JPEG) {
 		t.Errorf("wrote %d bytes", buf.Len())
 	}
 }
+
+// animationFrames returns frames of an animation of the colour forms that
+// EncodeAnimationCodestream chooses between, of width × height pixels:
+// the corpus photograph cut to that size and shifted by i pixels for
+// frame i, as the image type of its kind.
+func animationFrames(t testing.TB, kinds []string, width, height int) []image.Image {
+	t.Helper()
+	var photo image.Image
+	for _, c := range imagetest.Corpus() {
+		if c.Name == "photo-rgba" {
+			photo = c.Image
+		}
+	}
+	if photo == nil {
+		t.Fatal("no photograph in the corpus")
+	}
+	frames := make([]image.Image, len(kinds))
+	for i, k := range kinds {
+		r := image.Rect(0, 0, width, height)
+		src := func(x, y int) color.NRGBA {
+			c := color.NRGBAModel.Convert(photo.At(x+3*i, y+2*i)).(color.NRGBA)
+			c.A = 0xff
+			return c
+		}
+		// alphaAt is a ramp of translucency, with transparent pixels whose
+		// colour an image of straight colour keeps.
+		alphaAt := func(x, y int) uint8 { return uint8((x*7 + y*3 + 40*i) % 256) }
+		switch k {
+		case "gray":
+			m := image.NewGray(r)
+			for y := range height {
+				for x := range width {
+					m.SetGray(x, y, color.GrayModel.Convert(src(x, y)).(color.Gray))
+				}
+			}
+			frames[i] = m
+		case "gray16":
+			m := image.NewGray16(r)
+			for y := range height {
+				for x := range width {
+					m.SetGray16(x, y, color.Gray16{Y: uint16(src(x, y).R)*257 + uint16(x%3)})
+				}
+			}
+			frames[i] = m
+		case "rgba-opaque", "rgba":
+			m := image.NewRGBA(r)
+			for y := range height {
+				for x := range width {
+					c := src(x, y)
+					if k == "rgba" {
+						c.A = alphaAt(x, y)
+					}
+					m.Set(x, y, c)
+				}
+			}
+			frames[i] = m
+		case "nrgba-opaque", "nrgba":
+			m := image.NewNRGBA(r)
+			for y := range height {
+				for x := range width {
+					c := src(x, y)
+					if k == "nrgba" {
+						c.A = alphaAt(x, y)
+					}
+					m.SetNRGBA(x, y, c)
+				}
+			}
+			frames[i] = m
+		case "nrgba64":
+			m := image.NewNRGBA64(r)
+			for y := range height {
+				for x := range width {
+					c := src(x, y)
+					m.SetNRGBA64(x, y, color.NRGBA64{
+						R: uint16(c.R)*257 + uint16(x%5), G: uint16(c.G) * 257, B: uint16(c.B) * 257, A: 0xffff,
+					})
+				}
+			}
+			frames[i] = m
+		default:
+			t.Fatalf("frame kind %q", k)
+		}
+	}
+	return frames
+}
+
+// streamTransforms returns the transforms of the Modular streams that code
+// the channels of the lossless frame fr of codestream: that of LfGlobal
+// for a frame of one group, after the default LF dequantisation and the
+// flag of no global tree, and that of each group otherwise.
+func streamTransforms(t *testing.T, codestream []byte, fr *Frame) [][]transform {
+	t.Helper()
+	if fr.Dimensions.NumGroups() == 1 {
+		s := fr.LFGlobal()
+		r := newBitReader(codestream[s.Start:s.End])
+		if !r.bool() || r.bool() {
+			t.Fatal("LfGlobal with LF dequantisation or a global tree")
+		}
+		return [][]transform{readGroupHeader(r).transforms}
+	}
+	var ts [][]transform
+	for i := range int(fr.Dimensions.NumGroups()) {
+		s := fr.HFGroup(0, i)
+		ts = append(ts, readGroupHeader(newBitReader(codestream[s.Start:s.End])).transforms)
+	}
+	return ts
+}
+
+// TestEncodeAnimationCodestream encodes animations of frames of each
+// colour form, losslessly and lossily, and checks that ParseHeaders reads
+// the animation header and the colour form that EncodeAnimationCodestream
+// documents, that ParseFrame reads for each frame one of the whole image
+// that replaces the one before, with its duration and only the last
+// flagged as the last, that no stream of a lossless frame has an RCT, and
+// that DecodeFrames returns each frame with its duration, with its
+// samples exactly when lossless and its alpha exactly when lossy.
+func TestEncodeAnimationCodestream(t *testing.T) {
+	cases := []struct {
+		name       string
+		kinds      []string
+		size       int
+		gray       bool
+		alpha      bool
+		associated bool
+		bits       uint32
+	}{
+		{"gray", []string{"gray", "gray"}, 40, true, false, false, 8},
+		{"gray-then-color", []string{"gray", "nrgba-opaque", "rgba-opaque"}, 40, false, false, false, 8},
+		{"alpha-in-one", []string{"rgba-opaque", "nrgba", "nrgba-opaque"}, 40, false, true, false, 8},
+		{"deep-in-one", []string{"nrgba-opaque", "nrgba64"}, 40, false, false, false, 16},
+		{"gray-deep", []string{"gray", "gray16"}, 40, true, false, false, 16},
+		{"associated", []string{"rgba", "rgba-opaque", "rgba"}, 40, false, true, true, 8},
+		// The colour of the *image.RGBA frame divided by alpha is not an
+		// 8-bit value multiplied by 257.
+		{"premultiplied-and-straight", []string{"rgba", "nrgba"}, 40, false, true, false, 16},
+		{"one-frame", []string{"nrgba"}, 40, false, true, false, 8},
+		{"groups", []string{"nrgba-opaque", "rgba-opaque"}, 300, false, false, false, 8},
+	}
+	for _, c := range cases {
+		for _, lossless := range []bool{true, false} {
+			name := c.name + "/lossy"
+			if lossless {
+				name = c.name + "/lossless"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				if raceEnabled && c.size > 64 {
+					t.Skip("the race detector makes the encoder ten times as slow")
+				}
+				frames := animationFrames(t, c.kinds, c.size, c.size*3/4+1)
+				durations := make([]uint32, len(frames))
+				for i := range durations {
+					durations[i] = uint32(40 + 1000*i)
+				}
+				opts := &AnimationOptions{Lossless: lossless, Quality: 90, NumLoops: 3}
+				codestream, level, err := EncodeAnimationCodestream(frames, durations, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h, err := ParseHeaders(codestream, level)
+				if err != nil {
+					t.Fatal(err)
+				}
+				md := &h.Metadata
+				if a := md.Animation; a == nil || *a != (AnimationHeader{TicksPerSecondNumerator: 1000, TicksPerSecondDenominator: 1, NumLoops: 3}) {
+					t.Fatalf("animation header %+v", a)
+				}
+				if md.XYBEncoded == lossless {
+					t.Errorf("XYB %v for lossless %v", md.XYBEncoded, lossless)
+				}
+				if got := md.Color.ColorSpace == Gray; got != c.gray {
+					t.Errorf("greyscale %v, want %v", got, c.gray)
+				}
+				if md.BitDepth.BitsPerSample != c.bits {
+					t.Errorf("%d bits, want %d", md.BitDepth.BitsPerSample, c.bits)
+				}
+				if alpha := len(md.ExtraChannels) == 1; alpha != c.alpha {
+					t.Fatalf("alpha %v, want %v", alpha, c.alpha)
+				} else if alpha && md.ExtraChannels[0].AlphaAssociated != c.associated {
+					t.Errorf("associated alpha %v, want %v", md.ExtraChannels[0].AlphaAssociated, c.associated)
+				}
+				offset := h.Len
+				for i := range frames {
+					fr, err := ParseFrame(codestream, offset, h, level)
+					if err != nil {
+						t.Fatalf("frame %d: %v", i, err)
+					}
+					f := &fr.Header
+					if f.Type != RegularFrame || f.CustomSizeOrOrigin || f.Blending.Mode != BlendReplace || f.SaveAsReference != 0 {
+						t.Errorf("frame %d: header %+v", i, f)
+					}
+					if f.Duration != durations[i] || f.IsLast != (i == len(frames)-1) {
+						t.Errorf("frame %d: duration %d, last %v", i, f.Duration, f.IsLast)
+					}
+					if lossless {
+						for g, ts := range streamTransforms(t, codestream, fr) {
+							if slices.ContainsFunc(ts, func(tr transform) bool { return tr.id == transformRCT }) {
+								t.Errorf("frame %d: stream %d with transforms %+v", i, g, ts)
+							}
+						}
+					}
+					offset = fr.End
+				}
+				if offset != len(codestream) {
+					t.Errorf("%d bytes after the last frame", len(codestream)-offset)
+				}
+				scale := uint16(1)
+				if c.bits == 8 {
+					scale = 257
+				}
+				i := 0
+				err = DecodeFrames(codestream, h, level, func(img *Image, d uint32) error {
+					if d != durations[i] {
+						t.Errorf("frame %d of duration %d, want %d", i, d, durations[i])
+					}
+					want := wantImage(frames[i], !c.associated)
+					chans := want[:3]
+					if c.gray {
+						chans = want[:1]
+					}
+					if c.alpha {
+						chans = append(chans, want[3])
+					}
+					if !lossless {
+						// Only the alpha is coded exactly.
+						chans = chans[len(chans)-1:]
+						if !c.alpha {
+							chans = nil
+						}
+					}
+					for k, w := range chans {
+						got := img.Channels[len(img.Channels)-len(chans)+k].Int
+						for j, v := range w {
+							if got[j]*scale != v {
+								t.Fatalf("frame %d: channel %d: sample %d at (%d, %d), want %d", i, k, got[j], j%img.Width, j/img.Width, v/scale)
+							}
+						}
+					}
+					i++
+					return nil
+				})
+				if err != nil || i != len(frames) {
+					t.Errorf("DecodeFrames returned %d frames, %v", i, err)
+				}
+			})
+		}
+	}
+}
+
+// TestEncodeAnimationCodestreamErrors checks the errors that
+// EncodeAnimationCodestream documents.
+func TestEncodeAnimationCodestreamErrors(t *testing.T) {
+	small := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	other := image.NewNRGBA(image.Rect(0, 0, 8, 9))
+	for _, c := range []struct {
+		name      string
+		frames    []image.Image
+		durations []uint32
+		opts      *AnimationOptions
+		want      string
+	}{
+		{"no-frames", nil, nil, nil, errEmptyImage.Error()},
+		{"nil-frame", []image.Image{small, nil}, []uint32{1, 1}, nil, errEmptyImage.Error()},
+		{"empty", []image.Image{image.NewNRGBA(image.Rect(3, 3, 3, 3))}, []uint32{1}, nil, errEmptyImage.Error()},
+		{"durations", []image.Image{small, small}, []uint32{1}, nil, "jxl: 1 durations for 2 frames"},
+		{"size", []image.Image{small, other}, []uint32{1, 1}, nil, "jxl: frame 1 of 8x9, not the size of the first, 8x8"},
+		{"beyond-level-5", []image.Image{bigImage{image.Rect(0, 0, 1<<18+1, 1)}}, []uint32{1}, nil, errBeyondLevel5.Error()},
+		{"lossy-icc", []image.Image{small}, []uint32{1}, &AnimationOptions{ICC: []byte{1}}, UnsupportedError("ICC profile with lossy coding").Error()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if _, _, err := EncodeAnimationCodestream(c.frames, c.durations, c.opts); err == nil || err.Error() != c.want {
+				t.Errorf("returned %v, want %s", err, c.want)
+			}
+		})
+	}
+}

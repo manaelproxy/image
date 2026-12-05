@@ -34,7 +34,8 @@ import (
 //   - for an image in colour, each RCT of rctTypes, a fixed set of the
 //     types and permutations of Section 5.1.1, or none, compared by the
 //     size of the stream with the first of the fixed trees, which is
-//     quick to count;
+//     quick to count, unless the stream is of a frame of an animation,
+//     which never has an RCT;
 //   - and then, for each channel, a palette of its values, if they leave
 //     a quarter of its range unused;
 //   - for an image of at most maxColorPalette colours, a palette of the
@@ -197,19 +198,20 @@ func (p *transformed) writeBest() *bitWriter {
 // chooseStream returns the stream of chans, of which the first numColor
 // are the colour channels and whose samples have at most bits bits, with
 // the transforms and the fixed tree that make it smallest of those
-// tried, as described above, and those transforms. The candidates share
-// the residuals of the channels that they have in common.
-func chooseStream(chans []Channel, numColor int, stream int32, bits uint32) (*bitWriter, *transformed) {
+// tried, as described above, and those transforms, with no RCT unless
+// rct is set. The candidates share the residuals of the channels that
+// they have in common.
+func chooseStream(chans []Channel, numColor int, stream int32, bits uint32, rct bool) (*bitWriter, *transformed) {
 	var rc residualCache
 	defer rc.release()
 	base := &transformed{stream: stream, bits: bits, chans: chans, index: make([]bool, len(chans))}
-	rct := base
+	withRCT := base
 	var trial *streamPlan
-	if numColor == 3 {
-		rct, trial = base.chooseRCT(&rc)
+	if numColor == 3 && rct {
+		withRCT, trial = base.chooseRCT(&rc)
 	}
-	s := rct.planBest(trial, &rc)
-	best, bestS := rct.withChannelPalettes(s, rct, s, &rc)
+	s := withRCT.planBest(trial, &rc)
+	best, bestS := withRCT.withChannelPalettes(s, withRCT, s, &rc)
 	if p := base.withColorPalette(); p != nil {
 		best, bestS = p.withChannelPalettes(p.planBest(nil, &rc), best, bestS, &rc)
 	}

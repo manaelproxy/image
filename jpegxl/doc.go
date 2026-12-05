@@ -33,7 +33,8 @@
 // Decode, DecodeConfig and Encode follow image/jpeg and image/png, and
 // DecodeAll returns the frames of an animation, or a still image as an
 // Animation of one frame, with its ICC profile, Exif and XMP, as
-// webp.DecodeAll and avif.DecodeAll do.
+// webp.DecodeAll and avif.DecodeAll do, and EncodeAll writes an
+// Animation, as webp.EncodeAll and avif.EncodeAll do.
 // DecodeAllConfig reports, from the headers of the codestream and of its
 // frames, what Decode and DecodeAll decode, so that a caller can check it
 // against its budget, as webp.DecodeAllConfig and avif.DecodeAllConfig
@@ -107,6 +108,23 @@
 // Decode and DecodeConfig return an UnsupportedError for an animation, as
 // webp.Decode and avif.Decode do, so that a caller can tell it from a
 // still image.
+//
+// EncodeAll writes an animation as one frame for each Frame, a frame of
+// the whole image that replaces the one before it, coded as Encode codes
+// an image, lossy by default and lossless with Options.Lossless, but for
+// the reversible colour transforms below. The animation header has 1000
+// ticks per second, so that each duration is written rounded to the
+// nearest millisecond, as DecodeAll returns it, and the loop count of
+// the Animation. The frames share the colour form of the image header,
+// which they choose together as one image chooses it for Encode, and are
+// neither compared with each other nor cropped to the region that
+// changes, nor refer to another frame.
+//
+// A lossless frame of an animation is coded without the reversible colour
+// transforms (RCT, Section 5.1.1) that Encode tries for each group, for
+// the reason that PATENTS.md gives, so that its files are about 1.2 times
+// the size that they would be with them; README.md gives the figures
+// measured against cjxl.
 //
 // The samples are in the colour space of the image, which the colour
 // encoding of the image header or the embedded ICC profile describes
@@ -284,8 +302,9 @@
 // 10, the colour of a lossless image of 16 bits per sample and the alpha
 // of any image of 16 bits per sample, which a 'jxll' box then declares
 // (Section 2.4.6). Images larger than level 5 allows, 2^18 pixels on a
-// side and 2^28 in all, are not encoded. Nor are animations, previews,
-// progressive passes, and high bit depth and HDR images.
+// side and 2^28 in all, are not encoded. Nor are previews, progressive
+// passes, and high bit depth and HDR images. EncodeAll encodes
+// animations, as the section on them describes.
 //
 // # JPEG recompression
 //
@@ -493,10 +512,10 @@
 // budget first, as the example of ReconstructJPEG shows.
 //
 // The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll,
-// DecodeAllConfig, DecodeHDR, DecodeHDRConfig, Encode, RecompressJPEG and
-// ReconstructJPEG may be called from any number of goroutines at once,
-// each with its own reader or writer, and each runs in the goroutine that
-// calls it.
+// DecodeAllConfig, DecodeHDR, DecodeHDRConfig, Encode, EncodeAll,
+// RecompressJPEG and ReconstructJPEG may be called from any number of
+// goroutines at once, each with its own reader or writer, and each runs
+// in the goroutine that calls it.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and runs to its end once called.
@@ -507,4 +526,11 @@
 // in 8 bits and 230 in 16, and allocates in all several times as much,
 // most of it short-lived: the lossless encoder codes each group with
 // every transform and tree that it tries before it keeps the smallest.
+//
+// EncodeAll checks every frame, its size and the animation before it
+// reads a pixel, and takes time in proportion to the pixels of all the
+// frames. It reads each frame twice, once to choose the colour form of
+// the image header and once to code it, holds the samples of one frame at
+// a time, as Encode holds those of an image, and holds the codestream of
+// the whole animation until it writes the file.
 package jpegxl

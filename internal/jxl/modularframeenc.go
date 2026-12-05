@@ -91,12 +91,14 @@ func groupRegions(d *FrameDimensions) []groupRegion {
 // groupEncoder writes the sections of a frame of several groups of the
 // channels chans, of which the first numColor are the colour channels
 // and whose samples have at most bits bits. With preferGlobal, which the
-// tests set, the frame has a global tree whenever a stream can use it.
+// tests set, the frame has a global tree whenever a stream can use it,
+// and with noRCT, for a frame of an animation, no stream has an RCT.
 type groupEncoder struct {
 	chans        []Channel
 	numColor     int
 	bits         uint32
 	preferGlobal bool
+	noRCT        bool
 }
 
 // tile returns the channels that region r codes, with their samples
@@ -181,7 +183,7 @@ func (e *groupEncoder) streams(d *FrameDimensions) (*bitWriter, []*bitWriter) {
 				bins[t] = make([]*valueBins, treeLeaves(tree))
 			}
 		}
-		w, p := chooseStream(chans, numColor, r.stream, e.bits)
+		w, p := chooseStream(chans, numColor, r.stream, e.bits, !e.noRCT)
 		s := &sectionStream{w: w, ts: p.ts}
 		streams[i] = s
 		if r.lo == 0 && slices.Equal(channelRoles(p.chans, p.index), roles) {

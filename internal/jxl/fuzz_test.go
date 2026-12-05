@@ -909,6 +909,114 @@ func FuzzEncodeLossyImage(f *testing.F) {
 	})
 }
 
+// FuzzEncodeAnimationCodestream checks that EncodeAnimationCodestream
+// encodes an animation of one to three frames of up to 24 × 24 pixels,
+// each of the type of the image package that a byte of kinds selects, as
+// fuzzImage makes it from data rotated by the index of the frame, and of
+// bounds moved by it, losslessly or lossily, and that DecodeFrames
+// decodes the codestream it returns to one frame of each, of its
+// duration, in the colour form that it documents: greyscale exactly when
+// every pixel of every frame is grey, alpha exactly when a pixel of a
+// frame is not opaque, associated with the colour exactly when no frame
+// has straight colour, and 16 bits exactly when a sample of a frame
+// needs them. The samples of a lossless frame decode exactly, and the
+// alpha of a lossy one.
+func FuzzEncodeAnimationCodestream(f *testing.F) {
+	f.Add([]byte{}, []byte{}, uint8(0), uint8(0), false)
+	f.Add([]byte{0, 255, 3, 7, 128, 64}, []byte{0, 2}, uint8(16), uint8(12), true)
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9}, []byte{3, 2, 3}, uint8(23), uint8(2), false)
+	f.Add([]byte{9, 9, 9, 0, 0, 0, 255}, []byte{3, 3}, uint8(5), uint8(20), true)
+	f.Add([]byte{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5}, []byte{4, 1, 6}, uint8(20), uint8(20), true)
+	f.Add([]byte{7, 0, 200, 13, 99, 42, 1}, []byte{5, 7}, uint8(3), uint8(17), false)
+	f.Fuzz(func(t *testing.T, data, kinds []byte, w, h uint8, lossless bool) {
+		width, height := int(w)%24+1, int(h)%24+1
+		n := min(max(len(kinds), 1), 3)
+		frames := make([]image.Image, n)
+		durations := make([]uint32, n)
+		straight := false
+		for i := range frames {
+			var kind uint8
+			if i < len(kinds) {
+				kind = kinds[i]
+			}
+			d := data
+			if len(d) != 0 {
+				d = append(slices.Clone(d[i%len(d):]), d[:i%len(d)]...)
+			}
+			frames[i] = fuzzImage(d, kind, image.Rect(i, -i, i+width, height-i))
+			durations[i] = uint32(i*7 + 1)
+			straight = straight || straightAlpha(frames[i].ColorModel())
+		}
+		wants := make([][4][]uint16, n)
+		gray, alpha, deep := true, false, false
+		for i, m := range frames {
+			wants[i] = wantImage(m, straight)
+			want := &wants[i]
+			for j := range want[0] {
+				gray = gray && want[0][j] == want[1][j] && want[1][j] == want[2][j]
+				alpha = alpha || want[3][j] != 0xffff
+				for _, s := range want {
+					deep = deep || s[j]%257 != 0
+				}
+			}
+		}
+		codestream, level, err := EncodeAnimationCodestream(frames, durations, &AnimationOptions{Lossless: lossless, Quality: int(w)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hd, err := ParseHeaders(codestream, level)
+		if err != nil {
+			t.Fatal(err)
+		}
+		md := &hd.Metadata
+		bits := uint32(8)
+		if deep {
+			bits = 16
+		}
+		if md.Color.ColorSpace == Gray != gray || len(md.ExtraChannels) == 1 != alpha || md.BitDepth.BitsPerSample != bits ||
+			alpha && md.ExtraChannels[0].AlphaAssociated == straight {
+			t.Fatalf("metadata %+v for greyscale %v, alpha %v, straight %v and %d bits", md, gray, alpha, straight, bits)
+		}
+		scale := uint16(1)
+		if bits == 8 {
+			scale = 257
+		}
+		i := 0
+		err = DecodeFrames(codestream, hd, level, func(img *Image, d uint32) error {
+			if d != durations[i] {
+				t.Errorf("frame %d of duration %d, want %d", i, d, durations[i])
+			}
+			want := wants[i]
+			chans := want[:3]
+			if gray {
+				chans = want[:1]
+			}
+			if alpha {
+				chans = append(chans, want[3])
+			}
+			if !lossless {
+				chans = chans[len(chans)-1:]
+				if !alpha {
+					chans = nil
+				}
+			}
+			for k, w := range chans {
+				got := img.Channels[len(img.Channels)-len(chans)+k].Int
+				for j, v := range w {
+					if got[j]*scale != v {
+						t.Fatalf("frame %d: channel %d: sample %d at (%d, %d), want %d", i, k, got[j], j%width, j/width, v/scale)
+					}
+				}
+			}
+			i++
+			return nil
+		})
+		if err != nil || i != n {
+			t.Fatalf("DecodeFrames returned %d frames, %v", i, err)
+		}
+	})
+}
+
 // FuzzEncodeVarDCT checks that writeVarDCTFrame encodes any XYB frame of
 // linear RGB samples, with any quantiser whose fields can be coded, as
 // DecodeLF and DecodeHF decode it back: the LF image as checkEncodedLF

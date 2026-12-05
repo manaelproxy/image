@@ -24,8 +24,12 @@ package interop
 
 import (
 	"bytes"
+	"fmt"
 	"image"
+	"image/color"
+	"slices"
 	"testing"
+	"time"
 
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxlcontainer"
@@ -103,4 +107,114 @@ func TestJPEGXLEncodeMetadata(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestJPEGXLEncodeAllDjxl writes the canvases of each sequence of
+// imagetest.Sequences with jpegxl.EncodeAll, as they are, as their 16-bit
+// versions and as greyscale frames, losslessly and at the default
+// quality, played without end and three times, with a frame of a
+// duration of 0 a duration of 1 ms, which EncodeAll rejects. djxl must
+// decode every frame of each file, composited to whole frames as it
+// does by default, to the frame that jpegxl.DecodeAll returns, exactly
+// for a lossless file and within the tolerance of jpegxlLossyTolerance
+// with the alpha exactly for a lossy one, and the frames of a lossless
+// file must be the canvases. jxlinfo must report the durations and the
+// loop count given.
+func TestJPEGXLEncodeAllDjxl(t *testing.T) {
+	variants := []struct {
+		name  string
+		frame func(m *image.NRGBA) image.Image
+	}{
+		{"8-bit", func(m *image.NRGBA) image.Image { return m }},
+		{"16-bit", func(m *image.NRGBA) image.Image { return imagetest.Deep(m) }},
+		{"gray", func(m *image.NRGBA) image.Image { return toGrayImage(m) }},
+	}
+	for _, s := range imagetest.Sequences() {
+		canvases := s.Canvases()
+		for _, v := range variants {
+			for _, c := range []struct {
+				name  string
+				o     *jpegxl.Options
+				loops int
+			}{
+				{"lossless/loop-3", &jpegxl.Options{Lossless: true}, 3},
+				{"lossless/loop-forever", &jpegxl.Options{Lossless: true}, 0},
+				{"lossy/loop-3", nil, 3},
+				{"lossy/loop-forever", nil, 0},
+			} {
+				t.Run(s.Name+"/"+v.name+"/"+c.name, func(t *testing.T) {
+					t.Parallel()
+					a := &jpegxl.Animation{LoopCount: c.loops}
+					var durations []string
+					for i, m := range canvases {
+						ms := max(s.Frames[i].DurationMS, 1)
+						a.Frames = append(a.Frames, jpegxl.Frame{Image: v.frame(m), Duration: time.Duration(ms) * time.Millisecond})
+						durations = append(durations, fmt.Sprintf("%.1f", float64(ms)))
+					}
+					var buf bytes.Buffer
+					if err := jpegxl.EncodeAll(&buf, a, c.o); err != nil {
+						t.Fatal(err)
+					}
+					data := buf.Bytes()
+					p, err := parseJXL(data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := jpegxl.DecodeAll(bytes.NewReader(data))
+					if err != nil {
+						t.Fatal(err)
+					}
+					ref := djxlNPY(t, data)
+					if len(got.Frames) != len(a.Frames) || ref.frames != len(a.Frames) {
+						t.Fatalf("DecodeAll returned %d frames and djxl %d, want %d", len(got.Frames), ref.frames, len(a.Frames))
+					}
+					gotDurations, loops := jxlinfoFrames(t, runJXLInfo(t, data))
+					if loops != c.loops || got.LoopCount != c.loops {
+						t.Errorf("loop count %d, jxlinfo %d, want %d", got.LoopCount, loops, c.loops)
+					}
+					if !slices.Equal(gotDurations, durations) {
+						t.Errorf("jxlinfo durations %q ms, want %q", gotDurations, durations)
+					}
+					tolerance := int32(0)
+					if c.o == nil {
+						tolerance = jpegxlLossyTolerance(p.headers.Metadata.BitDepth.BitsPerSample)
+					}
+					for i, f := range got.Frames {
+						t.Run(fmt.Sprintf("frame-%d", i), func(t *testing.T) {
+							if f.Duration != a.Frames[i].Duration {
+								t.Errorf("duration %v, want %v", f.Duration, a.Frames[i].Duration)
+							}
+							compareJPEGXL(t, f.Image, p.headers, ref.frame(i), tolerance)
+							if c.o == nil {
+								return
+							}
+							want := a.Frames[i].Image
+							b := want.Bounds()
+							for y := b.Min.Y; y < b.Max.Y; y++ {
+								for x := b.Min.X; x < b.Max.X; x++ {
+									if w, g := nrgbaOf(want.At(x, y)), nrgbaOf(f.Image.At(x, y)); w != g {
+										t.Fatalf("pixel (%d, %d) is %v, want %v", x, y, g, w)
+									}
+								}
+							}
+						})
+					}
+				})
+			}
+		}
+	}
+}
+
+// nrgbaOf returns c in 16 bits with its colour not multiplied by alpha:
+// as it is held for a color.NRGBA or color.NRGBA64, the colour of
+// transparent pixels included, and as color.NRGBA64Model converts it
+// otherwise.
+func nrgbaOf(c color.Color) color.NRGBA64 {
+	switch c := c.(type) {
+	case color.NRGBA:
+		return color.NRGBA64{uint16(c.R) * 0x101, uint16(c.G) * 0x101, uint16(c.B) * 0x101, uint16(c.A) * 0x101}
+	case color.NRGBA64:
+		return c
+	}
+	return color.NRGBA64Model.Convert(c).(color.NRGBA64)
 }

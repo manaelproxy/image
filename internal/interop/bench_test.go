@@ -29,12 +29,16 @@ import (
 	"image/color"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"manael.org/x/image/internal/av1"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
+	"manael.org/x/image/jpegxl"
+	"manael.org/x/image/png"
 	"manael.org/x/image/webp"
 )
 
@@ -647,6 +651,125 @@ func BenchmarkWebPEncodeAll(b *testing.B) {
 					sum += ssim
 				}
 				b.ReportMetric(sum/float64(len(got)), "SSIM")
+			})
+		}
+	}
+}
+
+// jxlCanvasesInput returns the APNG file that png.EncodeAll writes of the
+// canvases of s, as jpegxl.EncodeAll is given them in
+// BenchmarkJXLEncodeAll: each a whole frame that replaces the one before,
+// of the duration of its frame, 1 ms for one of 0, played without end.
+func jxlCanvasesInput(tb testing.TB, s *imagetest.Sequence) []byte {
+	tb.Helper()
+	a := &png.Animation{Config: image.Config{Width: s.Width, Height: s.Height}, DefaultIsFrame: true}
+	for i, c := range s.Canvases() {
+		a.Frames = append(a.Frames, png.Frame{Image: c, DelayNum: uint16(max(s.Frames[i].DurationMS, 1)), DelayDen: 1000, Blend: png.BlendSource})
+	}
+	var buf bytes.Buffer
+	if err := png.EncodeAll(&buf, a, nil); err != nil {
+		tb.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// BenchmarkJXLEncodeAll compares jpegxl.EncodeAll with cjxl on each
+// sequence, losslessly and at quality 75, by time, allocations and size,
+// and by the mean SSIM of the frames that jpegxl.DecodeAll returns
+// against the canvases of the source. EncodeAll is given the canvases,
+// each a whole frame of a duration of at least 1 ms, and codes them
+// whole. cjxl is given, on one thread at its default effort, 7, and at
+// effort 3, the APNG file of the sequence that jxlAnimationInput writes,
+// whose frames are cropped to their rectangles, blended or not, and of
+// duration 0 for some, which it codes as layers of the next, and the APNG
+// file of the canvases that EncodeAll is given, which it codes whole as
+// EncodeAll does.
+func BenchmarkJXLEncodeAll(b *testing.B) {
+	type animEncoder struct {
+		name    string
+		prepare func(*testing.B, *imagetest.Sequence) func() []byte
+		// cropped reports that the encoder is given the frames of the
+		// sequence rather than its canvases, of which only those with a
+		// duration or the last are displayed.
+		cropped bool
+	}
+	encodeAll := func(o *jpegxl.Options) func(*testing.B, *imagetest.Sequence) func() []byte {
+		return func(b *testing.B, s *imagetest.Sequence) func() []byte {
+			a := &jpegxl.Animation{}
+			for i, c := range s.Canvases() {
+				d := time.Duration(max(s.Frames[i].DurationMS, 1)) * time.Millisecond
+				a.Frames = append(a.Frames, jpegxl.Frame{Image: c, Duration: d})
+			}
+			var buf bytes.Buffer
+			return func() []byte {
+				buf.Reset()
+				if err := jpegxl.EncodeAll(&buf, a, o); err != nil {
+					b.Fatal(err)
+				}
+				return buf.Bytes()
+			}
+		}
+	}
+	tool := func(input func(testing.TB, *imagetest.Sequence) []byte, args ...string) func(*testing.B, *imagetest.Sequence) func() []byte {
+		return func(b *testing.B, s *imagetest.Sequence) func() []byte {
+			dir := b.TempDir()
+			writeFile(b, dir, "in.png", input(b, s))
+			args := append(append([]string{"--quiet"}, args...), "--num_threads=0", "in.png", "out.jxl")
+			return func() []byte {
+				cjxl.run(b, dir, args...)
+				return readFile(b, filepath.Join(dir, "out.jxl"))
+			}
+		}
+	}
+	encs := []animEncoder{
+		{"jpegxl-lossless", encodeAll(&jpegxl.Options{Lossless: true}), false},
+		{"jpegxl-q75", encodeAll(&jpegxl.Options{Quality: 75}), false},
+	}
+	for _, e := range []string{"7", "3"} {
+		for _, mode := range []struct {
+			name string
+			args []string
+		}{{"lossless", []string{"-d", "0"}}, {"q75", []string{"-q", "75"}}} {
+			args := append(slices.Clone(mode.args), "-e", e)
+			encs = append(encs,
+				animEncoder{fmt.Sprintf("cjxl-%s-e%s-cropped", mode.name, e), tool(jxlAnimationInput, args...), true},
+				animEncoder{fmt.Sprintf("cjxl-%s-e%s-whole", mode.name, e), tool(jxlCanvasesInput, args...), false},
+			)
+		}
+	}
+	for _, enc := range encs {
+		for _, s := range imagetest.Sequences() {
+			b.Run(fmt.Sprintf("%s/%s", enc.name, s.Name), func(b *testing.B) {
+				encode := enc.prepare(b, &s)
+				var data []byte
+				b.ReportAllocs()
+				for b.Loop() {
+					data = encode()
+				}
+				data = bytes.Clone(data)
+				b.ReportMetric(float64(len(data)), "bytes")
+				var want []*image.NRGBA
+				for i, c := range s.Canvases() {
+					if !enc.cropped || s.Frames[i].DurationMS != 0 || i == len(s.Frames)-1 {
+						want = append(want, c)
+					}
+				}
+				got, err := jpegxl.DecodeAll(bytes.NewReader(data))
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(got.Frames) != len(want) {
+					b.Fatalf("DecodeAll returned %d frames, want %d", len(got.Frames), len(want))
+				}
+				var sum float64
+				for i, f := range got.Frames {
+					ssim, err := imagetest.SSIM(want[i], f.Image)
+					if err != nil {
+						b.Fatal(err)
+					}
+					sum += ssim
+				}
+				b.ReportMetric(sum/float64(len(want)), "SSIM")
 			})
 		}
 	}

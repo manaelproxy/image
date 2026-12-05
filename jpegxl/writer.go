@@ -25,6 +25,8 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"math"
+	"time"
 
 	"manael.org/x/image/internal/jpegdata"
 	"manael.org/x/image/internal/jxl"
@@ -208,6 +210,14 @@ func Encode(w io.Writer, m image.Image, o *Options) error {
 	if err != nil {
 		return convertError(err)
 	}
+	return writeFile(w, codestream, level, boxes)
+}
+
+// writeFile writes to w the codestream of the given level, 5 or 10, with
+// the metadata boxes: the bare codestream for level 5 without boxes, and
+// otherwise a container with the codestream in a 'jxlc' box, its level in
+// a 'jxll' box if it is 10, and the boxes before the codestream.
+func writeFile(w io.Writer, codestream []byte, level int, boxes []jxlcontainer.Box) error {
 	if level == 5 && len(boxes) == 0 {
 		_, err := w.Write(codestream)
 		return err
@@ -217,6 +227,133 @@ func Encode(w io.Writer, m image.Image, o *Options) error {
 		level = 0
 	}
 	return convertError(jxlcontainer.Write(w, codestream, &jxlcontainer.WriteOptions{Level: level, Boxes: boxes}))
+}
+
+// maxEncodedFrames is the most frames that EncodeAll writes, the most
+// that DecodeAll decodes.
+const maxEncodedFrames = 65536
+
+// EncodeAll writes the animation a to w in JPEG XL format, as image/gif's
+// EncodeAll does for GIF. A nil o encodes every frame lossily at
+// DefaultQuality, and otherwise o applies to every frame as it does to a
+// still image in Encode.
+//
+// Each frame is coded as a frame of the whole image that replaces the one
+// before it (Sneyers et al. 2025, Section 3.2), with the encoders of
+// Encode, of the size of the first frame, from 1x1 to 262144x262144
+// pixels and at most 2^28, the size that level 5 allows; the bounds of
+// its image need not start at the origin. a.Config is ignored. EncodeAll
+// makes no choice of its own about the frames: it neither compares them
+// with each other, nor crops them to the region that changes, nor
+// refers to another frame, so that every frame is coded independently.
+//
+// The image header holds one colour form for every frame, chosen as
+// Encode chooses that of one image: greyscale only when every pixel of
+// every frame is grey, or, with an ICC profile, when every frame's colour
+// model is color.GrayModel or color.Gray16Model; an alpha channel when
+// any pixel of any frame is not opaque; 16 bits when any sample of any
+// frame needs them; and an alpha channel associated with the colour only
+// when every frame's colour is multiplied by alpha, as that of an
+// *image.RGBA is. When a frame has colour that is not, as an
+// *image.NRGBA has, the colour of the others is divided by alpha, as
+// color.NRGBA64Model divides it, which can make it need 16 bits.
+// DecodeAll returns every frame in the image type of that form, so that a
+// frame of a colour animation that was grey is returned in colour, and a
+// frame of a 16-bit animation that was 8-bit as a 16-bit image.
+//
+// With Options.Lossless, each frame is coded as a lossless Modular frame,
+// as Encode codes an image but without a reversible colour transform, for
+// the reason PATENTS.md gives, so that its files are larger than those
+// of Encode would be for the same images; DecodeAll returns the samples of
+// each frame exactly. Otherwise each is coded as a lossy XYB VarDCT frame
+// at Options.Quality, with its alpha coded losslessly.
+//
+// The animation header has 1000 ticks per second (Section 3.1.3), and
+// each Duration is rounded to the nearest millisecond and written in
+// ticks, as webp.EncodeAll and avif.EncodeAll round theirs, and DecodeAll
+// returns it so rounded. a.LoopCount is written as the loop count of the
+// header, 0 meaning without end.
+//
+// a.ICCProfile, a.Exif and a.XMP are written as Options describes them
+// for Encode, the ICC profile only with Options.Lossless, and o, whose
+// metadata fields apply only to Encode, must leave them empty, as in
+// webp.EncodeAll and avif.EncodeAll.
+//
+// The animation is checked before anything is written. A nil animation,
+// one without frames, a frame with a nil image or of another size than
+// the first, a first frame of no pixels, a negative duration, one that
+// rounds to 0 ms, which would make the frame a layer of the next rather
+// than a frame that is shown, or one of more than 4294967295 ms, a loop
+// count outside 0 to 4294967295, metadata set in o, and Exif without a
+// byte-order mark all return a FormatError. More than 65536 frames,
+// which DecodeAll does not decode, a first frame larger than level 5
+// allows, an ICC profile, Exif or XMP of more than 16 MiB, and an ICC
+// profile without Options.Lossless return an UnsupportedError. An error
+// from w is returned as is.
+//
+// The file is the bare codestream, or a container as Encode writes one
+// when the animation holds Exif or XMP or needs level 10. Every frame is
+// coded before the file is written, so EncodeAll holds the codestream of
+// the whole animation in memory, besides the samples of the frame it is
+// coding, and it reads each frame twice: once to choose the colour form,
+// and once to code it.
+func EncodeAll(w io.Writer, a *Animation, o *Options) error {
+	switch {
+	case a == nil:
+		return FormatError("nil animation")
+	case len(a.Frames) == 0:
+		return FormatError("animation without frames")
+	case len(a.Frames) > maxEncodedFrames:
+		return UnsupportedError(fmt.Sprintf("animation of more than %d frames", maxEncodedFrames))
+	case a.LoopCount < 0 || uint64(a.LoopCount) > math.MaxUint32:
+		return FormatError(fmt.Sprintf("loop count %d outside 0 to %d", a.LoopCount, uint32(math.MaxUint32)))
+	case o != nil && (len(o.ICCProfile) != 0 || len(o.Exif) != 0 || len(o.XMP) != 0):
+		return FormatError("metadata in the Options of EncodeAll, which writes that of the Animation")
+	}
+	md := &Options{ICCProfile: a.ICCProfile, Exif: a.Exif, XMP: a.XMP, Lossless: o != nil && o.Lossless}
+	boxes, err := md.boxes()
+	if err != nil {
+		return err
+	}
+	frames := make([]image.Image, len(a.Frames))
+	durations := make([]uint32, len(a.Frames))
+	var size image.Point
+	for i, fr := range a.Frames {
+		if fr.Image == nil {
+			return FormatError(fmt.Sprintf("frame %d: nil image", i))
+		}
+		switch s := fr.Image.Bounds().Size(); {
+		case i == 0:
+			size = s
+			if s.X <= 0 || s.Y <= 0 {
+				return FormatError("frame 0 of no pixels")
+			}
+			if wd, ht := uint64(s.X), uint64(s.Y); wd > maxDimension || ht > maxDimension || wd*ht > maxPixels {
+				return UnsupportedError(fmt.Sprintf("frame size %dx%d beyond the size that level 5 allows", wd, ht))
+			}
+		case s != size:
+			return FormatError(fmt.Sprintf("frame %d of %dx%d, not the size of the first frame, %dx%d", i, s.X, s.Y, size.X, size.Y))
+		}
+		ms := fr.Duration.Round(time.Millisecond) / time.Millisecond
+		switch {
+		case fr.Duration < 0:
+			return FormatError(fmt.Sprintf("frame %d: negative duration %v", i, fr.Duration))
+		case ms == 0:
+			return FormatError(fmt.Sprintf("frame %d: duration %v rounds to 0 ms", i, fr.Duration))
+		case ms > math.MaxUint32:
+			return FormatError(fmt.Sprintf("frame %d: duration %v is more than %d ms", i, fr.Duration, uint32(math.MaxUint32)))
+		}
+		frames[i], durations[i] = fr.Image, uint32(ms)
+	}
+	opts := &jxl.AnimationOptions{Lossless: md.Lossless, Quality: DefaultQuality, NumLoops: uint32(a.LoopCount), ICC: a.ICCProfile}
+	if o != nil {
+		opts.Quality = o.Quality
+	}
+	codestream, level, err := jxl.EncodeAnimationCodestream(frames, durations, opts)
+	if err != nil {
+		return convertError(err)
+	}
+	return writeFile(w, codestream, level, boxes)
 }
 
 // RecompressJPEG reads a JPEG file from r and writes to w a JPEG XL file
