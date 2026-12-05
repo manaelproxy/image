@@ -715,8 +715,6 @@ func layoutOf(h *jxl.Headers, hdr, anim bool) (layout, error) {
 			l.alpha = l.numColor + i
 			l.associated = e.AlphaAssociated
 			l.alphaBits = e.BitDepth.BitsPerSample
-		case jxl.SpotColor:
-			return l, UnsupportedError("spot colour channel")
 		case jxl.Black:
 			if !cmyk {
 				return l, UnsupportedError("black channel without a CMYK ICC profile")

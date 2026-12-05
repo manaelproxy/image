@@ -427,6 +427,237 @@ func TestJPEGXLDecodeCMYK(t *testing.T) {
 	}
 }
 
+// jxlSpotChannel returns the info of a spot colour channel of bits bits
+// and of colour and solidity col, subsampled by 2^shift.
+func jxlSpotChannel(bits uint32, shift uint32, col [4]float32) jxl.ExtraChannelInfo {
+	return jxl.ExtraChannelInfo{Type: jxl.SpotColor, BitDepth: jxl.BitDepth{BitsPerSample: bits}, DimShift: shift, SpotColor: col, CFAChannel: 1}
+}
+
+// jxlSpotSamples returns the channels of a frame of w × h pixels of an
+// image of headers hd, as jxlLayerSamples returns them, but for the extra
+// channels of hd that are subsampled, of the size of the frame divided by
+// their subsampling, rounded up, and of their bit depth.
+func jxlSpotSamples(hd *jxl.Headers, w, h, seed int) []jxl.Channel {
+	chans := jxlLayerSamples(hd, w, h, seed)
+	numColor := len(chans) - len(hd.Metadata.ExtraChannels)
+	for i, e := range hd.Metadata.ExtraChannels {
+		step := 1 << e.DimShift
+		cw, ch := (w+step-1)/step, (h+step-1)/step
+		top := int32(1)<<e.BitDepth.BitsPerSample - 1
+		pix := make([]int32, cw*ch)
+		for j := range pix {
+			x, y := j%cw, j/cw
+			pix[j] = int32((x*(29+i*13)+y*(61+seed*5)+seed*31+i*17)*6151) % (top + 1)
+		}
+		chans[numColor+i] = jxl.Channel{Width: cw, Height: ch, Pix: pix}
+	}
+	return chans
+}
+
+// TestJPEGXLDecodeSpotColor codes images with spot colour channels, which
+// djxl renders into the colour channels by default, and checks that
+// jxl.Decode returns the samples that djxl decodes, of the colour with
+// the spot colours rendered and of the spot colour channels, and that
+// jpegxl.Decode returns the colour and alpha that djxl decodes. Lossless
+// Modular frames, written by jxl.EncodeModular and jxl.EncodeLayers, must
+// match exactly: of one and of several spot colours, of 8 and 16 bits,
+// greyscale, with alpha, of colours and solidities outside 0 to 1,
+// subsampled, of several groups, and of two layers, the second cropped
+// and blended onto the first. Lossy XYB frames, which cjxl writes of a
+// PAM file with spot colour channels, whose colours jxl.RewriteHeaders
+// then sets, must match within the tolerance of lossy files: libjxl
+// renders spot colours into their linear light, before the transfer
+// function. So must the frames of a lossy animation that jpegxl.EncodeAll
+// writes with alpha, whose alpha channel jxl.RewriteHeaders makes a spot
+// colour channel: XYB frames kept in a reference slot after their colour
+// transform or blended onto one, into which libjxl renders spot colours
+// after the transfer function, once they are composited, as
+// jxl.DecodeFrames and jpegxl.DecodeAll return them.
+func TestJPEGXLDecodeSpotColor(t *testing.T) {
+	type testCase struct {
+		name   string
+		w, h   int
+		bits   uint32
+		gray   bool
+		alpha  bool
+		spots  []jxl.ExtraChannelInfo
+		opts   *jxl.ModularOptions
+		layers bool
+	}
+	spot := func(col [4]float32) jxl.ExtraChannelInfo { return jxlSpotChannel(8, 0, col) }
+	several := []jxl.ExtraChannelInfo{spot([4]float32{1, 0, 0.25, 1}), spot([4]float32{0, 0.75, 1, 0.5}), spot([4]float32{0.5, 0.5, 0, 1})}
+	for _, tt := range []testCase{
+		{name: "one", w: 40, h: 30, bits: 8, spots: []jxl.ExtraChannelInfo{spot([4]float32{0.25, 0.5, 1, 1})}},
+		{name: "several", w: 40, h: 30, bits: 8, spots: several},
+		{name: "several-alpha-16", w: 40, h: 30, bits: 16, alpha: true, spots: []jxl.ExtraChannelInfo{
+			jxlSpotChannel(16, 0, [4]float32{1, 0, 0, 1}), jxlSpotChannel(16, 0, [4]float32{0, 1, 0.5, 0.5}),
+		}},
+		{name: "out-of-range", w: 40, h: 30, bits: 8, spots: []jxl.ExtraChannelInfo{spot([4]float32{2, -1, 0.25, 1.5}), spot([4]float32{0.5, 1.5, -0.5, -0.25})}},
+		{name: "gray", w: 40, h: 30, bits: 8, gray: true, spots: []jxl.ExtraChannelInfo{spot([4]float32{0.75, 0, 0, 1}), spot([4]float32{0.25, 1, 1, 0.5})}},
+		{name: "subsampled", w: 41, h: 29, bits: 8, spots: []jxl.ExtraChannelInfo{jxlSpotChannel(8, 1, [4]float32{1, 0.5, 0, 1}), jxlSpotChannel(8, 3, [4]float32{0, 0, 1, 0.75})}},
+		{name: "groups", w: 300, h: 200, bits: 8, alpha: true, spots: several, opts: &jxl.ModularOptions{GroupDim: 128}},
+		{name: "layers", w: 40, h: 30, bits: 8, alpha: true, spots: several, layers: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			hd := jxlEncodeHeaders(tt.w, tt.h, tt.bits, tt.gray, tt.alpha, tt.spots...)
+			var data []byte
+			if tt.layers {
+				first := jxl.LayerHeader(hd)
+				first.IsLast, first.SaveAsReference = false, 1
+				second := jxl.LayerHeader(hd)
+				second.CustomSizeOrOrigin = true
+				second.X0, second.Y0, second.Width, second.Height = 5, 3, 20, 15
+				second.Blending = jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 1}
+				for i := range second.ExtraChannelBlending {
+					second.ExtraChannelBlending[i] = jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 1}
+				}
+				second.ExtraChannelBlending[2].Mode = jxl.BlendAdd
+				var err error
+				data, _, err = jxl.EncodeLayers(hd, []jxl.Layer{
+					{Header: first, Channels: jxlSpotSamples(hd, tt.w, tt.h, 1)},
+					{Header: second, Channels: jxlSpotSamples(hd, 20, 15, 2)},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				data = jxlEncodeFile(t, hd, jxlSpotSamples(hd, tt.w, tt.h, 1), tt.opts)
+			}
+			p, img, err := decodeJXL(t, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := djxlNPY(t, data)
+			compareDjxl(t, ref, p.headers, img, 0)
+			m, err := jpegxl.Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("jpegxl.Decode: %v", err)
+			}
+			compareJPEGXL(t, m, p.headers, ref, 0)
+		})
+	}
+
+	for _, spots := range [][][4]float32{
+		{{1, 0.25, 0, 1}},
+		{{1, 0.25, 0, 1}, {0, 0.5, 1, 0.75}, {0.25, 1, 0.5, 1}},
+	} {
+		t.Run(fmt.Sprintf("lossy-%d", len(spots)), func(t *testing.T) {
+			t.Parallel()
+			const w, h = 64, 48
+			var pam bytes.Buffer
+			fmt.Fprintf(&pam, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH %d\nMAXVAL 255\nTUPLTYPE RGB\n", w, h, 3+len(spots))
+			for range spots {
+				pam.WriteString("TUPLTYPE SpotColor\n")
+			}
+			pam.WriteString("ENDHDR\n")
+			for y := range h {
+				for x := range w {
+					pam.Write([]byte{uint8(x * 4), uint8(y * 5), uint8(x*y + 30)})
+					for i := range spots {
+						pam.WriteByte(uint8((x*(3+i) + y*(7-i)) * 2))
+					}
+				}
+			}
+			dir := t.TempDir()
+			writeFile(t, dir, "in.pam", pam.Bytes())
+			cjxl.run(t, dir, "--quiet", "in.pam", "out.jxl")
+			p, err := parseJXL(readFile(t, filepath.Join(dir, "out.jxl")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !p.headers.Metadata.XYBEncoded {
+				t.Fatal("cjxl wrote an image that is not XYB encoded")
+			}
+			data, err := jxl.RewriteHeaders(p.codestream, p.level, func(h *jxl.Headers) {
+				for i, col := range spots {
+					h.Metadata.ExtraChannels[i].SpotColor = col
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			q, img, err := decodeJXL(t, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := djxlNPY(t, data)
+			compareLossy(t, ref, q.headers, img, jxlLossyTolerance)
+			m, err := jpegxl.Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("jpegxl.Decode: %v", err)
+			}
+			compareJPEGXL(t, m, q.headers, ref, jpegxlLossyTolerance(8))
+		})
+	}
+
+	t.Run("lossy-animation", func(t *testing.T) {
+		t.Parallel()
+		const w, h = 40, 30
+		a := &jpegxl.Animation{LoopCount: 0}
+		for i := range 3 {
+			m := image.NewNRGBA(image.Rect(0, 0, w, h))
+			for y := range h {
+				for x := range w {
+					c := color.NRGBA{uint8(x * 6), uint8(y * 8), uint8(x*y + 40), uint8(x*5 + y*3)}
+					// Each frame after the first changes a rectangle.
+					if i > 0 && x >= 4*i && x < 4*i+20 && y >= 3*i && y < 3*i+12 {
+						c = color.NRGBA{uint8(200 - x*i), uint8(30 * i), uint8(y * 7), uint8(255 - x*4)}
+					}
+					m.SetNRGBA(x, y, c)
+				}
+			}
+			a.Frames = append(a.Frames, jpegxl.Frame{Image: m, Duration: 100 * time.Millisecond})
+		}
+		var buf bytes.Buffer
+		if err := jpegxl.EncodeAll(&buf, a, nil); err != nil {
+			t.Fatal(err)
+		}
+		p, err := parseJXL(buf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !p.headers.Metadata.XYBEncoded || len(p.headers.Metadata.ExtraChannels) != 1 || p.headers.Metadata.ExtraChannels[0].Type != jxl.Alpha {
+			t.Fatal("jpegxl.EncodeAll wrote no XYB image with alpha")
+		}
+		if !slices.ContainsFunc(p.frames, func(f *jxl.Frame) bool { return f.Header.CustomSizeOrOrigin }) {
+			t.Fatal("jpegxl.EncodeAll wrote no cropped frame")
+		}
+		data, err := jxl.RewriteHeaders(p.codestream, p.level, func(h *jxl.Headers) {
+			e := &h.Metadata.ExtraChannels[0]
+			e.Type, e.AlphaAssociated, e.SpotColor = jxl.SpotColor, false, [4]float32{1, 0.5, 0, 0.75}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := parseJXL(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var frames []*jxl.Image
+		if err := jxl.DecodeFrames(q.codestream, q.headers, q.level, func(img *jxl.Image, _ uint32) error {
+			frames = append(frames, img)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ref := djxlNPY(t, data)
+		got, err := jpegxl.DecodeAll(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ref.frames != len(frames) || len(got.Frames) != len(frames) {
+			t.Fatalf("djxl decoded %d frames, jxl.DecodeFrames %d and jpegxl.DecodeAll %d", ref.frames, len(frames), len(got.Frames))
+		}
+		for i, img := range frames {
+			t.Run(fmt.Sprintf("frame-%d", i), func(t *testing.T) {
+				compareLossy(t, ref.frame(i), q.headers, img, jxlLossyTolerance)
+				compareJPEGXL(t, got.Frames[i].Image, q.headers, ref.frame(i), jpegxlLossyTolerance(8))
+			})
+		}
+	})
+}
+
 // TestJPEGXLDecodeAllCjxl checks the metadata that jpegxl.DecodeAll
 // returns of the files that cjxl writes: the Exif and XMP given to cjxl,
 // in boxes it does not compress and in the 'brob' boxes it compresses

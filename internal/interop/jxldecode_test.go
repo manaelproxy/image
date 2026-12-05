@@ -557,6 +557,7 @@ var jxlLayerConformance = []string{
 	"blendmodes_5",          // the same at level 5
 	"mul_no_extra_channels", // 8 bits, a layer multiplied without alpha
 	"sunset_logo",           // 10 bits with alpha, layers larger than the image, oriented
+	"spot",                  // 16 bits with alpha and two spot colours, a cropped layer
 }
 
 // jxlLossyConformance are the test cases of the conformance suite whose
@@ -604,9 +605,8 @@ var jxlAnimationConformance = []string{
 // checkAnimationConformance, and jxl.Decode and jpegxl.Decode must
 // return an UnsupportedError for them, as for animations.
 // For the others jpegxl.Decode must return an UnsupportedError:
-// jxl.Decode returns one for most of them, and decodes the spot colour
-// channel of spot, which jpegxl.Decode does not return, and the CMYK
-// image with alpha of cmyk_layers, which image.CMYK does not hold.
+// jxl.Decode returns one for most of them, and decodes the CMYK image
+// with alpha of cmyk_layers, which image.CMYK does not hold.
 func TestJXLDecodeConformance(t *testing.T) {
 	dir := jxlConformanceDir(t)
 	tests, err := filepath.Glob(filepath.Join(dir, "testcases", "*", "input.jxl"))
@@ -901,7 +901,34 @@ func checkConformanceImage(t *testing.T, dir string, h *jxl.Headers, img *jxl.Im
 // converted as jxlToInt converts it.
 func checkReferenceNPY(t *testing.T, dir string, h *jxl.Headers, img *jxl.Image) {
 	t.Helper()
-	compareReferenceNPY(t, readNPY(t, readFile(t, filepath.Join(dir, "reference_image.npy"))), h, img, 0)
+	ref := readNPY(t, readFile(t, filepath.Join(dir, "reference_image.npy")))
+	renderReferenceSpots(ref, h)
+	compareReferenceNPY(t, ref, h, img, 0)
+}
+
+// renderReferenceSpots renders the spot colour channels of ref, the
+// reference image of a test case of the conformance suite of headers h,
+// into its colour channels, as libjxl's decoder renders them by default
+// and jxl.Decode documents it, each in the order of the image metadata:
+// a colour sample v becomes m · c + (1 − m) · v in float32, where c is
+// the component of the colour of the channel and m its sample times its
+// solidity. The reference images hold the colour before spot colours are
+// rendered, as djxl --norender_spotcolors decodes it.
+func renderReferenceSpots(ref *npyImage, h *jxl.Headers) {
+	numColor := ref.channels - len(h.Metadata.ExtraChannels)
+	for e, info := range h.Metadata.ExtraChannels {
+		if info.Type != jxl.SpotColor {
+			continue
+		}
+		col := info.SpotColor
+		for i := 0; i < len(ref.pix); i += ref.channels {
+			px := ref.pix[i : i+ref.channels]
+			m := float32(col[3] * px[numColor+e])
+			for c := range numColor {
+				px[c] = float32(m*col[c]) + float32((1-m)*px[c])
+			}
+		}
+	}
 }
 
 // compareReferenceNPY compares img as checkReferenceNPY does with ref,

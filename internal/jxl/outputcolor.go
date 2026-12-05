@@ -144,7 +144,22 @@ func newXYBOutput(h *Headers) (*xybOutput, error) {
 // light, and then its transfer function. For a greyscale image, the three
 // channels are equal.
 func (o *xybOutput) convert(p *[3]Plane) {
+	o.toLinear(p)
+	o.fromLinear(p)
+}
+
+// toLinear converts the X, Y and B of p, in place, to the linear light of
+// the primaries of the image, or to its luminance in each channel for a
+// greyscale image, as libjxl's XYB stage converts them.
+func (o *xybOutput) toLinear(p *[3]Plane) {
 	xybToLinear(p, &o.inverse, o.intensityTarget)
+}
+
+// fromLinear converts the linear light of p, in place, to the samples of
+// the colour encoding of the image, as libjxl's FromLinear stage
+// converts it: by the inverse HLG OOTF for HLG, and then the transfer
+// function of the image.
+func (o *xybOutput) fromLinear(p *[3]Plane) {
 	if o.ootf != nil {
 		o.ootf.apply(p)
 	}

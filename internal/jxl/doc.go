@@ -563,15 +563,16 @@
 // libjxl's decoder produces them with coalescing, its default
 // (PassesDecoderState::PreparePipeline in lib/jxl/dec_cache.cc). It does
 // not apply the orientation of the image metadata, and returns the
-// samples in the colour space of the image: it does not render spot
-// colours into the colour channels, and leaves premultiplied colour
-// premultiplied. DecodeFrames decodes an animation in the same way, and
-// returns each frame that the render pipeline shows with coalescing as an
-// image of its own, with its duration in ticks: each displayed frame that
-// has a duration or is the last, once it and the frames of duration 0
-// before it, its layers, are composited (JxlDecoderProcessCodestream in
-// lib/jxl/decode.cc). Decode returns an UnsupportedError for a
-// codestream that shows more than one frame.
+// samples in the colour space of the image, with spot colours rendered
+// into the colour channels, as that pipeline renders them by default, and
+// premultiplied colour left premultiplied. DecodeFrames decodes an
+// animation in the same way, and returns each frame that the render
+// pipeline shows with coalescing as an image of its own, with its
+// duration in ticks: each displayed frame that has a duration or is the
+// last, once it and the frames of duration 0 before it, its layers, are
+// composited (JxlDecoderProcessCodestream in lib/jxl/decode.cc). Decode
+// returns an UnsupportedError for a codestream that shows more than one
+// frame.
 //
 //   - The samples of a channel of integers of at most 16 bits of a
 //     lossless Modular frame are those that DecodeModular decodes,
@@ -671,6 +672,22 @@
 //     negative offsets, is dropped. A frame that is not displayed, a
 //     ReferenceOnly frame or one of zero duration that is not the last,
 //     is only kept.
+//   - Each spot colour channel (Section 4.3.6) is rendered into the
+//     colour channels of each image returned, in the order of the image
+//     metadata, as the alpha of a layer of its colour over the image,
+//     times its solidity: a colour sample v becomes m · c + (1 − m) · v,
+//     where c is the component of the colour of the extra channel info
+//     for the channel, the first, red, for greyscale, and m the spot
+//     sample in floating point times the solidity, neither clamped,
+//     computed in float32 as libjxl's SpotColorStage in
+//     lib/jxl/render_pipeline/stage_spot.cc computes it. The render
+//     pipeline mixes them after the frame is blended and kept, into the
+//     samples of the colour space of the image, so that the reference
+//     slots keep the colour before them; but for an XYB frame that is
+//     not blended and not kept after its colour transform, it mixes them
+//     into the linear light that the inverse XYB transform gives, before
+//     the transfer function, and so does the package. The spot colour
+//     channels are returned too, as they are decoded.
 //   - A frame that can be referenced, one that is not an LF frame or the
 //     last and that has a duration of zero or a slot other than 0, is
 //     kept in the slot that it names, of the four, as libjxl's
@@ -690,14 +707,14 @@
 //     R, G and B (ModularFrameDecoder::ModularImageToDecodedRect in
 //     lib/jxl/dec_modular.cc).
 //   - Where libjxl computes in floating point, to reconstruct, filter,
-//     convert, upsample or blend, the samples are its results, within the
-//     rounding of float32 and of its approximations of powers, and
-//     integers of at most 16 bits are rounded from them to the nearest,
-//     half to even, as libjxl rounds them into a buffer of 16-bit
-//     samples; into one of 8 bits libjxl dithers them, which the package
-//     does not. The interop tests find the samples of lossy images within
-//     10^-4 of those of djxl's 16-bit and floating-point output, as a
-//     fraction of the range.
+//     convert, upsample, blend or render spot colours, the samples are
+//     its results, within the rounding of float32 and of its
+//     approximations of powers, and integers of at most 16 bits are
+//     rounded from them to the nearest, half to even, as libjxl rounds
+//     them into a buffer of 16-bit samples; into one of 8 bits libjxl
+//     dithers them, which the package does not. The interop tests find
+//     the samples of lossy images within 10^-4 of those of djxl's 16-bit
+//     and floating-point output, as a fraction of the range.
 //
 // The package returns an UnsupportedError for what it cannot decode yet:
 // more than 65536 frames, more than one LF frame of a level before the
