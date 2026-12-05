@@ -557,6 +557,40 @@ func TestPatchBounds(t *testing.T) {
 	}
 }
 
+// TestDrawPatchesInPadding draws patches that lie in the padding of a
+// VarDCT frame, right of or below its pixels, which readPatches accepts
+// and counts no pixels of: they leave the frame as it was.
+func TestDrawPatchesInPadding(t *testing.T) {
+	const height = 64
+	ref := reference{width: 8, height: height, chans: make([][]float32, 3)}
+	for c := range ref.preCT {
+		ref.preCT[c] = make([]float32, 8*height)
+		ref.chans[c] = ref.preCT[c]
+	}
+	refs := &[4]reference{1: ref}
+	p := &patchDictionary{stride: 1, sources: []patchSource{{slot: 1, width: 7, height: height}}}
+	for i := range 4 {
+		pos := patchPosition{x: 1}
+		if i%2 == 1 {
+			pos = patchPosition{y: height}
+		}
+		p.positions = append(p.positions, pos)
+		p.blendings = append(p.blendings, patchBlending{mode: patchAdd})
+	}
+	var color [3]Plane
+	for c := range color {
+		color[c] = Plane{Width: 1, Height: height, Pix: make([]float32, height)}
+		color[c].Pix[0] = 1
+	}
+	m := &ImageMetadata{}
+	p.draw(&color, nil, refs, newBlender(m, 3))
+	for c := range color {
+		if color[c].Pix[0] != 1 || slices.ContainsFunc(color[c].Pix[1:], func(v float32) bool { return v != 0 }) {
+			t.Errorf("channel %d was drawn onto", c)
+		}
+	}
+}
+
 // patchSeeds returns codestreams of frames with patches that FuzzDecode
 // starts from: a reference-only frame of 3 × 2 pixels of RGB with alpha,
 // and a frame of 5 × 3 drawing patches from it by each mode, at

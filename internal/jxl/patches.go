@@ -331,6 +331,11 @@ func (p *patchDictionary) draw(color *[3]Plane, extra []Plane, refs *[4]referenc
 		x0, y0 := int(pos.x), int(pos.y)
 		x1 := min(x0+int(src.width), width)
 		y1 := min(y0+int(src.height), height)
+		if x0 >= x1 || y0 >= y1 {
+			// The patch lies in the padding, where it draws nothing, and
+			// readPatches counted none of its rows, so none is visited.
+			continue
+		}
 		for y := y0; y < y1; y++ {
 			ry := int(src.y0) + y - y0
 			for x := x0; x < x1; x++ {
