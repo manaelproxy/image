@@ -1189,14 +1189,60 @@ func streamTransforms(t *testing.T, codestream []byte, fr *Frame) [][]transform 
 	return ts
 }
 
+// wantRegion returns the region of an image of the given width that a
+// frame of samples cur codes after a frame of samples prev, read by
+// wantImage, as EncodeAnimationCodestream documents it: the bounding
+// rectangle of the pixels whose samples differ, or the pixel at the top
+// left when none does.
+func wantRegion(prev, cur [4][]uint16, width int) image.Rectangle {
+	var r image.Rectangle
+	for i := range cur[0] {
+		for c := range cur {
+			if cur[c][i] != prev[c][i] {
+				r = r.Union(image.Rect(i%width, i/width, i%width+1, i/width+1))
+				break
+			}
+		}
+	}
+	if r.Empty() {
+		return image.Rect(0, 0, 1, 1)
+	}
+	return r
+}
+
+// checkRegionHeader checks that f is the header of a frame of an
+// animation of the given size that codes the region want and replaces it
+// on the canvas that animationSlot keeps, and is kept there in turn
+// unless it is the last.
+func checkRegionHeader(t *testing.T, i int, f *FrameHeader, size image.Point, want image.Rectangle) {
+	t.Helper()
+	whole := want == image.Rectangle{Max: size}
+	got := image.Rect(int(f.X0), int(f.Y0), int(f.X0)+int(f.Width), int(f.Y0)+int(f.Height))
+	if got != want || f.CustomSizeOrOrigin == whole {
+		t.Errorf("frame %d: region %v, custom %v, want %v", i, got, f.CustomSizeOrOrigin, want)
+	}
+	for _, b := range append([]BlendingInfo{f.Blending}, f.ExtraChannelBlending...) {
+		if b.Mode != BlendReplace || !whole && b.Source != animationSlot {
+			t.Errorf("frame %d: blending %+v", i, b)
+		}
+	}
+	if !f.IsLast && f.SaveAsReference != animationSlot {
+		t.Errorf("frame %d: kept in slot %d, want %d", i, f.SaveAsReference, animationSlot)
+	}
+	if f.Type != RegularFrame || f.SaveBeforeColorTransform {
+		t.Errorf("frame %d: header %+v", i, f)
+	}
+}
+
 // TestEncodeAnimationCodestream encodes animations of frames of each
 // colour form, losslessly and lossily, and checks that ParseHeaders reads
 // the animation header and the colour form that EncodeAnimationCodestream
-// documents, that ParseFrame reads for each frame one of the whole image
-// that replaces the one before, with its duration and only the last
-// flagged as the last, that no stream of a lossless frame has an RCT, and
-// that DecodeFrames returns each frame with its duration, with its
-// samples exactly when lossless and its alpha exactly when lossy.
+// documents, that ParseFrame reads for each frame one of the region that
+// wantRegion gives, the whole image for the first, that replaces it on
+// the canvas that the frame before leaves, with its duration and only the
+// last flagged as the last, that no stream of a lossless frame has an
+// RCT, and that DecodeFrames returns each frame with its duration, with
+// its samples exactly when lossless and its alpha exactly when lossy.
 func TestEncodeAnimationCodestream(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -1263,15 +1309,21 @@ func TestEncodeAnimationCodestream(t *testing.T) {
 					t.Errorf("associated alpha %v, want %v", md.ExtraChannels[0].AlphaAssociated, c.associated)
 				}
 				offset := h.Len
+				var prev [4][]uint16
 				for i := range frames {
 					fr, err := ParseFrame(codestream, offset, h, level)
 					if err != nil {
 						t.Fatalf("frame %d: %v", i, err)
 					}
 					f := &fr.Header
-					if f.Type != RegularFrame || f.CustomSizeOrOrigin || f.Blending.Mode != BlendReplace || f.SaveAsReference != 0 {
-						t.Errorf("frame %d: header %+v", i, f)
+					size := frames[i].Bounds().Size()
+					cur := wantImage(frames[i], !c.associated)
+					want := image.Rectangle{Max: size}
+					if i > 0 {
+						want = wantRegion(prev, cur, size.X)
 					}
+					prev = cur
+					checkRegionHeader(t, i, f, size, want)
 					if f.Duration != durations[i] || f.IsLast != (i == len(frames)-1) {
 						t.Errorf("frame %d: duration %d, last %v", i, f.Duration, f.IsLast)
 					}
@@ -1327,6 +1379,166 @@ func TestEncodeAnimationCodestream(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// regionFrames returns the frames of an animation of 40 × 30 pixels whose
+// regions are those of the cases that EncodeAnimationCodestream
+// documents, and those regions: a first frame of the corpus photograph
+// with a ramp of alpha, the whole image; the same frame again, which
+// changes nothing and codes the pixel at the top left; a frame that
+// changes one pixel; one that changes only the alpha of a block, keeping
+// its colour; and one that changes two opposite corners, the whole image.
+func regionFrames(t testing.TB) ([]image.Image, []image.Rectangle) {
+	t.Helper()
+	base := animationFrames(t, []string{"nrgba"}, 40, 30)[0].(*image.NRGBA)
+	frame := func(edit func(m *image.NRGBA)) image.Image {
+		m := image.NewNRGBA(base.Rect)
+		copy(m.Pix, base.Pix)
+		if edit != nil {
+			edit(m)
+		}
+		base = m
+		return m
+	}
+	frames := []image.Image{
+		frame(nil),
+		frame(nil),
+		frame(func(m *image.NRGBA) { m.Pix[m.PixOffset(17, 9)] ^= 0x80 }),
+		frame(func(m *image.NRGBA) {
+			for y := 20; y < 26; y++ {
+				for x := 5; x < 13; x++ {
+					m.Pix[m.PixOffset(x, y)+3] ^= 0x40
+				}
+			}
+		}),
+		frame(func(m *image.NRGBA) {
+			m.Pix[m.PixOffset(0, 0)+1] ^= 0x01
+			m.Pix[m.PixOffset(39, 29)+2] ^= 0x01
+		}),
+	}
+	return frames, []image.Rectangle{
+		image.Rect(0, 0, 40, 30),
+		image.Rect(0, 0, 1, 1),
+		image.Rect(17, 9, 18, 10),
+		image.Rect(5, 20, 13, 26),
+		image.Rect(0, 0, 40, 30),
+	}
+}
+
+// TestEncodeAnimationCodestreamRegions encodes the frames of regionFrames,
+// losslessly and lossily, and checks that ParseFrame reads for each frame
+// the header of its region, and that DecodeFrames returns the
+// reconstruction that the frames leave on the canvas: the samples of
+// each frame exactly when lossless; and when lossy, its alpha exactly
+// and, outside its region, the samples of the frame before as it
+// returned them.
+func TestEncodeAnimationCodestreamRegions(t *testing.T) {
+	frames, regions := regionFrames(t)
+	durations := slices.Repeat([]uint32{100}, len(frames))
+	for _, lossless := range []bool{true, false} {
+		t.Run(map[bool]string{true: "lossless", false: "lossy"}[lossless], func(t *testing.T) {
+			t.Parallel()
+			codestream, level, err := EncodeAnimationCodestream(frames, durations, &AnimationOptions{Lossless: lossless, Quality: 90})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := ParseHeaders(codestream, level)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offset := h.Len
+			for i := range frames {
+				fr, err := ParseFrame(codestream, offset, h, level)
+				if err != nil {
+					t.Fatalf("frame %d: %v", i, err)
+				}
+				checkRegionHeader(t, i, &fr.Header, image.Pt(40, 30), regions[i])
+				offset = fr.End
+			}
+			if len(h.Metadata.ExtraChannels) != 1 || h.Metadata.BitDepth.BitsPerSample != 8 {
+				t.Fatalf("metadata %+v", h.Metadata)
+			}
+			var prev *Image
+			i := 0
+			err = DecodeFrames(codestream, h, level, func(img *Image, _ uint32) error {
+				want := wantImage(frames[i], true)
+				for c, ch := range img.Channels {
+					for j, v := range ch.Int {
+						x, y := j%img.Width, j/img.Width
+						switch {
+						case lossless || c == 3:
+							if v != want[c][j]/257 {
+								t.Fatalf("frame %d: channel %d: sample %d at (%d, %d), want %d", i, c, v, x, y, want[c][j]/257)
+							}
+						case !image.Pt(x, y).In(regions[i]):
+							if w := prev.Channels[c].Int[j]; v != w {
+								t.Fatalf("frame %d: channel %d: sample %d at (%d, %d) outside %v, want %d of the frame before", i, c, v, x, y, regions[i], w)
+							}
+						}
+					}
+				}
+				prev = img
+				i++
+				return nil
+			})
+			if err != nil || i != len(frames) {
+				t.Errorf("DecodeFrames returned %d frames, %v", i, err)
+			}
+		})
+	}
+}
+
+// TestChangedRect checks the regions that changedRect returns of
+// channels whose samples differ in one channel, in several, at the
+// edges, or not at all.
+func TestChangedRect(t *testing.T) {
+	const w, h = 7, 5
+	chans := func(diffs ...[3]int) []Channel {
+		out := make([]Channel, 2)
+		for c := range out {
+			out[c] = Channel{Width: w, Height: h, Pix: make([]int32, w*h)}
+		}
+		for _, d := range diffs {
+			out[d[0]].Pix[d[2]*w+d[1]] = 1
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name  string
+		diffs [][3]int
+		want  image.Rectangle
+	}{
+		{"none", nil, image.Rect(0, 0, 1, 1)},
+		{"one", [][3]int{{0, 3, 2}}, image.Rect(3, 2, 4, 3)},
+		{"bottom-right", [][3]int{{1, 6, 4}}, image.Rect(6, 4, 7, 5)},
+		{"two-channels", [][3]int{{0, 5, 1}, {1, 2, 3}}, image.Rect(2, 1, 6, 4)},
+		{"same-row", [][3]int{{1, 1, 2}, {1, 4, 2}}, image.Rect(1, 2, 5, 3)},
+		{"corners", [][3]int{{0, 0, 0}, {1, 6, 4}}, image.Rect(0, 0, 7, 5)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := changedRect(chans(), chans(c.diffs...)); got != c.want {
+				t.Errorf("changedRect = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// TestCropChannels checks that cropChannels returns the channels
+// themselves for the whole image and copies of the samples of a region
+// otherwise.
+func TestCropChannels(t *testing.T) {
+	ch := Channel{Width: 4, Height: 3, Pix: []int32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}}
+	if got := cropChannels([]Channel{ch}, image.Rect(0, 0, 4, 3)); &got[0].Pix[0] != &ch.Pix[0] {
+		t.Error("the whole image copied")
+	}
+	got := cropChannels([]Channel{ch}, image.Rect(1, 1, 3, 3))
+	if len(got) != 1 || got[0].Width != 2 || got[0].Height != 2 || !slices.Equal(got[0].Pix, []int32{5, 6, 9, 10}) {
+		t.Errorf("cropChannels = %+v, want 2×2 of 5, 6, 9, 10", got)
+	}
+	got[0].Pix[0] = -1
+	if ch.Pix[5] != 5 {
+		t.Error("the region shares samples with the channel")
 	}
 }
 

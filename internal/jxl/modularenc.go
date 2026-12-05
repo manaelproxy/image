@@ -73,32 +73,35 @@ type encodeOptions struct {
 
 // encodeModular is EncodeModular with the choices of opts.
 func encodeModular(h *Headers, chans []Channel, opts encodeOptions) ([]byte, int, error) {
-	return encodeModularFrames(h, false, []uint32{0}, func(int) []Channel { return chans }, opts)
+	return encodeModularFrames(h, false, []uint32{0}, wholeFrame(chans, h.Size), opts)
 }
 
 // encodeModularFrames returns a codestream of the headers h and of a
-// lossless Modular frame for each of durations, each shown for its
-// duration in ticks if h describes an animation, which it may only if
-// anim is set, the last flagged as the last, and the level that the
-// codestream needs: frame i codes the channels frame(i) returns, as
-// EncodeModular codes those of its one frame with the choices of opts.
+// lossless Modular frame for each of durations, placed by placeFrame,
+// with h describing an animation only if anim is set, and the level that
+// the codestream needs: frame i codes the channels that frame(i) returns
+// of the region of the image that it returns, as EncodeModular codes
+// those of its one frame with the choices of opts, in groups of the size
+// that chooseGroupShift chooses for the region unless opts gives one.
 // It returns the errors of EncodeModular.
-func encodeModularFrames(h *Headers, anim bool, durations []uint32, frame func(i int) []Channel, opts encodeOptions) ([]byte, int, error) {
+func encodeModularFrames(h *Headers, anim bool, durations []uint32, frame frameSource, opts encodeOptions) ([]byte, int, error) {
 	out, parsed, level, err := encodeModularHeaders(h, anim)
 	if err != nil {
 		return nil, 0, err
 	}
-	shift := uint32(opts.groupShift)
-	if opts.groupShift < 0 {
-		shift = chooseGroupShift(parsed.Size)
-	}
 	for i, d := range durations {
-		shapes, err := frameChannels(parsed, frame(i))
+		chans, rect := frame(i)
+		size := rectDimensions(rect)
+		shapes, err := frameChannels(parsed, size, chans)
 		if err != nil {
 			return nil, 0, err
 		}
-		f := losslessFrameHeader(&parsed.Metadata, parsed.Size, shift)
-		f.Duration, f.IsLast = d, i == len(durations)-1
+		shift := uint32(opts.groupShift)
+		if opts.groupShift < 0 {
+			shift = chooseGroupShift(size)
+		}
+		f := losslessFrameHeader(&parsed.Metadata, size, shift)
+		placeFrame(&f, &parsed.Metadata, rect, parsed.Size, d, i == len(durations)-1)
 		if out, err = appendModularFrame(out, parsed, &f, shapes, opts); err != nil {
 			return nil, 0, err
 		}
@@ -349,9 +352,9 @@ func sameHeaders(parsed, h *Headers) bool {
 }
 
 // frameChannels checks chans against the channels of a frame of the
-// image of headers h, and returns them with the shifts of those
-// channels.
-func frameChannels(h *Headers, chans []Channel) ([]Channel, error) {
+// given size of the image of headers h, and returns them with the shifts
+// of those channels.
+func frameChannels(h *Headers, size Dimensions, chans []Channel) ([]Channel, error) {
 	m := &h.Metadata
 	numColor := numColorChannels(m)
 	if len(chans) != numColor+len(m.ExtraChannels) {
@@ -364,8 +367,8 @@ func frameChannels(h *Headers, chans []Channel) ([]Channel, error) {
 			e := &m.ExtraChannels[i-numColor]
 			bd, shift = e.BitDepth, e.DimShift
 		}
-		w := int(divCeil(uint64(h.Size.Width), 1<<shift))
-		ht := int(divCeil(uint64(h.Size.Height), 1<<shift))
+		w := int(divCeil(uint64(size.Width), 1<<shift))
+		ht := int(divCeil(uint64(size.Height), 1<<shift))
 		if c.Width != w || c.Height != ht || len(c.Pix) != w*ht {
 			return nil, fmt.Errorf("jxl: channel %d of %d×%d with %d samples, want %d×%d", i, c.Width, c.Height, len(c.Pix), w, ht)
 		}

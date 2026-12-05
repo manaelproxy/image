@@ -205,6 +205,77 @@ func TestJPEGXLEncodeAllDjxl(t *testing.T) {
 	}
 }
 
+// TestJPEGXLEncodeAllRegionsDjxl writes with jpegxl.EncodeAll,
+// losslessly and at the default quality, an animation of frames made
+// from the first canvas of the first sequence of imagetest.Sequences
+// that change nothing, one pixel, only the alpha of a block, and two
+// opposite corners, which EncodeAll codes over the pixel at the top
+// left, that pixel, that block and the whole image. djxl must decode
+// every frame to the frame that jpegxl.DecodeAll returns, exactly for
+// the lossless file and within the tolerance of jpegxlLossyTolerance for
+// the lossy one.
+func TestJPEGXLEncodeAllRegionsDjxl(t *testing.T) {
+	base := imagetest.Sequences()[0].Canvases()[0]
+	w, h := base.Rect.Dx(), base.Rect.Dy()
+	edits := []func(m *image.NRGBA){
+		nil,
+		nil,
+		func(m *image.NRGBA) { m.Pix[m.PixOffset(w/2, h/3)] ^= 0x80 },
+		func(m *image.NRGBA) {
+			for y := h / 2; y < h/2+3; y++ {
+				for x := 1; x < w/4+1; x++ {
+					m.Pix[m.PixOffset(x, y)+3] ^= 0x40
+				}
+			}
+		},
+		func(m *image.NRGBA) {
+			m.Pix[m.PixOffset(0, 0)+1] ^= 1
+			m.Pix[m.PixOffset(w-1, h-1)+2] ^= 1
+		},
+	}
+	a := &jpegxl.Animation{}
+	for _, edit := range edits {
+		m := image.NewNRGBA(base.Rect)
+		copy(m.Pix, base.Pix)
+		if edit != nil {
+			edit(m)
+		}
+		base = m
+		a.Frames = append(a.Frames, jpegxl.Frame{Image: m, Duration: 50 * time.Millisecond})
+	}
+	for _, o := range []*jpegxl.Options{{Lossless: true}, nil} {
+		t.Run(map[bool]string{true: "lossless", false: "lossy"}[o != nil], func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			if err := jpegxl.EncodeAll(&buf, a, o); err != nil {
+				t.Fatal(err)
+			}
+			data := buf.Bytes()
+			p, err := parseJXL(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := jpegxl.DecodeAll(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := djxlNPY(t, data)
+			if len(got.Frames) != len(a.Frames) || ref.frames != len(a.Frames) {
+				t.Fatalf("DecodeAll returned %d frames and djxl %d, want %d", len(got.Frames), ref.frames, len(a.Frames))
+			}
+			tolerance := int32(0)
+			if o == nil {
+				tolerance = jpegxlLossyTolerance(p.headers.Metadata.BitDepth.BitsPerSample)
+			}
+			for i, f := range got.Frames {
+				t.Run(fmt.Sprintf("frame-%d", i), func(t *testing.T) {
+					compareJPEGXL(t, f.Image, p.headers, ref.frame(i), tolerance)
+				})
+			}
+		})
+	}
+}
+
 // nrgbaOf returns c in 16 bits with its colour not multiplied by alpha:
 // as it is held for a color.NRGBA or color.NRGBA64, the colour of
 // transparent pixels included, and as color.NRGBA64Model converts it

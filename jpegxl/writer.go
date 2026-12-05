@@ -238,14 +238,22 @@ const maxEncodedFrames = 65536
 // DefaultQuality, and otherwise o applies to every frame as it does to a
 // still image in Encode.
 //
-// Each frame is coded as a frame of the whole image that replaces the one
-// before it (Sneyers et al. 2025, Section 3.2), with the encoders of
-// Encode, of the size of the first frame, from 1x1 to 262144x262144
-// pixels and at most 2^28, the size that level 5 allows; the bounds of
-// its image need not start at the origin. a.Config is ignored. EncodeAll
-// makes no choice of its own about the frames: it neither compares them
-// with each other, nor crops them to the region that changes, nor
-// refers to another frame, so that every frame is coded independently.
+// Each Frame holds an image of the whole animation, of the size of the
+// first frame, from 1x1 to 262144x262144 pixels and at most 2^28, the
+// size that level 5 allows; the bounds of its image need not start at
+// the origin. a.Config is ignored. The first frame is coded over the
+// whole image, and each frame after it over the bounding rectangle of the
+// pixels whose colour or alpha, as they are coded, differs from the frame
+// before it, or over the pixel at the top left when none does, replacing
+// that region of the canvas that the frame before leaves (Sneyers et al.
+// 2025, Section 3.2.4), with the encoders of Encode. The region is the
+// only choice that EncodeAll makes about the frames, and a fixed rule,
+// for the reason PATENTS.md gives: it is never chosen by the size that a
+// frame codes to, no frame is coded whole in its place, and no frame
+// refers to anything but the canvas before it. A lossless animation
+// decodes to the same samples as if every frame were coded whole, and
+// the pixels of a lossy frame outside its region are those of the frames
+// before it, as DecodeAll returns them.
 //
 // The image header holds one colour form for every frame, chosen as
 // Encode chooses that of one image: greyscale only when every pixel of
@@ -295,8 +303,8 @@ const maxEncodedFrames = 65536
 // when the animation holds Exif or XMP or needs level 10. Every frame is
 // coded before the file is written, so EncodeAll holds the codestream of
 // the whole animation in memory, besides the samples of the frame it is
-// coding, and it reads each frame twice: once to choose the colour form,
-// and once to code it.
+// coding and of the frame before it, and it reads each frame twice: once
+// to choose the colour form, and once to code it.
 func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 	switch {
 	case a == nil:

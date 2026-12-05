@@ -109,16 +109,22 @@
 // webp.Decode and avif.Decode do, so that a caller can tell it from a
 // still image.
 //
-// EncodeAll writes an animation as one frame for each Frame, a frame of
-// the whole image that replaces the one before it, coded as Encode codes
-// an image, lossy by default and lossless with Options.Lossless, but for
-// the reversible colour transforms below. The animation header has 1000
-// ticks per second, so that each duration is written rounded to the
-// nearest millisecond, as DecodeAll returns it, and the loop count of
-// the Animation. The frames share the colour form of the image header,
-// which they choose together as one image chooses it for Encode, and are
-// neither compared with each other nor cropped to the region that
-// changes, nor refer to another frame.
+// EncodeAll writes an animation as one frame for each Frame, coded as
+// Encode codes an image, lossy by default and lossless with
+// Options.Lossless, but for the reversible colour transforms below. The
+// first frame covers the whole image, and each frame after it the
+// bounding rectangle of the pixels that differ from the frame before it,
+// or the pixel at the top left when none does, and replaces that region
+// of the canvas that the frame before leaves, so that frames given whole
+// are written smaller where their pixels stay the same, as cjxl writes
+// the cropped frames of GIF and APNG files. The rule is fixed, for the
+// reason PATENTS.md gives: no region is chosen by the size that it codes
+// to, and no frame refers to anything but the canvas before it. The
+// animation header has 1000 ticks per second, so that each duration is
+// written rounded to the nearest millisecond, as DecodeAll returns it,
+// and the loop count of the Animation. The frames share the colour form
+// of the image header, which they choose together as one image chooses
+// it for Encode.
 //
 // A lossless frame of an animation is coded without the reversible colour
 // transforms (RCT, Section 5.1.1) that Encode tries for each group, for
@@ -530,7 +536,8 @@
 // EncodeAll checks every frame, its size and the animation before it
 // reads a pixel, and takes time in proportion to the pixels of all the
 // frames. It reads each frame twice, once to choose the colour form of
-// the image header and once to code it, holds the samples of one frame at
-// a time, as Encode holds those of an image, and holds the codestream of
-// the whole animation until it writes the file.
+// the image header and once to code it, holds the samples of the frame
+// it codes, as Encode holds those of an image, and those of the frame
+// before it, to which it compares them, and holds the codestream of the
+// whole animation until it writes the file.
 package jpegxl

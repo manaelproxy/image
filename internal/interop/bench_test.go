@@ -677,13 +677,13 @@ func jxlCanvasesInput(tb testing.TB, s *imagetest.Sequence) []byte {
 // sequence, losslessly and at quality 75, by time, allocations and size,
 // and by the mean SSIM of the frames that jpegxl.DecodeAll returns
 // against the canvases of the source. EncodeAll is given the canvases,
-// each a whole frame of a duration of at least 1 ms, and codes them
-// whole. cjxl is given, on one thread at its default effort, 7, and at
-// effort 3, the APNG file of the sequence that jxlAnimationInput writes,
-// whose frames are cropped to their rectangles, blended or not, and of
+// each a whole frame of a duration of at least 1 ms, and codes each
+// after the first over the region that changes from the one before it.
+// cjxl is given, on one thread at its default effort, 7, and at effort 3,
+// the APNG file of the sequence that jxlAnimationInput writes, whose
+// frames are cropped to their rectangles, blended or not, and of
 // duration 0 for some, which it codes as layers of the next, and the APNG
-// file of the canvases that EncodeAll is given, which it codes whole as
-// EncodeAll does.
+// file of the canvases that EncodeAll is given, which it codes whole.
 func BenchmarkJXLEncodeAll(b *testing.B) {
 	type animEncoder struct {
 		name    string
