@@ -91,7 +91,8 @@ func Read(r io.Reader, d Detail) (*File, error) {
 	var ftyp, meta []byte
 	var metaStart, metaEnd, moovStart, moovEnd int
 	var metaPos uint64 // The file offset of the payload of 'meta'.
-	var seenMeta, seenMoov, avis bool
+	var seenMeta, seenMoov bool
+	var brands brandSet
 	for i := 0; ; i++ {
 		typ, size, toEOF, err := s.header()
 		if err == io.EOF {
@@ -116,7 +117,7 @@ func Read(r io.Reader, d Detail) (*File, error) {
 			if ftyp, err = s.payload(size, toEOF, true); err != nil {
 				return nil, err
 			}
-			if avis, err = checkBrands(ftyp, sequences); err != nil {
+			if brands, err = checkBrands(ftyp, sequences); err != nil {
 				return nil, err
 			}
 		case cc("meta"):
@@ -154,7 +155,7 @@ func Read(r io.Reader, d Detail) (*File, error) {
 			break
 		}
 	}
-	if sequences && (seenMoov || avis) {
+	if sequences && (seenMoov || brands.avis) {
 		// AVIF Section 6.3: a file with the 'avis' brand holds an
 		// image sequence, so one that ends without its 'moov' box is
 		// taken to be truncated, as one without its 'meta' box is.
@@ -183,6 +184,14 @@ func Read(r io.Reader, d Detail) (*File, error) {
 	}
 	if f.Metadata, err = m.metadata(s.buf, true); err != nil {
 		return nil, err
+	}
+	if d == WithGainMap && brands.tmap {
+		// The gain map takes bytes of the file only if it can be used,
+		// so that nothing about it changes what else Read accepts.
+		used := m.used
+		if f.GainMap, f.GainMapError = m.gainMap(s.buf, &f.Primary); f.GainMapError != nil {
+			f.GainMap, m.used = nil, used
+		}
 	}
 	return f, nil
 }
@@ -225,19 +234,30 @@ func readSequence(file []byte, moovStart, moovEnd int, seenMeta bool, metaStart,
 	return f, nil
 }
 
+// brandSet is what checkBrands reports of the brands of a file.
+type brandSet struct {
+	// avis is the brand of an image sequence (AVIF Section 6.3).
+	avis bool
+	// tmap is the brand of a file with a tone map derived image item,
+	// without which libavif ignores such an item (avifDecoderReset in
+	// src/read.c), as Read does.
+	tmap bool
+}
+
 // checkBrands checks the payload of the 'ftyp' box (ISO/IEC 14496-12,
 // FileTypeBox): a major_brand and minor_version followed by
-// compatible_brands to the end of the box, and reports the 'avis' brand.
-// The 'avif' brand identifies a file whose primary item is an AV1 image
-// item, and 'avis' one with an AV1 image sequence (AVIF Sections 6.2 and
-// 6.3). Unless sequences are read, the 'avis' brand returns an
-// UnsupportedError; otherwise a file needs one of the two, as AVIF
-// Section 7 requires.
-func checkBrands(b []byte, sequences bool) (bool, error) {
+// compatible_brands to the end of the box, and reports the 'avis' and
+// 'tmap' brands. The 'avif' brand identifies a file whose primary item is
+// an AV1 image item, and 'avis' one with an AV1 image sequence (AVIF
+// Sections 6.2 and 6.3). Unless sequences are read, the 'avis' brand
+// returns an UnsupportedError; otherwise a file needs one of the two, as
+// AVIF Section 7 requires.
+func checkBrands(b []byte, sequences bool) (brandSet, error) {
 	if len(b) < 8 || len(b)%4 != 0 {
-		return false, FormatError("'ftyp' box size is not 8 plus a multiple of 4")
+		return brandSet{}, FormatError("'ftyp' box size is not 8 plus a multiple of 4")
 	}
-	var avif, avis bool
+	var avif bool
+	var bs brandSet
 	for i := 0; i < len(b); i += 4 {
 		if i == 4 {
 			continue // minor_version
@@ -247,18 +267,20 @@ func checkBrands(b []byte, sequences bool) (bool, error) {
 			avif = true
 		case cc("avis"):
 			if !sequences {
-				return false, UnsupportedError("image sequence ('avis' brand)")
+				return brandSet{}, UnsupportedError("image sequence ('avis' brand)")
 			}
-			avis = true
+			bs.avis = true
+		case cc("tmap"):
+			bs.tmap = true
 		}
 	}
-	if !avif && !avis {
+	if !avif && !bs.avis {
 		if sequences {
-			return false, UnsupportedError("file without the 'avif' or 'avis' brand")
+			return brandSet{}, UnsupportedError("file without the 'avif' or 'avis' brand")
 		}
-		return false, UnsupportedError("file without the 'avif' brand")
+		return brandSet{}, UnsupportedError("file without the 'avif' brand")
 	}
-	return avis, nil
+	return bs, nil
 }
 
 // scanner reads the boxes at the file level from a stream, keeping the
@@ -404,6 +426,12 @@ type meta struct {
 	idatOff  int    // The offset of the payload of 'idat' in that of 'meta'.
 	metaPos  uint64 // The offset of the payload of 'meta' in the file.
 
+	// grpl is the payload of the 'grpl' box, which only the gain map
+	// reads, and grpls the number of 'grpl' boxes, which only it checks,
+	// so that an entity group changes nothing else that Read accepts.
+	grpl  []byte
+	grpls int
+
 	// tiles are the tiles of the grids read so far, by the item ID of
 	// their grid.
 	tiles map[uint32][]uint32
@@ -530,7 +558,13 @@ func parseMeta(b []byte) (*meta, error) {
 		found [len(metaBoxes)]box
 		seen  [len(metaBoxes)]bool
 	)
+	var grpl []byte
+	grpls := 0
 	err := eachBox(c.b, len(b)-len(c.b), func(bx box) error {
+		if bx.typ == cc("grpl") {
+			grpl, grpls = bx.payload, grpls+1
+			return nil
+		}
 		i := slices.Index(metaBoxes[:], bx.typ)
 		if i < 0 {
 			return nil
@@ -554,6 +588,8 @@ func parseMeta(b []byte) (*meta, error) {
 		locs:   make(map[uint32]location),
 		assocs: make(map[uint32]associations),
 		tiles:  make(map[uint32][]uint32),
+		grpl:   grpl,
+		grpls:  grpls,
 	}
 	for i := range found {
 		bx := &found[i]
@@ -1832,6 +1868,159 @@ func (m *meta) iccProfile(id uint32) ([]byte, error) {
 		}
 	}
 	return nil, nil
+}
+
+// gainMap returns the gain map of the primary item p, in a file with the
+// 'tmap' brand, or nil when the file signals none, as GainMap describes.
+// Its errors are those of the gain map alone, which Read returns in
+// GainMapError. The 'tmap' item may carry no transformative property, as
+// libavif requires, which puts them on its inputs instead.
+func (m *meta) gainMap(file []byte, p *Image) (*GainMap, error) {
+	tmap, ok := m.toneMapItem()
+	if !ok {
+		return nil, nil
+	}
+	if ok, err := m.preferred(tmap); err != nil || !ok {
+		return nil, err
+	}
+	if m.infos[tmap].protected {
+		return nil, UnsupportedError("protected 'tmap' item")
+	}
+	ids, err := m.inputs(tmap)
+	if err != nil {
+		return nil, err
+	}
+	// libavif: avifDecoderDataFindToneMappedImageItem in src/read.c.
+	if len(ids) != 2 {
+		return nil, FormatError(fmt.Sprintf("'tmap' item with %d inputs rather than 2", len(ids)))
+	}
+	var alt Image
+	var props properties
+	for a := range m.assocs[tmap].all() {
+		if a.index == 0 {
+			continue
+		}
+		bx := m.props[a.index-1]
+		ok, err := alt.property(&props, bx, false)
+		if err != nil {
+			return nil, err
+		}
+		if !ok && a.essential {
+			return nil, UnsupportedError("essential property " + bx.typ.String() + " of a 'tmap' item")
+		}
+	}
+	switch {
+	case !props.ispe:
+		return nil, FormatError("'tmap' item without an 'ispe' property")
+	case alt.Width != p.Width || alt.Height != p.Height:
+		return nil, FormatError("'ispe' of a 'tmap' item other than that of the primary item")
+	case len(alt.Transforms) > 0:
+		return nil, UnsupportedError("'tmap' item with transformative properties")
+	}
+	g := &GainMap{Color: alt.Color, MasteringDisplay: alt.MasteringDisplay, ContentLightLevel: alt.ContentLightLevel}
+
+	// The item data is an 8-bit version, which libavif reads only at 0,
+	// and the gain map metadata after it (avifParseToneMappedImageBox
+	// in src/read.c). The copy that itemData makes is the Metadata.
+	b, err := m.itemData(tmap, file, true, MaxMetadataSize+1, true, false)
+	if err == errItemTooLarge {
+		return nil, UnsupportedError(fmt.Sprintf("'tmap' item of more than %d bytes", MaxMetadataSize+1))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(b) == 0 {
+		return nil, FormatError("empty 'tmap' item")
+	}
+	if b[0] != 0 {
+		return nil, UnsupportedError(fmt.Sprintf("'tmap' item of version %d", b[0]))
+	}
+	g.Metadata = b[1:]
+	icc, err := m.iccProfile(tmap)
+	if err != nil {
+		return nil, err
+	}
+	if len(icc) > MaxMetadataSize {
+		return nil, UnsupportedError(fmt.Sprintf("ICC profile of a 'tmap' item of %d bytes, more than %d", len(icc), MaxMetadataSize))
+	}
+	if len(icc) > 0 {
+		g.ICCProfile = bytes.Clone(icc)
+	}
+
+	gm := ids[1]
+	if err := m.checkItem(gm, "gain map image", true); err != nil {
+		return nil, err
+	}
+	if g.Image, err = m.imageItem(gm, false, file, true); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+// toneMapItem returns the first 'tmap' item, in the order of the 'iinf'
+// box, whose first 'dimg' input is the primary item, as libavif finds it
+// (avifDecoderDataFindToneMappedImageItem in src/read.c). It reads the
+// first 'dimg' reference box of each item once, so that the work is
+// linear in the size of the 'meta' box.
+func (m *meta) toneMapItem() (uint32, bool) {
+	first := make(map[uint32]uint32, len(m.dimg))
+	for i := range m.dimg {
+		r := &m.dimg[i]
+		if _, seen := first[r.from]; seen || len(r.to) == 0 {
+			continue
+		}
+		if r.wide {
+			first[r.from] = binary.BigEndian.Uint32(r.to)
+		} else {
+			first[r.from] = uint32(binary.BigEndian.Uint16(r.to))
+		}
+	}
+	for _, id := range m.order {
+		if m.infos[id].typ != cc("tmap") {
+			continue
+		}
+		if in, ok := first[id]; ok && in == m.primary {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
+// preferred reports whether the 'grpl' box (ISO/IEC 14496-12,
+// GroupsListBox) groups tmap with the primary item as alternatives that
+// prefer tmap: whether the first 'altr' entity group (EntityToGroupBox,
+// AVIF Section 5.1) that lists the primary item lists tmap before it, as
+// libavif reads it (avifIsPreferredAlternativeTo in src/read.c). It
+// reads each group once.
+func (m *meta) preferred(tmap uint32) (bool, error) {
+	if m.grpls > 1 {
+		return false, FormatError("more than one 'grpl' box in 'meta'")
+	}
+	decided, prefers := false, false
+	err := eachBox(m.grpl, 0, func(bx box) error {
+		if decided || bx.typ != cc("altr") {
+			return nil
+		}
+		c := cursor{b: bx.payload}
+		c.fullBox()
+		c.u32() // group_id
+		ids, ok := c.entries(c.u32(), 4)
+		if !ok {
+			return FormatError("'altr' box too short")
+		}
+		seen := false
+		for i := 0; i < len(ids); i += 4 {
+			switch binary.BigEndian.Uint32(ids[i:]) {
+			case tmap:
+				seen = true
+			case m.primary:
+				decided, prefers = true, seen
+				return nil
+			}
+		}
+		return nil
+	})
+	return prefers, err
 }
 
 // trak is what parseMovie keeps of a 'trak' box (ISO/IEC 14496-12,

@@ -2178,3 +2178,138 @@ func TestParseImageGrid(t *testing.T) {
 		})
 	}
 }
+
+// TestReadGainMap checks that Read with WithGainMap returns the gain map
+// of a file that testGainMap writes: the gain map image with its data,
+// the metadata after the version byte of the 'tmap' item, and the colour
+// properties of the 'tmap' item; and that no other mode reads it.
+func TestReadGainMap(t *testing.T) {
+	g := newTestGainMap()
+	b := g.file(t)
+	f, err := Read(bytes.NewReader(b), WithGainMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.GainMapError != nil {
+		t.Fatalf("GainMapError: %v", f.GainMapError)
+	}
+	if !bytes.Equal(f.Primary.Data, tileData(1)) || f.Primary.Width != testGainMapWidth {
+		t.Errorf("primary item %d × %d with %d bytes, want the item 1", f.Primary.Width, f.Primary.Height, len(f.Primary.Data))
+	}
+	gm := f.GainMap
+	if gm == nil {
+		t.Fatal("no gain map")
+	}
+	want := GainMap{
+		Image:             Image{Width: testMapWidth, Height: testMapHeight, Config: mono8, Data: tileData(3)},
+		Metadata:          testGainMapMetadata,
+		Color:             &NCLX{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true},
+		ContentLightLevel: &ContentLightLevel{MaxCLL: 1000, MaxFALL: 400},
+	}
+	if !reflect.DeepEqual(*gm, want) {
+		t.Errorf("gain map %+v, want %+v", *gm, want)
+	}
+	for _, d := range []Detail{HeadersOnly, WithData, WithMetadata} {
+		f, err := Read(bytes.NewReader(b), d)
+		if err != nil || f.GainMap != nil || f.GainMapError != nil {
+			t.Errorf("Read with %v: gain map %v, %v and error %v; want none", d, f.GainMap, f.GainMapError, err)
+		}
+	}
+}
+
+// TestReadGainMapVariants checks what Read with WithGainMap returns for
+// variants of the file that testGainMap writes: the gain map, none for a
+// file that does not signal one as libavif v1.4.2 finds it, or the error
+// in GainMapError, while Read still returns the primary item.
+func TestReadGainMapVariants(t *testing.T) {
+	irot := testBox("irot", []byte{1})
+	prof := testBox("colr", []byte("prof"), []byte("an ICC profile"))
+	for _, tc := range []struct {
+		name   string
+		change func(g *testGainMap)
+		want   string // "gain map", "none", or the kind of GainMapError
+	}{
+		{"without the 'tmap' brand", func(g *testGainMap) { g.brands = "avifmif1miaf" }, "none"},
+		{"without a 'grpl' box", func(g *testGainMap) { g.grpl = nil }, "none"},
+		{"primary item first in the 'altr' group", func(g *testGainMap) { g.grpl = altrGroup(4, 1, 2) }, "none"},
+		{"first 'altr' group with the primary item decides", func(g *testGainMap) {
+			g.grpl = cat(altrGroup(4, 1, 2), altrGroup(5, 2, 1))
+		}, "none"},
+		{"'altr' group without the primary item skipped", func(g *testGainMap) {
+			g.grpl = cat(altrGroup(4, 2, 3), testBox("ster", fullBox(0, 0), u32(6), u32(0)), altrGroup(5, 2, 1))
+		}, "gain map"},
+		{"two 'grpl' boxes", func(g *testGainMap) { g.grpls = 1 }, "format"},
+		{"'altr' box too short", func(g *testGainMap) {
+			g.grpl = testBox("altr", fullBox(0, 0), u32(4), u32(3), u32(2), u32(1))
+		}, "format"},
+		{"one input", func(g *testGainMap) { g.dimg = [][]uint16{{2, 1}} }, "format"},
+		{"three inputs", func(g *testGainMap) { g.dimg = [][]uint16{{2, 1, 3, 3}} }, "format"},
+		{"first input not the primary item", func(g *testGainMap) { g.dimg = [][]uint16{{2, 3, 1}} }, "none"},
+		{"missing gain map image", func(g *testGainMap) { g.dimg = [][]uint16{{2, 1, 9}} }, "format"},
+		{"gain map image of another type", func(g *testGainMap) { g.items[2].typ = "mime" }, "unsupported"},
+		{"gain map image without 'av1C'", func(g *testGainMap) { g.props = map[uint16][]byte{3: {4}} }, "format"},
+		{"first 'tmap' item used", func(g *testGainMap) {
+			g.items = append(g.items, testGainMapItem{4, "tmap", false})
+			g.dimg = [][]uint16{{2, 1}, {4, 1, 3}}
+			g.props = map[uint16][]byte{4: {1}}
+		}, "format"},
+		{"'tmap' item of another primary item skipped", func(g *testGainMap) {
+			g.items = append([]testGainMapItem{{4, "tmap", false}}, g.items...)
+			g.dimg = [][]uint16{{4, 3, 1}, {2, 1, 3}}
+		}, "gain map"},
+		{"'tmap' item without 'ispe'", func(g *testGainMap) { g.props = map[uint16][]byte{2: {6, 7}} }, "format"},
+		{"'tmap' item of the size of the gain map", func(g *testGainMap) { g.props = map[uint16][]byte{2: {4, 6, 7}} }, "format"},
+		{"'tmap' item with 'irot'", func(g *testGainMap) {
+			g.extra = [][]byte{irot}
+			g.props = map[uint16][]byte{2: {1, 6, 7, 0x88}}
+		}, "unsupported"},
+		{"'tmap' item with an essential unknown property", func(g *testGainMap) {
+			g.extra = [][]byte{testBox("abcd")}
+			g.props = map[uint16][]byte{2: {1, 6, 7, 0x88}}
+		}, "unsupported"},
+		{"'tmap' item with a non-essential unknown property", func(g *testGainMap) {
+			g.extra = [][]byte{testBox("abcd")}
+			g.props = map[uint16][]byte{2: {1, 6, 7, 8}}
+		}, "gain map"},
+		{"'tmap' item of version 1", func(g *testGainMap) { g.tmapData[0] = 1 }, "unsupported"},
+		{"empty 'tmap' item", func(g *testGainMap) { g.tmapData = nil }, "format"},
+		{"gain map data shared with the primary item", func(g *testGainMap) { g.alias = map[uint16]uint16{3: 1} }, "format"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newTestGainMap()
+			tc.change(&g)
+			f, err := Read(bytes.NewReader(g.file(t)), WithGainMap)
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if !bytes.Equal(f.Primary.Data, tileData(1)) {
+				t.Errorf("primary item with %d bytes, want the item 1", len(f.Primary.Data))
+			}
+			got := errorKind(f.GainMapError)
+			switch {
+			case f.GainMap != nil:
+				got = "gain map"
+				if f.GainMapError != nil {
+					t.Errorf("gain map with GainMapError %v", f.GainMapError)
+				}
+			case f.GainMapError == nil:
+				got = "none"
+			}
+			if got != tc.want {
+				t.Errorf("%s (%v), want %s", got, f.GainMapError, tc.want)
+			}
+		})
+	}
+	t.Run("ICC profile of the 'tmap' item", func(t *testing.T) {
+		g := newTestGainMap()
+		g.extra = [][]byte{prof}
+		g.props = map[uint16][]byte{2: {1, 6, 8, 7}}
+		f, err := Read(bytes.NewReader(g.file(t)), WithGainMap)
+		if err != nil || f.GainMap == nil {
+			t.Fatalf("Read: %v, %v", err, f.GainMapError)
+		}
+		if string(f.GainMap.ICCProfile) != "an ICC profile" || f.GainMap.Color == nil {
+			t.Errorf("ICC profile %q with %v, want both 'colr' properties", f.GainMap.ICCProfile, f.GainMap.Color)
+		}
+	})
+}

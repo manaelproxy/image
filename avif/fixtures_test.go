@@ -75,6 +75,72 @@ var fixtures = []struct {
 	{"film-grain-12bit-422.avif", "*image.NRGBA64", 17, 13, "865f661e39435e234de4d39c19ebce2218cb1a8db881cbad096808e86ab863eb"},
 	{"rotate-422.avif", "*image.NYCbCrA", 96, 128, "15c10ea124738af7d43e39a1cae819e4650d7da647c6910ffd8a54d21194862c"},
 	{"grid-12bit-444.avif", "*image.NRGBA64", 256, 192, "556b32b7d31051e4677f9a4fc16cfc4c19833a96d4168f685f80a861ef1eb7cc"},
+	{"gainmap-420.avif", "*image.YCbCr", 256, 64, "0712b84cd9336ae7e483cbf6948dc10c27a419075d00560e6b6336780ddf97cc"},
+	{"gainmap-444.avif", "*image.YCbCr", 256, 64, "0712b84cd9336ae7e483cbf6948dc10c27a419075d00560e6b6336780ddf97cc"},
+	{"gainmap-400-downscaled.avif", "*image.YCbCr", 256, 64, "0712b84cd9336ae7e483cbf6948dc10c27a419075d00560e6b6336780ddf97cc"},
+	{"gainmap-bt2100-10bit.avif", "*image.YCbCr", 256, 64, "0712b84cd9336ae7e483cbf6948dc10c27a419075d00560e6b6336780ddf97cc"},
+	{"gainmap-grid.avif", "*image.YCbCr", 256, 64, "e92c4d0c83f170b1ab975e5bcd73e0bb57225046851237c9ac39ab6f7e47d33d"},
+	{"gainmap-no-headroom.avif", "*image.YCbCr", 17, 13, "1cf038bfcdce32f2a75ebb9516fe74fc9632a8c568bc5f8050fb04fdfdde67b6"},
+	{"gainmap-ultrahdr.avif", "*image.YCbCr", 17, 13, "772b2aaf99b86787a281e30feaa892c0512b9bfbe4f4eec637a050c41fbc281b"},
+}
+
+// gainMapFixtures are the fixtures with a gain map, which avifgainmaputil
+// wrote as THIRD_PARTY.md records, with the type, size and pixel hash of
+// the gain map that DecodeGainMap returns for each, its metadata, and
+// the colour description of the alternate rendition, or, for a gain map
+// that it does not apply, the FormatError it returns in GainMapError.
+// The base image of each is that of fixtures. TestAVIFDecodeFixtures in
+// internal/interop checks the gain map against avifgainmaputil
+// extractgainmap, the metadata against printmetadata, and HDR against
+// tonemap.
+var gainMapFixtures = []struct {
+	name          string
+	typ           string
+	width, height int
+	hash          string
+	md            GainMapMetadata
+	alt           CICP
+}{
+	{"gainmap-420.avif", "*image.YCbCr", 256, 64, "976eb8c06281cd820395e23e8414cc6cfbe22a064f104d063c51d6ecc1af278f", GainMapMetadata{
+		GainMapMin: [3]float64{-0.022234108299016953, 0.004486145451664925, -0.0692099779844284},
+		GainMapMax: [3]float64{1.6241627931594849, 3.518853187561035, 3.7098522186279297},
+		Gamma:      [3]float64{1, 1, 1}, OffsetSDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64}, OffsetHDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64},
+		HDRCapacityMin: 0, HDRCapacityMax: 3.62973952293396, UseBaseColorSpace: true,
+	}, CICP{ColorPrimaries: 1, TransferCharacteristics: 16, MatrixCoefficients: 6, FullRange: true}},
+	{"gainmap-444.avif", "*image.YCbCr", 256, 64, "6e50a0c4eb686e7d35ebdf2db767c5b41e4534a49509e9fbd93a32f6577544b0", GainMapMetadata{
+		GainMapMin: [3]float64{-0.022234108299016953, 0.004486145451664925, -0.0692099779844284},
+		GainMapMax: [3]float64{1.6241627931594849, 3.518853187561035, 3.7098522186279297},
+		Gamma:      [3]float64{1, 1, 1}, OffsetSDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64}, OffsetHDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64},
+		HDRCapacityMin: 0, HDRCapacityMax: 3.62973952293396, UseBaseColorSpace: true,
+	}, CICP{ColorPrimaries: 1, TransferCharacteristics: 16, MatrixCoefficients: 6, FullRange: true}},
+	{"gainmap-400-downscaled.avif", "*image.Gray", 64, 16, "8952af2eeb437b34e53f1416223b81d16d96ecdef43c9b30063d96214f1577ad", GainMapMetadata{
+		GainMapMin: [3]float64{0.777933657169342, 0.777933657169342, 0.777933657169342},
+		GainMapMax: [3]float64{3.53554105758667, 3.53554105758667, 3.53554105758667},
+		Gamma:      [3]float64{1, 1, 1}, OffsetSDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64}, OffsetHDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64},
+		HDRCapacityMin: 0, HDRCapacityMax: 3.2637360095977783, UseBaseColorSpace: true,
+	}, CICP{ColorPrimaries: 1, TransferCharacteristics: 16, MatrixCoefficients: 6, FullRange: true}},
+	{"gainmap-bt2100-10bit.avif", "*image.Gray16", 256, 64, "7f12e2363089f80f69133faaf40bef37920d7e4f497066bd71517be646e66b29", GainMapMetadata{
+		GainMapMin: [3]float64{0.8350827693939209, 0.8350827693939209, 0.8350827693939209},
+		GainMapMax: [3]float64{3.4963183403015137, 3.4963183403015137, 3.4963183403015137},
+		Gamma:      [3]float64{1, 1, 1}, OffsetSDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64}, OffsetHDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64},
+		HDRCapacityMin: 0, HDRCapacityMax: 3.196112871170044, UseBaseColorSpace: false,
+	}, CICP{ColorPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 6, FullRange: true}},
+	{"gainmap-grid.avif", "*image.YCbCr", 256, 64, "216dfe34fee45a10f60d217cc04a8fd53346fead7e51c1a4d7ea018b4d49e7b5", GainMapMetadata{
+		GainMapMin: [3]float64{-0.022234108299016953, 0.004486145451664925, -0.0692099779844284},
+		GainMapMax: [3]float64{1.6241627931594849, 3.518853187561035, 3.7098522186279297},
+		Gamma:      [3]float64{1, 1, 1}, OffsetSDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64}, OffsetHDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64},
+		HDRCapacityMin: 0, HDRCapacityMax: 3.62973952293396, UseBaseColorSpace: true,
+	}, CICP{ColorPrimaries: 1, TransferCharacteristics: 16, MatrixCoefficients: 6, FullRange: true}},
+	// avifgainmaputil writes both headrooms as 0 for an HDR rendition
+	// nowhere brighter than SDR white.
+	{"gainmap-no-headroom.avif", "", 0, 0, "", GainMapMetadata{}, CICP{}},
+	{"gainmap-ultrahdr.avif", "*image.Gray", 5, 4, "b8c50f97b4d30900d1f40f3c92d2954ce58483778ecda5f92d26e3e8e16085a8", GainMapMetadata{
+		GainMapMin: [3]float64{-0.5, -0.5, -0.5}, GainMapMax: [3]float64{2.5, 2.5, 2.5},
+		Gamma: [3]float64{2, 2, 2}, OffsetSDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64}, OffsetHDR: [3]float64{1.0 / 64, 1.0 / 64, 1.0 / 64},
+		// libavif stores the HDRCapacityMin of 0.25 of the hdrgm XMP
+		// metadata as 16777213/67108864.
+		HDRCapacityMin: 16777213.0 / 67108864, HDRCapacityMax: 2.5, UseBaseColorSpace: true,
+	}, CICP{ColorPrimaries: 1, TransferCharacteristics: 16, MatrixCoefficients: 2, FullRange: true}},
 }
 
 // hdrFixtures are the fixtures that test DecodeHDR, which avifenc wrote
@@ -126,6 +192,24 @@ var fixtureMetadata = map[string]Animation{
 	// The ICC profile of a sequence is that of the sample entry of its
 	// colour track, and the Exif and XMP those of its primary item.
 	"sequence-monochrome.avif": testMetadata,
+	// avifgainmaputil convert copies the XMP of the primary image of the
+	// Ultra HDR file, which ultrahdr.EncodeAll wrote.
+	"gainmap-ultrahdr.avif": {XMP: []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" xmlns:Container="http://ns.google.com/photos/1.0/container/" xmlns:Item="http://ns.google.com/photos/1.0/container/item/" hdrgm:Version="1.0">
+   <Container:Directory>
+    <rdf:Seq>
+     <rdf:li rdf:parseType="Resource">
+      <Container:Item Item:Semantic="Primary" Item:Mime="image/jpeg"/>
+     </rdf:li>
+     <rdf:li rdf:parseType="Resource">
+      <Container:Item Item:Semantic="GainMap" Item:Mime="image/jpeg" Item:Length="1012"/>
+     </rdf:li>
+    </rdf:Seq>
+   </Container:Directory>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>`)},
 }
 
 // testMetadata is the metadata of metadata.avif and
@@ -278,6 +362,60 @@ var fixtureRatios = map[string]image.YCbCrSubsampleRatio{
 	"444.avif":        image.YCbCrSubsampleRatio444,
 	"alpha-422.avif":  image.YCbCrSubsampleRatio422,
 	"rotate-422.avif": image.YCbCrSubsampleRatio440,
+}
+
+// TestDecodeGainMapFixtures decodes each file of gainMapFixtures with
+// DecodeGainMap and checks that the base image is the image of Decode,
+// with the colour description of DecodeHDR and the Exif and XMP of
+// DecodeAll, and the type, size and pixels of the gain map, its metadata
+// and the colour description of the alternate rendition, or the
+// FormatError of a gain map that it does not apply.
+func TestDecodeGainMapFixtures(t *testing.T) {
+	for _, fx := range gainMapFixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			data := readFixture(t, fx.name)
+			g, err := DecodeGainMap(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("DecodeGainMap: %v", err)
+			}
+			if err := sameImage(g.Base, checkDecode(t, data)); err != nil {
+				t.Errorf("base image: %v", err)
+			}
+			hdr, err := DecodeHDR(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(g.Color, hdr.Color) || !bytes.Equal(g.Exif, hdr.Exif) || !bytes.Equal(g.XMP, hdr.XMP) {
+				t.Errorf("Color %s, Exif %q and XMP %q; want those of DecodeHDR, %s, %q and %q",
+					describeColor(g.Color), g.Exif, g.XMP, describeColor(hdr.Color), hdr.Exif, hdr.XMP)
+			}
+			if fx.typ == "" {
+				var fe FormatError
+				if !errors.As(g.GainMapError, &fe) || g.GainMap != nil || g.Metadata != nil {
+					t.Errorf("gain map %T, metadata %v and GainMapError %v; want a FormatError alone", g.GainMap, g.Metadata, g.GainMapError)
+				}
+				return
+			}
+			if g.GainMapError != nil {
+				t.Fatalf("GainMapError: %v", g.GainMapError)
+			}
+			if got := fmt.Sprintf("%T", g.GainMap); got != fx.typ {
+				t.Errorf("gain map type %s, want %s", got, fx.typ)
+			}
+			if b := g.GainMap.Bounds(); b != image.Rect(0, 0, fx.width, fx.height) {
+				t.Errorf("gain map bounds %v, want %d × %d at the origin", b, fx.width, fx.height)
+			}
+			if got := pixelHash(g.GainMap); got != fx.hash {
+				t.Errorf("gain map pixel hash %s, want %s", got, fx.hash)
+			}
+			if *g.Metadata != fx.md {
+				t.Errorf("Metadata %+v, want %+v", *g.Metadata, fx.md)
+			}
+			if want := (Color{CICP: fx.alt}); !reflect.DeepEqual(g.Alternate, want) {
+				t.Errorf("Alternate %s, want %s", describeColor(g.Alternate), describeColor(want))
+			}
+		})
+	}
 }
 
 // TestDecodeHDRFixtures decodes each file of hdrFixtures with DecodeHDR

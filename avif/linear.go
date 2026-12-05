@@ -25,6 +25,7 @@ import (
 	"image"
 	"strings"
 
+	"manael.org/x/image/internal/gainmap"
 	"manael.org/x/image/internal/hdrcolor"
 )
 
@@ -213,18 +214,29 @@ func hdrImage(px *image.RGBA64, p Primaries, tc uint16) *HDRImage {
 	return &HDRImage{Pixels: px, Color: Color{CICP: CICP{ColorPrimaries: cp, TransferCharacteristics: tc, MatrixCoefficients: mc, FullRange: true}}}
 }
 
-// publicError returns an error of internal/hdrcolor as one of the
-// package.
+// publicError returns an error of internal/hdrcolor or internal/gainmap
+// as one of the package.
 func publicError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var ce hdrcolor.UnsupportedError
-	if errors.As(err, &ce) {
+	var (
+		ce hdrcolor.UnsupportedError
+		gf gainmap.FormatError
+		gu gainmap.UnsupportedError
+	)
+	switch {
+	case errors.As(err, &ce):
 		return UnsupportedError(ce)
+	case errors.As(err, &gf):
+		return FormatError(gf)
+	case errors.As(err, &gu):
+		return UnsupportedError(gu)
 	}
-	if s, ok := strings.CutPrefix(err.Error(), "hdrcolor: "); ok {
-		return errors.New("avif: " + s)
+	for _, prefix := range []string{"hdrcolor: ", "gainmap: "} {
+		if s, ok := strings.CutPrefix(err.Error(), prefix); ok {
+			return errors.New("avif: " + s)
+		}
 	}
 	return err
 }

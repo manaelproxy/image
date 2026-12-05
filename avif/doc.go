@@ -40,7 +40,10 @@
 // images of the PQ and HLG transfer functions of HDR, which Decode
 // rejects, with their colour description, and EncodeHDR writes them,
 // which Encode does not, as png.DecodeHDR, png.DecodeHDRConfig and
-// png.EncodeHDR read and write PNG images. Importing the
+// png.EncodeHDR read and write PNG images. DecodeGainMap reads the gain
+// map of a file whose primary image is SDR, and GainMapImage.HDR applies
+// it, as ultrahdr.DecodeAll and ultrahdr.Image.HDR do for Ultra HDR JPEG
+// files. Importing the
 // package registers the "avif" format with image.RegisterFormat, for a
 // file whose 'ftyp' box has the major brand 'avif'. The AV1 decoder
 // conforms to the Professional profile, and with it to the Main and High
@@ -191,6 +194,40 @@
 // image made from linear light and one that DecodeHDR returns are written
 // alike.
 //
+// # Gain maps
+//
+// A file can carry, with an SDR primary image, a gain map that turns it
+// into an HDR rendition: a tone map derived image item ('tmap', AVIF
+// Section 4.2.2) whose inputs are the primary item, the base image, and a
+// hidden image item, the gain map, and whose item data is the gain map
+// metadata. A decoder that does not know the item shows the primary
+// image, and so do Decode, DecodeConfig, DecodeFrameConfig, DecodeAll,
+// DecodeAllConfig and DecodeHDR, which ignore it. DecodeGainMap returns
+// the base image as Decode returns it, with the gain map, its metadata
+// and the colour description of the alternate rendition, in a
+// GainMapImage, or, for a gain map that it does not apply, the base image
+// alone and the reason in GainMapError. The package does not write gain
+// maps.
+//
+// GainMapImage.HDR applies the gain map for a display of a given max
+// display boost, as ultrahdr.Image.HDR does, with the same code, and
+// returns a LinearImage, which LinearImage.PQImage encodes for EncodeHDR
+// and LinearImage.ToneMap fits to a display. GainMapMetadata has the
+// fields and units of ultrahdr.Metadata, and UseBaseColorSpace besides.
+//
+// AVIF leaves the syntax of the 'tmap' item, and of the entity group
+// that makes it the preferred alternative to the primary item, to HEIF,
+// whose text on them is not used here; DecodeGainMap reads them as
+// libavif v1.4.2 reads and writes them, and the metadata as libultrahdr
+// reads ISO 21496-1 metadata, whose text is not used either. The
+// repository's CONTRIBUTING.md lists the sources.
+//
+// This product includes Gain Map technology under license by Adobe.
+//
+// The notice is the one that Adobe's Gain Map Specification Patent
+// License requires; PATENTS.md records why the package relies on it, and
+// the other patents that concern decoding gain maps.
+//
 // # Image sequences
 //
 // DecodeAll decodes an image sequence (AVIF Section 3) from its colour
@@ -281,11 +318,11 @@
 // # Untrusted input
 //
 // Decode, DecodeConfig, DecodeFrameConfig, DecodeAll, DecodeAllConfig,
-// DecodeHDR and DecodeHDRConfig are written to be fed arbitrary bytes:
-// malformed input returns an error rather than a panic, and no
-// allocation is sized from a field of the file before the bytes it
-// describes have been read. All of them read the file to its end and
-// keep it in memory. DecodeConfig, DecodeFrameConfig, DecodeAllConfig and
+// DecodeHDR, DecodeHDRConfig and DecodeGainMap are written to be fed
+// arbitrary bytes: malformed input returns an error rather than a panic,
+// and no allocation is sized from a field of the file before the bytes it
+// describes have been read. All of them read the file to its end and keep
+// it in memory. DecodeConfig, DecodeFrameConfig, DecodeAllConfig and
 // DecodeHDRConfig parse the container and the headers of the AV1 data but
 // decode no tile, so they allocate in proportion to the file and to the
 // number of samples of an image sequence, whatever the size of the image.
@@ -396,6 +433,26 @@
 // for a sequence whose frames hold more pixels together than an int
 // counts.
 //
+// DecodeGainMap reads and checks what DecodeAll reads and checks for a
+// still file, the gain map besides, and decodes the primary item and then
+// the gain map image one after the other, keeping the base image while
+// it decodes the gain map. It returns an UnsupportedError in
+// GainMapError, before it decodes the gain map image, for a gain map whose
+// frame is larger than that of the primary item in either direction, so
+// that the frame that DecodeFrameConfig reports bounds both, and the
+// data of the gain map image and the metadata of the 'tmap' item count
+// among the copies that add up to no more than the file. It allocates,
+// besides the file and those copies, what Decode allocates for the frame,
+// at most 64 bytes for each of its pixels with its sides rounded up and
+// 5 MiB, and 8 bytes per such pixel more for the base image it keeps, so
+// a program that budgets Decode with DecodeFrameConfig budgets
+// DecodeGainMap at 72 bytes per pixel in the same way. GainMapImage.HDR
+// allocates two linear images of 12 bytes for each pixel of the base
+// image, and up to 12 bytes for each pixel of the gain map, which is no
+// larger, and checks each against what an int counts before it reads a
+// pixel: at most 36 bytes per pixel of the image that DecodeConfig
+// reports.
+//
 // A program that decodes image sequences from untrusted sources therefore
 // calls DecodeAllConfig first, as the example for sequences shows. It
 // reads and checks what DecodeAll reads and checks before it decodes a
@@ -410,9 +467,12 @@
 //
 // The package keeps no mutable state, so Decode, DecodeConfig,
 // DecodeFrameConfig, DecodeAll, DecodeAllConfig, DecodeHDR,
-// DecodeHDRConfig, Encode, EncodeAll and EncodeHDR may be called from any
-// number of goroutines at once, each with its own reader or writer, and
-// the methods of HDRImage and LinearImage on different images.
+// DecodeHDRConfig, DecodeGainMap, Encode, EncodeAll and EncodeHDR may be
+// called from any number of goroutines at once, each with its own reader
+// or writer, and the methods of HDRImage and LinearImage on different
+// images. GainMapImage.HDR only reads its GainMapImage, so it may be
+// called from several goroutines on the same one, as long as none of
+// them changes it.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and like Decode runs to its end

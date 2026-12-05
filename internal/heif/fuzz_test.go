@@ -53,6 +53,9 @@ func FuzzRead(f *testing.F) {
 	for _, g := range []testGrid{smallGrid(), {rows: 2, cols: 2, width: 32, height: 16, tileW: 16, tileH: 8, alpha: true, idat: true}} {
 		f.Add(g.file(f))
 	}
+	// A file with a gain map.
+	gm := newTestGainMap()
+	f.Add(gm.file(f))
 	for _, fx := range fixtures {
 		b, err := readFixture(fx.name)
 		if err != nil {
@@ -113,6 +116,25 @@ func FuzzRead(f *testing.F) {
 				if m != nil && (len(m) == 0 || len(m) > MaxMetadataSize) {
 					t.Fatalf("metadata of %d bytes", len(m))
 				}
+			}
+		}
+		// WithGainMap returns what WithMetadata returns, and the gain
+		// map or the error that keeps it out besides.
+		gm, errGM := Read(bytes.NewReader(b), WithGainMap)
+		if (errGM == nil) != (errMeta == nil) || errGM != nil && errGM.Error() != errMeta.Error() {
+			t.Fatalf("Read WithGainMap returned %v; WithMetadata %v", errGM, errMeta)
+		}
+		if errGM == nil {
+			want := *md
+			want.GainMap, want.GainMapError = gm.GainMap, gm.GainMapError
+			if !reflect.DeepEqual(gm, &want) {
+				t.Fatalf("Read WithGainMap returned %+v; WithMetadata %+v", gm, md)
+			}
+			if k := errorKind(gm.GainMapError); k != "nil" && k != "format" && k != "unsupported" && k != "eof" {
+				t.Fatalf("Read WithGainMap returned the GainMapError %v", gm.GainMapError)
+			}
+			if g := gm.GainMap; g != nil && (gm.GainMapError != nil || len(g.Metadata) > MaxMetadataSize || len(g.ICCProfile) > MaxMetadataSize) {
+				t.Fatalf("gain map with %d bytes of metadata, an ICC profile of %d and GainMapError %v", len(g.Metadata), len(g.ICCProfile), gm.GainMapError)
 			}
 		}
 		src := full

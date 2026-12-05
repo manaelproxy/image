@@ -67,6 +67,12 @@ const (
 	// WithMetadata reads what WithData reads and returns the Metadata of
 	// the primary item too.
 	WithMetadata
+	// WithGainMap reads what WithMetadata reads, and the gain map of the
+	// primary item besides: its GainMap, or in GainMapError the reason
+	// that a gain map the file signals cannot be used. Nothing about the
+	// gain map makes Read fail, so it returns the primary item whenever
+	// WithMetadata would.
+	WithGainMap
 	// WithSequence reads what WithMetadata reads, and reads an image
 	// sequence too, which the other levels reject: a file with a 'moov'
 	// box is returned as its Sequence, with the Metadata of the
@@ -108,6 +114,54 @@ type File struct {
 	// writes it with the image items, which must then be its first
 	// frame, as Write describes.
 	Sequence *Sequence
+	// GainMap is the gain map of the primary item, which Read returns
+	// only WithGainMap, and only when the file signals one, as GainMap
+	// describes, that it can read. Write ignores it.
+	GainMap *GainMap
+	// GainMapError is the reason why a file that signals a gain map is
+	// returned without one: a FormatError for a malformed 'tmap' item,
+	// gain map image or entity group, an UnsupportedError for one that
+	// Read does not read, or io.ErrUnexpectedEOF for item data past the
+	// end of the file. It is nil when GainMap is set, and when the file
+	// signals no gain map.
+	GainMapError error
+}
+
+// GainMap is the gain map of the primary item: a tone map derived image
+// item ('tmap', AVIF Section 4.2.2) whose inputs are the primary item and
+// the gain map image, and the properties of the 'tmap' item, which
+// describe the alternate rendition that the gain map makes of the
+// primary image.
+//
+// AVIF leaves the syntax of the item to HEIF, whose text is not used
+// here, so Read finds and reads it as libavif v1.4.2 does
+// (avifDecoderFindGainMapItem in src/read.c): a file signals a gain map
+// when its 'ftyp' box lists the 'tmap' brand and an 'altr' entity group
+// (Section 5.1) lists a 'tmap' item before the primary item, in the first
+// such group that lists the primary item, the 'tmap' item being the first
+// in the order of the 'iinf' box whose first 'dimg' input is the primary
+// item.
+type GainMap struct {
+	// Image is the gain map image, the second input of the 'tmap' item:
+	// an AV1 image item or a grid of them, read as Read reads the primary
+	// item, with its data. AVIF Section 4.2.2 says that it should be
+	// hidden, which Read does not check.
+	Image Image
+	// Metadata is the item data of the 'tmap' item after its 8-bit
+	// version, which must be 0: the gain map metadata, which Read does
+	// not parse. It is a copy, of at most MaxMetadataSize bytes.
+	Metadata []byte
+	// Color is the 'nclx' colour information of the 'tmap' item, and
+	// ICCProfile the profile of its 'colr' property of colour_type
+	// 'prof' or 'rICC', a copy of at most MaxMetadataSize bytes, each nil
+	// when it has none: the colour space of the alternate rendition.
+	Color      *NCLX
+	ICCProfile []byte
+	// MasteringDisplay and ContentLightLevel are the 'mdcv' and 'clli'
+	// properties of the 'tmap' item, each nil when it has none: the HDR
+	// metadata of the alternate rendition.
+	MasteringDisplay  *MasteringDisplay
+	ContentLightLevel *ContentLightLevel
 }
 
 // Sequence is an AV1 image sequence (AVIF Section 3): the track of its

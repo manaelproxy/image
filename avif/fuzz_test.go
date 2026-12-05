@@ -27,6 +27,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -724,6 +725,63 @@ func FuzzDecodeHDR(f *testing.F) {
 		if _, _, err := m.Color.Space(); err == nil {
 			if _, err := m.Linear(ReferenceWhite, DefaultHLGPeak); err != nil {
 				t.Fatalf("Linear: %v", err)
+			}
+		}
+	})
+}
+
+// FuzzDecodeGainMap decodes arbitrary data with DecodeGainMap, seeded with
+// the fixtures, which include files with gain maps, and files that Encode
+// writes, and checks that it returns without a panic, and only a
+// FormatError, an UnsupportedError or io.ErrUnexpectedEOF, for a file
+// whose frame DecodeFrameConfig bounds. Where it returns, Decode must
+// return its base image, or, where it fails, Decode or DecodeAll must fail
+// too. GainMapError must be one of those errors too, and a gain map must
+// come with metadata, no larger than the base image in either direction,
+// and HDR must apply it, or return an UnsupportedError for a colour space
+// that it does not convert.
+func FuzzDecodeGainMap(f *testing.F) {
+	addDecodeSeeds(f)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		c, err := DecodeFrameConfig(bytes.NewReader(data))
+		if err != nil || c.Width*c.Height > maxFuzzPixels {
+			return
+		}
+		g, err := DecodeGainMap(bytes.NewReader(data))
+		checkDecodeError(t, "DecodeGainMap", err)
+		m, decErr := Decode(bytes.NewReader(data))
+		if err != nil {
+			if _, allErr := DecodeAll(bytes.NewReader(data)); decErr == nil && allErr == nil {
+				t.Fatalf("Decode and DecodeAll succeeded, but DecodeGainMap: %v", err)
+			}
+			return
+		}
+		if decErr != nil {
+			t.Fatalf("DecodeGainMap succeeded, but Decode: %v", decErr)
+		}
+		if err := sameImage(g.Base, m); err != nil {
+			t.Fatalf("base image: %v", err)
+		}
+		var fe FormatError
+		var ue UnsupportedError
+		if g.GainMapError != nil && g.GainMapError != io.ErrUnexpectedEOF && !errors.As(g.GainMapError, &fe) && !errors.As(g.GainMapError, &ue) {
+			t.Fatalf("GainMapError: unexpected error %v (%T)", g.GainMapError, g.GainMapError)
+		}
+		if g.GainMap == nil {
+			if g.Metadata != nil {
+				t.Fatal("metadata without a gain map")
+			}
+			return
+		}
+		if g.GainMapError != nil || g.Metadata == nil {
+			t.Fatalf("gain map with metadata %v and GainMapError %v", g.Metadata, g.GainMapError)
+		}
+		if gb, b := g.GainMap.Bounds(), g.Base.Bounds(); gb.Dx() > b.Dx() || gb.Dy() > b.Dy() {
+			t.Fatalf("gain map of %v for a base image of %v", gb, b)
+		}
+		for _, boost := range []float64{1, 4, math.Inf(1)} {
+			if _, err := g.HDR(boost); err != nil && !errors.As(err, &ue) {
+				t.Fatalf("HDR(%g): %v", boost, err)
 			}
 		}
 	})
