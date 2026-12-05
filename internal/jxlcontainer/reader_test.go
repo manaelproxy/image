@@ -456,6 +456,52 @@ func TestReadTooManyBoxes(t *testing.T) {
 	}
 }
 
+// TestReadStopAtCodestreamEnd checks that after StopAtCodestreamEnd, Read
+// returns the codestream, of one box or of several 'jxlp' boxes, and
+// then io.EOF without reading what follows it: a reader that returns an
+// error after the codestream, as a truncated or malformed box would make
+// Read return one otherwise, and a naked codestream, which ends the file.
+func TestReadStopAtCodestreamEnd(t *testing.T) {
+	errTest := errors.New("read past the codestream")
+	for _, c := range []struct {
+		name string
+		file []byte
+	}{
+		{"jxlc", file(box("Exif", be32(0)), box("jxlc", codestream))},
+		{"jxlp", file(box("jxlp", be32(0), codestream[:4]), box("xml "), box("jxlp", be32(1|1<<31), codestream[4:]))},
+		{"naked", codestream},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			z, err := NewReader(&errReader{data: c.file, err: errTest}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			z.StopAtCodestreamEnd()
+			cs, err := io.ReadAll(z)
+			if c.name == "naked" {
+				// A naked codestream ends where the file does, so its
+				// end is the reader's error.
+				if err != errTest {
+					t.Errorf("ReadAll: %v, want %v", err, errTest)
+				}
+				return
+			}
+			if err != nil || !bytes.Equal(cs, codestream) {
+				t.Errorf("ReadAll = %x, %v, want %x", cs, err, codestream)
+			}
+		})
+	}
+	// Without it, Read reads the box after the codestream, and returns
+	// the error of the reader.
+	z, err := NewReader(&errReader{data: file(box("jxlc", codestream)), err: errTest}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(z); err != errTest {
+		t.Errorf("ReadAll without StopAtCodestreamEnd: %v, want %v", err, errTest)
+	}
+}
+
 func readAllSkipping(b []byte) ([]byte, *Reader, error) {
 	z, err := NewReader(bytes.NewReader(b), false)
 	if err != nil {

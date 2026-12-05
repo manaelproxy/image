@@ -78,6 +78,7 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 	if err != nil {
 		return image.Config{}, convertError(err)
 	}
+	z.StopAtCodestreamEnd()
 	h, _, err := readHeaders(z)
 	if err != nil {
 		return image.Config{}, err
@@ -207,6 +208,9 @@ func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 	if err != nil {
 		return AnimationConfig{}, convertError(err)
 	}
+	// readHeaders and readUntil read ahead of the headers, which would
+	// otherwise read every box after a short codestream.
+	z.StopAtCodestreamEnd()
 	h, buf, err := readHeaders(z)
 	if err != nil {
 		return AnimationConfig{}, err

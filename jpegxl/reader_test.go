@@ -1211,3 +1211,43 @@ func TestDecodeAllConfigAllocations(t *testing.T) {
 		}
 	}
 }
+
+// TestDecodeConfigsStopAtCodestream checks that DecodeConfig and
+// DecodeAllConfig read nothing of the boxes after the codestream of a
+// container, even of a codestream shorter than what they read ahead of
+// the headers: a large 'xml ' box after it is left unread, in a 'jxlc'
+// box and in 'jxlp' boxes.
+func TestDecodeConfigsStopAtCodestream(t *testing.T) {
+	var cs bytes.Buffer
+	if err := Encode(&cs, image.NewGray(image.Rect(0, 0, 3, 2)), &Options{Lossless: true}); err != nil {
+		t.Fatal(err)
+	}
+	xml := bytes.Repeat([]byte("x"), 1<<16)
+	trailing := append(binary.BigEndian.AppendUint32(nil, uint32(8+len(xml))), "xml "...)
+	trailing = append(trailing, xml...)
+	for _, part := range []int{0, 8} {
+		var buf bytes.Buffer
+		if err := jxlcontainer.Write(&buf, cs.Bytes(), &jxlcontainer.WriteOptions{PartSize: part}); err != nil {
+			t.Fatal(err)
+		}
+		data := append(buf.Bytes(), trailing...)
+		for name, decode := range map[string]func(io.Reader) error{
+			"DecodeConfig": func(r io.Reader) error {
+				_, err := DecodeConfig(r)
+				return err
+			},
+			"DecodeAllConfig": func(r io.Reader) error {
+				_, err := DecodeAllConfig(r)
+				return err
+			},
+		} {
+			r := bytes.NewReader(data)
+			if err := decode(r); err != nil {
+				t.Fatalf("%s, parts of %d bytes: %v", name, part, err)
+			}
+			if r.Len() < len(trailing) {
+				t.Errorf("%s, parts of %d bytes, read %d bytes of the %d after the codestream", name, part, len(trailing)-r.Len(), len(trailing))
+			}
+		}
+	}
+}

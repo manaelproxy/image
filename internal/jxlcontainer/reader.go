@@ -95,6 +95,9 @@ type Reader struct {
 	// and jbrdOffset is what it was when the 'jbrd' box was read.
 	read       uint64
 	jbrdOffset uint64
+	// stopAtEnd is set when Read ends at the end of the codestream,
+	// without reading the boxes after it.
+	stopAtEnd bool
 
 	err error
 }
@@ -176,11 +179,19 @@ func (z *Reader) JPEGReconstructionOffset() (offset uint64, ok bool) {
 // are not included.
 func (z *Reader) Boxes() []Box { return z.boxes }
 
+// StopAtCodestreamEnd makes Read return io.EOF once the codestream ends,
+// without reading, checking or keeping the boxes after it, for a caller
+// that reads the codestream ahead of what it needs, such as one that
+// parses its headers from what it has read so far, and would otherwise
+// read every box after a short codestream.
+func (z *Reader) StopAtCodestreamEnd() { z.stopAtEnd = true }
+
 // Read reads the codestream. When the codestream ends, Read reads the
 // rest of the file, checks its boxes and keeps them for Boxes, and then
 // returns io.EOF, where libjxl's decoder reads the boxes after the
-// codestream only when they are asked for. A file that ends inside a box
-// or before the last part of the codestream returns io.ErrUnexpectedEOF.
+// codestream only when they are asked for; after StopAtCodestreamEnd it
+// returns io.EOF at once. A file that ends inside a box or before the
+// last part of the codestream returns io.ErrUnexpectedEOF.
 func (z *Reader) Read(p []byte) (int, error) {
 	if z.err != nil {
 		return 0, z.err
@@ -205,6 +216,10 @@ func (z *Reader) Read(p []byte) (int, error) {
 	}
 	switch z.state {
 	case afterCodestream:
+		if z.stopAtEnd {
+			z.err = io.EOF
+			return 0, z.err
+		}
 		if z.err = z.advance(); z.err == nil {
 			z.err = io.EOF
 		}
