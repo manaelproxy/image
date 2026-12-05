@@ -61,7 +61,10 @@
 // reference frames that are kept and not displayed; they may be cropped,
 // larger than the image or at negative offsets, and are kept in four
 // reference slots, before or after their colour transform (Sections
-// 3.2.4 and 9.3.2). It returns the image turned
+// 3.2.4 and 9.3.2). A frame may code its colour and extra channels at a
+// half, a quarter or an eighth of its resolution, as cjxl --resampling
+// and --ec_resampling write them, which Decode upsamples to it (Sections
+// 3.2.3 and 7.3). It returns the image turned
 // by the orientation of the image header (Section 3.1.2), as libjxl's
 // decoder turns it by default, so that the image and the size that
 // DecodeConfig reports are those for display. It returns the standard
@@ -84,12 +87,14 @@
 // Colour premultiplied by alpha is clamped to the alpha, which lossy
 // coding or scaling may make it exceed.
 //
-// The samples of a lossless frame are those that it codes. Where libjxl's
-// decoder computes in floating point, to reconstruct a VarDCT frame,
-// filter it, convert XYB to the colour encoding of the image, upsample
-// an extra channel or blend a frame, the samples are its results within
-// the rounding of float32, rounded to the nearest integer; libjxl dithers
-// those of 8-bit output, which the package does not.
+// The samples that a lossless frame codes at the resolution of the image
+// are returned as they are. Where libjxl's decoder computes in floating
+// point, to reconstruct a VarDCT frame, filter it, convert XYB to the
+// colour encoding of the image, upsample the colour or an extra channel
+// that a frame codes at a lower resolution, or blend a frame, the
+// samples are its results within the rounding of float32, rounded to the
+// nearest integer; libjxl dithers those of 8-bit output, which the
+// package does not.
 //
 // # Animation
 //
@@ -146,8 +151,7 @@
 //
 //   - More than 65536 frames, and, from Decode and DecodeConfig, an
 //     animation, which DecodeAll decodes.
-//   - Patches, splines and noise, and upsampled colour channels, such
-//     as cjxl --resampling writes.
+//   - Patches, splines and noise.
 //   - Floating-point samples and integers of more than 16 bits, in the
 //     colour channels or the alpha channel, and the PQ and HLG transfer
 //     functions, of high bit depth and HDR images, which DecodeHDR

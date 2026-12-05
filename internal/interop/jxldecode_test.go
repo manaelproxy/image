@@ -364,6 +364,82 @@ func TestJXLDecodeUpsampledAlpha(t *testing.T) {
 	}
 }
 
+// jxlUpsampledCases are the files that TestJXLDecodeUpsampledCjxl has
+// cjxl write (--resampling and --ec_resampling): the colour channels
+// downsampled by 2, 4 and 8, losslessly, as Modular frames, and lossily,
+// as VarDCT frames in XYB and as lossy Modular ones, with the alpha
+// channel downsampled as they are, which libjxl upsamples with them, or
+// by more than they are, which it upsamples first.
+var jxlUpsampledCases = []struct {
+	lossless, modular bool
+	// up is the factor of the colour channels and alphaUp that of the
+	// alpha channel.
+	up, alphaUp uint32
+}{
+	{true, true, 2, 2},
+	{true, true, 4, 4},
+	{true, true, 8, 8},
+	{false, false, 2, 2},
+	{false, false, 4, 4},
+	{false, false, 8, 8},
+	{false, false, 2, 4},
+	{false, true, 2, 2},
+}
+
+// TestJXLDecodeUpsampledCjxl decodes the files of jxlUpsampledCases that
+// cjxl writes from the corpus images, whose colour channels the decoder
+// upsamples, with jxl.Decode, and compares them with what djxl decodes:
+// every sample of a lossless file exactly, as TestJXLDecodeUpsampledAlpha
+// compares the upsampled alpha, and the colour of a lossy file within
+// the tolerance of checkLossy, its alpha exactly. jpegxl.Decode must
+// return the samples of djxl too, the colour of a lossy file within 1.
+func TestJXLDecodeUpsampledCjxl(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		if c.Image.Bounds().Dx() > 512 {
+			continue
+		}
+		t.Run(c.Name, func(t *testing.T) {
+			in := jxlModularInput(t, c.Image, false)
+			for _, uc := range jxlUpsampledCases {
+				name := fmt.Sprintf("%s-%d-alpha-%d", map[bool]string{false: "lossy", true: "lossless"}[uc.lossless], uc.up, uc.alphaUp)
+				if uc.modular && !uc.lossless {
+					name = "modular-" + name
+				}
+				t.Run(name, func(t *testing.T) {
+					opts := []string{"-d", "1", "--patches=0", fmt.Sprintf("--resampling=%d", uc.up), fmt.Sprintf("--ec_resampling=%d", uc.alphaUp)}
+					if uc.lossless {
+						opts[1] = "0"
+					} else if uc.modular {
+						opts = append(opts, "-m", "1")
+					}
+					data := cjxlEncode(t, t.TempDir(), in, opts...)
+					p, img, err := decodeJXL(t, data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					f := &p.frames[len(p.frames)-1].Header
+					if modular := f.Encoding == jxl.Modular; modular != uc.modular {
+						t.Fatalf("Modular frame %v, want %v", modular, uc.modular)
+					}
+					if f.Upsampling != uc.up {
+						t.Fatalf("colour channels upsampled by %d, want %d", f.Upsampling, uc.up)
+					}
+					if len(f.ExtraChannelUpsampling) > 0 && f.ExtraChannelUpsampling[0] != uc.alphaUp {
+						t.Fatalf("alpha channel upsampled by %d, want %d", f.ExtraChannelUpsampling[0], uc.alphaUp)
+					}
+					if uc.lossless {
+						checkAgainstDjxl(t, data, p.headers, img, 0)
+						checkJPEGXLDecode(t, data, p.headers, 0)
+						return
+					}
+					checkLossy(t, data, p.headers, img, jxlLossyTolerance)
+					checkJPEGXLDecode(t, data, p.headers, 1)
+				})
+			}
+		})
+	}
+}
+
 // pfm returns the PFM file of the floating-point samples of m, the 8-bit
 // samples of its colour divided by 255 and given a fraction that varies,
 // and returns those samples, red, green and blue, row by row from the
@@ -485,9 +561,8 @@ var jxlLayerConformance = []string{
 
 // jxlLossyConformance are the test cases of the conformance suite whose
 // lossy frame jxl.Decode decodes. Each is 8 bits. The others hold
-// several frames, patches, noise or upsampled colour channels, or are XYB
-// images of an ICC profile, as grayscale is, which only a colour
-// management system converts to.
+// several frames, patches or noise, or are XYB images of an ICC profile,
+// as grayscale is, which only a colour management system converts to.
 var jxlLossyConformance = []string{
 	"alpha_premultiplied",  // VarDCT in XYB, with premultiplied alpha
 	"bench_oriented_brg",   // a recompressed JPEG file of YCbCr, oriented
@@ -499,6 +574,8 @@ var jxlLossyConformance = []string{
 	"grayscale_jpeg_5",     // the same at level 5
 	"opsin_inverse",        // VarDCT with a custom inverse XYB transform
 	"opsin_inverse_5",      // the same at level 5
+	"upsampling",           // VarDCT in XYB upsampled by 2, with alpha
+	"upsampling_5",         // the same at level 5
 }
 
 // jxlAnimationConformance are the test cases of the conformance suite of

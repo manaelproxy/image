@@ -205,6 +205,7 @@ Still images are decoded to their samples by `jxl.Decode`, which must return the
 
 - The files that `cjxl` writes losslessly from the corpus images, greyscale, RGB and with alpha, in 8 bits and in 16 with low bits that vary, by default and at effort 1.
 - The files that `cjxl` writes from the images with alpha with the alpha channel downsampled by 2, 4 and 8 (`--ec_resampling`), which the decoder upsamples as `djxl` does on the processors that the tests run on.
+- The files that `cjxl` writes losslessly from the corpus images of at most 512 pixels across with the colour channels downsampled by 2, 4 and 8 (`--resampling`) and the alpha channel by as much, which the decoder upsamples as it upsamples alpha; `jpegxl.Decode` must return the samples of `djxl` from them too.
 - The files that `cjxl` writes losslessly from PFM files of 32-bit floating-point samples.
 
 On the Modular bitstreams of the conformance suite that `jxl.Decode` decodes, of 8, 9 and 12 bits, with alpha, with a lossy palette and with restoration filters, and of floating-point samples, its samples must also match the reference image of the test case, except for the colour of transparent pixels, which the reference images set to 0; on the bitstreams that it decodes in neither this way nor the lossy one below, it must return an `UnsupportedError`.
@@ -242,8 +243,9 @@ Lossy still images are encoded by `jxl.EncodeLossyImage` from every corpus image
 Lossy still images are decoded to their samples by `jxl.Decode`, whose colour samples may differ from the floating-point samples that `djxl` writes by 10^-4 of the range, besides the rounding of an integer sample, and whose extra channels must be those of `djxl`, on these files:
 
 - The files that `cjxl` writes, without patches, from every corpus image, in 8 and 16 bits: VarDCT at distances 0.5 to 6 and efforts 1 to 9, with the HF coefficients in several passes (`-p` and `--qprogressive_ac`), with an LF frame of one level and of two (`--progressive_dc`), and lossy Modular (`-m 1`), which codes XYB.
+- The files that `cjxl` writes, without patches, from the corpus images of at most 512 pixels across with the colour channels downsampled (`--resampling`): VarDCT by 2, 4 and 8 with the alpha channel downsampled by as much, VarDCT by 2 with the alpha channel downsampled by 4 (`--ec_resampling`), and lossy Modular by 2. `jpegxl.Decode` must return the samples of `djxl` from them, the colour within 1.
 - The files that `cjxl` writes from PNG files with the colour chunks above and that of BT.709, in 8 and 16 bits, which `jxl.Decode` converts to their primaries, white point and transfer function; those of the PQ and HLG transfer functions within the tolerance of the HDR files below.
-- The lossy bitstreams of the conformance suite that `jxl.Decode` decodes: VarDCT with premultiplied alpha and with a custom inverse XYB transform, lossy Modular, and recompressed JPEG files, oriented as their headers say. Their samples must also match the reference image of the test case within the peak error that the test case allows.
+- The lossy bitstreams of the conformance suite that `jxl.Decode` decodes: VarDCT with premultiplied alpha, with a custom inverse XYB transform and with its colour and alpha upsampled by 2, lossy Modular, and recompressed JPEG files, oriented as their headers say. Their samples must also match the reference image of the test case within the peak error that the test case allows.
 
 `internal/interop/jxldecode_test.go` gives the reasons for the tolerance.
 
