@@ -518,7 +518,9 @@ func TestFrameScan(t *testing.T) {
 		})}, nil, 12},
 		{"LF frame", []FrameHeader{lf(1, nil), frame(useLF)}, nil, 12},
 		{"LF frames of two levels", []FrameHeader{lf(2, nil), lf(1, useLF), frame(useLF)}, nil, 12},
-		{"YCbCr", []FrameHeader{frame(func(f *FrameHeader) { f.ColorTransform = ColorTransformYCbCr })}, UnsupportedError("YCbCr in a Modular frame"), 0},
+		{"YCbCr", []FrameHeader{frame(func(f *FrameHeader) {
+			f.ColorTransform, f.ChromaSubsampling = ColorTransformYCbCr, ChromaSubsampling{0, 1, 0}
+		})}, nil, 12},
 		{"upsampling", []FrameHeader{frame(func(f *FrameHeader) { f.Upsampling = 2 })}, UnsupportedError("upsampling of the colour channels"), 0},
 		{"upsampled LF frame", []FrameHeader{lf(1, func(f *FrameHeader) { f.Upsampling = 2 }), frame(useLF)}, UnsupportedError("upsampling of the colour channels"), 0},
 		// A frame counts the larger of its size and the canvas's.

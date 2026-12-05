@@ -290,11 +290,7 @@ func (s *FrameScan) FramePixels() uint64 { return s.pixels }
 // checkRendered returns an UnsupportedError for a frame that is decoded
 // with a stage that the package does not apply.
 func checkRendered(fr *Frame) error {
-	f := &fr.Header
-	switch {
-	case f.Encoding == Modular && f.ColorTransform == ColorTransformYCbCr:
-		return UnsupportedError("YCbCr in a Modular frame")
-	case f.Upsampling != 1:
+	if fr.Header.Upsampling != 1 {
 		return UnsupportedError("upsampling of the colour channels")
 	}
 	return nil

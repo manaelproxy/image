@@ -69,7 +69,9 @@ func RecompressJPEGDefaultCorrelation(w io.Writer, j *jpegdata.JPEG) error {
 // A Layer is a frame of a codestream that EncodeLayers writes: its header
 // and its channels, as DecodeModular returns them, the colour channels
 // and then each extra channel, of the size of the frame divided by
-// 2^DimShift, rounded up.
+// 2^DimShift, rounded up. The colour channels of a frame in YCbCr are
+// Cb, Y and Cr, three of them in a greyscale image too, each of the size
+// of the frame divided by its chroma subsampling, rounded up.
 type Layer struct {
 	Header   FrameHeader
 	Channels []Channel
@@ -80,24 +82,31 @@ type Layer struct {
 // EncodeModular codes the channels of its frame, so that internal/interop
 // can check how the reference decoder composites frames before an entry
 // point of the package writes them. The headers may describe an
-// animation, whose frames have the durations of their headers. It
-// returns the errors of EncodeModular for the other headers, and an
-// error for a frame header that
-// does not survive coding, for an upsampled frame, and for channels that
-// do not match the frame or have samples outside the range of their bit
-// depth. It is built only with the interop build tag.
+// animation, whose frames have the durations of their headers, and the
+// frames may be in YCbCr, at any chroma subsampling, whose subsampled
+// channels are coded without an RCT, which needs channels of the same
+// size. It returns the errors of EncodeModular for the other headers,
+// and an error for a frame header that does not survive coding, for an
+// XYB or upsampled frame, for channels that do not match the frame or
+// have samples outside the range of their bit depth, and for a frame of
+// several groups whose first channel, Cb subsampled, fits in a group,
+// which a decoder would take from LfGlobal. It is built only with the
+// interop build tag.
 func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
 	out, parsed, level, err := encodeModularHeaders(h, true)
 	if err != nil {
 		return nil, 0, err
 	}
 	m := &parsed.Metadata
-	numColor := numColorChannels(m)
 	for i := range layers {
 		f := &layers[i].Header
 		chans := layers[i].Channels
-		if f.Encoding != Modular || f.ColorTransform != ColorTransformNone || f.Upsampling != 1 || f.Flags != 0 {
+		if f.Encoding != Modular || f.ColorTransform == ColorTransformXYB || f.Upsampling != 1 || f.Flags != 0 {
 			return nil, 0, fmt.Errorf("jxl: frame %d is not a plain Modular frame", i)
+		}
+		numColor := numColorChannels(m)
+		if f.ColorTransform == ColorTransformYCbCr {
+			numColor = 3
 		}
 		if len(chans) != numColor+len(m.ExtraChannels) {
 			return nil, 0, fmt.Errorf("jxl: %d channels for frame %d of an image of %d", len(chans), i, numColor+len(m.ExtraChannels))
@@ -105,16 +114,18 @@ func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
 		d := f.dimensions()
 		shapes := make([]Channel, len(chans))
 		for c, ch := range chans {
-			bd, shift := m.BitDepth, uint32(0)
+			bd, hs, vs := m.BitDepth, uint32(0), uint32(0)
 			if c >= numColor {
 				e := &m.ExtraChannels[c-numColor]
-				bd, shift = e.BitDepth, e.DimShift
-				if f.ExtraChannelUpsampling[c-numColor] != 1<<shift {
+				bd, hs, vs = e.BitDepth, e.DimShift, e.DimShift
+				if f.ExtraChannelUpsampling[c-numColor] != 1<<hs {
 					return nil, 0, fmt.Errorf("jxl: frame %d upsamples extra channel %d", i, c-numColor)
 				}
+			} else if f.ColorTransform == ColorTransformYCbCr {
+				hs, vs = uint32(f.ChromaSubsampling.HShift(c)), uint32(f.ChromaSubsampling.VShift(c))
 			}
-			w := int(divCeil(uint64(d.Width), 1<<shift))
-			ht := int(divCeil(uint64(d.Height), 1<<shift))
+			w := int(divCeil(uint64(d.Width), 1<<hs))
+			ht := int(divCeil(uint64(d.Height), 1<<vs))
 			if ch.Width != w || ch.Height != ht || len(ch.Pix) != w*ht {
 				return nil, 0, fmt.Errorf("jxl: channel %d of frame %d of %d×%d, want %d×%d", c, i, ch.Width, ch.Height, w, ht)
 			}
@@ -122,10 +133,17 @@ func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
 			if slices.ContainsFunc(ch.Pix, func(v int32) bool { return v < 0 || v > top }) {
 				return nil, 0, fmt.Errorf("jxl: channel %d of frame %d outside the %d-bit range", c, i, bd.BitsPerSample)
 			}
-			shapes[c] = Channel{Width: w, Height: ht, HShift: int(shift), VShift: int(shift), Pix: ch.Pix}
+			shapes[c] = Channel{Width: w, Height: ht, HShift: int(hs), VShift: int(vs), Pix: ch.Pix}
+		}
+		// The encoder codes every channel of a frame of several groups in
+		// the groups, which a decoder takes from the first channel larger
+		// than a group, and the others in LfGlobal.
+		if gd := int(d.GroupDim); d.NumGroups() > 1 && shapes[0].Width <= gd && shapes[0].Height <= gd {
+			return nil, 0, fmt.Errorf("jxl: frame %d of several groups whose first channel fits in a group", i)
 		}
 		start := len(out)
-		if out, err = appendModularFrame(out, parsed, f, shapes, encodeOptions{groupShift: -1}); err != nil {
+		opts := encodeOptions{groupShift: -1, noRCT: !f.ChromaSubsampling.Is444()}
+		if out, err = appendModularFrame(out, parsed, f, shapes, opts); err != nil {
 			return nil, 0, err
 		}
 		back, err := ParseFrame(out, start, parsed, level)

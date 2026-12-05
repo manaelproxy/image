@@ -361,7 +361,9 @@ func FuzzDecodeModularStream(f *testing.F) {
 // FuzzDecodeModular checks that DecodeModular returns an error rather
 // than panicking on the frames of a codestream, and that the channels it
 // returns have the samples of their sizes. It starts from the
-// codestreams of the fixtures, which cjxl wrote.
+// codestreams of the fixtures, which cjxl wrote, the frames of several
+// groups that the tests write, and the frames in YCbCr of
+// ycbcrCodestreams, well formed and not.
 // maxFuzzSamples bounds the samples of a frame that FuzzDecodeModular
 // decodes. A frame within the limits of level 5 can take gigabytes, and
 // an entropy code of one symbol codes each sample of every group in no
@@ -375,6 +377,9 @@ func FuzzDecodeModular(f *testing.F) {
 	}
 	for _, g := range groupedFrames(f) {
 		cs, _, _ := g.encode(f)
+		f.Add(cs)
+	}
+	for _, cs := range ycbcrCodestreams(f) {
 		f.Add(cs)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -516,7 +521,7 @@ func varDCTSeeds(f *testing.F) [][]byte {
 // Decode decodes being its image. It starts from the
 // fixtures, lossless and lossy, the Modular and VarDCT frames that the
 // tests write, the codestreams of several frames of layerSeeds and
-// animationSeeds, and the
+// animationSeeds, the frames in YCbCr of ycbcrCodestreams, and the
 // files that RecompressJPEG writes of the JPEG files of the tests and
 // that cjxl recompressed jpeg-cfl.jpg to. It skips images and frames of
 // more than maxFuzzSamples samples, as FuzzDecodeModular does, and
@@ -537,6 +542,9 @@ func FuzzDecode(f *testing.F) {
 		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
 	for _, cs := range animationSeeds(f) {
+		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
+	}
+	for _, cs := range ycbcrCodestreams(f) {
 		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
 	recompressed := [][]byte{readFixture(f, "jpeg-cfl.jxl")}
