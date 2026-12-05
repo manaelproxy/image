@@ -283,6 +283,85 @@ func FromHLG(src image.Image, p Primaries, white, peak float64) (*Image, error) 
 	return m, nil
 }
 
+// Transfer names the transfer function of the samples that FromFunc
+// converts.
+type Transfer uint8
+
+// The transfer functions that FromFunc converts from.
+const (
+	// Linear samples are linear light already.
+	Linear Transfer = iota + 1
+	// SRGB is the sRGB transfer function, as FromSRGB decodes it.
+	SRGB
+	// PQ is the PQ signal of ITU-R BT.2100, Table 4, as FromPQ decodes it.
+	PQ
+	// HLG is the HLG signal of ITU-R BT.2100, Table 5, as FromHLG decodes
+	// it.
+	HLG
+)
+
+// FromFunc converts the image of bounds r, whose samples rgb returns for
+// each pixel, without alpha, as values of which 1.0 is the largest of the
+// signal, from transfer function t to linear light relative to primaries
+// p, as FromSRGB, FromPQ and FromHLG convert an image.Image: for samples
+// that no image/color type holds, such as floating-point ones. Linear and
+// sRGB samples are not clamped, so that values below 0 and above 1.0
+// survive, sRGB ones decoded by SRGBToLinear, which extends the transfer
+// function to them; PQ and HLG signals are clamped to [0, 1], the domain
+// of their functions. A NaN sample, and an infinite linear or sRGB one,
+// gives a result that is not finite, which the methods of Image then
+// reject. white and peak are checked as FromPQ and FromHLG check them,
+// whatever t is.
+func FromFunc(r image.Rectangle, p Primaries, t Transfer, white, peak float64, rgb func(x, y int) [3]float64) (*Image, error) {
+	if r.Empty() {
+		return nil, errors.New("hdrcolor: empty image")
+	}
+	if !p.Valid() {
+		return nil, fmt.Errorf("hdrcolor: unknown primaries %d", p)
+	}
+	if t < Linear || t > HLG {
+		return nil, fmt.Errorf("hdrcolor: unknown transfer function %d", t)
+	}
+	if err := CheckNits("white", white); err != nil {
+		return nil, err
+	}
+	if err := CheckNits("peak", peak); err != nil {
+		return nil, err
+	}
+	m, err := NewChecked(r, p)
+	if err != nil {
+		return nil, err
+	}
+	lum := p.Luminance()
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		o := m.PixOffset(r.Min.X, y)
+		for x := r.Min.X; x < r.Max.X; x++ {
+			e := rgb(x, y)
+			switch t {
+			case SRGB:
+				for c := range e {
+					e[c] = SRGBToLinear(e[c])
+				}
+			case PQ:
+				for c := range e {
+					e[c] = PQToLuminance(e[c]) / white
+				}
+			case HLG:
+				for c := range e {
+					e[c] = HLGInverseOETF(e[c])
+				}
+				e = hlgOOTF(e, lum, peak)
+				for c := range e {
+					e[c] /= white
+				}
+			}
+			i := o + 3*(x-r.Min.X)
+			m.Pix[i], m.Pix[i+1], m.Pix[i+2] = float32(e[0]), float32(e[1]), float32(e[2])
+		}
+	}
+	return m, nil
+}
+
 // encode returns an opaque *image.RGBA64 of m's bounds whose samples are
 // f of each pixel, quantised to 16 bits, and the number of samples that f
 // clipped. It returns an error for a sample that is NaN or infinite, which

@@ -27,7 +27,9 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -179,6 +181,68 @@ func FuzzDecode(f *testing.F) {
 		}
 		if a.Config != ac.Config || len(a.Frames) != ac.Frames || !sameSamples(a.Frames[0].Image, m) {
 			t.Fatalf("DecodeAll returned %+v, unlike Decode and DecodeConfig", a)
+		}
+	})
+}
+
+// FuzzDecodeHDR checks that DecodeHDR and DecodeHDRConfig return only the
+// errors that they document, without a panic, for any input; that
+// DecodeHDR fails where DecodeHDRConfig does, since it reads what
+// DecodeHDRConfig reads; that whenever DecodeHDR returns an image,
+// DecodeHDRConfig reports its colour model, size, type and colour
+// encoding, and Linear converts it or returns an error of the package;
+// and that DecodeHDR returns the image that Decode returns, unless the
+// metadata makes it fail as it makes DecodeAll fail. It starts from the
+// seeds of FuzzDecode and the HDR files under testdata.
+func FuzzDecodeHDR(f *testing.F) {
+	for _, s := range fuzzSeeds(f) {
+		f.Add(s)
+	}
+	for _, name := range []string{"hdr-pq-lossless.jxl", "hdr-hlg-lossless.jxl", "hdr-float-lossless.jxl", "hdr-float-lossy.jxl", "hdr-int24.jxl", "hdr-pq-lossy.jxl"} {
+		f.Add(readFixture(f, name))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if !withinFuzzBudget(data) {
+			return
+		}
+		c, cerr := DecodeHDRConfig(bytes.NewReader(data))
+		m, err := DecodeHDR(bytes.NewReader(data))
+		for fn, e := range map[string]error{"DecodeHDRConfig": cerr, "DecodeHDR": err} {
+			if e != nil && !documented(e) {
+				t.Fatalf("%s returned %v", fn, e)
+			}
+		}
+		if cerr != nil && err == nil {
+			t.Fatalf("DecodeHDR returned an image, but DecodeHDRConfig %v", cerr)
+		}
+		sdr, serr := Decode(bytes.NewReader(data))
+		if err != nil {
+			if serr == nil {
+				var fe FormatError
+				var ue UnsupportedError
+				if !errors.As(err, &fe) && !errors.As(err, &ue) {
+					t.Fatalf("DecodeHDR returned %v for a file that Decode reads", err)
+				}
+			}
+			return
+		}
+		px := m.Pixels
+		_, float := px.(*FloatImage)
+		if b := px.Bounds(); b.Min != (image.Point{}) || b.Dx() != c.Width || b.Dy() != c.Height || px.ColorModel() != c.ColorModel || float != c.Float {
+			t.Fatalf("%T of bounds %v, but DecodeHDRConfig %+v", px, b, c)
+		}
+		if !reflect.DeepEqual(m.Color, c.Color) {
+			t.Fatalf("DecodeHDR returned %+v, but DecodeHDRConfig %+v", m.Color, c.Color)
+		}
+		if serr == nil && !sameSamples(sdr, px) {
+			t.Fatalf("DecodeHDR returned a %T unlike the %T of Decode", px, sdr)
+		}
+		l, lerr := m.Linear(ReferenceWhite, DefaultHLGPeak)
+		switch {
+		case lerr != nil && !strings.HasPrefix(lerr.Error(), "jpegxl: "):
+			t.Fatalf("Linear returned %v", lerr)
+		case lerr == nil && l.Rect != px.Bounds():
+			t.Fatalf("Linear returned %v for an image of %v", l.Rect, px.Bounds())
 		}
 	})
 }

@@ -30,7 +30,8 @@ import (
 // TestEncodeTransfer checks the transfer functions against their
 // definitions: sRGB against the inverse that internal/hdrcolor gives,
 // BT.709 at the points of its definition, and a pure gamma, each with the
-// handling of values near and below 0 that libjxl's decoder has.
+// handling of values near and below 0 that libjxl's decoder has: sRGB odd,
+// BT.709 linear below 0.018 and the gamma 0 below 10^-5.
 func TestEncodeTransfer(t *testing.T) {
 	for _, v := range []float32{0.0031308, 0.004, 0.01, 0.18, 0.5, 0.9, 1, 1.5} {
 		got := encodeSRGB(v)
@@ -38,9 +39,14 @@ func TestEncodeTransfer(t *testing.T) {
 			t.Errorf("encodeSRGB(%v) = %v, which decodes to %v", v, got, back)
 		}
 	}
-	for _, v := range []float32{0.003, 0, -0.25} {
+	for _, v := range []float32{0.003, 0, -0.003} {
 		if got := encodeSRGB(v); got != v*12.92 {
 			t.Errorf("encodeSRGB(%v) = %v, want %v", v, got, v*12.92)
+		}
+	}
+	for _, v := range []float32{-0.004, -0.25, -1.5} {
+		if got, want := encodeSRGB(v), -encodeSRGB(-v); got != want {
+			t.Errorf("encodeSRGB(%v) = %v, want %v", v, got, want)
 		}
 	}
 

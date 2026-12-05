@@ -336,42 +336,53 @@ func TestDecodeUnsupported(t *testing.T) {
 }
 
 // TestLayoutUnsupported checks the headers that layoutOf rejects that the
-// encoder does not write.
+// encoder does not write, and which of them it accepts for DecodeHDR.
 func TestLayoutUnsupported(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		set  func(*jxl.Headers)
 		want string
+		// hdr reports that DecodeHDR returns the image as a *FloatImage.
+		hdr bool
 	}{
-		{"animation", func(hd *jxl.Headers) { hd.Metadata.Animation = &jxl.AnimationHeader{} }, "animation"},
+		{"animation", func(hd *jxl.Headers) { hd.Metadata.Animation = &jxl.AnimationHeader{} }, "animation", false},
 		{"float", func(hd *jxl.Headers) {
 			hd.Metadata.BitDepth = jxl.BitDepth{FloatingPoint: true, BitsPerSample: 32, ExponentBits: 8}
-		}, "floating-point colour samples"},
-		{"24-bit", func(hd *jxl.Headers) { hd.Metadata.BitDepth.BitsPerSample = 24 }, "colour samples of 24 bits"},
+		}, "floating-point colour samples", true},
+		{"24-bit", func(hd *jxl.Headers) { hd.Metadata.BitDepth.BitsPerSample = 24 }, "colour samples of 24 bits", true},
 		{"float-alpha", func(hd *jxl.Headers) {
 			hd.Metadata.ExtraChannels[0].BitDepth = jxl.BitDepth{FloatingPoint: true, BitsPerSample: 16, ExponentBits: 5}
-		}, "floating-point alpha samples"},
+		}, "floating-point alpha samples", true},
 		{"unknown", func(hd *jxl.Headers) {
 			hd.Metadata.Color.ColorSpace = jxl.UnknownColorSpace
-		}, "colour space other than RGB and greyscale"},
+		}, "colour space other than RGB and greyscale", false},
 		{"xyb-colour-space", func(hd *jxl.Headers) {
 			hd.Metadata.Color.ColorSpace = jxl.XYB
-		}, "colour space other than RGB and greyscale"},
+		}, "colour space other than RGB and greyscale", false},
 		{"xyb-icc", func(hd *jxl.Headers) {
 			hd.Metadata.XYBEncoded = true
 			hd.Metadata.Color.WantICC = true
-		}, "XYB image of an ICC profile"},
+		}, "XYB image of an ICC profile", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			hd := baseHeaders(t, 4, 3)
 			c.set(hd)
-			if _, err := layoutOf(hd); err != UnsupportedError(c.want) {
+			if _, err := layoutOf(hd, false); err != UnsupportedError(c.want) {
 				t.Errorf("layoutOf: %v, want an UnsupportedError for %s", err, c.want)
+			}
+			l, err := layoutOf(hd, true)
+			switch {
+			case !c.hdr && err != UnsupportedError(c.want):
+				t.Errorf("layoutOf for DecodeHDR: %v, want an UnsupportedError for %s", err, c.want)
+			case c.hdr && (err != nil || !l.float):
+				t.Errorf("layoutOf for DecodeHDR: float %t, %v, want a FloatImage", l.float, err)
 			}
 		})
 	}
-	if _, err := layoutOf(baseHeaders(t, 4, 3)); err != nil {
-		t.Errorf("layoutOf: %v for the headers of the encoder", err)
+	for _, hdr := range []bool{false, true} {
+		if l, err := layoutOf(baseHeaders(t, 4, 3), hdr); err != nil || l.float {
+			t.Errorf("layoutOf(hdr %t): float %t, %v for the headers of the encoder", hdr, l.float, err)
+		}
 	}
 }
 
@@ -404,11 +415,12 @@ func TestDecodeMalformed(t *testing.T) {
 						}
 					}
 				}
-				// DecodeConfig reads only the headers, which a prefix
-				// may hold, and DecodeAllConfig only the codestream,
-				// which the boxes of a container may follow.
+				// DecodeConfig and DecodeHDRConfig read only the
+				// headers, which a prefix may hold, and DecodeAllConfig
+				// only the codestream, which the boxes of a container
+				// may follow.
 				for fn, err := range decodeErrors(data[:n]) {
-					if err == nil && fn != "DecodeConfig" && fn != "DecodeAllConfig" {
+					if err == nil && fn != "DecodeConfig" && fn != "DecodeAllConfig" && fn != "DecodeHDRConfig" {
 						t.Fatalf("%s of the first %d bytes of %d returned no error", fn, n, len(data))
 					}
 				}
@@ -424,14 +436,19 @@ func flip(data []byte, i int) []byte {
 	return d
 }
 
-// decodeErrors returns the errors of Decode, DecodeConfig, DecodeAll and
-// DecodeAllConfig on data.
+// decodeErrors returns the errors of Decode, DecodeConfig, DecodeAll,
+// DecodeAllConfig, DecodeHDR and DecodeHDRConfig on data.
 func decodeErrors(data []byte) map[string]error {
 	_, de := Decode(bytes.NewReader(data))
 	_, ce := DecodeConfig(bytes.NewReader(data))
 	_, ae := DecodeAll(bytes.NewReader(data))
 	_, ace := DecodeAllConfig(bytes.NewReader(data))
-	return map[string]error{"Decode": de, "DecodeConfig": ce, "DecodeAll": ae, "DecodeAllConfig": ace}
+	_, he := DecodeHDR(bytes.NewReader(data))
+	_, hce := DecodeHDRConfig(bytes.NewReader(data))
+	return map[string]error{
+		"Decode": de, "DecodeConfig": ce, "DecodeAll": ae, "DecodeAllConfig": ace,
+		"DecodeHDR": he, "DecodeHDRConfig": hce,
+	}
 }
 
 // documented reports whether err is of a kind that the decoders
@@ -1212,8 +1229,8 @@ func TestDecodeAllConfigAllocations(t *testing.T) {
 	}
 }
 
-// TestDecodeConfigsStopAtCodestream checks that DecodeConfig and
-// DecodeAllConfig read nothing of the boxes after the codestream of a
+// TestDecodeConfigsStopAtCodestream checks that DecodeConfig,
+// DecodeAllConfig and DecodeHDRConfig read nothing of the boxes after the codestream of a
 // container, even of a codestream shorter than what they read ahead of
 // the headers: a large 'xml ' box after it is left unread, in a 'jxlc'
 // box and in 'jxlp' boxes.
@@ -1240,6 +1257,10 @@ func TestDecodeConfigsStopAtCodestream(t *testing.T) {
 				_, err := DecodeAllConfig(r)
 				return err
 			},
+			"DecodeHDRConfig": func(r io.Reader) error {
+				_, err := DecodeHDRConfig(r)
+				return err
+			},
 		} {
 			r := bytes.NewReader(data)
 			if err := decode(r); err != nil {
@@ -1249,5 +1270,92 @@ func TestDecodeConfigsStopAtCodestream(t *testing.T) {
 				t.Errorf("%s, parts of %d bytes, read %d bytes of the %d after the codestream", name, part, len(trailing)-r.Len(), len(trailing))
 			}
 		}
+	}
+}
+
+// TestToFloatImage checks the FloatImage that toFloatImage makes of the
+// channels of an image whose colour or alpha samples are in floating
+// point and the other integers, of colour premultiplied by the alpha and
+// not, of greyscale, and turned by an orientation. Integers are converted
+// in float64 when the colour channels have 23 bits or more, as libjxl
+// converts them, and in float32 otherwise.
+func TestToFloatImage(t *testing.T) {
+	const w, h = 3, 2
+	floats := func(off float32) []float32 {
+		f := make([]float32, w*h)
+		for i := range f {
+			f[i] = off + float32(i)*0.75
+		}
+		return f
+	}
+	ints := func(bits uint32) []uint16 {
+		s := make([]uint16, w*h)
+		for i := range s {
+			s[i] = uint16((i * 5) % (1 << bits))
+		}
+		return s
+	}
+	for _, tc := range []struct {
+		name  string
+		l     layout
+		chans []jxl.Samples
+		// want returns the samples of the pixel at index i of the image
+		// before the orientation.
+		want func(i int) [4]float32
+	}{
+		{
+			name:  "float RGB, 8-bit alpha",
+			l:     layout{width: w, height: h, orientation: 1, numColor: 3, alpha: 3, colorBits: 32, alphaBits: 8},
+			chans: []jxl.Samples{{Float: floats(0)}, {Float: floats(-1)}, {Float: floats(2)}, {Int: ints(8)}},
+			want: func(i int) [4]float32 {
+				return [4]float32{floats(0)[i], floats(-1)[i], floats(2)[i], float32(float64(ints(8)[i]) / 255)}
+			},
+		},
+		{
+			name:  "12-bit grey, float premultiplied alpha",
+			l:     layout{width: w, height: h, orientation: 1, numColor: 1, alpha: 2, associated: true, colorBits: 12, alphaBits: 16},
+			chans: []jxl.Samples{{Int: ints(12)}, {Int: ints(3)}, {Float: floats(0.5)}},
+			want: func(i int) [4]float32 {
+				g := float32(ints(12)[i]) * float32(1.0/4095)
+				return [4]float32{g, g, g, floats(0.5)[i]}
+			},
+		},
+		{
+			name:  "float grey, no alpha, turned",
+			l:     layout{width: w, height: h, orientation: 6, numColor: 1, alpha: -1, colorBits: 16},
+			chans: []jxl.Samples{{Float: floats(-3)}},
+			want: func(i int) [4]float32 {
+				g := floats(-3)[i]
+				return [4]float32{g, g, g, 1}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.l.float = true
+			m := tc.l.toImage(&jxl.Image{Width: w, Height: h, Channels: tc.chans})
+			f, ok := m.(*FloatImage)
+			if !ok {
+				t.Fatalf("toImage returned a %T", m)
+			}
+			if f.Premultiplied != (tc.l.alpha >= 0 && tc.l.associated) {
+				t.Errorf("Premultiplied %t", f.Premultiplied)
+			}
+			if f.ColorModel() != tc.l.colorModel() {
+				t.Errorf("ColorModel differs from that of the layout")
+			}
+			ow, oh := tc.l.orientedSize()
+			if f.Rect != image.Rect(0, 0, ow, oh) {
+				t.Fatalf("bounds %v", f.Rect)
+			}
+			for y := range oh {
+				for x := range ow {
+					sx, sy := orientSource(x, y, w, h, tc.l.orientation)
+					r, g, b, a := f.FloatAt(x, y)
+					if got, want := [4]float32{r, g, b, a}, tc.want(sy*w+sx); got != want {
+						t.Errorf("(%d, %d) = %v, want %v", x, y, got, want)
+					}
+				}
+			}
+		})
 	}
 }

@@ -419,3 +419,92 @@ func TestConvertAllocs(t *testing.T) {
 		t.Errorf("SRGB made %g allocations, want its image and samples", n)
 	}
 }
+
+// TestFromFunc checks that FromFunc converts the samples of a 16-bit image
+// as FromSRGB, FromPQ and FromHLG convert the image, and that it keeps
+// linear and sRGB samples outside [0, 1].
+func TestFromFunc(t *testing.T) {
+	r := image.Rect(1, 2, 9, 7)
+	src := image.NewNRGBA64(r)
+	for i := range src.Pix {
+		src.Pix[i] = uint8(i * 37)
+	}
+	rgb := func(x, y int) [3]float64 {
+		c := src.NRGBA64At(x, y)
+		return [3]float64{float64(c.R) / 0xffff, float64(c.G) / 0xffff, float64(c.B) / 0xffff}
+	}
+	for _, tc := range []struct {
+		name string
+		tf   Transfer
+		want func() (*Image, error)
+	}{
+		{"sRGB", SRGB, func() (*Image, error) { return FromSRGB(src, DisplayP3) }},
+		{"PQ", PQ, func() (*Image, error) { return FromPQ(src, DisplayP3, ReferenceWhite) }},
+		{"HLG", HLG, func() (*Image, error) { return FromHLG(src, DisplayP3, ReferenceWhite, 600) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := tc.want()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := FromFunc(r, DisplayP3, tc.tf, ReferenceWhite, 600, rgb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Rect != want.Rect || got.Primaries != want.Primaries || len(got.Pix) != len(want.Pix) {
+				t.Fatalf("got %v %v of %d samples, want %v %v of %d", got.Rect, got.Primaries, len(got.Pix), want.Rect, want.Primaries, len(want.Pix))
+			}
+			for i, w := range want.Pix {
+				// FromSRGB interpolates in a table, within 3e-8.
+				if v := got.Pix[i]; !near(float64(v), float64(w), 1e-6*math.Abs(float64(w))+1e-7) {
+					t.Fatalf("sample %d: %g, want %g", i, v, w)
+				}
+			}
+		})
+	}
+
+	t.Run("out of range", func(t *testing.T) {
+		in := [3]float64{-0.5, 2, 0.25}
+		r := image.Rect(0, 0, 1, 1)
+		at := func(x, y int) [3]float64 { return in }
+		lin, err := FromFunc(r, BT709, Linear, ReferenceWhite, 1000, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := lin.Pix; got[0] != -0.5 || got[1] != 2 || got[2] != 0.25 {
+			t.Errorf("linear: %v, want %v", got, in)
+		}
+		s, err := FromFunc(r, BT709, SRGB, ReferenceWhite, 1000, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for c, v := range in {
+			if w := float32(SRGBToLinear(v)); s.Pix[c] != w {
+				t.Errorf("sRGB channel %d: %g, want %g", c, s.Pix[c], w)
+			}
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		at := func(x, y int) [3]float64 { return [3]float64{} }
+		r := image.Rect(0, 0, 1, 1)
+		for _, tc := range []struct {
+			name        string
+			r           image.Rectangle
+			p           Primaries
+			tf          Transfer
+			white, peak float64
+		}{
+			{"empty", image.Rectangle{}, BT709, Linear, 100, 1000},
+			{"primaries", r, 0, Linear, 100, 1000},
+			{"transfer", r, BT709, 0, 100, 1000},
+			{"transfer past HLG", r, BT709, HLG + 1, 100, 1000},
+			{"white", r, BT709, Linear, 0, 1000},
+			{"peak", r, BT709, Linear, 100, math.NaN()},
+		} {
+			if _, err := FromFunc(tc.r, tc.p, tc.tf, tc.white, tc.peak, at); err == nil {
+				t.Errorf("%s: no error", tc.name)
+			}
+		}
+	})
+}
