@@ -40,7 +40,7 @@ const maxDecodedSamples = math.MaxInt / 8
 
 // Decode decodes the still image of codestream, whose headers h
 // ParseHeaders read for the given level, to its samples (Sneyers et al.
-// 2025, Sections 3.2.4, 4.1.4, 4.2, 6, 7.2, 7.3 and 9.3; the render
+// 2025, Sections 3.2.4, 4.1.4, 4.2, 4.3.6, 6, 7.2, 7.3 and 9.3; the render
 // pipeline that libjxl's PassesDecoderState::PreparePipeline in
 // lib/jxl/dec_cache.cc builds). The codestream holds frames up to the
 // last, besides a preview frame, which is skipped: LF frames, which code
@@ -52,18 +52,19 @@ const maxDecodedSamples = math.MaxInt / 8
 // XYB frame converted to the colour encoding of the image. Colour and
 // extra channels coded at a lower resolution are upsampled, and a frame
 // that is cropped or not blended by replacing the canvas is blended onto
-// the reference slots that it names. Each frame is decoded, so that a
-// malformed one returns its error, but a frame that is neither the last
-// nor blended onto by a later one is not rendered.
+// the reference slots that it names. Spot colour channels are rendered
+// into the colour channels of the image. Each frame is decoded, so that
+// a malformed one returns its error, but a frame that is neither the
+// last nor blended onto by a later one is not rendered.
 //
 // The samples are those of libjxl's decoder, in the colour space of the
 // image. Integers of at most 16 bits of a lossless frame are the samples
 // of the channel, clamped to the range of the bit depth; where libjxl
-// computes in floating point, to reconstruct, filter, convert, blend or
-// upsample them, they are its result, within the rounding of float32 and
-// its approximations of powers, rounded to the nearest integer as libjxl
-// rounds them into a buffer of 16-bit samples. Other samples are its
-// floating-point samples.
+// computes in floating point, to reconstruct, filter, convert, blend,
+// upsample them or render spot colours into them, they are its result,
+// within the rounding of float32 and its approximations of powers,
+// rounded to the nearest integer as libjxl rounds them into a buffer of
+// 16-bit samples. Other samples are its floating-point samples.
 //
 // It returns a FormatError for a malformed codestream, io.ErrUnexpectedEOF
 // when it ends early, and an UnsupportedError for one that the package
@@ -200,29 +201,28 @@ func (c *compositor) decodeFrame(codestream []byte, fr *Frame, lf *lfImages, out
 		if err != nil {
 			return nil, err
 		}
-		return c.render(fr, chans, nil, save)
+		return c.render(fr, chans, nil, nil, save)
 	}
 
 	color, extra, err := frameColor(codestream, h, fr, lf)
 	if err != nil {
 		return nil, err
 	}
+	// render converts the colour of an XYB frame, so that it renders spot
+	// colours into its linear light where libjxl's render pipeline does.
+	var xyb *xybOutput
 	switch f.ColorTransform {
 	case ColorTransformXYB:
-		out.convert(&color)
+		xyb = out
 	case ColorTransformYCbCr:
 		ycbcrToRGB(&color)
 	}
-	// A greyscale image takes the first channel, which is grey in an XYB
-	// image and, in a YCbCr one, R, G and B of the same value
-	// (WriteToOutputStage in libjxl's
-	// lib/jxl/render_pipeline/stage_write.cc).
 	numColor := 3
 	if h.Metadata.Color.ColorSpace == Gray {
 		numColor = 1
 	}
 	chans := append(make([]Channel, numColor, numColor+len(extra)), extra...)
-	return c.render(fr, chans, color[:numColor], save)
+	return c.render(fr, chans, &color, xyb, save)
 }
 
 // ReconstructJPEG writes to w the JPEG file that a JPEG XL file

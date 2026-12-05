@@ -236,6 +236,67 @@ func TestDecodeSamples(t *testing.T) {
 	}
 }
 
+// TestDecodeSpotColor codes images of 2 × 1 pixels of 8 bits with spot
+// colour channels, which Decode must render into the colour channels, as
+// libjxl's decoder does by default, and leave out of the image. The first
+// pixel is 100, 50, 20, or 100 for greyscale, under a spot sample of 51,
+// a fifth, of red 1 and blue 0.25 at solidity 1, which gives 0.2 · 255 +
+// 0.8 · 100 = 131, 0.8 · 50 = 40 and 0.2 · 63.75 + 0.8 · 20 = 28.75, or
+// a spot sample of 255 of grey 0.625, which gives 159; a second spot
+// channel of 0 leaves it. The second pixel, under spot samples of 0, is
+// left as it is. Alpha is not changed.
+func TestDecodeSpotColor(t *testing.T) {
+	spot := func(col [4]float32) jxl.ExtraChannelInfo {
+		e := extraChannel(t, jxl.SpotColor, 8, false)
+		e.SpotColor = col
+		return e
+	}
+	for _, c := range []struct {
+		name  string
+		gray  bool
+		extra []jxl.ExtraChannelInfo
+		chans [][]int32
+		want  image.Image
+	}{
+		{
+			"rgba", false,
+			[]jxl.ExtraChannelInfo{extraChannel(t, jxl.Alpha, 8, false), spot([4]float32{1, 0, 0.25, 1}), spot([4]float32{0, 1, 0, 1})},
+			[][]int32{{100, 100}, {50, 50}, {20, 20}, {200, 255}, {51, 0}, {0, 0}},
+			&image.NRGBA{Pix: []uint8{131, 40, 29, 200, 100, 50, 20, 255}, Stride: 8, Rect: image.Rect(0, 0, 2, 1)},
+		},
+		{
+			"gray", true,
+			[]jxl.ExtraChannelInfo{spot([4]float32{0.625, 0, 0, 1})},
+			[][]int32{{100, 100}, {255, 0}},
+			&image.Gray{Pix: []uint8{159, 100}, Stride: 2, Rect: image.Rect(0, 0, 2, 1)},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hd := baseHeaders(t, 2, 1)
+			hd.Metadata.ExtraChannels = c.extra
+			if c.gray {
+				hd.Metadata.Color.ColorSpace = jxl.Gray
+			}
+			data := modularFile(t, hd, c.chans)
+			m, err := Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(m, c.want) {
+				t.Errorf("Decode returned %v, want %v", m, c.want)
+			}
+			cfg, err := DecodeConfig(bytes.NewReader(data))
+			if err != nil || cfg.ColorModel != c.want.ColorModel() {
+				t.Errorf("DecodeConfig = %+v, %v", cfg, err)
+			}
+			a, err := DecodeAll(bytes.NewReader(data))
+			if err != nil || len(a.Frames) != 1 || !sameSamples(a.Frames[0].Image, m) {
+				t.Errorf("DecodeAll returned %v, which differs from Decode", err)
+			}
+		})
+	}
+}
+
 // samples returns the samples of the pixel at (x, y) of m, as m's type
 // holds them: red, green, blue and alpha, grey in each of the first three
 // and alpha at the most for a greyscale image, and cyan, magenta, yellow
@@ -311,10 +372,6 @@ func TestDecodeUnsupported(t *testing.T) {
 		set  func(*jxl.Headers)
 		want string
 	}{
-		{"spot", func(hd *jxl.Headers) {
-			hd.Metadata.ExtraChannels[0].Type = jxl.SpotColor
-			hd.Metadata.ExtraChannels[0].SpotColor = [4]float32{1, 0, 0, 1}
-		}, "spot colour channel"},
 		{"black", func(hd *jxl.Headers) { hd.Metadata.ExtraChannels[0].Type = jxl.Black }, "black channel without a CMYK ICC profile"},
 		{"pq", func(hd *jxl.Headers) { hd.Metadata.Color.TransferFunction = jxl.PQ }, "PQ or HLG transfer function"},
 		{"hlg", func(hd *jxl.Headers) { hd.Metadata.Color.TransferFunction = jxl.HLG }, "PQ or HLG transfer function"},

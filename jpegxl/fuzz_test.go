@@ -88,7 +88,7 @@ func withinFuzzBudget(data []byte) bool {
 
 // fuzzSeeds returns files that Encode writes, of each layout that Decode
 // returns, lossy and lossless, with metadata, uncompressed and in 'brob'
-// boxes, and with an orientation.
+// boxes, with an orientation, and with spot colour channels.
 func fuzzSeeds(tb testing.TB) [][]byte {
 	tb.Helper()
 	nrgba := image.NewNRGBA(image.Rect(0, 0, 13, 9))
@@ -127,6 +127,13 @@ func fuzzSeeds(tb testing.TB) [][]byte {
 	hd := baseHeaders(tb, 3, 2)
 	hd.Metadata.Orientation = 6
 	seeds = append(seeds, modularFile(tb, hd, [][]int32{{1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}, {0, 0, 0, 0, 0, 0}, {255, 0, 255, 0, 255, 0}}))
+	hd = baseHeaders(tb, 3, 2)
+	for _, col := range [][4]float32{{1, 0, 0.25, 1}, {0, 0.5, 1, 0.5}} {
+		spot := extraChannel(tb, jxl.SpotColor, 8, false)
+		spot.SpotColor = col
+		hd.Metadata.ExtraChannels = append(hd.Metadata.ExtraChannels, spot)
+	}
+	seeds = append(seeds, modularFile(tb, hd, [][]int32{{1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}, {0, 0, 0, 0, 0, 0}, {255, 0, 255, 0, 255, 0}, {51, 0, 255, 0, 9, 0}, {0, 128, 0, 255, 0, 7}}))
 	seeds = append(seeds, cmykSeeds(tb)...)
 	for _, fx := range animationFixtures {
 		seeds = append(seeds, readFixture(tb, fx.name))

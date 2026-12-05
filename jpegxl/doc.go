@@ -96,14 +96,29 @@
 // Colour premultiplied by alpha is clamped to the alpha, which lossy
 // coding or scaling may make it exceed.
 //
+// Spot colour channels are rendered into the colour channels, as
+// libjxl's decoder renders them by default, and are not returned
+// (Section 4.3.6): each, in the order of the image header, is the alpha
+// of a layer of its colour over the image, times its solidity, so that
+// a colour sample v becomes m · c + (1 − m) · v, where c is the
+// component of the colour of the channel and m its sample times the
+// solidity; a greyscale image takes the first component, red. They are
+// rendered once the frames are composited, into the samples of the
+// colour space of the image; into an XYB frame that replaces the whole
+// canvas and is not kept for a later frame after its colour transform,
+// as the one frame of a lossy image is, libjxl renders them into the
+// linear light of the primaries of the image, before its transfer
+// function, and so does Decode.
+//
 // The samples that a lossless frame codes at the resolution of the image
-// are returned as they are. Where libjxl's decoder computes in floating
-// point, to reconstruct a VarDCT frame, filter it, convert XYB to the
-// colour encoding of the image, upsample the colour or an extra channel
-// that a frame codes at a lower resolution, or blend a frame, the
-// samples are its results within the rounding of float32, rounded to the
-// nearest integer; libjxl dithers those of 8-bit output, which the
-// package does not.
+// are returned as they are, unless a spot colour is rendered into them.
+// Where libjxl's decoder computes in floating point, to reconstruct a
+// VarDCT frame, filter it, convert XYB to the colour encoding of the
+// image, upsample the colour or an extra channel that a frame codes at a
+// lower resolution, blend a frame or render a spot colour, the samples
+// are its results within the rounding of float32, rounded to the nearest
+// integer; libjxl dithers those of 8-bit output, which the package does
+// not.
 //
 // # Animation
 //
@@ -165,10 +180,9 @@
 //     colour channels or the alpha channel, and the PQ and HLG transfer
 //     functions, of high bit depth and HDR images, which DecodeHDR
 //     returns.
-//   - A spot colour channel, which libjxl renders into the colour
-//     channels, a colour space other than RGB and greyscale, and an XYB
-//     image of an ICC profile or of another colour encoding that libjxl's
-//     decoder converts to only with a colour management system.
+//   - A colour space other than RGB and greyscale, and an XYB image of
+//     an ICC profile or of another colour encoding that libjxl's decoder
+//     converts to only with a colour management system.
 //   - A CMYK image with an alpha channel, which image.CMYK does not hold,
 //     or of floating-point samples or integers of more than 16 bits,
 //     which DecodeHDR does not return either; a CMYK profile without a

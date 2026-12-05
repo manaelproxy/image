@@ -321,17 +321,27 @@ type renderer struct {
 }
 
 // render returns the image that the channels chans of frame fr decode
-// to, the canvas once fr is composited, if fr is shown, and nil
-// otherwise, and keeps what later frames blend onto in the reference
-// slot of fr if save is set: the frame blended onto the canvas if it is
-// blended after its colour transform, its extra channels if it is kept
-// before its colour transform, and otherwise each of its channels as it
-// is decoded. The image shares no samples with what is kept. If color is
-// not nil, it holds the colour channels in floating point, filtered and
-// in the colour space of the image, and the colour channels of chans are
-// not used; otherwise those of chans are filtered, if the frame has
-// restoration filters, or used as they are.
-func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool) (*Image, error) {
+// to, the canvas once fr is composited and its spot colour channels
+// rendered into its colour channels, if fr is shown, and nil otherwise,
+// and keeps what later frames blend onto in the reference slot of fr if
+// save is set: the frame blended onto the canvas if it is blended after
+// its colour transform, its extra channels if it is kept before its
+// colour transform, and otherwise each of its channels as it is decoded,
+// spot colours not rendered. The image shares no samples with what is
+// kept. If color is not nil, it holds the three colour channels in
+// floating point, filtered, and in X, Y and B, which out converts to the
+// colour space of the image, if out is not nil, and otherwise in that
+// colour space; the colour channels of chans are not used. Otherwise
+// those of chans are filtered, if the frame has restoration filters, or
+// used as they are.
+//
+// Spot colours are rendered where libjxl's render pipeline renders them
+// (PassesDecoderState::PreparePipeline in lib/jxl/dec_cache.cc): after
+// the frame is blended and kept, into the samples of the colour space of
+// the image; but into linear light, before the transfer function, for
+// an XYB frame that is neither blended nor kept after its colour
+// transform, whose linear light that stage leaves for the last.
+func (c *compositor) render(fr *Frame, chans []Channel, color *[3]Plane, out *xybOutput, save bool) (*Image, error) {
 	h := c.h
 	m := &h.Metadata
 	r := &renderer{
@@ -358,12 +368,30 @@ func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool
 	if !show && !save {
 		return nil, nil
 	}
+	beforeCT := r.f.SaveBeforeColorTransform
+	var spots []int
+	if show {
+		spots = spotChannels(m)
+	}
 	if color != nil {
-		r.filtered = color
+		switch {
+		case out == nil:
+		case len(spots) > 0 && !blend && (beforeCT || !r.f.canBeReferenced()):
+			out.toLinear(color)
+			r.renderSpots([][]float32{color[0].Pix, color[1].Pix, color[2].Pix}, spots, r.spotPlanes(spots))
+			out.fromLinear(color)
+			spots = nil
+		default:
+			out.convert(color)
+		}
+		// A greyscale image takes the first channel, which is grey in an
+		// XYB image and, in a YCbCr one, R, G and B of the same value
+		// (WriteToOutputStage in libjxl's
+		// lib/jxl/render_pipeline/stage_write.cc).
+		r.filtered = color[:r.numColor]
 	} else {
 		r.filter()
 	}
-	beforeCT := r.f.SaveBeforeColorTransform
 	if save && (beforeCT || !blend) {
 		// A frame that is shown keeps its channels for the image, and
 		// replaces what its slot holds once it is composited, since its
@@ -385,7 +413,32 @@ func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool
 				return nil, nil
 			}
 		}
+		if len(spots) > 0 {
+			colors := canvas[:r.numColor]
+			if kept {
+				// The slot keeps the colour before spot colours are
+				// rendered.
+				colors = make([][]float32, r.numColor)
+				for ch := range colors {
+					colors[ch] = slices.Clone(canvas[ch])
+				}
+			}
+			planes := make([][]float32, len(spots))
+			for i, e := range spots {
+				planes[i] = canvas[r.numColor+e]
+			}
+			r.renderSpots(colors, spots, planes)
+			for ch, pix := range colors {
+				img.Channels[ch] = r.output(pix, r.bitDepth(ch))
+				if !kept {
+					canvas[ch] = nil
+				}
+			}
+		}
 		for ch, pix := range canvas {
+			if len(spots) > 0 && ch < r.numColor {
+				continue
+			}
 			bd := r.bitDepth(ch)
 			// output returns floating-point samples as they are, which
 			// the slot keeps.
@@ -399,7 +452,27 @@ func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool
 		}
 		return img, nil
 	}
+	if len(spots) > 0 {
+		planes := r.spotPlanes(spots)
+		colors := make([][]float32, r.numColor)
+		for ch := range colors {
+			if ch < len(r.filtered) {
+				colors[ch] = r.filtered[ch].Pix
+				r.filtered[ch].Pix = nil
+			} else {
+				colors[ch] = r.plane(ch, 0, 0, r.width, r.height)
+			}
+			chans[ch].Pix = nil
+		}
+		r.renderSpots(colors, spots, planes)
+		for ch, pix := range colors {
+			img.Channels[ch] = r.output(pix, r.bitDepth(ch))
+		}
+	}
 	for ch := range chans {
+		if len(spots) > 0 && ch < r.numColor {
+			continue
+		}
 		bd := r.bitDepth(ch)
 		if ch < len(r.filtered) {
 			img.Channels[ch] = r.output(r.filtered[ch].Pix, bd)
