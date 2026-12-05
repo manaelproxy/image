@@ -410,6 +410,12 @@ func (c *compositor) render(fr *Frame, chans []Channel, fl frameFloat, out *xybO
 		spots = spotChannels(m)
 	}
 	if color := fl.color; color != nil {
+		// A greyscale image takes the first channel, which is grey in an
+		// XYB image and, in a YCbCr one, R, G and B of the same value
+		// (WriteToOutputStage in libjxl's
+		// lib/jxl/render_pipeline/stage_write.cc). The extra channels that
+		// patches are drawn onto follow, before the spot colours read them.
+		r.filtered = append(color[:r.numColor:r.numColor], fl.extra...)
 		switch {
 		case out == nil:
 		case len(spots) > 0 && !blend && (beforeCT || !r.f.canBeReferenced()):
@@ -420,15 +426,8 @@ func (c *compositor) render(fr *Frame, chans []Channel, fl frameFloat, out *xybO
 		default:
 			out.convert(color)
 		}
-		// A greyscale image takes the first channel, which is grey in an
-		// XYB image and, in a YCbCr one, R, G and B of the same value
-		// (WriteToOutputStage in libjxl's
-		// lib/jxl/render_pipeline/stage_write.cc).
-		r.filtered = color[:r.numColor:r.numColor]
 	} else {
 		r.filter()
-	}
-	if fl.extra != nil {
 		r.filtered = append(r.filtered, fl.extra...)
 	}
 	if save && (beforeCT || !blend) {

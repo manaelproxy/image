@@ -21,6 +21,7 @@
 package jxl
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -360,6 +361,57 @@ func TestDecodePatchesExtraUpsampled(t *testing.T) {
 		}
 		if v != want {
 			t.Fatalf("alpha at %d, %d: %d, want %d", x, y, v, want)
+		}
+	}
+}
+
+// TestDecodePatchesXYBSpot decodes an XYB image with a spot colour
+// channel whose one frame, shown and not blended, draws patches, so that
+// the spot colour is rendered in linear light from the extra channel as
+// the patches leave it: it must decode to the image of the same frame
+// without patches whose samples are those of the rectangle there.
+func TestDecodePatchesXYBSpot(t *testing.T) {
+	h := rgba(Dimensions{4, 3}, spotChannel([4]float32{0.25, 0.5, 0.75, 1}))
+	h.Metadata.XYBEncoded = true
+	samples := func(n, seed int) [][]int32 {
+		c := make([][]int32, 4)
+		for i := range c {
+			c[i] = make([]int32, n)
+			for j := range c[i] {
+				c[i][j] = int32((seed+i*7+j*5)%16) - 4
+			}
+		}
+		c[3] = c[3][:n]
+		for j := range c[3] {
+			c[3][j] = int32((seed + j*37) % 256)
+		}
+		return c
+	}
+	src := samples(4, 1)
+	coded := samples(12, 2)
+	patched := make([][]int32, len(coded))
+	for c := range coded {
+		patched[c] = slices.Clone(coded[c])
+		for x := range 2 {
+			patched[c][4+1+x] = src[c][2+x]
+		}
+	}
+	dict := patchValues(1, testPatch{slot: 1, y0: 1, w: 2, h: 1, at: [][2]int32{{1, 1}}, blendings: each(2, patchBlending{mode: patchReplace})})
+	in, parsed := patchedLayers(t, h, [][]uint32{nil, dict},
+		testLayer{layer(h, source(1, sized(2, 2, nil))), src},
+		testLayer{layer(h, func(f *FrameHeader) { f.Flags = FlagPatches }), coded},
+	)
+	got, err := Decode(in, parsed, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := decodeLayers(t, h, testLayer{layer(h, nil), patched})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for c := range want.Channels {
+		if !reflect.DeepEqual(got.Channels[c], want.Channels[c]) {
+			t.Errorf("channel %d differs from the frame without patches", c)
 		}
 	}
 }
