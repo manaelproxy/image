@@ -591,6 +591,12 @@
 //     frame and filtered (ModularFrameDecoder::ModularImageToDecodedRect
 //     in lib/jxl/dec_modular.cc). The extra channels of either are the
 //     Modular channels of the frame.
+//   - The colour channels of a YCbCr Modular frame, Cb, Y and Cr, are
+//     converted to floating point as those of a lossless Modular frame
+//     are, Cb and Cr at the chroma subsampling of the frame header, which
+//     are upsampled by 2 across, down or both, as ReconstructColor
+//     upsamples those of a VarDCT frame, and then filtered and converted
+//     to RGB as those of a VarDCT frame are.
 //   - A frame whose LF image an LF frame codes (Sneyers et al. 2025,
 //     Section 9.1) takes it from the last LF frame of the level above
 //     its own, which Decode decodes first, as a Modular or VarDCT frame,
@@ -681,8 +687,8 @@
 //
 // The package returns an UnsupportedError for what it cannot decode yet:
 // more than 65536 frames, more than one LF frame of a level
-// before the frame that uses it, YCbCr in a Modular frame, patches,
-// splines and noise, and upsampling of the colour channels. It returns one too for an XYB image
+// before the frame that uses it, patches, splines and noise, and
+// upsampling of the colour channels. It returns one too for an XYB image
 // whose colour libjxl's decoder converts only with a colour management
 // system, which the package does not have: one of an ICC profile, of
 // greyscale of another white point than D65, or of primaries that do not

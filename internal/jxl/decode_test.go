@@ -325,7 +325,6 @@ func TestDecodeUnsupported(t *testing.T) {
 		set  func(*FrameHeader)
 		want string
 	}{
-		{"YCbCr", func(f *FrameHeader) { f.ColorTransform = ColorTransformYCbCr }, "YCbCr in a Modular frame"},
 		{"upsampling", func(f *FrameHeader) { f.Upsampling = 2 }, "upsampling of the colour channels"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -341,6 +340,191 @@ func TestDecodeUnsupported(t *testing.T) {
 			w.toc(emptySections(&f)...)
 			if _, err := Decode(append(in, w.b...), parsed, 5); err != UnsupportedError(tt.want) {
 				t.Fatalf("returned %v, want an UnsupportedError for %s", err, tt.want)
+			}
+		})
+	}
+}
+
+// ycbcrSamples returns the samples of Cb, Y and Cr of a frame of w × h
+// pixels at chroma subsampling cs, from −128 to 127, as JPEG centres
+// them, and of an alpha channel, from 0 to 255, that vary with seed.
+func ycbcrSamples(w, h int, cs ChromaSubsampling, seed int) [][]int32 {
+	chans := make([][]int32, 4)
+	for c := range chans {
+		cw, ch := w, h
+		if c < 3 {
+			cw, ch = (w+1<<cs.HShift(c)-1)>>cs.HShift(c), (h+1<<cs.VShift(c)-1)>>cs.VShift(c)
+		}
+		chans[c] = make([]int32, cw*ch)
+		for i := range chans[c] {
+			x, y := i%cw, i/cw
+			chans[c][i] = int32((x*(37+c*11)+y*(53+seed*7)+seed*97+c*41)*4099%256) - 128
+			if c == 3 {
+				chans[c][i] += 128
+			}
+		}
+	}
+	return chans
+}
+
+// ycbcrTaps returns the samples of a channel of n samples in a direction,
+// subsampled by 2 if shift is 1, from which sample i of the frame is
+// upsampled, and their weights: i itself, or the sample that covers it,
+// three quarters, and the one beside it on the side of i, a quarter,
+// the edge sample repeated (ITU-T T.871 leaves the upsampling to the
+// decoder; this is that of libjxl's decoder and of IJG libjpeg's fancy
+// upsampling).
+func ycbcrTaps(i int, shift uint, n int) (idx []int, weight []float64) {
+	if shift == 0 {
+		return []int{i}, []float64{1}
+	}
+	s, nb := i/2, i/2-1
+	if i%2 == 1 {
+		nb = i/2 + 1
+	}
+	return []int{s, min(max(nb, 0), n-1)}, []float64{0.75, 0.25}
+}
+
+// ycbcrWant returns the R, G and B that the samples chans of Cb, Y and Cr
+// at chroma subsampling cs, of 8 bits, convert to in a frame of w × h
+// pixels: each upsampled as ycbcrTaps gives, divided by 255, and Y
+// offset by 128/255, converted by the equations of JFIF (ITU-T T.871,
+// Clause 7).
+func ycbcrWant(w, h int, cs ChromaSubsampling, chans [][]int32) [3][]float64 {
+	var up [3][]float64
+	for c := range up {
+		cw, ch := (w+1<<cs.HShift(c)-1)>>cs.HShift(c), (h+1<<cs.VShift(c)-1)>>cs.VShift(c)
+		up[c] = make([]float64, w*h)
+		for y := range h {
+			ys, wy := ycbcrTaps(y, cs.VShift(c), ch)
+			for x := range w {
+				xs, wx := ycbcrTaps(x, cs.HShift(c), cw)
+				var v float64
+				for j, sy := range ys {
+					for k, sx := range xs {
+						v += wy[j] * wx[k] * float64(chans[c][sy*cw+sx])
+					}
+				}
+				up[c][y*w+x] = v / 255
+			}
+		}
+	}
+	var rgb [3][]float64
+	for c := range rgb {
+		rgb[c] = make([]float64, w*h)
+	}
+	for i := range w * h {
+		cb, y, cr := up[0][i], up[1][i]+128.0/255, up[2][i]
+		rgb[0][i] = y + 1.402*cr
+		rgb[1][i] = y - 0.114*1.772/0.587*cb - 0.299*1.402/0.587*cr
+		rgb[2][i] = y + 1.772*cb
+	}
+	return rgb
+}
+
+// TestDecodeModularYCbCr decodes Modular frames in YCbCr of 5 × 3 pixels
+// of 8 bits with an alpha channel, at each chroma subsampling, and of a
+// greyscale image, which takes the first of R, G and B as libjxl's
+// decoder does. DecodeFloat must return the R, G and B that ycbcrWant
+// gives, within the rounding of float32, and the alpha channel as it is
+// coded, and Decode them rounded.
+func TestDecodeModularYCbCr(t *testing.T) {
+	const w, h = 5, 3
+	for _, tt := range []struct {
+		name string
+		cs   ChromaSubsampling
+		gray bool
+	}{
+		{"4:4:4", ChromaSubsampling{}, false},
+		{"4:2:0", ChromaSubsampling{0, 1, 0}, false},
+		{"4:2:2", ChromaSubsampling{0, 2, 0}, false},
+		{"4:4:0", ChromaSubsampling{0, 3, 0}, false},
+		{"4:2:0 greyscale", ChromaSubsampling{0, 1, 0}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hd := rgba(Dimensions{w, h}, defaultExtraChannelInfo)
+			if tt.gray {
+				hd.Metadata.Color = gray().Metadata.Color
+			}
+			chans := ycbcrSamples(w, h, tt.cs, 1)
+			in, parsed := ycbcrFrame(t, hd, tt.cs, nil, chans)
+			img, err := Decode(in, parsed, 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fimg, err := DecodeFloat(in, parsed, 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkImage(t, img, parsed)
+			checkFloatImage(t, img, fimg, parsed)
+			want := ycbcrWant(w, h, tt.cs, chans)
+			numColor := 3
+			if tt.gray {
+				numColor = 1
+			}
+			if len(fimg.Channels) != numColor+1 {
+				t.Fatalf("%d channels, want %d", len(fimg.Channels), numColor+1)
+			}
+			for c := range numColor {
+				for i, v := range fimg.Channels[c].Float {
+					if d := math.Abs(float64(v) - want[c][i]); d > 1e-5 {
+						t.Fatalf("channel %d, pixel %d, %d: %g, want %g", c, i%w, i/w, v, want[c][i])
+					}
+				}
+			}
+			for i, v := range img.Channels[numColor].Int {
+				if int32(v) != chans[3][i] {
+					t.Fatalf("alpha of pixel %d, %d: %d, want %d", i%w, i/w, v, chans[3][i])
+				}
+			}
+		})
+	}
+}
+
+// ycbcrMalformed are Modular frames in YCbCr whose channels are not of
+// the sizes that their headers give them, for TestDecodeModularYCbCrMalformed
+// and the seeds of the Fuzz targets: transforms of Cb, Y and Cr together,
+// which have the same size only without chroma subsampling, and the
+// samples of channels smaller than those of the frame.
+var ycbcrMalformed = []struct {
+	name  string
+	cs    ChromaSubsampling
+	ts    []transform
+	coded ChromaSubsampling
+	want  string
+}{
+	{"RCT of subsampled channels", ChromaSubsampling{0, 1, 0}, []transform{{id: transformRCT, rctType: 6}}, ChromaSubsampling{0, 1, 0}, "format"},
+	{"palette of subsampled channels", ChromaSubsampling{0, 2, 0}, []transform{{id: transformPalette, numC: 3, nbColors: 1}}, ChromaSubsampling{0, 2, 0}, "format"},
+	{"samples of 4:2:0 for 4:4:4", ChromaSubsampling{}, nil, ChromaSubsampling{0, 1, 0}, "eof"},
+}
+
+// ycbcrCodestreams returns codestreams of Modular frames in YCbCr for the
+// seeds of the Fuzz targets: those that TestDecodeModularYCbCr decodes,
+// and those of ycbcrMalformed.
+func ycbcrCodestreams(tb testing.TB) [][]byte {
+	var out [][]byte
+	h := rgba(Dimensions{5, 3}, defaultExtraChannelInfo)
+	for _, cs := range []ChromaSubsampling{{}, {0, 1, 0}, {0, 2, 0}, {0, 3, 0}} {
+		in, _ := ycbcrFrame(tb, h, cs, nil, ycbcrSamples(5, 3, cs, 1))
+		out = append(out, in)
+	}
+	for _, m := range ycbcrMalformed {
+		in, _ := ycbcrFrame(tb, h, m.cs, m.ts, ycbcrSamples(5, 3, m.coded, 2))
+		out = append(out, in)
+	}
+	return out
+}
+
+// TestDecodeModularYCbCrMalformed decodes the frames of ycbcrMalformed,
+// which must return the errors that they list.
+func TestDecodeModularYCbCrMalformed(t *testing.T) {
+	h := rgba(Dimensions{5, 3}, defaultExtraChannelInfo)
+	for _, m := range ycbcrMalformed {
+		t.Run(m.name, func(t *testing.T) {
+			in, parsed := ycbcrFrame(t, h, m.cs, m.ts, ycbcrSamples(5, 3, m.coded, 2))
+			if _, err := Decode(in, parsed, 5); errorKind(err) != m.want {
+				t.Fatalf("returned %v, want an error of kind %s", err, m.want)
 			}
 		})
 	}

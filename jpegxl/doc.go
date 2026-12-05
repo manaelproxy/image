@@ -146,8 +146,8 @@
 //
 //   - More than 65536 frames, and, from Decode and DecodeConfig, an
 //     animation, which DecodeAll decodes.
-//   - Patches, splines and noise, upsampled colour channels, such as
-//     cjxl --resampling writes, and YCbCr in a Modular frame.
+//   - Patches, splines and noise, and upsampled colour channels, such
+//     as cjxl --resampling writes.
 //   - Floating-point samples and integers of more than 16 bits, in the
 //     colour channels or the alpha channel, and the PQ and HLG transfer
 //     functions, of high bit depth and HDR images, which DecodeHDR

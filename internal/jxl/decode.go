@@ -68,8 +68,8 @@ const maxDecodedSamples = math.MaxInt / 8
 // when it ends early, and an UnsupportedError for one that the package
 // cannot decode yet: an animation of more than one displayed frame,
 // which DecodeFrames decodes, more than 65536 frames, more than one
-// LF frame of a level before the same frame, YCbCr in a Modular frame, a
-// frame with patches, splines or noise, the colour channels upsampled,
+// LF frame of a level before the same frame, a frame with patches,
+// splines or noise, the colour channels upsampled,
 // and an XYB image of a colour encoding that libjxl converts to only
 // with a colour management system. An image or a frame of more samples
 // than an int counts, or frames of more pixels together, which only a
@@ -304,11 +304,13 @@ func numChannels(h *Headers) uint64 {
 	return uint64(len(h.Metadata.ExtraChannels) + 3)
 }
 
-// frameColor decodes frame fr, a VarDCT frame or an XYB Modular one, and
-// returns its colour channels at the size at which it codes them, in
-// floating point, filtered by the restoration filters of the frame and
-// before its colour transform, and its extra channels. The LF image of a
-// frame that uses an LF frame is that of lfImages.
+// frameColor decodes frame fr, a VarDCT frame, a Modular frame in XYB or
+// YCbCr or an LF frame, and returns its colour channels at the size of
+// the frame before it is upsampled, in floating point, Cb and Cr of a
+// YCbCr frame upsampled from their chroma subsampling, filtered by the
+// restoration filters of the frame and before its colour transform, and
+// its extra channels. The LF image of a frame that uses an LF frame is
+// that of lfImages.
 func frameColor(codestream []byte, h *Headers, fr *Frame, lfImages *lfImages) ([3]Plane, []Channel, error) {
 	var color [3]Plane
 	lfImage, err := lfImages.of(fr)
@@ -337,14 +339,29 @@ func frameColor(codestream []byte, h *Headers, fr *Frame, lfImages *lfImages) ([
 	if f.ColorTransform == ColorTransformXYB {
 		color = modularXYB(chans, &factors)
 	} else {
-		// An LF frame of an image that is not XYB encoded holds the colour
-		// channels as the render pipeline converts them, the channel of
-		// greyscale in each of the three.
+		// The colour channels of a frame that is not XYB encoded are
+		// converted as the render pipeline converts them, the channel of
+		// greyscale into each of the three (ModularImageToDecodedRect in
+		// libjxl's lib/jxl/dec_modular.cc). Cb and Cr of a YCbCr frame,
+		// coded at their chroma subsampling, are then upsampled before the
+		// restoration filters, as those of a VarDCT frame are (Sneyers et
+		// al. 2025, Section 4.2.3; the chroma upsampling stages that
+		// PassesDecoderState::PreparePipeline in lib/jxl/dec_cache.cc adds
+		// first).
 		r := &renderer{h: h}
+		cs := f.ChromaSubsampling
+		width, height := int(fr.Dimensions.Width), int(fr.Dimensions.Height)
 		for c := range color {
 			src := &chans[min(c, numColor-1)]
-			color[c] = Plane{Width: src.Width, Height: src.Height, Pix: make([]float32, len(src.Pix))}
-			r.toFloat(color[c].Pix, src.Pix, h.Metadata.BitDepth)
+			p := Plane{Width: src.Width, Height: src.Height, Pix: make([]float32, len(src.Pix))}
+			r.toFloat(p.Pix, src.Pix, h.Metadata.BitDepth)
+			if cs.HShift(c) != 0 {
+				p = upsampleChroma(p, true, width)
+			}
+			if cs.VShift(c) != 0 {
+				p = upsampleChroma(p, false, height)
+			}
+			color[c] = p
 		}
 	}
 	for c := range numColor {

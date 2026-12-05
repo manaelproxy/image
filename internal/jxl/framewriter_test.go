@@ -88,3 +88,33 @@ func layers(tb testing.TB, h *Headers, ls ...testLayer) ([]byte, *Headers) {
 	}
 	return in, parsed
 }
+
+// ycbcrFrame returns a codestream of the headers h and of a Modular frame
+// in YCbCr of chroma subsampling cs, of one section, whose stream has the
+// transforms ts and codes the samples of chans, those of each channel
+// after the transforms one after another, coded with predictor 0 so that
+// each residual is a sample, and the headers that ParseHeaders reads of
+// it.
+func ycbcrFrame(tb testing.TB, h *Headers, cs ChromaSubsampling, ts []transform, chans [][]int32) ([]byte, *Headers) {
+	tb.Helper()
+	in := encodeHeaders(h)
+	parsed, err := ParseHeaders(in, 5)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	f := plainFrame(parsed)
+	f.ColorTransform, f.ChromaSubsampling = ColorTransformYCbCr, cs
+	var res []residual
+	for _, c := range chans {
+		res = append(res, residuals(0, c...)...)
+	}
+	var sec bitWriter
+	sec.bool(true)  // default LF dequantisation factors
+	sec.bool(false) // no global tree
+	sec.transformedStream(tb, nil, ts, []testNode{leaf(predictorZero)}, res, f.Width)
+	sec.pad()
+	var w bitWriter
+	w.frameHeader(&f, &parsed.Metadata, parsed.Size)
+	w.toc(uint32(len(sec.b)))
+	return append(append(in, w.b...), sec.b...), parsed
+}

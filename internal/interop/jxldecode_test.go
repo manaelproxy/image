@@ -1392,3 +1392,94 @@ func TestJXLDecodeLayers(t *testing.T) {
 		}
 	}
 }
+
+// jxlYCbCrSamples returns the channels of a frame of header f in YCbCr
+// of an image of headers hd: Cb, Y and Cr at the chroma subsampling of f,
+// and then each extra channel at the size of the frame, of samples that
+// vary with seed. Y takes the lower half of the range of the bit depth,
+// and Cb and Cr its lower quarter, so that R, G and B, which offset Y by
+// half the range, are spread across it and above it.
+func jxlYCbCrSamples(hd *jxl.Headers, f *jxl.FrameHeader, seed int) []jxl.Channel {
+	w, h := int(f.Width), int(f.Height)
+	top := int32(1)<<hd.Metadata.BitDepth.BitsPerSample - 1
+	chans := make([]jxl.Channel, 3+len(hd.Metadata.ExtraChannels))
+	for c := range chans {
+		cw, ch, hi := w, h, top
+		if c < 3 {
+			hs, vs := f.ChromaSubsampling.HShift(c), f.ChromaSubsampling.VShift(c)
+			cw, ch = (w+1<<hs-1)>>hs, (h+1<<vs-1)>>vs
+			hi = top / 4
+			if c == 1 {
+				hi = top / 2
+			}
+		}
+		pix := make([]int32, cw*ch)
+		for i := range pix {
+			x, y := i%cw, i/cw
+			pix[i] = int32((x*(37+c*11)+y*(53+seed*7)+seed*97+c*41)*4099) % (hi + 1)
+		}
+		chans[c] = jxl.Channel{Width: cw, Height: ch, Pix: pix}
+	}
+	return chans
+}
+
+// TestJXLDecodeModularYCbCr decodes lossless Modular frames in YCbCr that
+// jxl.EncodeLayers writes: of 8-bit RGB with alpha at each chroma
+// subsampling, in one group and in several, with the restoration
+// filters, which apply after the chroma is upsampled, and of 8-bit
+// greyscale, which takes R, and 16-bit RGB. jxl.DecodeFloat must decode
+// the samples that djxl decodes, before they are clamped, within 10^-6,
+// which the rounding of float32 and libjxl's fused multiply-adds leave,
+// and jxl.Decode and jpegxl.Decode them rounded and clamped.
+func TestJXLDecodeModularYCbCr(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		w, h    int
+		bits    uint32
+		gray    bool
+		cs      jxl.ChromaSubsampling
+		filters bool
+	}{
+		{"4:4:4", 40, 30, 8, false, jxl.ChromaSubsampling{}, false},
+		{"4:2:0", 41, 31, 8, false, jxl.ChromaSubsampling{0, 1, 0}, false},
+		{"4:2:2", 41, 31, 8, false, jxl.ChromaSubsampling{0, 2, 0}, false},
+		{"4:4:0", 41, 31, 8, false, jxl.ChromaSubsampling{0, 3, 0}, false},
+		{"4:2:0 in groups", 601, 403, 8, false, jxl.ChromaSubsampling{0, 1, 0}, false},
+		{"4:2:2 in groups", 601, 403, 8, false, jxl.ChromaSubsampling{0, 2, 0}, false},
+		{"4:2:0 with restoration filters", 41, 31, 8, false, jxl.ChromaSubsampling{0, 1, 0}, true},
+		{"4:2:0 greyscale", 41, 31, 8, true, jxl.ChromaSubsampling{0, 1, 0}, false},
+		{"4:2:2 16-bit", 41, 31, 16, false, jxl.ChromaSubsampling{0, 2, 0}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hd := jxlEncodeHeaders(tt.w, tt.h, tt.bits, tt.gray, true)
+			f := jxl.LayerHeader(hd)
+			f.ColorTransform, f.ChromaSubsampling = jxl.ColorTransformYCbCr, tt.cs
+			if tt.filters {
+				f.Filter.Gaborish, f.Filter.EPFIterations = true, 2
+			}
+			data, _, err := jxl.EncodeLayers(hd, []jxl.Layer{{Header: f, Channels: jxlYCbCrSamples(hd, &f, 1)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := parseJXL(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fr := p.frames[0].Header; fr.ColorTransform != jxl.ColorTransformYCbCr || fr.ChromaSubsampling != tt.cs {
+				t.Fatalf("frame of colour transform %d and chroma subsampling %v", fr.ColorTransform, fr.ChromaSubsampling)
+			}
+			ref := djxlNPY(t, data)
+			fimg, err := jxl.DecodeFloat(p.codestream, p.headers, p.level)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compareLossy(t, ref, p.headers, fimg, 1e-6)
+			img, err := jxl.Decode(p.codestream, p.headers, p.level)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compareLossy(t, ref, p.headers, img, 1e-6)
+			checkJPEGXLDecode(t, data, p.headers, 1)
+		})
+	}
+}
