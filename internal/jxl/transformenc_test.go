@@ -177,7 +177,7 @@ func TestChooseStream(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			h, chans := corpusImage(t, c, false)
-			w, p := chooseStream(chans, numColorChannels(&h.Metadata), 0, 8)
+			w, p := chooseStream(chans, numColorChannels(&h.Metadata), 0, 8, true)
 			if !check(p.ts) {
 				t.Errorf("transforms %+v", p.ts)
 			}
@@ -198,7 +198,7 @@ func TestChooseStreamChannelPalette(t *testing.T) {
 		ch.Pix[i] = rng.Int32N(17) * 15
 	}
 	chans := []Channel{ch}
-	w, p := chooseStream(chans, 1, 0, 8)
+	w, p := chooseStream(chans, 1, 0, 8, true)
 	if len(p.ts) != 1 || p.ts[0].id != transformPalette || p.ts[0].numC != 1 || p.ts[0].nbColors != 17 {
 		t.Fatalf("transforms %+v", p.ts)
 	}

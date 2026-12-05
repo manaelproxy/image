@@ -34,17 +34,20 @@ import (
 )
 
 // FormatError reports that the input is not a valid JPEG XL file, or
-// for RecompressJPEG not a valid JPEG file, or that Encode was given an
-// image or metadata that JPEG XL cannot hold.
+// for RecompressJPEG not a valid JPEG file, or that Encode or EncodeAll
+// was given an image, an animation or metadata that JPEG XL cannot hold.
+// EncodeAll also returns one for metadata in its Options and a duration
+// that rounds to 0 ms.
 type FormatError string
 
 func (e FormatError) Error() string { return "jpegxl: invalid format: " + string(e) }
 
 // UnsupportedError reports that the input is a valid JPEG XL file that
 // uses a feature outside the package's scope, such as patches, or an
-// animation given to Decode, which DecodeAll decodes, that
-// Encode was given an image or options that the package does not
-// encode, such as an ICC profile with lossy coding, that RecompressJPEG
+// animation given to Decode, which DecodeAll decodes, that Encode or
+// EncodeAll was given an image, an animation or options that the package
+// does not encode, such as an ICC profile with lossy coding or more than
+// 65536 frames, that RecompressJPEG
 // was given a JPEG file that it does not recompress, or that
 // ReconstructJPEG was given a JPEG XL file that holds no JPEG file.
 type UnsupportedError string

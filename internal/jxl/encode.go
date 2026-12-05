@@ -185,15 +185,26 @@ func EncodeLossyImageCodestream(m image.Image, opts *LossyOptions) ([]byte, int,
 	}
 	quality := DefaultQuality
 	if opts != nil {
-		quality = min(max(opts.Quality, 1), 100)
+		quality = opts.Quality
 	}
 	h, chans, err := fromImage(m, nil)
 	if err != nil {
 		return nil, 0, err
 	}
+	return encodeXYBFrames(h, []uint32{0}, func(int) []Channel { return chans }, quality)
+}
+
+// encodeXYBFrames returns a bare codestream of the headers h, set to
+// those of an XYB image, and of a lossy VarDCT frame for each of
+// durations, each shown for its duration in ticks if h describes an
+// animation, the last flagged as the last: frame i codes the channels
+// frame(i) returns, those that fromImage returns of an image of the
+// headers h, at quality, clamped to 1 to 100, as EncodeLossyImage codes
+// them. It returns the level, 5 or 10, that the codestream needs, and
+// the errors of writeVarDCTFrame.
+func encodeXYBFrames(h *Headers, durations []uint32, frame func(i int) []Channel, quality int) ([]byte, int, error) {
 	md := &h.Metadata
 	numColor := numColorChannels(md)
-	rgb := linearRGB(md, chans[:numColor])
 	md.XYBEncoded = true
 	// The LF image is coded in Modular buffers of 16 bits, and the extra
 	// channels need them for 12 bits or fewer, as EncodeModular sets them.
@@ -201,12 +212,115 @@ func EncodeLossyImageCodestream(m image.Image, opts *LossyOptions) ([]byte, int,
 	for _, e := range md.ExtraChannels {
 		md.Modular16BitBuffers = md.Modular16BitBuffers && e.BitDepth.BitsPerSample <= max16BitBufferBits
 	}
-	q, quant := qualityQuantizer(quality)
-	codestream, err := encodeXYBImage(h, &rgb, chans[numColor:], q, quant)
-	if err != nil {
+	q, quant := qualityQuantizer(min(max(quality, 1), 100))
+	var w bitWriter
+	writeXYBHeaders(&w, h)
+	for i, d := range durations {
+		chans := frame(i)
+		rgb := linearRGB(md, chans[:numColor])
+		f := vardctFrameHeader(md, h.Size)
+		f.Duration, f.IsLast = d, i == len(durations)-1
+		if err := writeXYBFrame(&w, h, &f, &rgb, chans[numColor:], q, quant); err != nil {
+			return nil, 0, err
+		}
+	}
+	return w.b, encodedLevel(h), nil
+}
+
+// The ticks per second of the animation header of the animations that
+// EncodeAnimationCodestream writes: the durations of their frames are in
+// milliseconds.
+const (
+	animationTicksPerSecond   = 1000
+	animationTicksDenominator = 1
+)
+
+// AnimationOptions are the options of EncodeAnimationCodestream.
+type AnimationOptions struct {
+	// Lossless codes every frame as a lossless Modular frame, and
+	// Quality is otherwise the quality of the lossy VarDCT frames, from
+	// 1 to 100, as in LossyOptions.
+	Lossless bool
+	Quality  int
+	// NumLoops is the number of times the animation plays, 0 for ever.
+	NumLoops uint32
+	// ICC is the ICC profile of the image, nil or empty for sRGB, which
+	// only Lossless writes.
+	ICC []byte
+}
+
+// EncodeAnimationCodestream returns a bare codestream of an animation of
+// frames, frame i shown for durations[i] milliseconds, and the level, 5 or
+// 10, that it needs, with the options opts, which may be nil for lossy
+// frames at DefaultQuality played for ever. The animation header has
+// 1000 ticks per second, one for each millisecond, and the loop count of
+// opts (Sneyers et al. 2025, Section 3.1.3), and every frame is a frame
+// of the whole image that replaces the one before it, with neither crop
+// nor reference slot, its duration in ticks, and the last flagged as the
+// last (Section 3.2). A duration of 0 makes a frame a layer of the next
+// rather than a frame of its own, which the caller avoids.
+//
+// Every frame has the size of the first, and its bounds are moved to the
+// origin. The image header holds one colour form for all of them, which
+// animationForm chooses as EncodeImage chooses that of one image: in
+// greyscale only when every frame would be, with an alpha channel and in
+// 16 bits when any frame would be, and with an associated alpha channel
+// only when no frame's colour model is one of those that EncodeImage
+// codes with straight colour, whose frames then have the colour of the
+// others divided by alpha as color.NRGBA64Model divides it.
+//
+// With Lossless, each frame is coded as EncodeImageCodestream codes an
+// image, with the ICC profile of opts, but with no RCT in any of its
+// streams, so that no colour transform switches from one frame or group
+// to the next, for the reason PATENTS.md gives. Otherwise each is coded
+// as EncodeLossyImageCodestream codes an image, at the quality of opts.
+//
+// It returns errEmptyImage for no frames, a nil frame or a first frame
+// of no pixels, an error for a number of durations other than that of
+// the frames and for a frame of another size than the first, an
+// UnsupportedError for an ICC profile without Lossless, and the other
+// errors of EncodeImageCodestream and EncodeLossyImageCodestream.
+func EncodeAnimationCodestream(frames []image.Image, durations []uint32, opts *AnimationOptions) ([]byte, int, error) {
+	if opts == nil {
+		opts = &AnimationOptions{Quality: DefaultQuality}
+	}
+	switch {
+	case len(frames) == 0:
+		return nil, 0, errEmptyImage
+	case len(durations) != len(frames):
+		return nil, 0, fmt.Errorf("jxl: %d durations for %d frames", len(durations), len(frames))
+	case len(opts.ICC) != 0 && !opts.Lossless:
+		return nil, 0, UnsupportedError("ICC profile with lossy coding")
+	}
+	var size image.Point
+	for i, m := range frames {
+		if m == nil {
+			return nil, 0, errEmptyImage
+		}
+		switch s := m.Bounds().Size(); {
+		case i == 0:
+			size = s
+		case s != size:
+			return nil, 0, fmt.Errorf("jxl: frame %d of %dx%d, not the size of the first, %dx%d", i, s.X, s.Y, size.X, size.Y)
+		}
+	}
+	if err := checkImageSize(size); err != nil {
 		return nil, 0, err
 	}
-	return codestream, encodedLevel(h), nil
+	form := animationForm(frames, opts.ICC)
+	h := form.headers(size, opts.ICC)
+	h.Metadata.Animation = &AnimationHeader{
+		TicksPerSecondNumerator:   animationTicksPerSecond,
+		TicksPerSecondDenominator: animationTicksDenominator,
+		NumLoops:                  opts.NumLoops,
+	}
+	frame := func(i int) []Channel {
+		return form.channels(frameSamples(frames[i], form.straight), size)
+	}
+	if opts.Lossless {
+		return encodeModularFrames(h, true, durations, frame, encodeOptions{groupShift: -1, noRCT: true})
+	}
+	return encodeXYBFrames(h, durations, frame, opts.Quality)
 }
 
 // RecompressJPEG writes to w the JPEG file j, as jpegdata.Decode parses

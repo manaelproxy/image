@@ -41,28 +41,56 @@ const maxImageSamples = math.MaxInt / 4
 // EncodeImageCodestream describes.
 func fromImage(m image.Image, icc []byte) (*Headers, []Channel, error) {
 	b := m.Bounds()
-	if b.Empty() {
-		return nil, nil, errEmptyImage
-	}
-	width, height := b.Dx(), b.Dy()
-	if w, h := uint64(width), uint64(height); w > level5.maxDimension || h > level5.maxDimension || w*h > level5.maxPixels {
-		return nil, nil, errBeyondLevel5
-	}
-	if 4*uint64(width)*uint64(height) > maxImageSamples {
-		return nil, nil, UnsupportedError("image too large for the address space")
+	if err := checkImageSize(b.Size()); err != nil {
+		return nil, nil, err
 	}
 	s := readSamples(m)
-	n := width * height
-	opaque, gray, deep := true, true, false
-	for i := range n {
-		r, g, bl, a := s.pix[0][i], s.pix[1][i], s.pix[2][i], s.pix[3][i]
-		opaque = opaque && a == 0xffff
-		gray = gray && r == g && g == bl
-		deep = deep || r%0x101 != 0 || g%0x101 != 0 || bl%0x101 != 0 || a%0x101 != 0
+	f := s.form()
+	if len(icc) != 0 {
+		f.gray = grayModel(m.ColorModel())
 	}
+	return f.headers(b.Size(), icc), f.channels(s, b.Size()), nil
+}
 
+// checkImageSize returns errEmptyImage for an image of no pixels, and an
+// UnsupportedError for one beyond the size that level 5 allows or of more
+// samples than maxImageSamples.
+func checkImageSize(size image.Point) error {
+	if size.X <= 0 || size.Y <= 0 {
+		return errEmptyImage
+	}
+	if w, h := uint64(size.X), uint64(size.Y); w > level5.maxDimension || h > level5.maxDimension || w*h > level5.maxPixels {
+		return errBeyondLevel5
+	}
+	if 4*uint64(size.X)*uint64(size.Y) > maxImageSamples {
+		return UnsupportedError("image too large for the address space")
+	}
+	return nil
+}
+
+// grayModel reports whether cm is color.GrayModel or color.Gray16Model,
+// the colour models of the images that are coded as greyscale with an
+// ICC profile.
+func grayModel(cm color.Model) bool {
+	return cm == color.GrayModel || cm == color.Gray16Model
+}
+
+// imageForm is the form in which the encoder codes the samples of an
+// image, or of every frame of an animation, which share the image
+// header: in greyscale or in RGB, with an alpha channel or without, in 8
+// or 16 bits, and with colour not multiplied by alpha, beside an alpha
+// channel that is not associated with it, or multiplied by it, beside
+// one that is.
+type imageForm struct {
+	gray, alpha, deep, straight bool
+}
+
+// headers returns the headers of an image of the given size whose samples
+// are coded in form f, in sRGB, or with the ICC profile icc if it is not
+// empty.
+func (f imageForm) headers(size image.Point, icc []byte) *Headers {
 	h := &Headers{
-		Size: Dimensions{Width: uint32(width), Height: uint32(height)},
+		Size: Dimensions{Width: uint32(size.X), Height: uint32(size.Y)},
 		Metadata: ImageMetadata{
 			Orientation: 1,
 			BitDepth:    BitDepth{BitsPerSample: 8},
@@ -71,37 +99,114 @@ func fromImage(m image.Image, icc []byte) (*Headers, []Channel, error) {
 		},
 	}
 	md := &h.Metadata
-	if deep {
+	if f.deep {
 		md.BitDepth.BitsPerSample = 16
 	}
 	if len(icc) != 0 {
 		md.Color.WantICC = true
 		h.ICC = icc
-		cm := m.ColorModel()
-		gray = cm == color.GrayModel || cm == color.Gray16Model
 	}
-	pix := [][]int32{s.pix[0], s.pix[1], s.pix[2]}
-	if gray {
+	if f.gray {
 		md.Color.ColorSpace = Gray
-		pix = pix[:1]
 	}
-	if !opaque {
+	if f.alpha {
 		e := defaultExtraChannelInfo
 		e.BitDepth = md.BitDepth
-		e.AlphaAssociated = !s.straight
+		e.AlphaAssociated = !f.straight
 		md.ExtraChannels = []ExtraChannelInfo{e}
+	}
+	return h
+}
+
+// channels returns the channels of the samples s of an image of the given
+// size in form f, which their slices become: grey, or red, green and
+// blue, and then alpha if f has it, each divided by 257 unless f is deep.
+// The samples of a greyscale form are those of red, and of a form
+// without alpha those of opaque pixels.
+func (f imageForm) channels(s *samples, size image.Point) []Channel {
+	pix := [][]int32{s.pix[0], s.pix[1], s.pix[2]}
+	if f.gray {
+		pix = pix[:1]
+	}
+	if f.alpha {
 		pix = append(pix, s.pix[3])
 	}
 	chans := make([]Channel, len(pix))
 	for i, p := range pix {
-		if !deep {
+		if !f.deep {
 			for j, v := range p {
 				p[j] = v / 0x101
 			}
 		}
-		chans[i] = Channel{Width: width, Height: height, Pix: p}
+		chans[i] = Channel{Width: size.X, Height: size.Y, Pix: p}
 	}
-	return h, chans, nil
+	return chans
+}
+
+// form returns the form in which the samples s are coded: in greyscale
+// when the red, green and blue of every pixel are equal, with an alpha
+// channel when a pixel is not opaque, in 16 bits when a sample is not an
+// 8-bit value multiplied by 257, and with the colour straight as s holds
+// it.
+func (s *samples) form() imageForm {
+	opaque, gray, deep := true, true, false
+	for i := range s.pix[0] {
+		r, g, bl, a := s.pix[0][i], s.pix[1][i], s.pix[2][i], s.pix[3][i]
+		opaque = opaque && a == 0xffff
+		gray = gray && r == g && g == bl
+		deep = deep || r%0x101 != 0 || g%0x101 != 0 || bl%0x101 != 0 || a%0x101 != 0
+	}
+	return imageForm{gray: gray, alpha: !opaque, deep: deep, straight: s.straight}
+}
+
+// animationForm returns the form in which every frame of an animation of
+// frames, which are not empty, is coded, with the ICC profile icc if it
+// is not empty: in greyscale only when every frame would be, by its
+// pixels or, with a profile, by its colour model, with an alpha channel
+// or in 16 bits when any frame would be, and with the colour straight
+// when any frame holds it so, frameSamples then dividing the colour of
+// the others by alpha. Each frame is read once and its samples dropped.
+func animationForm(frames []image.Image, icc []byte) imageForm {
+	f := imageForm{gray: true}
+	for _, m := range frames {
+		f.straight = f.straight || straightAlpha(m.ColorModel())
+	}
+	for _, m := range frames {
+		g := frameSamples(m, f.straight).form()
+		if len(icc) != 0 {
+			g.gray = grayModel(m.ColorModel())
+		}
+		f.gray = f.gray && g.gray
+		f.alpha = f.alpha || g.alpha
+		f.deep = f.deep || g.deep
+	}
+	return f
+}
+
+// frameSamples returns the samples of m, as readSamples reads them, with
+// the colour divided by alpha, as color.NRGBA64Model divides it, if
+// straight is set and m multiplies its colour by alpha.
+func frameSamples(m image.Image, straight bool) *samples {
+	s := readSamples(m)
+	if !straight || s.straight {
+		return s
+	}
+	s.straight = true
+	r, g, b, a := s.pix[0], s.pix[1], s.pix[2], s.pix[3]
+	for i, av := range a {
+		switch av {
+		case 0xffff:
+		case 0:
+			r[i], g[i], b[i] = 0, 0, 0
+		default:
+			// The conversion of color.NRGBA64Model, which keeps the low
+			// 16 bits of a colour larger than its alpha.
+			r[i] = int32(uint16(uint32(r[i]) * 0xffff / uint32(av)))
+			g[i] = int32(uint16(uint32(g[i]) * 0xffff / uint32(av)))
+			b[i] = int32(uint16(uint32(b[i]) * 0xffff / uint32(av)))
+		}
+	}
+	return s
 }
 
 // samples are the red, green, blue and alpha of the pixels of an image,

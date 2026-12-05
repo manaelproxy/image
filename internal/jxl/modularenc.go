@@ -56,8 +56,8 @@ const max16BitBufferBits = 12
 // level 5.
 var errBeyondLevel5 = UnsupportedError("encoding an image beyond the size that level 5 allows")
 
-// encodeOptions are the choices of the encoder that tests make in its
-// place.
+// encodeOptions are the choices of the encoder that tests and the
+// encoder of animations make in its place.
 type encodeOptions struct {
 	// groupShift is the GroupSizeShift of the frame, or negative for
 	// that of chooseGroupShift.
@@ -66,15 +66,25 @@ type encodeOptions struct {
 	// a stream can use it, whether or not its sections are smaller with
 	// it.
 	preferGlobal bool
+	// noRCT leaves every stream without an RCT, as the frames of an
+	// animation are coded, for the reason PATENTS.md gives.
+	noRCT bool
 }
 
 // encodeModular is EncodeModular with the choices of opts.
 func encodeModular(h *Headers, chans []Channel, opts encodeOptions) ([]byte, int, error) {
-	out, parsed, level, err := encodeModularHeaders(h, false)
-	if err != nil {
-		return nil, 0, err
-	}
-	shapes, err := frameChannels(parsed, chans)
+	return encodeModularFrames(h, false, []uint32{0}, func(int) []Channel { return chans }, opts)
+}
+
+// encodeModularFrames returns a codestream of the headers h and of a
+// lossless Modular frame for each of durations, each shown for its
+// duration in ticks if h describes an animation, which it may only if
+// anim is set, the last flagged as the last, and the level that the
+// codestream needs: frame i codes the channels frame(i) returns, as
+// EncodeModular codes those of its one frame with the choices of opts.
+// It returns the errors of EncodeModular.
+func encodeModularFrames(h *Headers, anim bool, durations []uint32, frame func(i int) []Channel, opts encodeOptions) ([]byte, int, error) {
+	out, parsed, level, err := encodeModularHeaders(h, anim)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -82,10 +92,16 @@ func encodeModular(h *Headers, chans []Channel, opts encodeOptions) ([]byte, int
 	if opts.groupShift < 0 {
 		shift = chooseGroupShift(parsed.Size)
 	}
-	f := losslessFrameHeader(&parsed.Metadata, parsed.Size, shift)
-	out, err = appendModularFrame(out, parsed, &f, shapes, opts)
-	if err != nil {
-		return nil, 0, err
+	for i, d := range durations {
+		shapes, err := frameChannels(parsed, frame(i))
+		if err != nil {
+			return nil, 0, err
+		}
+		f := losslessFrameHeader(&parsed.Metadata, parsed.Size, shift)
+		f.Duration, f.IsLast = d, i == len(durations)-1
+		if out, err = appendModularFrame(out, parsed, &f, shapes, opts); err != nil {
+			return nil, 0, err
+		}
 	}
 	return out, level, nil
 }
@@ -146,12 +162,12 @@ func appendModularFrame(out []byte, h *Headers, f *FrameHeader, shapes []Channel
 		var sec bitWriter
 		sec.bool(true)
 		sec.bool(false)
-		stream, _ := chooseStream(shapes, numColor, 0, bits)
+		stream, _ := chooseStream(shapes, numColor, 0, bits, !opts.noRCT)
 		sec.append(stream)
 		sec.pad()
 		sections = [][]byte{sec.b}
 	} else {
-		e := &groupEncoder{chans: shapes, numColor: numColor, bits: bits, preferGlobal: opts.preferGlobal}
+		e := &groupEncoder{chans: shapes, numColor: numColor, bits: bits, preferGlobal: opts.preferGlobal, noRCT: opts.noRCT}
 		sections = e.encode(&d)
 	}
 	sizes := make([]uint32, len(sections))

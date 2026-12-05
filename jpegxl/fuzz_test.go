@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jpegdata"
@@ -562,6 +563,130 @@ func FuzzEncode(f *testing.F) {
 					}
 				} else if fmt.Sprint(rgba(want)) != fmt.Sprint(rgba(have)) {
 					t.Fatalf("pixel (%d, %d) is %v, want %v", x, y, have, want)
+				}
+			}
+		}
+	})
+}
+
+// FuzzEncodeAll checks that EncodeAll writes an animation of one to three
+// frames, each of the image type that a byte of kinds selects for
+// fuzzImage, of one size and bounds that differ, from samples of pix
+// rotated for each frame, with any loop count and durations, losslessly
+// or lossily, or returns the FormatError that it documents for a duration
+// that rounds to 0 ms, and that DecodeAll returns the frames in the colour
+// model that the frames choose together, with their durations rounded to
+// the millisecond and the loop count: the pixels of a lossless file
+// exactly, the colour divided by alpha when a frame has straight colour,
+// and the alpha of a lossy one exactly.
+func FuzzEncodeAll(f *testing.F) {
+	f.Add([]byte{0}, uint8(7), uint16(1000), uint16(0), uint8(75), false, []byte{1, 2, 3})
+	f.Add([]byte{2, 3}, uint8(5), uint16(40), uint16(3), uint8(90), true, bytes.Repeat([]byte{9, 200, 31, 0, 255, 77}, 20))
+	f.Add([]byte{0, 1, 2}, uint8(9), uint16(1), uint16(1), uint8(30), true, bytes.Repeat([]byte{255, 3, 128, 64, 0, 251}, 20))
+	f.Add([]byte{3, 0x82}, uint8(4), uint16(2000), uint16(65535), uint8(100), false, bytes.Repeat([]byte{255, 3, 128, 64, 0, 251}, 20))
+	f.Add([]byte{6, 10, 11}, uint8(6), uint16(499), uint16(2), uint8(50), true, bytes.Repeat([]byte{1, 2, 3, 4, 5}, 30))
+	f.Add([]byte{4, 5}, uint8(3), uint16(0), uint16(0), uint8(10), false, []byte{7, 7, 7, 7})
+	f.Fuzz(func(t *testing.T, kinds []byte, width uint8, durationUS, loops uint16, quality uint8, lossless bool, pix []byte) {
+		w := int(width)%24 + 1
+		n := min(max(len(kinds), 1), 3)
+		height := max(1, min(len(pix)/(8*w), 24))
+		a := &Animation{LoopCount: int(loops)}
+		straight, zero := false, false
+		for i := range n {
+			var kind uint8
+			if i < len(kinds) {
+				kind = kinds[i]
+			}
+			// Each frame takes as many samples as its type needs for the
+			// common height.
+			var p []byte
+			if len(pix) != 0 {
+				for len(p) < 8*w*height {
+					p = append(p, pix[(len(p)+i)%len(pix)])
+				}
+				bpp := []int{1, 2, 4, 8, 4, 8, 1, 3, 4, 1, 2, 4}[(kind&0x7f)%fuzzKinds]
+				p = p[:bpp*w*height]
+			}
+			m := fuzzImage(kind, w, i-1, 1-i, p)
+			if m.Bounds().Dy() != height {
+				t.Fatalf("frame %d of height %d, want %d", i, m.Bounds().Dy(), height)
+			}
+			d := time.Duration(durationUS) * time.Microsecond * time.Duration(i+1)
+			zero = zero || d < time.Millisecond/2
+			a.Frames = append(a.Frames, Frame{Image: m, Duration: d})
+			straight = straight || isStraight(m)
+		}
+		var buf bytes.Buffer
+		err := EncodeAll(&buf, a, &Options{Quality: int(quality), Lossless: lossless})
+		if zero {
+			if _, ok := err.(FormatError); !ok {
+				t.Fatalf("EncodeAll returned %v for a duration that rounds to 0 ms", err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("EncodeAll: %v", err)
+		}
+		// The samples of each frame in 16 bits, as EncodeAll codes them,
+		// and the colour form of the frames together.
+		samples := func(c color.Color) [4]uint32 {
+			if straight {
+				n := nrgba64(c)
+				return [4]uint32{uint32(n.R), uint32(n.G), uint32(n.B), uint32(n.A)}
+			}
+			return rgba(c)
+		}
+		gray, alpha, deep := true, false, false
+		for _, fr := range a.Frames {
+			b := fr.Image.Bounds()
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					s := samples(fr.Image.At(x, y))
+					gray = gray && s[0] == s[1] && s[1] == s[2]
+					alpha = alpha || s[3] != 0xffff
+					for _, v := range s {
+						deep = deep || v%0x101 != 0
+					}
+				}
+			}
+		}
+		var model color.Model
+		switch {
+		case gray && !alpha && deep:
+			model = color.Gray16Model
+		case gray && !alpha:
+			model = color.GrayModel
+		case (!alpha || !straight) && deep:
+			model = color.RGBA64Model
+		case !alpha || !straight:
+			model = color.RGBAModel
+		case deep:
+			model = color.NRGBA64Model
+		default:
+			model = color.NRGBAModel
+		}
+		got, err := DecodeAll(&buf)
+		if err != nil {
+			t.Fatalf("DecodeAll: %v", err)
+		}
+		if got.LoopCount != a.LoopCount || len(got.Frames) != n || got.Config != (image.Config{ColorModel: model, Width: w, Height: height}) {
+			t.Fatalf("%d frames of %+v played %d times, want %d of %v, %dx%d, played %d times", len(got.Frames), got.Config, got.LoopCount, n, model, w, height, a.LoopCount)
+		}
+		for i, fr := range got.Frames {
+			if want := a.Frames[i].Duration.Round(time.Millisecond); fr.Duration != want {
+				t.Errorf("frame %d of duration %v, want %v", i, fr.Duration, want)
+			}
+			m := a.Frames[i].Image
+			b := m.Bounds()
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					want, have := samples(m.At(x, y)), samples(fr.Image.At(x-b.Min.X, y-b.Min.Y))
+					if !lossless {
+						want, have = [4]uint32{3: want[3]}, [4]uint32{3: have[3]}
+					}
+					if want != have {
+						t.Fatalf("frame %d: pixel (%d, %d) is %v, want %v", i, x, y, have, want)
+					}
 				}
 			}
 		}

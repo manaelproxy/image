@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/jpeg"
 	"io"
 	"math"
@@ -33,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jpegdata"
@@ -412,6 +414,331 @@ func TestEncodeICCGray(t *testing.T) {
 		}
 		if cs := h.Metadata.Color.ColorSpace; cs != c.want || !h.Metadata.Color.WantICC {
 			t.Errorf("%T coded in colour space %d, want %d with an ICC profile", c.m, cs, c.want)
+		}
+	}
+}
+
+// sequenceAnimation returns the canvases of the corpus sequence s as an
+// Animation, each frame converted by frame, of the duration of its frame
+// in s, 1 ms for one of 0, which EncodeAll rejects.
+func sequenceAnimation(s *imagetest.Sequence, frame func(i int, m *image.NRGBA) image.Image, loops int) *Animation {
+	a := &Animation{LoopCount: loops}
+	for i, c := range s.Canvases() {
+		d := time.Duration(max(s.Frames[i].DurationMS, 1)) * time.Millisecond
+		a.Frames = append(a.Frames, Frame{Image: frame(i, c), Duration: d})
+	}
+	return a
+}
+
+// convertImage returns m converted to an image of the type of n.
+func convertImage(m image.Image, n draw.Image) image.Image {
+	draw.Draw(n, n.Bounds(), m, m.Bounds().Min, draw.Src)
+	return n
+}
+
+// encodeAllVariants are the frames that the tests of EncodeAll make of
+// the canvases of the corpus sequences, of each colour form that it
+// chooses between, and the colour model of the frames that DecodeAll
+// returns for them, which the frames choose together.
+var encodeAllVariants = []struct {
+	name  string
+	frame func(i int, m *image.NRGBA) image.Image
+	model color.Model
+}{
+	{"nrgba", func(_ int, m *image.NRGBA) image.Image { return m }, color.NRGBAModel},
+	{"rgba", func(_ int, m *image.NRGBA) image.Image {
+		return convertImage(m, image.NewRGBA(m.Rect))
+	}, color.RGBAModel},
+	{"gray", func(_ int, m *image.NRGBA) image.Image {
+		return convertImage(m, image.NewGray(m.Rect))
+	}, color.GrayModel},
+	// A grey frame among frames in colour, of 16 bits and with alpha,
+	// whose bounds do not start at the origin.
+	{"mixed", func(i int, m *image.NRGBA) image.Image {
+		switch i % 3 {
+		case 0:
+			return convertImage(m, image.NewGray(m.Rect))
+		case 1:
+			return imagetest.Deep(m)
+		}
+		return m.SubImage(m.Rect).(*image.NRGBA)
+	}, color.NRGBA64Model},
+	// Opaque frames of colour multiplied by alpha with a frame of straight
+	// colour, which needs no alpha channel.
+	{"opaque", func(i int, m *image.NRGBA) image.Image {
+		o := image.NewNRGBA(m.Rect)
+		for j := range o.Pix {
+			o.Pix[j] = m.Pix[j]
+			if j%4 == 3 {
+				o.Pix[j] = 0xff
+			}
+		}
+		if i%2 == 0 {
+			return convertImage(o, image.NewRGBA(m.Rect))
+		}
+		return o
+	}, color.RGBAModel},
+}
+
+// TestEncodeAllLossless writes the canvases of each sequence of the corpus
+// with EncodeAll losslessly, as each variant of encodeAllVariants, played
+// once, without end and three times, and checks that DecodeAll returns
+// every frame of the image size with its pixels exactly, in the colour
+// model of the variant, the colour of transparent pixels included when
+// the colour is straight, of its duration, and the loop count.
+func TestEncodeAllLossless(t *testing.T) {
+	for _, s := range imagetest.Sequences() {
+		for k, v := range encodeAllVariants {
+			loops := []int{1, 0, 3}[k%3]
+			t.Run(s.Name+"/"+v.name, func(t *testing.T) {
+				t.Parallel()
+				a := sequenceAnimation(&s, v.frame, loops)
+				var buf bytes.Buffer
+				if err := EncodeAll(&buf, a, &Options{Lossless: true}); err != nil {
+					t.Fatal(err)
+				}
+				got, err := DecodeAll(bytes.NewReader(buf.Bytes()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.LoopCount != loops || len(got.Frames) != len(a.Frames) {
+					t.Fatalf("%d frames played %d times, want %d played %d times", len(got.Frames), got.LoopCount, len(a.Frames), loops)
+				}
+				if want := (image.Config{ColorModel: v.model, Width: s.Width, Height: s.Height}); got.Config != want {
+					t.Errorf("Config %+v, want %+v", got.Config, want)
+				}
+				straight := v.model == color.NRGBAModel || v.model == color.NRGBA64Model
+				for i, f := range got.Frames {
+					if f.Duration != a.Frames[i].Duration {
+						t.Errorf("frame %d of duration %v, want %v", i, f.Duration, a.Frames[i].Duration)
+					}
+					if f.Image.ColorModel() != v.model {
+						t.Errorf("frame %d of colour model %v, want %v", i, f.Image.ColorModel(), v.model)
+					}
+					m := a.Frames[i].Image
+					b := m.Bounds()
+					for y := b.Min.Y; y < b.Max.Y; y++ {
+						for x := b.Min.X; x < b.Max.X; x++ {
+							want, g := m.At(x, y), f.Image.At(x-b.Min.X, y-b.Min.Y)
+							if straight {
+								if w, g := nrgba64(want), nrgba64(g); w != g {
+									t.Fatalf("frame %d: pixel (%d, %d) is %v, want %v", i, x, y, g, w)
+								}
+								continue
+							}
+							r0, g0, b0, a0 := want.RGBA()
+							r1, g1, b1, a1 := g.RGBA()
+							if [4]uint32{r0, g0, b0, a0} != [4]uint32{r1, g1, b1, a1} {
+								t.Fatalf("frame %d: pixel (%d, %d) is %v, want %v", i, x, y, g, want)
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestEncodeAllLossy writes the canvases of each sequence of the corpus
+// with EncodeAll at quality 90, as each variant of encodeAllVariants, and
+// checks that DecodeAll returns every frame in the colour model of the
+// variant, of its duration, with its alpha exactly and a PSNR of at
+// least 25 dB against the frame, and the loop count.
+func TestEncodeAllLossy(t *testing.T) {
+	for _, s := range imagetest.Sequences() {
+		for _, v := range encodeAllVariants {
+			t.Run(s.Name+"/"+v.name, func(t *testing.T) {
+				t.Parallel()
+				a := sequenceAnimation(&s, v.frame, 2)
+				var buf bytes.Buffer
+				if err := EncodeAll(&buf, a, &Options{Quality: 90}); err != nil {
+					t.Fatal(err)
+				}
+				got, err := DecodeAll(bytes.NewReader(buf.Bytes()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.LoopCount != 2 || len(got.Frames) != len(a.Frames) {
+					t.Fatalf("%d frames played %d times, want %d played twice", len(got.Frames), got.LoopCount, len(a.Frames))
+				}
+				for i, f := range got.Frames {
+					if f.Duration != a.Frames[i].Duration {
+						t.Errorf("frame %d of duration %v, want %v", i, f.Duration, a.Frames[i].Duration)
+					}
+					if f.Image.ColorModel() != v.model {
+						t.Errorf("frame %d of colour model %v, want %v", i, f.Image.ColorModel(), v.model)
+					}
+					m := a.Frames[i].Image
+					b := m.Bounds()
+					for y := b.Min.Y; y < b.Max.Y; y++ {
+						for x := b.Min.X; x < b.Max.X; x++ {
+							_, _, _, a0 := m.At(x, y).RGBA()
+							_, _, _, a1 := f.Image.At(x-b.Min.X, y-b.Min.Y).RGBA()
+							if a0 != a1 {
+								t.Fatalf("frame %d: alpha %d at (%d, %d), want %d", i, a1, x, y, a0)
+							}
+						}
+					}
+					if psnr, err := imagetest.PSNR(m, f.Image); err != nil || psnr < 25 {
+						t.Errorf("frame %d: PSNR %.1f dB, %v", i, psnr, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestEncodeAllDurations checks that EncodeAll rounds each duration to the
+// nearest millisecond, which DecodeAll returns, and writes the largest
+// duration and loop count that the codestream holds.
+func TestEncodeAllDurations(t *testing.T) {
+	m := image.NewGray(image.Rect(0, 0, 3, 2))
+	durations := []time.Duration{
+		time.Millisecond / 2, 1499999 * time.Nanosecond, 1500 * time.Microsecond,
+		time.Hour, math.MaxUint32*time.Millisecond + time.Millisecond/2 - 1,
+	}
+	// The largest loop count that both JPEG XL and int hold.
+	a := &Animation{LoopCount: int(min(uint64(math.MaxUint32), uint64(math.MaxInt)))}
+	for _, d := range durations {
+		a.Frames = append(a.Frames, Frame{Image: m, Duration: d})
+	}
+	var buf bytes.Buffer
+	if err := EncodeAll(&buf, a, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeAll(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LoopCount != a.LoopCount {
+		t.Errorf("LoopCount %d, want %d", got.LoopCount, a.LoopCount)
+	}
+	want := []time.Duration{time.Millisecond, time.Millisecond, 2 * time.Millisecond, time.Hour, math.MaxUint32 * time.Millisecond}
+	var gotDurations []time.Duration
+	for _, f := range got.Frames {
+		gotDurations = append(gotDurations, f.Duration)
+	}
+	if !slices.Equal(gotDurations, want) {
+		t.Errorf("durations %v, want %v", gotDurations, want)
+	}
+}
+
+// TestEncodeAllMetadata checks that EncodeAll writes the ICC profile, Exif
+// and XMP of the Animation as Encode writes those of Options, which
+// DecodeAll returns, and the file of each as Encode writes it.
+func TestEncodeAllMetadata(t *testing.T) {
+	m8 := image.NewNRGBA(image.Rect(0, 0, 5, 4))
+	m16 := image.NewNRGBA64(m8.Rect)
+	for i := range m8.Pix {
+		m8.Pix[i] = uint8(i * 11)
+	}
+	for i := range m16.Pix {
+		m16.Pix[i] = uint8(i * 11)
+	}
+	exif, xmp, icc := []byte("MM\x00*exif"), []byte("<x:xmpmeta/>"), []byte("an ICC profile")
+	for _, c := range []struct {
+		name           string
+		m              image.Image
+		lossless       bool
+		icc, exif, xmp []byte
+		kind           jxlcontainer.Kind
+		level          int
+	}{
+		{"bare", m8, false, nil, nil, nil, jxlcontainer.Naked, 5},
+		{"icc", m8, true, icc, nil, nil, jxlcontainer.Naked, 5},
+		{"exif-xmp", m8, false, nil, exif, xmp, jxlcontainer.Boxed, 5},
+		{"level-10-icc-exif", m16, true, icc, exif, nil, jxlcontainer.Boxed, 10},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := &Animation{Frames: []Frame{{Image: c.m, Duration: time.Second}, {Image: m8, Duration: time.Second}}, ICCProfile: c.icc, Exif: c.exif, XMP: c.xmp}
+			var buf bytes.Buffer
+			if err := EncodeAll(&buf, a, &Options{Lossless: c.lossless}); err != nil {
+				t.Fatal(err)
+			}
+			z, err := jxlcontainer.NewReader(bytes.NewReader(buf.Bytes()), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadAll(z); err != nil {
+				t.Fatal(err)
+			}
+			if z.Kind() != c.kind || z.Level() != c.level {
+				t.Errorf("kind %v and level %d, want %v and %d", z.Kind(), z.Level(), c.kind, c.level)
+			}
+			got, err := DecodeAll(bytes.NewReader(buf.Bytes()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.ICCProfile, c.icc) || !bytes.Equal(got.Exif, c.exif) || !bytes.Equal(got.XMP, c.xmp) {
+				t.Errorf("DecodeAll returned ICC %q, Exif %q and XMP %q", got.ICCProfile, got.Exif, got.XMP)
+			}
+		})
+	}
+}
+
+// TestEncodeAllErrors checks the errors that EncodeAll returns before it
+// writes anything.
+func TestEncodeAllErrors(t *testing.T) {
+	small := image.NewGray(image.Rect(0, 0, 2, 2))
+	frames := func(fs ...Frame) *Animation { return &Animation{Frames: fs} }
+	f := Frame{Image: small, Duration: time.Second}
+	type errorCase struct {
+		name string
+		a    *Animation
+		o    *Options
+		want error
+	}
+	cases := []errorCase{
+		{"nil", nil, nil, FormatError("nil animation")},
+		{"no-frames", &Animation{}, nil, FormatError("animation without frames")},
+		{"nil-image", frames(f, Frame{Duration: time.Second}), nil, FormatError("frame 1: nil image")},
+		{"empty", frames(Frame{Image: image.NewRGBA(image.Rect(3, 3, 3, 9)), Duration: time.Second}), nil, FormatError("frame 0 of no pixels")},
+		{"size", frames(f, Frame{Image: image.NewGray(image.Rect(1, 1, 3, 4)), Duration: time.Second}), nil, FormatError("frame 1 of 2x3, not the size of the first frame, 2x2")},
+		{"wide", frames(Frame{Image: hugeImage{image.Rect(0, 0, maxDimension+1, 1)}, Duration: time.Second}), nil, UnsupportedError("frame size 262145x1 beyond the size that level 5 allows")},
+		{"pixels", frames(Frame{Image: hugeImage{image.Rect(0, 0, maxDimension, maxPixels/maxDimension+1)}, Duration: time.Second}), nil, UnsupportedError("frame size 262144x1025 beyond the size that level 5 allows")},
+		{"negative-duration", frames(f, Frame{Image: small, Duration: -time.Millisecond}), nil, FormatError("frame 1: negative duration -1ms")},
+		{"zero-duration", frames(Frame{Image: small}), nil, FormatError("frame 0: duration 0s rounds to 0 ms")},
+		{"rounds-to-zero", frames(Frame{Image: small, Duration: time.Millisecond/2 - 1}), nil, FormatError("frame 0: duration 499.999µs rounds to 0 ms")},
+		{"long-duration", frames(Frame{Image: small, Duration: math.MaxUint32*time.Millisecond + time.Millisecond/2}), nil, FormatError("frame 0: duration 1193h2m47.2955s is more than 4294967295 ms")},
+		{"negative-loops", &Animation{Frames: []Frame{f}, LoopCount: -1}, nil, FormatError("loop count -1 outside 0 to 4294967295")},
+		{"options-icc", frames(f), &Options{Lossless: true, ICCProfile: []byte("profile")}, FormatError("metadata in the Options of EncodeAll, which writes that of the Animation")},
+		{"options-exif", frames(f), &Options{Exif: []byte("MM\x00*")}, FormatError("metadata in the Options of EncodeAll, which writes that of the Animation")},
+		{"options-xmp", frames(f), &Options{XMP: []byte("<x/>")}, FormatError("metadata in the Options of EncodeAll, which writes that of the Animation")},
+		{"exif-identifier", &Animation{Frames: []Frame{f}, Exif: []byte("Exif\x00\x00MM\x00*")}, nil, FormatError("Exif does not start with a byte-order mark, II*\\x00 or MM\\x00*")},
+		{"icc-lossy", &Animation{Frames: []Frame{f}, ICCProfile: []byte("profile")}, nil, UnsupportedError("ICC profile with lossy coding, which converts the colour to XYB")},
+		{"icc-large", &Animation{Frames: []Frame{f}, ICCProfile: make([]byte, maxMetadataSize+1)}, &Options{Lossless: true}, UnsupportedError("ICC profile of 16777217 bytes, more than 16 MiB")},
+		{"xmp-large", &Animation{Frames: []Frame{f}, XMP: make([]byte, maxMetadataSize+1)}, nil, UnsupportedError("XMP of 16777217 bytes, more than 16 MiB")},
+		{"frames", &Animation{Frames: make([]Frame, maxEncodedFrames+1)}, nil, UnsupportedError("animation of more than 65536 frames")},
+	}
+	if strconv.IntSize == 64 {
+		// A variable, since the constant overflows int where it is 32 bits.
+		loops := uint64(math.MaxUint32) + 1
+		cases = append(cases, errorCase{"large-loops", &Animation{Frames: []Frame{f}, LoopCount: int(loops)}, nil, FormatError("loop count 4294967296 outside 0 to 4294967295")})
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var w countWriter
+			if err := EncodeAll(&w, c.a, c.o); err != c.want {
+				t.Errorf("EncodeAll: %v, want %v", err, c.want)
+			}
+			if w.written != 0 {
+				t.Errorf("EncodeAll wrote %d bytes", w.written)
+			}
+		})
+	}
+}
+
+// TestEncodeAllWriterError checks that EncodeAll returns an error of the
+// writer as it is, for a bare codestream and a container.
+func TestEncodeAllWriterError(t *testing.T) {
+	want := errors.New("writer error")
+	m := image.NewGray(image.Rect(0, 0, 4, 4))
+	for _, xmp := range [][]byte{nil, []byte("<x/>")} {
+		a := &Animation{Frames: []Frame{{Image: m, Duration: time.Second}, {Image: m, Duration: time.Second}}, XMP: xmp}
+		for _, n := range []int{0, 10} {
+			if err := EncodeAll(&countWriter{n: n, err: want}, a, nil); err != want {
+				t.Errorf("EncodeAll with XMP %q after %d bytes: %v", xmp, n, err)
+			}
 		}
 	}
 }

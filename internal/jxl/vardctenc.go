@@ -44,11 +44,11 @@ import (
 // permutes the coefficient orders, hfglobalenc.go HfGlobal and the
 // groups, and the Modular encoder the extra channels.
 
-// writeVarDCTFrame writes the only frame of an XYB image of metadata m and
-// the given size, whose X, Y and B are xyb, of size.Width × size.Height
-// samples each, and whose extra channels, of the size of the image, are
-// extra: the header of vardctFrameHeader, its table of contents and the
-// sections of encodeLF and encodeHF, of the varblocks that quantizeHF
+// writeVarDCTFrame writes a frame of header f, which vardctFrameHeader
+// returns, of an XYB image of metadata m and the given size, whose X, Y
+// and B are xyb, of size.Width × size.Height samples each, and whose
+// extra channels, of the size of the image, are extra: the header, its
+// table of contents and the sections of encodeLF and encodeHF, of the varblocks that quantizeHF
 // chooses and quantises, quantised with q and with quantisation quant
 // for every varblock, with the Modular streams of encodeExtraChannels
 // written where each section codes them. A frame of one section holds
@@ -57,14 +57,13 @@ import (
 // checkQuantization rejects, the errors of quantizeHF, encodeLF and
 // encodeHF, and an error for a section too large for the table of
 // contents, having written nothing.
-func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]Plane, extra []Channel, q quantizer, quant int32) error {
+func writeVarDCTFrame(w *bitWriter, f *FrameHeader, m *ImageMetadata, size Dimensions, xyb *[3]Plane, extra []Channel, q quantizer, quant int32) error {
 	if err := checkQuantization(q, quant); err != nil {
 		return err
 	}
-	f := vardctFrameHeader(m, size)
 	d := f.dimensions()
 	var tables [numQuantTables]quantEncoding // the defaults
-	qf, err := quantizeHF(xyb, &d, frameDequantizer(&f, q, &tables), q.lfSteps(&defaultLFFactors), quant)
+	qf, err := quantizeHF(xyb, &d, frameDequantizer(f, q, &tables), q.lfSteps(&defaultLFFactors), quant)
 	if err != nil {
 		return err
 	}
@@ -89,7 +88,7 @@ func writeVarDCTFrame(w *bitWriter, m *ImageMetadata, size Dimensions, xyb *[3]P
 			sections[i].append(s)
 		}
 	}
-	return writeFrameSections(w, &f, m, size, sections)
+	return writeFrameSections(w, f, m, size, sections)
 }
 
 // writeFrameSections writes the frame of header f, of an image of
@@ -147,18 +146,19 @@ func encodeExtraChannels(extra []Channel, d *FrameDimensions, bits uint32) (*bit
 	global := new(bitWriter)
 	global.bool(false) // no global tree
 	if len(extra) != 0 {
-		stream, _ := chooseStream(extra, 0, 0, bits)
+		stream, _ := chooseStream(extra, 0, 0, bits, false)
 		global.append(stream)
 	}
 	return global, nil
 }
 
 // vardctFrameHeader returns the header of the only frame of an XYB image
-// of metadata m and the given size: a VarDCT frame of one pass, groups of
-// 256 and the default X and B quantisation scales, 3 and 2, that
-// replaces the canvas and is the last, with neither restoration filter
-// and the adaptive smoothing of its LF image left on, as a decoder
-// applies it by default.
+// of metadata m and the given size, or of a frame of an animation once
+// its duration is set and, but for the last, IsLast is cleared: a
+// VarDCT frame of one pass, groups of 256 and the default X and B
+// quantisation scales, 3 and 2, that replaces the canvas and is the
+// last, with neither restoration filter and the adaptive smoothing of
+// its LF image left on, as a decoder applies it by default.
 func vardctFrameHeader(m *ImageMetadata, size Dimensions) FrameHeader {
 	f := losslessFrameHeader(m, size, 1)
 	f.Encoding = VarDCT
@@ -171,27 +171,45 @@ func vardctFrameHeader(m *ImageMetadata, size Dimensions) FrameHeader {
 const maxGlobalScale = 8193 + 1<<16 - 1
 
 // encodeXYBImage returns a bare codestream of the headers h of an XYB
-// image and its only frame, which writeVarDCTFrame writes from the linear
-// R, G and B rgb, of the size of the image each and with 1 the white of
-// its intensity target, converted to XYB in place, and from its extra
-// channels extra, with the quantiser q and quantisation quant: the
-// signature, the size, the metadata and the default inverse XYB
-// transform, as ParseHeaders reads them (Sneyers et al. 2025, Section
-// 3.1). It returns the errors of writeVarDCTFrame.
+// image and its only frame, which writeXYBFrame writes from the linear R,
+// G and B rgb, of the size of the image each and with 1 the white of its
+// intensity target, converted to XYB in place, and from its extra
+// channels extra, with the quantiser q and quantisation quant, after the
+// headers that writeXYBHeaders writes. It returns the errors of
+// writeVarDCTFrame.
 func encodeXYBImage(h *Headers, rgb *[3]Plane, extra []Channel, q quantizer, quant int32) ([]byte, error) {
-	m := &h.Metadata
-	linearToXYB(rgb, m.ToneMapping.IntensityTarget)
 	var w bitWriter
-	w.u(8, uint64(signature[0]))
-	w.u(8, uint64(signature[1]))
-	w.size(h.Size)
-	w.metadata(*m)
-	w.transform(CustomTransformData{}, true)
-	w.pad()
-	if err := writeVarDCTFrame(&w, m, h.Size, rgb, extra, q, quant); err != nil {
+	writeXYBHeaders(&w, h)
+	f := vardctFrameHeader(&h.Metadata, h.Size)
+	if err := writeXYBFrame(&w, h, &f, rgb, extra, q, quant); err != nil {
 		return nil, err
 	}
 	return w.b, nil
+}
+
+// writeXYBHeaders writes the headers h of an XYB image: the signature,
+// the size, the metadata and the default inverse XYB transform, as
+// ParseHeaders reads them (Sneyers et al. 2025, Section 3.1), padded to
+// a byte boundary.
+func writeXYBHeaders(w *bitWriter, h *Headers) {
+	w.u(8, uint64(signature[0]))
+	w.u(8, uint64(signature[1]))
+	w.size(h.Size)
+	w.metadata(h.Metadata)
+	w.transform(CustomTransformData{}, true)
+	w.pad()
+}
+
+// writeXYBFrame writes the frame of header f of an XYB image of headers
+// h, which writeVarDCTFrame writes from the linear R, G and B rgb, of the
+// size of the image each and with 1 the white of its intensity target,
+// converted to XYB in place, and from its extra channels extra, with the
+// quantiser q and quantisation quant. It returns the errors of
+// writeVarDCTFrame.
+func writeXYBFrame(w *bitWriter, h *Headers, f *FrameHeader, rgb *[3]Plane, extra []Channel, q quantizer, quant int32) error {
+	m := &h.Metadata
+	linearToXYB(rgb, m.ToneMapping.IntensityTarget)
+	return writeVarDCTFrame(w, f, m, h.Size, rgb, extra, q, quant)
 }
 
 // errQuantizer is returned for a quantiser that the encoder cannot write.
