@@ -28,11 +28,11 @@ import (
 
 // FuzzRead checks that Read returns a documented error or a File, and
 // that a File it returns is returned again, without data too, and can be
-// written and read back unchanged, with the metadata that Read returns
-// with it, but for Uncropped, which Write ignores. WithSequence, it
-// checks that Read returns a Sequence within its limits, which Write
-// writes, with its first frame as the image items, and Read returns
-// again, or for a still file what it returns WithMetadata.
+// written and read back unchanged, with the metadata and the gain map
+// that Read returns with it, but for Uncropped, which Write ignores.
+// WithSequence, it checks that Read returns a Sequence within its limits,
+// which Write writes, with its first frame as the image items, and Read
+// returns again, or for a still file what it returns WithMetadata.
 func FuzzRead(f *testing.F) {
 	for _, alpha := range []bool{false, true} {
 		file := testFile(alpha)
@@ -161,7 +161,35 @@ func FuzzRead(f *testing.F) {
 		if !reflect.DeepEqual(again, &want) {
 			t.Fatalf("Read of Write's output returned\n%+v\nwant\n%+v", again, &want)
 		}
+		if errGM == nil && gm.GainMap != nil && gm.GainMap.Image.Grid == nil {
+			rewriteGainMap(t, gm)
+		}
 	})
+}
+
+// rewriteGainMap checks that Write writes the gain map of f, which Read
+// returned WithGainMap, as a file that Read returns again with it. Write
+// writes no un-cropped image, but Read takes the 'tmap' item, an image
+// item of the size of the primary item that is not hidden, for one when
+// the primary item has a clean aperture.
+func rewriteGainMap(t *testing.T, f *File) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := Write(&buf, f); err != nil {
+		t.Fatalf("Write of a gain map: %v", err)
+	}
+	again, err := Read(&buf, WithGainMap)
+	if err != nil {
+		t.Fatalf("Read of Write's output with a gain map: %v", err)
+	}
+	want := *f
+	want.Uncropped = false
+	for _, tr := range f.Primary.Transforms {
+		want.Uncropped = want.Uncropped || tr.Kind == CleanApertureTransform
+	}
+	if !reflect.DeepEqual(again, &want) {
+		t.Fatalf("Read of Write's output with a gain map returned\n%+v\nwant\n%+v", again, &want)
+	}
 }
 
 // gridLayout sets the Rows and Columns of the grids of head, which Read

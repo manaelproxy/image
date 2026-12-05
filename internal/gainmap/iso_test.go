@@ -72,13 +72,15 @@ func TestParseISO(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := AppendISO(nil, &f)
-	if len(b) != 5+2*8+3*5*8 {
-		t.Errorf("AppendISO wrote %d bytes for three channels, want %d", len(b), 5+2*8+3*5*8)
-	}
-	m, n, err = ParseISO(b)
-	if err != nil || n != len(b) || m.Metadata != isoTestMetadata || !m.UseBaseColorSpace {
-		t.Errorf("ParseISO(AppendISO(%+v)) = %+v, %d, %v; want the metadata with the use base colour space flag, %d bytes", isoTestMetadata, m, n, err, len(b))
+	for _, base := range []bool{true, false} {
+		b := AppendISO(nil, &f, base)
+		if len(b) != 5+2*8+3*5*8 {
+			t.Errorf("AppendISO wrote %d bytes for three channels, want %d", len(b), 5+2*8+3*5*8)
+		}
+		m, n, err = ParseISO(b)
+		if err != nil || n != len(b) || m.Metadata != isoTestMetadata || m.UseBaseColorSpace != base {
+			t.Errorf("ParseISO(AppendISO(%+v, %t)) = %+v, %d, %v; want the metadata and the flag, %d bytes", isoTestMetadata, base, m, n, err, len(b))
+		}
 	}
 
 	for _, tc := range []struct {

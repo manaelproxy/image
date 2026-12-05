@@ -116,7 +116,7 @@ type File struct {
 	Sequence *Sequence
 	// GainMap is the gain map of the primary item, which Read returns
 	// only WithGainMap, and only when the file signals one, as GainMap
-	// describes, that it can read. Write ignores it.
+	// describes, that it can read. Write writes it as Write describes.
 	GainMap *GainMap
 	// GainMapError is the reason why a file that signals a gain map is
 	// returned without one: a FormatError for a malformed 'tmap' item,

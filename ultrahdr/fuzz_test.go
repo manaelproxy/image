@@ -552,7 +552,7 @@ func FuzzISOAsXMP(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	f.Add(gainmap.AppendISO(nil, &fr))
+	f.Add(gainmap.AppendISO(nil, &fr, true))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		m, _, err := gainmap.ParseISO(b)
 		if err != nil {

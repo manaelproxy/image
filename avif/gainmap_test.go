@@ -24,9 +24,15 @@ import (
 	"bytes"
 	"errors"
 	"image"
+	"image/color"
 	"math"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/ultrahdr"
 )
 
 // decodeGainMapFixture returns what DecodeGainMap returns for the file
@@ -172,6 +178,210 @@ func TestGainMapHDRErrors(t *testing.T) {
 	for _, boost := range []float64{0.5, math.NaN()} {
 		if _, err := g.HDR(boost); err == nil || !strings.HasPrefix(err.Error(), "avif: ") {
 			t.Errorf("HDR(%g): %v, want an error of the package", boost, err)
+		}
+	}
+}
+
+// roundedMetadata returns md with each value rounded to the nearest
+// fraction of ISO 21496-1 metadata, as EncodeGainMap writes it and
+// DecodeGainMap reads it back.
+func roundedMetadata(t *testing.T, md *GainMapMetadata) *GainMapMetadata {
+	t.Helper()
+	in := md.internal()
+	f, err := gainmap.ToISO(&in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := f.Metadata()
+	return &GainMapMetadata{
+		GainMapMin: r.GainMapMin, GainMapMax: r.GainMapMax, Gamma: r.Gamma,
+		OffsetSDR: r.OffsetSDR, OffsetHDR: r.OffsetHDR,
+		HDRCapacityMin: r.HDRCapacityMin, HDRCapacityMax: r.HDRCapacityMax,
+		UseBaseColorSpace: md.UseBaseColorSpace,
+	}
+}
+
+// smoothSDR returns an opaque image of w × h pixels whose colours change
+// smoothly, which 4:2:0 subsampling and the AV1 encoder keep closely.
+func smoothSDR(w, h int) *image.RGBA {
+	m := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			m.SetRGBA(x, y, color.RGBA{uint8(32 + 160*x/w), uint8(48 + 128*y/h), uint8(200 - 120*x/w), 0xff})
+		}
+	}
+	return m
+}
+
+// brightened returns the linear version of sdr in the primaries p,
+// brightened towards the right by up to 3 stops, as an HDR rendition of
+// sdr, and the same in BT709 primaries.
+func brightened(t *testing.T, sdr image.Image, p Primaries) (hdr, want *LinearImage) {
+	t.Helper()
+	lin, err := (&HDRImage{Pixels: sdr, Color: Color{CICP: CICP{ColorPrimaries: cicpBT709, TransferCharacteristics: cicpSRGB}}}).Linear(ReferenceWhite, DefaultHLGPeak)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, h := lin.Rect.Dx(), lin.Rect.Dy()
+	for y := range h {
+		for x := range w {
+			i := y*lin.Stride + 3*x
+			for c := range 3 {
+				lin.Pix[i+c] *= float32(math.Exp2(3 * float64(x) / float64(w)))
+			}
+		}
+	}
+	want = &LinearImage{Pix: slices.Clone(lin.Pix), Stride: lin.Stride, Rect: lin.Rect, Primaries: BT709}
+	if err := lin.ConvertPrimaries(p); err != nil {
+		t.Fatal(err)
+	}
+	return lin, want
+}
+
+// TestGenerateGainMap checks that GenerateGainMap returns the gain map
+// and metadata that ultrahdr.GenerateGainMap returns for the same
+// renditions and options, with the colour descriptions that it documents,
+// and that the HDR rendition survives GenerateGainMap, EncodeGainMap,
+// DecodeGainMap and GainMapImage.HDR. The base image and the gain map are
+// compressed, so the reconstruction is compared in stops, log2 of the
+// luminance plus OffsetHDR, as the ultrahdr test of GenerateGainMap
+// compares it.
+func TestGenerateGainMap(t *testing.T) {
+	const w, h = 96, 64
+	sdr := smoothSDR(w, h)
+	hdr, want := brightened(t, sdr, BT2100)
+	pix := slices.Clone(hdr.Pix)
+	lum := func(p []float32, i int) float64 {
+		return 0.2126*float64(p[i]) + 0.7152*float64(p[i+1]) + 0.0722*float64(p[i+2])
+	}
+	for _, tc := range []struct {
+		o           *GainMapOptions
+		mean, worst float64
+	}{
+		{nil, 0.02, 0.1},
+		{&GainMapOptions{Scale: 1, MultiChannel: true, Gamma: 1, OffsetSDR: 1.0 / 64, OffsetHDR: 1.0 / 64}, 0.02, 0.1},
+		{&GainMapOptions{Primaries: BT709, Scale: 3, Gamma: 2, OffsetSDR: 1.0 / 32, OffsetHDR: 1.0 / 32}, 0.03, 0.15},
+	} {
+		o := tc.o
+		m, err := GenerateGainMap(sdr, hdr, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(hdr.Pix, pix) || hdr.Primaries != BT2100 {
+			t.Fatal("GenerateGainMap changed the HDR rendition")
+		}
+		uo := (*ultrahdr.GainMapOptions)(nil)
+		if o != nil {
+			uo = &ultrahdr.GainMapOptions{Primaries: ultrahdr.Primaries(o.Primaries), Scale: o.Scale, MultiChannel: o.MultiChannel, Gamma: o.Gamma, OffsetSDR: o.OffsetSDR, OffsetHDR: o.OffsetHDR}
+		}
+		u, err := ultrahdr.GenerateGainMap(sdr, &ultrahdr.LinearImage{Pix: hdr.Pix, Stride: hdr.Stride, Rect: hdr.Rect, Primaries: ultrahdr.BT2100}, uo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		um := u.Metadata
+		wantMD := &GainMapMetadata{
+			GainMapMin: um.GainMapMin, GainMapMax: um.GainMapMax, Gamma: um.Gamma,
+			OffsetSDR: um.OffsetSDR, OffsetHDR: um.OffsetHDR,
+			HDRCapacityMin: um.HDRCapacityMin, HDRCapacityMax: um.HDRCapacityMax,
+			UseBaseColorSpace: true,
+		}
+		if !reflect.DeepEqual(m.GainMap, u.GainMap) || !reflect.DeepEqual(m.Metadata, wantMD) {
+			t.Errorf("options %+v: gain map and metadata %+v differ from those of ultrahdr, %+v", o, m.Metadata, wantMD)
+		}
+		wantColor := Color{CICP: CICP{ColorPrimaries: cicpBT709, TransferCharacteristics: cicpSRGB, MatrixCoefficients: 6, FullRange: true}}
+		wantAlt := wantColor
+		wantAlt.CICP.TransferCharacteristics = cicpPQ
+		if m.Base != image.Image(sdr) || !reflect.DeepEqual(m.Color, wantColor) || !reflect.DeepEqual(m.Alternate, wantAlt) || m.Exif != nil || m.XMP != nil || m.GainMapError != nil {
+			t.Errorf("options %+v: GainMapImage %+v", o, m)
+		}
+
+		var buf bytes.Buffer
+		if err := EncodeGainMap(&buf, m, &Options{Quality: 95, GainMapQuality: 95}); err != nil {
+			t.Fatal(err)
+		}
+		d, err := DecodeGainMap(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.GainMapError != nil || !reflect.DeepEqual(d.Metadata, roundedMetadata(t, m.Metadata)) || !reflect.DeepEqual(d.Color, m.Color) || !reflect.DeepEqual(d.Alternate, m.Alternate) {
+			t.Fatalf("options %+v: DecodeGainMap returned %+v, GainMapError %v", o, d, d.GainMapError)
+		}
+		got, err := d.HDR(math.Inf(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sum, worst float64
+		off := m.Metadata.OffsetHDR[0]
+		for i := 0; i < len(got.Pix); i += 3 {
+			e := math.Abs(math.Log2(lum(got.Pix, i)+off) - math.Log2(lum(want.Pix, i)+off))
+			sum += e
+			worst = max(worst, e)
+		}
+		mean := sum / float64(w*h)
+		t.Logf("options %+v: mean error %.4f stops, worst %.4f", o, mean, worst)
+		if mean > tc.mean || worst > tc.worst {
+			t.Errorf("options %+v: mean error %.4f stops, worst %.4f", o, mean, worst)
+		}
+	}
+}
+
+// TestGenerateGainMapColor checks the colour descriptions that
+// GenerateGainMap gives the base image and the alternate rendition for
+// each of the primaries: those of o.Primaries, with the matrix
+// coefficients that EncodeHDR writes for them.
+func TestGenerateGainMapColor(t *testing.T) {
+	sdr := smoothSDR(8, 8)
+	for _, tc := range []struct {
+		p          Primaries
+		cp, matrix uint16
+	}{
+		{0, cicpBT709, 6},
+		{BT709, cicpBT709, 6},
+		{DisplayP3, cicpDisplayP3, 6},
+		{BT2100, cicpBT2020, 9},
+	} {
+		hdr, _ := brightened(t, sdr, BT709)
+		o := DefaultGainMapOptions()
+		o.Primaries = tc.p
+		m, err := GenerateGainMap(sdr, hdr, &o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := CICP{ColorPrimaries: tc.cp, TransferCharacteristics: cicpSRGB, MatrixCoefficients: tc.matrix, FullRange: true}
+		alt := c
+		alt.TransferCharacteristics = cicpPQ
+		if m.Color.CICP != c || m.Alternate.CICP != alt {
+			t.Errorf("primaries %v: Color %+v and Alternate %+v, want %+v and %+v", tc.p, m.Color.CICP, m.Alternate.CICP, c, alt)
+		}
+	}
+}
+
+func TestGenerateGainMapErrors(t *testing.T) {
+	sdr := smoothSDR(8, 8)
+	hdr, _ := brightened(t, sdr, BT709)
+	small, _ := brightened(t, smoothSDR(8, 4), BT709)
+	nan := &LinearImage{Pix: slices.Clone(hdr.Pix), Stride: hdr.Stride, Rect: hdr.Rect, Primaries: BT709}
+	nan.Pix[5] = float32(math.NaN())
+	bad := DefaultGainMapOptions()
+	bad.Primaries = BT2100 + 1
+	for _, tc := range []struct {
+		name string
+		sdr  image.Image
+		hdr  *LinearImage
+		o    GainMapOptions
+	}{
+		{"no SDR rendition", nil, hdr, DefaultGainMapOptions()},
+		{"no HDR rendition", sdr, nil, DefaultGainMapOptions()},
+		{"unknown primaries", sdr, hdr, bad},
+		{"HDR rendition of unknown primaries", sdr, &LinearImage{Pix: hdr.Pix, Stride: hdr.Stride, Rect: hdr.Rect, Primaries: 7}, DefaultGainMapOptions()},
+		{"different sizes", sdr, small, DefaultGainMapOptions()},
+		{"NaN sample", sdr, nan, DefaultGainMapOptions()},
+		{"scale 0", sdr, hdr, GainMapOptions{Gamma: 1}},
+		{"gamma 0", sdr, hdr, GainMapOptions{Scale: 1}},
+		{"negative offset", sdr, hdr, GainMapOptions{Scale: 1, Gamma: 1, OffsetHDR: -1}},
+	} {
+		if _, err := GenerateGainMap(tc.sdr, tc.hdr, &tc.o); err == nil || !strings.HasPrefix(err.Error(), "avif: ") {
+			t.Errorf("%s: GenerateGainMap returned %v, want an error of the package", tc.name, err)
 		}
 	}
 }

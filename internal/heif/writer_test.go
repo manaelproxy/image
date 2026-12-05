@@ -821,3 +821,214 @@ func TestWriteGrid(t *testing.T) {
 		t.Errorf("Write returned %v, want an UnsupportedError", err)
 	}
 }
+
+// testGainMapFile returns the File of testFile with a gain map: a
+// monochrome gain map image of a third of the size of the primary item,
+// and an alternate rendition in BT.2100 PQ with a content light level.
+func testGainMapFile(alpha bool) *File {
+	f := testFile(alpha)
+	f.GainMap = &GainMap{
+		Image: Image{
+			Width: testMapWidth, Height: testMapHeight, Config: mono8,
+			Color: &NCLX{ColourPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: 6, FullRange: true},
+			Data:  testData(30, 3),
+		},
+		Metadata:          testGainMapMetadata,
+		Color:             &NCLX{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true},
+		ContentLightLevel: &ContentLightLevel{MaxCLL: 1000, MaxFALL: 400},
+	}
+	return f
+}
+
+// TestWriteGainMap checks that Read returns the gain map that Write
+// writes WithGainMap, and the File without it at the other levels.
+func TestWriteGainMap(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(f *File)
+	}{
+		{"monochrome", func(*File) {}},
+		{"alpha", func(f *File) {
+			f.Alpha = testFile(true).Alpha
+			f.Premultiplied = true
+		}},
+		{"4:2:0 with the primary item's transforms", func(f *File) {
+			tr := []Transform{{Kind: RotationTransform, Angle: 1}, {Kind: MirrorTransform, Axis: 0}}
+			f.Primary.Transforms = tr
+			f.GainMap.Image.Config = opaque420
+			f.GainMap.Image.Transforms = tr
+		}},
+		{"10-bit gain map of the primary item's size", func(f *File) {
+			f.GainMap.Image.Width, f.GainMap.Image.Height = f.Primary.Width, f.Primary.Height
+			f.GainMap.Image.Config.HighBitdepth = true
+		}},
+		{"alternate ICC profile and mastering display", func(f *File) {
+			g := f.GainMap
+			g.Color, g.ContentLightLevel = nil, nil
+			g.ICCProfile, g.MasteringDisplay = []byte("an alternate profile"), &testMDCV
+		}},
+		{"no alternate colour", func(f *File) {
+			g := f.GainMap
+			g.Color, g.ContentLightLevel = nil, nil
+			g.Image.Color = nil
+		}},
+		{"empty metadata", func(f *File) { f.GainMap.Metadata = []byte{} }},
+		{"metadata of the primary item", func(f *File) { f.Metadata = testMetadata }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := testGainMapFile(false)
+			tt.change(f)
+			b := mustWrite(t, f)
+			got, err := Read(bytes.NewReader(b), WithGainMap)
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if !reflect.DeepEqual(got, f) {
+				t.Errorf("Read WithGainMap returned\n%+v\nwant\n%+v", got, f)
+			}
+			want := *f
+			want.GainMap = nil
+			if md, err := Read(bytes.NewReader(b), WithMetadata); err != nil || !reflect.DeepEqual(md, &want) {
+				t.Errorf("Read WithMetadata returned %+v, %v; want %+v", md, err, &want)
+			}
+			want.Metadata = Metadata{}
+			full, errFull, head, errHead := readBoth(b)
+			if errFull != nil || errHead != nil {
+				t.Fatalf("Read: %v, without data: %v", errFull, errHead)
+			}
+			if !reflect.DeepEqual(full, &want) || !reflect.DeepEqual(head, withoutData(&want)) {
+				t.Errorf("Read without the gain map returned\n%+v\nand without data\n%+v", full, head)
+			}
+		})
+	}
+}
+
+// TestWriteGainMapLayout checks the boxes of a file with a gain map
+// against the layout that libavif v1.4.2 writes (avifEncoderAddImage,
+// avifWriteAltrGroup and avifRWStreamWriteProperties in src/write.c): the
+// 'tmap' brand last; the 'tmap' item after the alpha image and the hidden
+// gain map image after it, before the metadata items; a 'dimg' reference
+// from the 'tmap' item to the primary item and the gain map; the 'ispe'
+// of the primary item and the colour properties of the alternate
+// rendition on the 'tmap' item, without 'av1C' or 'pixi'; an 'altr'
+// group of an ID after the items' that lists the 'tmap' item before the
+// primary item; and the item data of the 'tmap' item, its version 0 and
+// the metadata, in the 'mdat' box with the data of the other items.
+func TestWriteGainMapLayout(t *testing.T) {
+	f := testGainMapFile(true)
+	f.Metadata = Metadata{Exif: testMetadata.Exif}
+	g := f.GainMap
+	tree := parseTree(t, mustWrite(t, f))
+
+	if got, want := string(tree[0].data), "avif\x00\x00\x00\x00avifmif1miafMA1Btmap"; got != want {
+		t.Errorf("'ftyp' %q, want %q", got, want)
+	}
+	var inMeta []string
+	for _, n := range find(t, tree, "meta").kids {
+		inMeta = append(inMeta, n.typ)
+	}
+	if want := []string{"hdlr", "pitm", "iloc", "iinf", "iref", "iprp", "grpl"}; !reflect.DeepEqual(inMeta, want) {
+		t.Errorf("boxes in 'meta' %q, want %q", inMeta, want)
+	}
+	var infes [][]byte
+	for _, n := range find(t, tree, "meta", "iinf").kids {
+		infes = append(infes, n.data)
+	}
+	wantInfes := [][]byte{
+		cat(u32(2<<24), u16(1), u16(0), []byte("av01\x00")),
+		cat(u32(2<<24), u16(2), u16(0), []byte("av01\x00")),
+		cat(u32(2<<24), u16(3), u16(0), []byte("tmap\x00")),
+		cat(u32(2<<24|1), u16(4), u16(0), []byte("av01\x00")),
+		cat(u32(2<<24), u16(5), u16(0), []byte("Exif\x00")),
+	}
+	if !reflect.DeepEqual(infes, wantInfes) {
+		t.Errorf("'infe' boxes %q, want %q", infes, wantInfes)
+	}
+	var refs []string
+	for _, n := range find(t, tree, "meta", "iref").kids {
+		refs = append(refs, fmt.Sprintf("%s % x", n.typ, n.data))
+	}
+	if want := []string{"auxl 00 02 00 01 00 01", "cdsc 00 05 00 01 00 01", "dimg 00 03 00 02 00 01 00 04"}; !reflect.DeepEqual(refs, want) {
+		t.Errorf("references %q, want %q", refs, want)
+	}
+
+	var props [][]byte
+	for _, n := range find(t, tree, "meta", "iprp", "ipco").kids {
+		props = append(props, n.bytes())
+	}
+	wantProps := [][]byte{
+		testBox("ispe", u32(0), u32(33), u32(17)),
+		testBox("pixi", u32(0), []byte{3, 8, 8, 8}),
+		testBox("av1C", appendAV1Config(nil, &opaque420)),
+		testBox("colr", []byte("nclx"), u16(1), u16(13), u16(6), []byte{0}),
+		testBox("pixi", u32(0), []byte{1, 8}),
+		testBox("av1C", appendAV1Config(nil, &mono8)),
+		testBox("auxC", u32(0), []byte(AlphaAuxType+"\x00")),
+		testBox("colr", []byte("nclx"), u16(9), u16(16), u16(9), []byte{0x80}),
+		testBox("clli", u16(1000), u16(400)),
+		testBox("ispe", u32(0), u32(testMapWidth), u32(testMapHeight)),
+		testBox("colr", []byte("nclx"), u16(2), u16(2), u16(6), []byte{0x80}),
+	}
+	if !reflect.DeepEqual(props, wantProps) {
+		t.Errorf("properties\n%q\nwant\n%q", props, wantProps)
+	}
+	// ipma: the primary item, the alpha image, the 'tmap' item with the
+	// primary item's 'ispe' and no essential property, and the gain map
+	// with the alpha image's 'pixi' and 'av1C'.
+	ipma := find(t, tree, "meta", "iprp", "ipma").data
+	wantIpma := cat(u32(0), u32(4),
+		u16(1), []byte{4, 1, 2, 0x83, 4},
+		u16(2), []byte{4, 1, 5, 0x86, 7},
+		u16(3), []byte{3, 1, 8, 9},
+		u16(4), []byte{4, 10, 5, 0x86, 11})
+	if !bytes.Equal(ipma, wantIpma) {
+		t.Errorf("'ipma' % x, want % x", ipma, wantIpma)
+	}
+	if got, want := find(t, tree, "meta", "grpl").kids, testBox("altr", u32(0), u32(6), u32(2), u32(3), u32(1)); len(got) != 1 || !bytes.Equal(got[0].bytes(), want) {
+		t.Errorf("'grpl' holds %d boxes, want the 'altr' box % x", len(got), want)
+	}
+	data := cat(f.Primary.Data, f.Alpha.Data, []byte{0}, g.Metadata, g.Image.Data, u32(0), f.Metadata.Exif)
+	if !bytes.Equal(find(t, tree, "mdat").data, data) {
+		t.Error("'mdat' does not hold the item data in order")
+	}
+}
+
+func TestWriteGainMapErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(f *File)
+		kind   string
+	}{
+		{"zero width", func(f *File) { f.GainMap.Image.Width = 0 }, "format"},
+		{"invalid configuration", func(f *File) { f.GainMap.Image.Config.SeqProfile = 1 }, "format"},
+		{"two rotations", func(f *File) {
+			f.GainMap.Image.Transforms = []Transform{{Kind: RotationTransform, Angle: 1}, {Kind: RotationTransform, Angle: 1}}
+		}, "format"},
+		{"no data", func(f *File) { f.GainMap.Image.Data = nil }, "format"},
+		{"grid", func(f *File) {
+			f.GainMap.Image.Data = nil
+			f.GainMap.Image.Grid = &Grid{Rows: 1, Columns: 1, Tiles: []Image{testGainMapFile(false).GainMap.Image}}
+		}, "unsupported"},
+		{"metadata too large", func(f *File) { f.GainMap.Metadata = make([]byte, MaxMetadataSize+1) }, "unsupported"},
+		{"ICC profile too large", func(f *File) { f.GainMap.ICCProfile = make([]byte, MaxMetadataSize+1) }, "unsupported"},
+		{"image sequence", func(f *File) {
+			s := testSequenceFile(1, false)
+			f.Primary, f.Sequence = s.Primary, s.Sequence
+		}, "unsupported"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := testGainMapFile(false)
+			tt.change(f)
+			var buf bytes.Buffer
+			err := Write(&buf, f)
+			if got := errorKind(err); got != tt.kind {
+				t.Fatalf("Write returned %v (%s), want %s", err, got, tt.kind)
+			}
+			if buf.Len() != 0 {
+				t.Errorf("Write wrote %d bytes before failing", buf.Len())
+			}
+		})
+	}
+}

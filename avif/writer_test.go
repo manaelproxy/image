@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"manael.org/x/image/internal/av1"
+	"manael.org/x/image/internal/gainmap"
 	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/ycbcr"
@@ -1230,5 +1231,280 @@ func TestEncodeHDRErrors(t *testing.T) {
 	errWrite := errors.New("write failed")
 	if err := EncodeHDR(failingWriter{errWrite}, hdr(Color{CICP: pq}), nil); err != errWrite {
 		t.Errorf("EncodeHDR to a failing writer: %v, want %v", err, errWrite)
+	}
+}
+
+// testGainMapImage returns what GenerateGainMap returns for a 32 × 24
+// SDR image and its rendition brightened by up to 3 stops, with a
+// multi-channel gain map if multi.
+func testGainMapImage(t *testing.T, multi bool) *GainMapImage {
+	t.Helper()
+	sdr := smoothSDR(32, 24)
+	hdr, _ := brightened(t, sdr, BT709)
+	o := DefaultGainMapOptions()
+	o.MultiChannel = multi
+	m, err := GenerateGainMap(sdr, hdr, &o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// TestEncodeGainMapDecoded checks that EncodeGainMap writes again what
+// DecodeGainMap reads from the fixtures that libavif wrote, so that
+// DecodeGainMap returns the same colour descriptions and metadata, the
+// base image and the gain map at their sizes and close to those it read,
+// a single-channel gain map as an *image.Gray, since it is coded at 8
+// bits, and a multi-channel one as an *image.YCbCr; and a fixture whose
+// gain map it does not apply as a file without one.
+func TestEncodeGainMapDecoded(t *testing.T) {
+	for _, name := range []string{
+		"gainmap-420.avif", "gainmap-444.avif", "gainmap-400-downscaled.avif", "gainmap-bt2100-10bit.avif",
+		"gainmap-grid.avif", "gainmap-ultrahdr.avif", "gainmap-no-headroom.avif",
+	} {
+		t.Run(name, func(t *testing.T) {
+			src := decodeGainMapFixture(t, name)
+			var buf bytes.Buffer
+			if err := EncodeGainMap(&buf, src, &Options{Quality: 95, GainMapQuality: 95}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := DecodeGainMap(&buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Color, src.Color) || !reflect.DeepEqual(got.Metadata, src.Metadata) || !reflect.DeepEqual(got.Alternate, src.Alternate) {
+				t.Errorf("DecodeGainMap returned %s, %+v and %s; want %s, %+v and %s",
+					describeColor(got.Color), got.Metadata, describeColor(got.Alternate), describeColor(src.Color), src.Metadata, describeColor(src.Alternate))
+			}
+			if got.GainMapError != nil || (got.GainMap == nil) != (src.GainMap == nil) {
+				t.Fatalf("gain map %T, GainMapError %v; want %T", got.GainMap, got.GainMapError, src.GainMap)
+			}
+			if psnr, err := imagetest.PSNR(src.Base, got.Base); err != nil || psnr < 35 {
+				t.Errorf("base image of PSNR %.2f dB (%v), want at least 35", psnr, err)
+			}
+			if src.GainMap == nil {
+				return
+			}
+			switch src.GainMap.(type) {
+			case *image.Gray, *image.Gray16:
+				if _, ok := got.GainMap.(*image.Gray); !ok {
+					t.Errorf("single-channel gain map returned as %T", got.GainMap)
+				}
+			default:
+				if _, ok := got.GainMap.(*image.YCbCr); !ok {
+					t.Errorf("multi-channel gain map returned as %T", got.GainMap)
+				}
+			}
+			if psnr, err := imagetest.PSNR(src.GainMap, got.GainMap); err != nil || psnr < 35 {
+				t.Errorf("gain map of PSNR %.2f dB (%v), want at least 35", psnr, err)
+			}
+		})
+	}
+}
+
+// TestEncodeGainMapLayout checks the items that EncodeGainMap writes, as
+// heif.Read returns them: the base image at 8 bits, whatever its type,
+// with its alpha image, its colour description and its metadata; the gain
+// map image coded at 8 bits, monochrome for a single-channel gain map and
+// in 4:2:0 for a multi-channel one, with the colour description of
+// unspecified primaries and transfer characteristics; and the 'tmap'
+// item with the colour description of the alternate rendition and the
+// gain map metadata that internal/gainmap writes, with the use base
+// colour space flag of the metadata.
+func TestEncodeGainMapLayout(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		t.Run(fmt.Sprintf("multi-channel=%v", multi), func(t *testing.T) {
+			m := testGainMapImage(t, multi)
+			// A 16-bit base image of translucent pixels in Display P3,
+			// with metadata, and an alternate rendition in BT.2100 with
+			// HDR metadata and its own ICC profile, in whose colour space
+			// the gain map is applied.
+			base := image.NewNRGBA64(m.Base.Bounds())
+			draw.Draw(base, base.Rect, m.Base, base.Rect.Min, draw.Src)
+			base.Pix[6] = 0x80
+			m.Base = base
+			m.Color = Color{CICP: CICP{ColorPrimaries: cicpDisplayP3, TransferCharacteristics: cicpSRGB}, ICCProfile: testICCProfile, ContentLightLevel: &ContentLightLevel{MaxCLL: 100, MaxFALL: 50}}
+			m.Exif, m.XMP = testExif, testXMP
+			md := testMasteringDisplay
+			m.Alternate = Color{
+				CICP:              CICP{ColorPrimaries: cicpBT2020, TransferCharacteristics: cicpHLG, MatrixCoefficients: 0, FullRange: false},
+				MasteringDisplay:  (*MasteringDisplay)(&md),
+				ContentLightLevel: &ContentLightLevel{MaxCLL: 1000, MaxFALL: 400},
+				ICCProfile:        []byte("an alternate profile"),
+			}
+			m.Metadata.UseBaseColorSpace = false
+			var buf bytes.Buffer
+			if err := EncodeGainMap(&buf, m, nil); err != nil {
+				t.Fatal(err)
+			}
+			f, err := heif.Read(bytes.NewReader(buf.Bytes()), heif.WithGainMap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := &f.Primary
+			wantColor := heif.NCLX{ColourPrimaries: cicpDisplayP3, TransferCharacteristics: cicpSRGB, MatrixCoefficients: ycbcr.BT601, FullRange: true}
+			if p.Config.BitDepth() != 8 || p.Config.Monochrome || p.Color == nil || *p.Color != wantColor || f.Alpha == nil || f.Alpha.Config.BitDepth() != 8 {
+				t.Errorf("primary item of %+v, colour %+v, alpha image %+v", p.Config, p.Color, f.Alpha)
+			}
+			if p.ContentLightLevel == nil || *p.ContentLightLevel != (heif.ContentLightLevel{MaxCLL: 100, MaxFALL: 50}) || p.MasteringDisplay != nil {
+				t.Errorf("primary item HDR metadata %+v and %+v", p.MasteringDisplay, p.ContentLightLevel)
+			}
+			if !reflect.DeepEqual(f.Metadata, heif.Metadata{ICCProfile: testICCProfile, Exif: testExif, XMP: testXMP}) {
+				t.Errorf("metadata %+v", f.Metadata)
+			}
+			g := f.GainMap
+			if g == nil {
+				t.Fatalf("no gain map: %v", f.GainMapError)
+			}
+			gm := &g.Image
+			gb := m.GainMap.Bounds()
+			if gm.Width != uint32(gb.Dx()) || gm.Height != uint32(gb.Dy()) || gm.Config.BitDepth() != 8 || gm.Config.Monochrome == multi ||
+				!gm.Config.ChromaSubsamplingX || !gm.Config.ChromaSubsamplingY || gm.Color == nil || *gm.Color != gainMapItemColor ||
+				gm.MasteringDisplay != nil || gm.ContentLightLevel != nil || gm.Transforms != nil {
+				t.Errorf("gain map image %+v of colour %+v", gm, gm.Color)
+			}
+			in := m.Metadata.internal()
+			iso, err := gainmap.ToISO(&in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := gainmap.AppendISO(nil, &iso, false); !bytes.Equal(g.Metadata, want) {
+				t.Errorf("gain map metadata % x, want % x", g.Metadata, want)
+			}
+			wantAlt := heif.NCLX{ColourPrimaries: cicpBT2020, TransferCharacteristics: cicpHLG}
+			if g.Color == nil || *g.Color != wantAlt || !bytes.Equal(g.ICCProfile, m.Alternate.ICCProfile) ||
+				g.MasteringDisplay == nil || *g.MasteringDisplay != testMasteringDisplay ||
+				g.ContentLightLevel == nil || *g.ContentLightLevel != (heif.ContentLightLevel{MaxCLL: 1000, MaxFALL: 400}) {
+				t.Errorf("alternate rendition %+v, %q, %+v, %+v", g.Color, g.ICCProfile, g.MasteringDisplay, g.ContentLightLevel)
+			}
+			d, err := DecodeGainMap(bytes.NewReader(buf.Bytes()))
+			if err != nil || d.GainMapError != nil {
+				t.Fatalf("DecodeGainMap: %v, %v", err, d.GainMapError)
+			}
+			if !reflect.DeepEqual(d.Alternate, m.Alternate) || !reflect.DeepEqual(d.Metadata, roundedMetadata(t, m.Metadata)) {
+				t.Errorf("DecodeGainMap returned %s and %+v, want %s and %+v", describeColor(d.Alternate), d.Metadata, describeColor(m.Alternate), m.Metadata)
+			}
+			if _, ok := d.Base.(*image.NYCbCrA); !ok {
+				t.Errorf("base image returned as %T, want the *image.NYCbCrA of an 8-bit image with alpha", d.Base)
+			}
+		})
+	}
+}
+
+// TestEncodeGainMapWithoutGainMap checks that a GainMapImage without a
+// gain map is written as a file without one, which DecodeGainMap returns
+// without one and without an error, and whose Alternate and GainMapError
+// are ignored.
+func TestEncodeGainMapWithoutGainMap(t *testing.T) {
+	m := testGainMapImage(t, false)
+	m.GainMap, m.Metadata, m.GainMapError = nil, nil, FormatError("ignored")
+	var buf bytes.Buffer
+	if err := EncodeGainMap(&buf, m, nil); err != nil {
+		t.Fatal(err)
+	}
+	f, err := heif.Read(bytes.NewReader(buf.Bytes()), heif.WithGainMap)
+	if err != nil || f.GainMap != nil || f.GainMapError != nil {
+		t.Fatalf("heif.Read: %v, gain map %+v, %v", err, f.GainMap, f.GainMapError)
+	}
+	d, err := DecodeGainMap(bytes.NewReader(buf.Bytes()))
+	if err != nil || d.GainMap != nil || d.GainMapError != nil || !reflect.DeepEqual(d.Color, m.Color) {
+		t.Fatalf("DecodeGainMap: %v, %+v", err, d)
+	}
+}
+
+// TestEncodeGainMapQuality checks that the base image is coded at Quality
+// and the gain map at GainMapQuality, each clamped to 1 to 100, and both
+// at DefaultQuality for nil Options.
+func TestEncodeGainMapQuality(t *testing.T) {
+	m := testGainMapImage(t, true)
+	items := func(o *Options) (base, gm []byte) {
+		t.Helper()
+		f, err := encodeGainMap(m, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f.Primary.Data, f.GainMap.Image.Data
+	}
+	b75, g75 := items(&Options{Quality: DefaultQuality, GainMapQuality: DefaultQuality})
+	if b, g := items(nil); !bytes.Equal(b, b75) || !bytes.Equal(g, g75) {
+		t.Error("nil Options do not code both images at DefaultQuality")
+	}
+	b, g := items(&Options{Quality: DefaultQuality, GainMapQuality: 100})
+	if !bytes.Equal(b, b75) || bytes.Equal(g, g75) {
+		t.Error("GainMapQuality changes the base image, or does not change the gain map")
+	}
+	if b2, g2 := items(&Options{Quality: DefaultQuality, GainMapQuality: 1000}); !bytes.Equal(b2, b) || !bytes.Equal(g2, g) {
+		t.Error("GainMapQuality above 100 is not clamped to 100")
+	}
+	b, g = items(&Options{Quality: 30, GainMapQuality: DefaultQuality})
+	if bytes.Equal(b, b75) || !bytes.Equal(g, g75) {
+		t.Error("Quality does not change the base image, or changes the gain map")
+	}
+	b0, g0 := items(&Options{})
+	if b1, g1 := items(&Options{Quality: -5, GainMapQuality: 1}); !bytes.Equal(b0, b1) || !bytes.Equal(g0, g1) {
+		t.Error("qualities below 1 are not clamped to 1")
+	}
+}
+
+func TestEncodeGainMapErrors(t *testing.T) {
+	large := make([]byte, 1<<24+1)
+	for _, tc := range []struct {
+		name   string
+		change func(m *GainMapImage)
+		o      *Options
+		want   error
+	}{
+		{"nil base image", func(m *GainMapImage) { m.Base = nil }, nil, FormatError("")},
+		{"empty base image", func(m *GainMapImage) { m.Base = image.NewRGBA(image.Rectangle{}) }, nil, FormatError("")},
+		{"PQ base image", func(m *GainMapImage) { m.Color.CICP.TransferCharacteristics = cicpPQ }, nil, UnsupportedError("")},
+		{"unspecified primaries", func(m *GainMapImage) { m.Color.CICP.ColorPrimaries = 2 }, nil, UnsupportedError("")},
+		{"no colour description", func(m *GainMapImage) { m.Color = Color{} }, nil, UnsupportedError("")},
+		{"mastering display of 5 cd/m² only", func(m *GainMapImage) {
+			m.Color.MasteringDisplay = &MasteringDisplay{MaxLuminance: 50000, MinLuminance: 50000}
+		}, nil, FormatError("")},
+		{"ICC profile in the options", func(*GainMapImage) {}, &Options{ICCProfile: testICCProfile}, FormatError("")},
+		{"Exif in the options", func(*GainMapImage) {}, &Options{Exif: testExif}, FormatError("")},
+		{"XMP in the options", func(*GainMapImage) {}, &Options{XMP: testXMP}, FormatError("")},
+		{"Exif with JPEG's identifier", func(m *GainMapImage) { m.Exif = append([]byte("Exif\x00\x00"), testExif...) }, nil, FormatError("")},
+		{"large XMP", func(m *GainMapImage) { m.XMP = large }, nil, UnsupportedError("")},
+		{"gain map without metadata", func(m *GainMapImage) { m.Metadata = nil }, nil, FormatError("")},
+		{"metadata without a gain map", func(m *GainMapImage) { m.GainMap = nil }, nil, FormatError("")},
+		{"empty gain map", func(m *GainMapImage) { m.GainMap = image.NewGray(image.Rect(3, 3, 3, 5)) }, nil, FormatError("")},
+		{"gain map of another aspect ratio", func(m *GainMapImage) { m.GainMap = image.NewGray(image.Rect(0, 0, 8, 3)) }, nil, FormatError("")},
+		{"gain map larger than the base image", func(m *GainMapImage) { m.GainMap = image.NewGray(image.Rect(0, 0, 64, 48)) }, nil, UnsupportedError("")},
+		{"translucent gain map", func(m *GainMapImage) {
+			gm := image.NewNRGBA(image.Rect(0, 0, 8, 6))
+			draw.Draw(gm, gm.Rect, image.NewUniform(color.NRGBA{0x80, 0x80, 0x80, 0xfe}), image.Point{}, draw.Src)
+			m.GainMap = gm
+		}, nil, UnsupportedError("")},
+		{"gamma 0", func(m *GainMapImage) { m.Metadata.Gamma[1] = 0 }, nil, FormatError("")},
+		{"equal headrooms", func(m *GainMapImage) { m.Metadata.HDRCapacityMax = m.Metadata.HDRCapacityMin }, nil, FormatError("")},
+		{"base headroom above the alternate one", func(m *GainMapImage) { m.Metadata.HDRCapacityMin = 5 }, nil, FormatError("")},
+		{"gain beyond a fraction", func(m *GainMapImage) { m.Metadata.GainMapMax[0] = 1 << 32 }, nil, FormatError("")},
+		{"headrooms equal as fractions", func(m *GainMapImage) {
+			m.Metadata.HDRCapacityMin, m.Metadata.HDRCapacityMax = 1, 1+1e-12
+		}, nil, FormatError("")},
+		{"alternate mastering display of 5 cd/m² only", func(m *GainMapImage) {
+			m.Alternate.MasteringDisplay = &MasteringDisplay{MaxLuminance: 50000, MinLuminance: 50000}
+		}, nil, FormatError("")},
+		{"large alternate ICC profile", func(m *GainMapImage) { m.Alternate.ICCProfile = large }, nil, UnsupportedError("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testGainMapImage(t, false)
+			tc.change(m)
+			var buf bytes.Buffer
+			err := EncodeGainMap(&buf, m, tc.o)
+			if reflect.TypeOf(err) != reflect.TypeOf(tc.want) || buf.Len() != 0 {
+				t.Errorf("EncodeGainMap: %v (%T), %d bytes written; want a %T and none", err, err, buf.Len(), tc.want)
+			}
+		})
+	}
+	var buf bytes.Buffer
+	if err := EncodeGainMap(&buf, nil, nil); reflect.TypeOf(err) != reflect.TypeOf(FormatError("")) || buf.Len() != 0 {
+		t.Errorf("EncodeGainMap of a nil image: %v, %d bytes written", err, buf.Len())
+	}
+	errWrite := errors.New("write failed")
+	if err := EncodeGainMap(failingWriter{errWrite}, testGainMapImage(t, false), nil); err != errWrite {
+		t.Errorf("EncodeGainMap to a failing writer: %v, want %v", err, errWrite)
 	}
 }

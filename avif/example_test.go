@@ -27,10 +27,12 @@ import (
 	"image/color"
 	"io"
 	"log"
+	"math"
 	"os"
 	"time"
 
 	"manael.org/x/image/avif"
+	"manael.org/x/image/ultrahdr"
 )
 
 // An image with alpha is written with an alpha auxiliary image, which
@@ -288,6 +290,107 @@ func ExampleEncodeHDR() {
 	fmt.Printf("%d clipped; %T %v, %v %v, %+v\n", clipped, got.Pixels, got.Pixels.Bounds(), p, tf, got.Color.CICP)
 	// Output:
 	// 0 clipped; *image.NRGBA64 (0,0)-(64,32), BT.2100 PQ, {ColorPrimaries:9 TransferCharacteristics:16 MatrixCoefficients:9 FullRange:true}
+}
+
+// GenerateGainMap makes a gain map from an SDR rendition and an HDR one,
+// here the SDR rendition in linear light brightened towards the right by
+// up to 2 stops, and EncodeGainMap writes it with the SDR rendition as
+// the primary image, which every AVIF decoder shows. DecodeGainMap reads
+// it back, and HDR reconstructs the HDR rendition for a display.
+func ExampleEncodeGainMap() {
+	const w, h = 64, 32
+	sdr := image.NewRGBA(image.Rect(0, 0, w, h))
+	hdr := &avif.LinearImage{Pix: make([]float32, w*h*3), Stride: w * 3, Rect: sdr.Rect, Primaries: avif.BT709}
+	for y := range h {
+		for x := range w {
+			v := uint8(64 + x*2)
+			sdr.SetRGBA(x, y, color.RGBA{v, v, v / 2, 0xff})
+			// The sRGB transfer function, approximated by a gamma of 2.2,
+			// and a gain of 2^(2x/w).
+			gain := math.Exp2(2 * float64(x) / w)
+			for c, s := range []uint8{v, v, v / 2} {
+				hdr.Pix[y*hdr.Stride+3*x+c] = float32(math.Pow(float64(s)/255, 2.2) * gain)
+			}
+		}
+	}
+	m, err := avif.GenerateGainMap(sdr, hdr, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := avif.EncodeGainMap(&buf, m, &avif.Options{Quality: 90, GainMapQuality: 90}); err != nil {
+		log.Fatal(err)
+	}
+	got, err := avif.DecodeGainMap(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("base %T %v, gain map %T %v\n", got.Base, got.Base.Bounds(), got.GainMap, got.GainMap.Bounds())
+	fmt.Printf("base %+v, alternate %+v, headroom %.1f stops\n", got.Color.CICP, got.Alternate.CICP, got.Metadata.HDRCapacityMax)
+	l, err := got.HDR(math.Inf(1))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%v %v\n", l.Rect, l.Primaries)
+	// Output:
+	// base *image.YCbCr (0,0)-(64,32), gain map *image.Gray (0,0)-(16,8)
+	// base {ColorPrimaries:1 TransferCharacteristics:13 MatrixCoefficients:6 FullRange:true}, alternate {ColorPrimaries:1 TransferCharacteristics:16 MatrixCoefficients:6 FullRange:true}, headroom 1.9 stops
+	// (0,0)-(64,32) BT.709
+}
+
+// An Ultra HDR JPEG file, which ultrahdr.DecodeAll reads, is converted to
+// AVIF by copying its images and metadata field by field into a
+// GainMapImage, as avifgainmaputil convert converts one: the base image
+// in sRGB with the primaries of the JPEG file, BT.709 when its ICC
+// profile names none, and the alternate rendition in the same primaries
+// with the transfer characteristics of PQ. Ultra HDR metadata applies the
+// gain map in the colour space of the base image.
+func Example_ultraHDR() {
+	data, err := os.ReadFile("../ultrahdr/testdata/single-channel.jpg")
+	if err != nil {
+		log.Fatal(err)
+	}
+	u, err := ultrahdr.DecodeAll(bytes.NewReader(data))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if u.GainMap == nil {
+		log.Fatalf("no gain map: %v", u.GainMapError)
+	}
+	cp := map[ultrahdr.Primaries]uint16{ultrahdr.BT709: 1, ultrahdr.DisplayP3: 12, ultrahdr.BT2100: 9}[u.Primaries]
+	if cp == 0 {
+		cp = 1
+	}
+	md := u.Metadata
+	m := &avif.GainMapImage{
+		Base: u.Base,
+		// The ICC profile is kept, and the colour description says what
+		// it describes.
+		Color:   avif.Color{CICP: avif.CICP{ColorPrimaries: cp, TransferCharacteristics: 13}, ICCProfile: u.ICCProfile},
+		Exif:    u.Exif,
+		XMP:     u.XMP,
+		GainMap: u.GainMap,
+		Metadata: &avif.GainMapMetadata{
+			GainMapMin: md.GainMapMin, GainMapMax: md.GainMapMax, Gamma: md.Gamma,
+			OffsetSDR: md.OffsetSDR, OffsetHDR: md.OffsetHDR,
+			HDRCapacityMin: md.HDRCapacityMin, HDRCapacityMax: md.HDRCapacityMax,
+			UseBaseColorSpace: true,
+		},
+		Alternate: avif.Color{CICP: avif.CICP{ColorPrimaries: cp, TransferCharacteristics: 16}},
+	}
+
+	var buf bytes.Buffer
+	if err := avif.EncodeGainMap(&buf, m, nil); err != nil {
+		log.Fatal(err)
+	}
+	got, err := avif.DecodeGainMap(&buf)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("base %v, gain map %T %v, same metadata %t\n", got.Base.Bounds(), got.GainMap, got.GainMap.Bounds(), *got.Metadata == *m.Metadata)
+	// Output:
+	// base (0,0)-(17,13), gain map *image.Gray (0,0)-(5,4), same metadata true
 }
 
 // Importing the package registers the "avif" format, so image.Decode

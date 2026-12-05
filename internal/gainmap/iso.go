@@ -324,11 +324,16 @@ func (f *ISOFractions) multiChannel() bool {
 // (encodeGainmapMetadata in gainmapmetadata.cpp): minimum and writer
 // versions 0, the flags, then every value as a numerator and its own
 // denominator, for one channel or three. The use base colour space flag is
-// always set, since Generate makes gain maps in the colour space of the
-// base image, as hdrgm XMP metadata always has them.
-func AppendISO(b []byte, f *ISOFractions) []byte {
+// set when useBaseColorSpace is, which it always is for Ultra HDR, since
+// hdrgm XMP metadata applies the gain map in the colour space of the base
+// image, as Generate makes it; AVIF metadata may apply it in that of the
+// alternate rendition.
+func AppendISO(b []byte, f *ISOFractions, useBaseColorSpace bool) []byte {
 	b = append(b, 0, 0, 0, 0)
-	flags := byte(ISOUseBaseColorSpace)
+	var flags byte
+	if useBaseColorSpace {
+		flags = ISOUseBaseColorSpace
+	}
 	channels := 1
 	if f.multiChannel() {
 		flags |= ISOMultiChannel
