@@ -22,6 +22,7 @@ package jxl
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"slices"
@@ -626,19 +627,26 @@ func TestFrameUnsupported(t *testing.T) {
 
 	g := gray()
 	// A frame larger than the level allows the image to be: wider, or of
-	// more pixels, and as an LF frame of an image at the limits.
+	// more pixels, and as an LF frame of an image at the limits. Its
+	// upsampled size is checked, which the channels it codes at a lower
+	// resolution are upsampled to.
 	for _, c := range []struct {
 		w, h  uint32
 		level int
-	}{{1<<18 + 1, 1, 5}, {1 << 18, 1<<10 + 1, 5}, {1<<30 + 1, 1, 10}, {1 << 20, 1<<20 + 1, 10}} {
+		up    uint32
+	}{
+		{1<<18 + 1, 1, 5, 1}, {1 << 18, 1<<10 + 1, 5, 1}, {1<<30 + 1, 1, 10, 1}, {1 << 20, 1<<20 + 1, 10, 1},
+		{1<<18 + 1, 1, 5, 2}, {1 << 18, 1<<10 + 1, 5, 8}, {1<<30 + 1, 1, 10, 8}, {1 << 20, 1<<20 + 1, 10, 4},
+	} {
 		big := defaultFrameHeader(&g.Metadata, g.Size)
 		big.Encoding = Modular
 		big.CustomSizeOrOrigin = true
 		big.Width, big.Height = c.w, c.h
+		big.Upsampling = c.up
 		in, h := frameCodestream(t, g, &big, 0)
 		_, err := ParseFrame(in, h.Len, h, c.level)
-		if _, ok := err.(UnsupportedError); !ok || !strings.Contains(err.Error(), "frame of") {
-			t.Errorf("%d×%d at level %d: %v", c.w, c.h, c.level, err)
+		if _, ok := err.(UnsupportedError); !ok || !strings.Contains(err.Error(), fmt.Sprintf("frame of %d×%d", c.w, c.h)) {
+			t.Errorf("%d×%d upsampled by %d at level %d: %v", c.w, c.h, c.up, c.level, err)
 		}
 	}
 }

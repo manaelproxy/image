@@ -482,6 +482,167 @@ func TestDecodeUpsampledAlpha(t *testing.T) {
 	}
 }
 
+// upsampledColor returns the colour channels that a Modular frame of
+// headers h and header f, which code numColor channels of samples chans,
+// decodes to before its colour transform: converted to floating point,
+// greyscale into three, filtered at the size at which they are coded and
+// upsampled to the size of the frame, as libjxl's render pipeline orders
+// those stages.
+func upsampledColor(h *Headers, f *FrameHeader, numColor int, chans [][]int32) [3]Plane {
+	d := f.dimensions()
+	w, ht := int(d.Width), int(d.Height)
+	var color [3]Plane
+	for c := range color {
+		color[c] = Plane{Width: w, Height: ht, Pix: make([]float32, w*ht)}
+		(&renderer{h: h}).toFloat(color[c].Pix, chans[min(c, numColor-1)], h.Metadata.BitDepth)
+	}
+	if f.Filter.Gaborish || f.Filter.EPFIterations > 0 {
+		inv, bx := modularInvSigma(&f.Filter, w, ht)
+		restore(&color, &f.Filter, inv, bx)
+	}
+	shift := bits.Len32(f.Upsampling) - 1
+	for c := range color {
+		color[c] = Plane{
+			Width: int(d.UpsampledWidth), Height: int(d.UpsampledHeight),
+			Pix: upsample(color[c].Pix, w, ht, shift, upsamplingKernels(shift, &h.Transform), 0, 0, int(d.UpsampledWidth), int(d.UpsampledHeight)),
+		}
+	}
+	return color
+}
+
+// TestDecodeUpsampledColor decodes colour channels coded at a half, a
+// quarter and an eighth of the resolution of the image, which are
+// upsampled to its size with the filter of the extra channels, after the
+// restoration filters: with alpha upsampled by as much and by more,
+// greyscale, with the custom weights of the image, and blended.
+func TestDecodeUpsampledColor(t *testing.T) {
+	size := Dimensions{11, 6}
+	for _, tt := range []struct {
+		name        string
+		up, alphaUp uint32
+		gray        bool
+		set         func(h *Headers, f *FrameHeader)
+	}{
+		{"by 2", 2, 2, false, nil},
+		{"by 4", 4, 4, false, nil},
+		{"by 8", 8, 8, false, nil},
+		{"alpha by more", 2, 8, false, nil},
+		{"greyscale", 4, 0, true, nil},
+		{"filtered", 2, 2, false, func(_ *Headers, f *FrameHeader) {
+			f.Filter.Gaborish, f.Filter.EPFIterations, f.Filter.EPFSigmaForModular = true, 2, 50
+		}},
+		{"custom weights", 2, 2, false, func(h *Headers, _ *FrameHeader) {
+			h.Transform.Upsampling2 = make([]float32, 15)
+			for i := range h.Transform.Upsampling2 {
+				h.Transform.Upsampling2[i] = float32(i%5) / 16
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h, numColor := rgba(size, defaultExtraChannelInfo), 3
+			if tt.gray {
+				h, numColor = gray(), 1
+				h.Size = size
+			}
+			f := plainFrame(h)
+			if tt.set != nil {
+				tt.set(h, &f)
+			}
+			f.Upsampling = tt.up
+			if !tt.gray {
+				f.ExtraChannelUpsampling[0] = tt.alphaUp
+			}
+			var chans [][]int32
+			for c := range numColor + len(h.Metadata.ExtraChannels) {
+				up := uint64(tt.up)
+				if c >= numColor {
+					up = uint64(tt.alphaUp)
+				}
+				s := make([]int32, divCeil(11, up)*divCeil(6, up))
+				for i := range s {
+					s[i] = int32((i*37 + c*101) % 256)
+				}
+				chans = append(chans, s)
+			}
+			img, err := decodeFrame(t, h, &f, chans...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := upsampledColor(h, &f, numColor, chans)
+			for c := range numColor {
+				if w := fromFloat(want[c].Pix, h.Metadata.BitDepth); !slices.Equal(img.Channels[c].Int, w.Int) {
+					t.Errorf("channel %d: %v, want %v", c, img.Channels[c].Int, w.Int)
+				}
+			}
+			if !tt.gray {
+				alpha := h.Metadata.ExtraChannels[0].BitDepth
+				aw, ah := int(divCeil(11, uint64(tt.alphaUp))), int(divCeil(6, uint64(tt.alphaUp)))
+				src := make([]float32, aw*ah)
+				(&renderer{h: h}).toFloat(src, chans[3], alpha)
+				shift := bits.Len32(tt.alphaUp) - 1
+				if w := fromFloat(upsample(src, aw, ah, shift, upsamplingKernels(shift, &h.Transform), 0, 0, 11, 6), alpha); !slices.Equal(img.Channels[3].Int, w.Int) {
+					t.Errorf("alpha: %v, want %v", img.Channels[3].Int, w.Int)
+				}
+			}
+
+			// Blended, the frame upsamples its part on the canvas.
+			f.CustomSizeOrOrigin = true
+			f.X0, f.Y0, f.Width, f.Height = -3, 2, 11, 6
+			img, err = decodeFrame(t, h, &f, chans...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for c := range numColor {
+				w := fromFloat(want[c].Pix, h.Metadata.BitDepth).Int
+				for i, v := range img.Channels[c].Int {
+					x, y := i%11, i/11
+					var want uint16
+					if x < 8 && y >= 2 {
+						want = w[(y-2)*11+x+3]
+					}
+					if v != want {
+						t.Fatalf("blended: channel %d is %d at %d, %d", c, v, x, y)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeUpsampledLFFrame decodes an LF frame whose colour channels
+// are upsampled: they are kept at the upsampled size of the frame, a
+// 64th of the pixels of the image, as the frames that use it take them.
+func TestDecodeUpsampledLFFrame(t *testing.T) {
+	h := rgba(Dimensions{64, 40}, defaultExtraChannelInfo)
+	f := plainFrame(h)
+	f.Type, f.LFLevel, f.IsLast = LFFrame, 1, false
+	f.Upsampling, f.ExtraChannelUpsampling[0] = 2, 2
+	// The LF frame is 8 × 5 and its channels 4 × 3.
+	var chans [][]int32
+	for c := range 4 {
+		s := make([]int32, 12)
+		for i := range s {
+			s[i] = int32((i*53 + c*29) % 256)
+		}
+		chans = append(chans, s)
+	}
+	in, parsed := layers(t, h, testLayer{f, chans})
+	fr, err := ParseFrame(in, parsed.Len, parsed, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	color, _, err := frameColor(in, parsed, fr, &lfImages{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := upsampledColor(parsed, &fr.Header, 3, chans)
+	for c := range color {
+		if color[c].Width != 8 || color[c].Height != 5 || !slices.Equal(color[c].Pix, want[c].Pix) {
+			t.Errorf("channel %d of %d×%d: %v, want 8×5 %v", c, color[c].Width, color[c].Height, color[c].Pix, want[c].Pix)
+		}
+	}
+}
+
 // TestFrameScan checks the frames that a FrameScan, given what
 // ParseFrameHeader reads of each, accepts and the pixels it counts for
 // them, and that it returns for the others the error that Decode returns,
@@ -521,8 +682,14 @@ func TestFrameScan(t *testing.T) {
 		{"YCbCr", []FrameHeader{frame(func(f *FrameHeader) {
 			f.ColorTransform, f.ChromaSubsampling = ColorTransformYCbCr, ChromaSubsampling{0, 1, 0}
 		})}, nil, 12},
-		{"upsampling", []FrameHeader{frame(func(f *FrameHeader) { f.Upsampling = 2 })}, UnsupportedError("upsampling of the colour channels"), 0},
-		{"upsampled LF frame", []FrameHeader{lf(1, func(f *FrameHeader) { f.Upsampling = 2 }), frame(useLF)}, UnsupportedError("upsampling of the colour channels"), 0},
+		// A frame counts its upsampled size.
+		{"upsampling", []FrameHeader{frame(func(f *FrameHeader) { f.Upsampling = 2 })}, nil, 12},
+		{"upsampled LF frame", []FrameHeader{lf(1, func(f *FrameHeader) { f.Upsampling = 2 }), frame(useLF)}, nil, 12},
+		{"upsampled wider frame", []FrameHeader{frame(func(f *FrameHeader) {
+			f.Upsampling = 8
+			f.CustomSizeOrOrigin = true
+			f.Width, f.Height = 9, 3
+		})}, nil, 27},
 		// A frame counts the larger of its size and the canvas's.
 		{"wider frame", []FrameHeader{frame(func(f *FrameHeader) {
 			f.CustomSizeOrOrigin = true

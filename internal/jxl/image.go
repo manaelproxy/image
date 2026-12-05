@@ -199,9 +199,6 @@ func (s *FrameScan) Next(fr *Frame) (done bool, err error) {
 	if f.Flags&FlagUseLFFrame != 0 && (f.LFLevel >= uint32(len(s.lfLevels)) || !s.lfLevels[f.LFLevel]) {
 		return false, FormatError(fmt.Sprintf("frame uses an LF frame of level %d that no frame coded", f.LFLevel+1))
 	}
-	if err := checkRendered(fr); err != nil {
-		return false, err
-	}
 	if s.frames++; s.frames > maxFrames {
 		return false, UnsupportedError(fmt.Sprintf("more than %d frames", maxFrames))
 	}
@@ -286,15 +283,6 @@ func (s *FrameScan) Frames() int { return s.displayed }
 // all of them together, but the preview frame and LF frames: for each,
 // the larger of its upsampled size and the size of the image.
 func (s *FrameScan) FramePixels() uint64 { return s.pixels }
-
-// checkRendered returns an UnsupportedError for a frame that is decoded
-// with a stage that the package does not apply.
-func checkRendered(fr *Frame) error {
-	if fr.Header.Upsampling != 1 {
-		return UnsupportedError("upsampling of the colour channels")
-	}
-	return nil
-}
 
 // needsBlending reports whether frame f is blended onto the canvas,
 // rather than replacing it: whether it is cropped or blends a channel
@@ -467,7 +455,8 @@ func (r *renderer) bitDepth(c int) BitDepth {
 }
 
 // upsampling returns the factor by which channel c is upsampled: 1 for a
-// colour channel, which the package does not upsample.
+// colour channel, which frameColor upsamples before the frame is
+// rendered.
 func (r *renderer) upsampling(c int) int {
 	if c < r.numColor {
 		return 1

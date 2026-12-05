@@ -600,11 +600,12 @@
 //   - A frame whose LF image an LF frame codes (Sneyers et al. 2025,
 //     Section 9.1) takes it from the last LF frame of the level above
 //     its own, which Decode decodes first, as a Modular or VarDCT frame,
-//     to its colour channels at its size, filtered and before its colour
-//     transform, as libjxl's decoder keeps them; their extra channels
-//     are dropped. The LF image is not smoothed, and the blocks take the
-//     LF context 0, as libjxl's decoder gives them (InitializePassesSharedState
-//     in lib/jxl/passes_state.cc and FinalizeDC in lib/jxl/dec_frame.cc).
+//     to its colour channels at its size, filtered, upsampled and before
+//     its colour transform, as libjxl's decoder keeps them; their extra
+//     channels are dropped. The LF image is not smoothed, and the blocks
+//     take the LF context 0, as libjxl's decoder gives them
+//     (InitializePassesSharedState in lib/jxl/passes_state.cc and
+//     FinalizeDC in lib/jxl/dec_frame.cc).
 //     A frame that uses an LF frame that no frame before it coded is
 //     malformed, and one whose LF frame is not of its size in blocks, or
 //     that subsamples chroma, is unsupported.
@@ -645,6 +646,19 @@
 //     around the one it comes from, mirrored at the edges, clamped to the
 //     smallest and largest of them, and summed in the order and with the
 //     fused multiply-adds of libjxl's UpsamplingStage.
+//   - The colour channels of a frame that codes them at a lower
+//     resolution, as cjxl --resampling writes them, are upsampled by 2, 4
+//     or 8 with the same filter, at the point of decoding where libjxl's
+//     render pipeline upsamples them (PassesDecoderState::PreparePipeline
+//     in lib/jxl/dec_cache.cc): after the restoration filters, which apply
+//     at the resolution at which the channels are coded, and before the
+//     colour transform, in Modular and VarDCT frames and in LF frames
+//     alike. The channels of a lossless Modular frame are then converted
+//     to floating point first, as those of a frame with restoration
+//     filters are. An extra channel upsampled by as much as the colour
+//     channels is upsampled with them in libjxl, and one upsampled by more
+//     before them, which the package does not distinguish, since nothing
+//     that it decodes comes between the two.
 //   - A frame that is cropped (Section 3.2.4), or that blends a channel
 //     by another mode than replacing, is blended onto what the reference
 //     slot that it names for the channel holds (Section 9.3.2), or onto
@@ -686,13 +700,12 @@
 //     fraction of the range.
 //
 // The package returns an UnsupportedError for what it cannot decode yet:
-// more than 65536 frames, more than one LF frame of a level
-// before the frame that uses it, patches, splines and noise, and
-// upsampling of the colour channels. It returns one too for an XYB image
-// whose colour libjxl's decoder converts only with a colour management
-// system, which the package does not have: one of an ICC profile, of
-// greyscale of another white point than D65, or of primaries that do not
-// convert from sRGB.
+// more than 65536 frames, more than one LF frame of a level before the
+// frame that uses it, and patches, splines and noise. It returns one too
+// for an XYB image whose colour libjxl's decoder converts only with a
+// colour management system, which the package does not have: one of an
+// ICC profile, of greyscale of another white point than D65, or of
+// primaries that do not convert from sRGB.
 //
 // Decode and DecodeFrames take untrusted input, and return the errors of
 // ParseFrame, FrameScan, DecodeModular, DecodeLF and DecodeHF. What they
@@ -722,8 +735,12 @@
 // of a frame with restoration filters, of a VarDCT frame and of an XYB
 // Modular one take 12 bytes for each pixel of the frame, rounded up to
 // whole blocks, and 12 more while they are filtered, and 4 bytes for each
-// 8 × 8 block. Those of each LF frame are kept, 12 bytes for each of its
-// pixels, which is a 64th of the pixels of the frame below it; the extra
+// 8 × 8 block. Those of a frame that upsamples them take these at the
+// resolution at which they are coded, and then 4 bytes for each pixel of
+// the frame for each channel, which replaces the channel at that
+// resolution once it is upsampled. Those of each LF frame are kept, 12
+// bytes for each of its pixels, which is a 64th of the pixels of the
+// frame below it; the extra
 // channels of an LF frame are released once it is decoded, and the
 // channels of the frame as each is converted. The work is a fixed amount
 // for each sample of the frames and of the canvas, of at most 25

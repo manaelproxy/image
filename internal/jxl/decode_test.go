@@ -62,11 +62,13 @@ func TestDecodeFixtures(t *testing.T) {
 
 // lossyFixtures are the fixtures of lossy frames that Decode decodes, and
 // the corpus images that cjxl encoded at a distance of 1: VarDCT, VarDCT
-// with an LF frame, and Modular in XYB.
+// with an LF frame, VarDCT with its colour and alpha upsampled by 2, and
+// Modular in XYB.
 var lossyFixtures = []struct{ name, corpus string }{
 	{"lossy.jxl", "odd-17x13"},
 	{"metadata.jxl", "odd-17x13"},
 	{"progressive.jxl", "odd-17x13"},
+	{"upsampled.jxl", "alpha-ramp"},
 	{"groups.jxl", "odd-129x67"},
 }
 
@@ -87,7 +89,7 @@ func TestDecodeLossyFixtures(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkImage(t, img, p.headers)
-			want := corpusChannels(t, fx.corpus, false)
+			want := corpusChannels(t, fx.corpus, len(p.headers.Metadata.ExtraChannels) > 0)
 			if len(img.Channels) != len(want) {
 				t.Fatalf("%d channels, want %d", len(img.Channels), len(want))
 			}
@@ -254,22 +256,6 @@ func TestDecodeHDRFixtures(t *testing.T) {
 	}
 }
 
-func TestDecodeFixturesUnsupported(t *testing.T) {
-	for name, want := range map[string]string{
-		"upsampled.jxl": "upsampling of the colour channels",
-	} {
-		t.Run(name, func(t *testing.T) {
-			p, err := parseFile(readFixture(t, name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := Decode(p.codestream, p.headers, p.z.Level()); err != UnsupportedError(want) {
-				t.Fatalf("returned %v, want an UnsupportedError for %s", err, want)
-			}
-		})
-	}
-}
-
 // TestDecodeFixturesMalformed decodes truncated and corrupted copies of
 // the lossless and lossy fixtures, which must return a documented error,
 // or decode to an image of the size of their headers, and not panic.
@@ -313,33 +299,6 @@ func TestDecodeFixturesMalformed(t *testing.T) {
 			}
 			for _, cs := range imagetest.Mutations(p.codestream, 1, mutations) {
 				check(t, cs, false)
-			}
-		})
-	}
-}
-
-func TestDecodeUnsupported(t *testing.T) {
-	h := rgba(Dimensions{2, 2})
-	for _, tt := range []struct {
-		name string
-		set  func(*FrameHeader)
-		want string
-	}{
-		{"upsampling", func(f *FrameHeader) { f.Upsampling = 2 }, "upsampling of the colour channels"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			f := plainFrame(h)
-			tt.set(&f)
-			var w bitWriter
-			in := encodeHeaders(h)
-			parsed, err := ParseHeaders(in, 5)
-			if err != nil {
-				t.Fatal(err)
-			}
-			w.frameHeader(&f, &parsed.Metadata, parsed.Size)
-			w.toc(emptySections(&f)...)
-			if _, err := Decode(append(in, w.b...), parsed, 5); err != UnsupportedError(tt.want) {
-				t.Fatalf("returned %v, want an UnsupportedError for %s", err, tt.want)
 			}
 		})
 	}
@@ -747,7 +706,8 @@ func TestDecodeFramesYield(t *testing.T) {
 // The sections are empty, so that a decoder that went on would fail on
 // them. CheckImageSize returns the same error from the headers alone.
 // A frame of more samples, larger than an image that has fewer, returns
-// one too.
+// one too, even when it codes its channels at an eighth of its
+// resolution, upsampled.
 func TestDecodeAddressSpace(t *testing.T) {
 	if strconv.IntSize != 32 {
 		t.Skip("only an int of 32 bits reaches maxDecodedSamples")
@@ -782,14 +742,20 @@ func TestDecodeAddressSpace(t *testing.T) {
 			if parsed, err = ParseHeaders(in, 5); err != nil {
 				t.Fatal(err)
 			}
-			f = plainFrame(parsed)
-			f.CustomSizeOrOrigin = true
-			f.Width, f.Height = tt.h.Size.Width, tt.h.Size.Height
-			w = bitWriter{}
-			w.frameHeader(&f, &parsed.Metadata, parsed.Size)
-			w.toc(emptySections(&f)...)
-			if _, err := Decode(append(in, w.b...), parsed, 5); err != UnsupportedError("frame too large for the address space") {
-				t.Fatalf("returned %v for a frame of %d×%d", err, f.Width, f.Height)
+			for _, up := range []uint32{1, 8} {
+				f = plainFrame(parsed)
+				f.CustomSizeOrOrigin = true
+				f.Width, f.Height = tt.h.Size.Width, tt.h.Size.Height
+				f.Upsampling = up
+				for i := range f.ExtraChannelUpsampling {
+					f.ExtraChannelUpsampling[i] = up
+				}
+				w = bitWriter{}
+				w.frameHeader(&f, &parsed.Metadata, parsed.Size)
+				w.toc(emptySections(&f)...)
+				if _, err := Decode(append(in, w.b...), parsed, 5); err != UnsupportedError("frame too large for the address space") {
+					t.Fatalf("returned %v for a frame of %d×%d upsampled by %d", err, f.Width, f.Height, up)
+				}
 			}
 		})
 	}
