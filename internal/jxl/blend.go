@@ -44,10 +44,14 @@ type compositor struct {
 // of zeros, or the samples of a frame of width × height in floating
 // point, one slice for each channel of the image, the colour channels
 // first. The colour channels of a frame kept before its colour transform
-// are nil, since no frame is blended onto them, which FrameScan checks.
+// are nil, since no frame is blended onto them, which FrameScan checks;
+// preCT holds them instead, the three colour channels before the colour
+// transform, when a later frame may draw patches from them, and is nil
+// otherwise.
 type reference struct {
 	width, height int
 	chans         [][]float32
+	preCT         [3][]float32
 }
 
 // blend returns the channels of the canvas once the frame of r is blended
@@ -97,17 +101,11 @@ func (c *compositor) blend(r *renderer) [][]float32 {
 			r.filtered[ch].Pix = nil
 		}
 	}
-	b := blender{
-		color:    r.f.Blending,
-		extra:    r.f.ExtraChannelBlending,
-		info:     m.ExtraChannels,
-		numColor: r.numColor,
-		bg:       make([]float32, n),
-		fg:       make([]float32, n),
-		out:      make([]float32, n),
-	}
-	for _, e := range m.ExtraChannels {
-		b.hasAlpha = b.hasAlpha || e.Type == Alpha
+	b := newBlender(m, r.numColor)
+	b.color = blendingOf(r.f.Blending)
+	b.extra = make([]patchBlending, len(r.f.ExtraChannelBlending))
+	for i, e := range r.f.ExtraChannelBlending {
+		b.extra[i] = blendingOf(e)
 	}
 	w := fx1 - fx0
 	for y := fy0; y < fy1; y++ {
@@ -138,19 +136,38 @@ func (r *renderer) release() {
 	}
 }
 
-// A blender blends a pixel of a frame, fg, onto one of the canvas, bg,
-// into out, with the blending of the colour channels and of each extra
-// channel of the frame.
+// A blender blends a pixel of a frame or of a patch, fg, onto one of the
+// canvas or of the frame, bg, into out, with the blending of the colour
+// channels and of each extra channel (PerformBlending in libjxl's
+// lib/jxl/blending.cc).
 type blender struct {
-	color    BlendingInfo
-	extra    []BlendingInfo
+	color    patchBlending
+	extra    []patchBlending
 	info     []ExtraChannelInfo
 	numColor int
 	// hasAlpha reports whether the image has an alpha channel, without
-	// which BlendBlend replaces the colour channels and
-	// BlendAlphaWeightedAdd adds them.
+	// which the colour channels are replaced by patchBlendAbove and
+	// patchBlendBelow and added by patchAlphaWeightedAddAbove and
+	// patchAlphaWeightedAddBelow.
 	hasAlpha    bool
 	bg, fg, out []float32
+}
+
+// newBlender returns a blender of pixels of numColor colour channels and
+// the extra channels of m.
+func newBlender(m *ImageMetadata, numColor int) *blender {
+	n := numColor + len(m.ExtraChannels)
+	b := &blender{
+		info:     m.ExtraChannels,
+		numColor: numColor,
+		bg:       make([]float32, n),
+		fg:       make([]float32, n),
+		out:      make([]float32, n),
+	}
+	for _, e := range m.ExtraChannels {
+		b.hasAlpha = b.hasAlpha || e.Type == Alpha
+	}
+	return b
 }
 
 // clamp01 clamps v to [0, 1], leaving a NaN as it is (Clamp1 in libjxl's
@@ -165,14 +182,12 @@ func clamp01(v float32) float32 {
 	return v
 }
 
-// alphaOf returns the sample of fg that is the alpha of a channel blended
-// with b, clamped if b says so.
-func (b *blender) alphaOf(info BlendingInfo) float32 {
-	a := b.fg[b.numColor+int(info.AlphaChannel)]
-	if info.Clamp {
-		a = clamp01(a)
+// clampIf returns v clamped to [0, 1] if clamp is set, and v otherwise.
+func clampIf(v float32, clamp bool) float32 {
+	if clamp {
+		return clamp01(v)
 	}
-	return a
+	return v
 }
 
 // over returns the alpha of a pixel of alpha fa over one of alpha ba.
@@ -182,74 +197,93 @@ func over(fa, ba float32) float32 { return 1 - float32((1-fa)*(1-ba)) }
 // the samples before blending, and then the colour channels, whose
 // alpha blending also gives the alpha channel it uses (PerformBlending,
 // PerformAlphaBlending, PerformAlphaWeightedAdd and PerformMulBlending in
-// libjxl's lib/jxl/blending.cc and lib/jxl/alpha.cc). Each product is
-// rounded to float32 before it is added, as libjxl, compiled without
-// fused multiply-adds, rounds it.
+// libjxl's lib/jxl/blending.cc and lib/jxl/alpha.cc). A mode that blends
+// below swaps the two: the canvas is blended onto the patch, by the alpha
+// of the canvas. Each product is rounded to float32 before it is added,
+// as libjxl, compiled without fused multiply-adds, rounds it.
 func (b *blender) pixel() {
 	nc := b.numColor
 	for i, e := range b.extra {
 		c := nc + i
 		bg, fg := b.bg[c], b.fg[c]
-		a := nc + int(e.AlphaChannel)
-		switch e.Mode {
-		case BlendReplace:
+		a := nc + int(e.alpha)
+		switch e.mode {
+		case patchNone:
+			b.out[c] = bg
+		case patchReplace:
 			b.out[c] = fg
-		case BlendAdd:
+		case patchAdd:
 			b.out[c] = bg + fg
-		case BlendBlend:
-			fa := b.alphaOf(e)
+		case patchMul:
+			b.out[c] = float32(bg * clampIf(fg, e.clamp))
+		case patchBlendAbove, patchBlendBelow:
+			// bottom is blended under top, by the alpha of top.
+			bottom, bottomA, top, topA := bg, b.bg[a], fg, b.fg[a]
+			if e.mode == patchBlendBelow {
+				bottom, bottomA, top, topA = fg, b.fg[a], bg, b.bg[a]
+			}
+			ta := clampIf(topA, e.clamp)
 			switch {
 			case a == c:
-				b.out[c] = over(fa, b.bg[a])
-			case b.info[e.AlphaChannel].AlphaAssociated:
-				b.out[c] = fg + float32(bg*(1-fa))
+				b.out[c] = over(ta, bottomA)
+			case b.info[e.alpha].AlphaAssociated:
+				b.out[c] = top + float32(bottom*(1-ta))
 			default:
-				b.out[c] = blendStraight(fg, fa, bg, b.bg[a])
+				b.out[c] = blendStraight(top, ta, bottom, bottomA)
 			}
-		case BlendAlphaWeightedAdd:
+		case patchAlphaWeightedAddAbove, patchAlphaWeightedAddBelow:
+			// top, weighted by its alpha, is added to bottom; the alpha
+			// channel, weighted by itself, is bottom's.
+			bottom, top, topA := bg, fg, b.fg[a]
+			if e.mode == patchAlphaWeightedAddBelow {
+				bottom, top, topA = fg, bg, b.bg[a]
+			}
 			if a == c {
-				b.out[c] = bg
+				b.out[c] = bottom
 			} else {
-				b.out[c] = bg + float32(fg*b.alphaOf(e))
+				b.out[c] = bottom + float32(top*clampIf(topA, e.clamp))
 			}
-		case BlendMul:
-			if e.Clamp {
-				fg = clamp01(fg)
-			}
-			b.out[c] = float32(bg * fg)
 		}
 	}
-	a := nc + int(b.color.AlphaChannel)
+	a := nc + int(b.color.alpha)
+	mode := b.color.mode
+	if !b.hasAlpha {
+		// Without an alpha channel, the modes that weigh by alpha
+		// replace and add.
+		switch mode {
+		case patchBlendAbove, patchBlendBelow:
+			mode = patchReplace
+		case patchAlphaWeightedAddAbove, patchAlphaWeightedAddBelow:
+			mode = patchAdd
+		}
+	}
 	for c := range nc {
 		bg, fg := b.bg[c], b.fg[c]
-		switch b.color.Mode {
-		case BlendReplace:
+		switch mode {
+		case patchNone:
+			b.out[c] = bg
+		case patchReplace:
 			b.out[c] = fg
-		case BlendAdd:
+		case patchAdd:
 			b.out[c] = bg + fg
-		case BlendBlend:
-			if !b.hasAlpha {
-				b.out[c] = fg
-				break
+		case patchMul:
+			b.out[c] = float32(bg * clampIf(fg, b.color.clamp))
+		case patchBlendAbove, patchBlendBelow:
+			bottom, bottomA, top, topA := bg, b.bg[a], fg, b.fg[a]
+			if mode == patchBlendBelow {
+				bottom, bottomA, top, topA = fg, b.fg[a], bg, b.bg[a]
 			}
-			fa := b.alphaOf(b.color)
-			if b.info[b.color.AlphaChannel].AlphaAssociated {
-				b.out[c] = fg + float32(bg*(1-fa))
+			ta := clampIf(topA, b.color.clamp)
+			if b.info[b.color.alpha].AlphaAssociated {
+				b.out[c] = top + float32(bottom*(1-ta))
 			} else {
-				b.out[c] = blendStraight(fg, fa, bg, b.bg[a])
+				b.out[c] = blendStraight(top, ta, bottom, bottomA)
 			}
-			b.out[a] = over(fa, b.bg[a])
-		case BlendAlphaWeightedAdd:
-			if !b.hasAlpha {
-				b.out[c] = bg + fg
-				break
-			}
-			b.out[c] = bg + float32(fg*b.alphaOf(b.color))
-		case BlendMul:
-			if b.color.Clamp {
-				fg = clamp01(fg)
-			}
-			b.out[c] = float32(bg * fg)
+			b.out[a] = over(ta, bottomA)
+		case patchAlphaWeightedAddAbove:
+			b.out[c] = bg + float32(fg*clampIf(b.fg[a], b.color.clamp))
+		case patchAlphaWeightedAddBelow:
+			b.out[c] = fg + float32(bg*clampIf(b.bg[a], b.color.clamp))
 		}
 	}
 }

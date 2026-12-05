@@ -631,7 +631,7 @@ func TestDecodeUpsampledLFFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	color, _, err := frameColor(in, parsed, fr, &lfImages{})
+	color, _, _, err := frameColor(in, parsed, fr, &lfImages{}, &[4]reference{})
 	if err != nil {
 		t.Fatal(err)
 	}

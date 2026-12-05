@@ -63,18 +63,30 @@ type plannedFrame struct {
 	// that it is blended onto.
 	slot   int8
 	blends uint8
+	// patches reports whether the frame has patches, which may be drawn
+	// from any slot that holds a frame kept before its colour transform,
+	// as beforeCT reports the frame is.
+	patches, beforeCT bool
 	// keep reports whether a later frame is blended onto what the frame
-	// leaves in its slot, which markReferenced sets.
-	keep bool
+	// leaves in its slot or may draw patches from it, and keepPreCT
+	// whether one may draw patches from its colour channels before its
+	// colour transform, which markReferenced sets.
+	keep, keepPreCT bool
 }
 
 // newPlannedFrame returns the plannedFrame of a frame of header f that
 // starts at offset. A blended frame is blended onto the slot of its
 // colour channels and onto that of each extra channel.
 func newPlannedFrame(offset int, f *FrameHeader) plannedFrame {
-	s := plannedFrame{offset: offset, xyb: f.Type != LFFrame && f.ColorTransform == ColorTransformXYB, slot: -1}
+	s := plannedFrame{
+		offset:  offset,
+		xyb:     f.Type != LFFrame && f.ColorTransform == ColorTransformXYB,
+		slot:    -1,
+		patches: f.Flags&FlagPatches != 0,
+	}
 	if f.canBeReferenced() {
 		s.slot = int8(f.SaveAsReference)
+		s.beforeCT = f.SaveBeforeColorTransform
 	}
 	if needsBlending(f) {
 		s.blends = 1 << f.Blending.Source
@@ -86,18 +98,27 @@ func newPlannedFrame(offset int, f *FrameHeader) plannedFrame {
 }
 
 // markReferenced sets keep for each of frames, the frames of a
-// codestream in order, that a later frame is blended onto before another
-// frame replaces what it leaves in its slot, so that a frame is kept only
-// when it is used.
+// codestream in order, that a later frame is blended onto, or may draw
+// patches from, before another frame replaces what it leaves in its
+// slot, so that a frame is kept only when it may be used, and keepPreCT
+// for each of them that a later frame may draw patches from. The slots
+// that a frame draws patches from are known only once its LfGlobal is
+// read, so a frame with patches may use each slot.
 func markReferenced(frames []plannedFrame) {
-	var used uint8
+	var used, patched uint8
 	for i := len(frames) - 1; i >= 0; i-- {
 		s := &frames[i]
 		if s.slot >= 0 {
-			s.keep = used&(1<<s.slot) != 0
-			used &^= 1 << s.slot
+			bit := uint8(1) << s.slot
+			s.keepPreCT = s.beforeCT && patched&bit != 0
+			s.keep = used&bit != 0 || s.keepPreCT
+			used &^= bit
+			patched &^= bit
 		}
 		used |= s.blends
+		if s.patches {
+			patched = 1<<len(compositor{}.refs) - 1
+		}
 	}
 }
 
@@ -320,20 +341,35 @@ type renderer struct {
 	float bool
 }
 
+// frameFloat holds what render takes of a frame in floating point,
+// rather than in its Modular channels: color, the three colour channels,
+// filtered; extra, the extra channels, as drawPatches returns them for a
+// frame with patches; and preCT, the colour channels before the colour
+// transform, which the reference slot of the frame keeps for the patches
+// of later frames. Each is nil when render takes it from the channels or
+// when the slot keeps no colour.
+type frameFloat struct {
+	color *[3]Plane
+	extra []Plane
+	preCT [3][]float32
+}
+
 // render returns the image that the channels chans of frame fr decode
 // to, the canvas once fr is composited and its spot colour channels
 // rendered into its colour channels, if fr is shown, and nil otherwise,
 // and keeps what later frames blend onto in the reference slot of fr if
 // save is set: the frame blended onto the canvas if it is blended after
-// its colour transform, its extra channels if it is kept before its
-// colour transform, and otherwise each of its channels as it is decoded,
-// spot colours not rendered. The image shares no samples with what is
-// kept. If color is not nil, it holds the three colour channels in
-// floating point, filtered, and in X, Y and B, which out converts to the
-// colour space of the image, if out is not nil, and otherwise in that
-// colour space; the colour channels of chans are not used. Otherwise
-// those of chans are filtered, if the frame has restoration filters, or
-// used as they are.
+// its colour transform, its extra channels, and its colour channels in
+// fl.preCT, if it is kept before its colour transform, and otherwise each
+// of its channels as it is decoded, spot colours not rendered. The image
+// shares no samples with what is kept. If fl.color is not nil, it holds
+// the three colour channels in floating point, filtered, and in X, Y and
+// B, which out converts to the colour space of the image, if out is not
+// nil, and otherwise in that colour space; the colour channels of chans
+// are not used. Otherwise those of chans are filtered, if the frame has
+// restoration filters, or used as they are. If fl.extra is not nil, it
+// holds the extra channels in floating point, at the size of the frame,
+// and those of chans are not used.
 //
 // Spot colours are rendered where libjxl's render pipeline renders them
 // (PassesDecoderState::PreparePipeline in lib/jxl/dec_cache.cc): after
@@ -341,7 +377,7 @@ type renderer struct {
 // the image; but into linear light, before the transfer function, for
 // an XYB frame that is neither blended nor kept after its colour
 // transform, whose linear light that stage leaves for the last.
-func (c *compositor) render(fr *Frame, chans []Channel, color *[3]Plane, out *xybOutput, save bool) (*Image, error) {
+func (c *compositor) render(fr *Frame, chans []Channel, fl frameFloat, out *xybOutput, save bool) (*Image, error) {
 	h := c.h
 	m := &h.Metadata
 	r := &renderer{
@@ -373,7 +409,7 @@ func (c *compositor) render(fr *Frame, chans []Channel, color *[3]Plane, out *xy
 	if show {
 		spots = spotChannels(m)
 	}
-	if color != nil {
+	if color := fl.color; color != nil {
 		switch {
 		case out == nil:
 		case len(spots) > 0 && !blend && (beforeCT || !r.f.canBeReferenced()):
@@ -388,15 +424,19 @@ func (c *compositor) render(fr *Frame, chans []Channel, color *[3]Plane, out *xy
 		// XYB image and, in a YCbCr one, R, G and B of the same value
 		// (WriteToOutputStage in libjxl's
 		// lib/jxl/render_pipeline/stage_write.cc).
-		r.filtered = color[:r.numColor]
+		r.filtered = color[:r.numColor:r.numColor]
 	} else {
 		r.filter()
+	}
+	if fl.extra != nil {
+		r.filtered = append(r.filtered, fl.extra...)
 	}
 	if save && (beforeCT || !blend) {
 		// A frame that is shown keeps its channels for the image, and
 		// replaces what its slot holds once it is composited, since its
 		// extra channels may be blended onto it.
 		ref := r.reference(!show)
+		ref.preCT = fl.preCT
 		if !show {
 			*slot = ref
 			return nil, nil

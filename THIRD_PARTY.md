@@ -261,6 +261,7 @@ Their pixels are those of `odd-17x13` of the generated corpus, written in these 
 - `hlg-17x13.png`, the input of `hlg.jxl` under `internal/jxl/testdata/*.jxl` above: SHA-256 `0b6890959f81b408b1fd40a2330dbe17841680d8be83171a4ac3fa027c65c2a5`
 - `float-17x13.pfm`, a PFM file of little-endian 32-bit floating-point RGB whose samples are those of `odd-17x13`, each 8-bit sample v as `float32(v) / 255 * 4`, so that most lie above 1: SHA-256 `f607137e5f1aa2d29e2c0beb18cc45cad307baed64c97e6c6cbf322756cd4ed5`
 - `anim-17x13.png`, an APNG file of a 17 × 13 canvas written by `png.EncodeAll` from the frames that `anim17x13` in `jpegxl/fixtures_test.go` cuts from `odd-17x13`, played without end: the whole image for 100 ms; 8 × 6 pixels of alpha 128 for 0 ms, blended over it; 9 × 7 pixels at the origin, of alpha growing to the right, for 50 ms, blended over it and disposed to the background; and 5 × 5 opaque pixels at (12, 8) for 30 ms. SHA-256 `62923a117285de6a4d339ae03ee6ce5826ee247667d62cd219b9c46de56e3246`
+- `stamped-64x48.png`, a PNG file of 8-bit RGB written by `image/png` from the image that `stamped17x13` in `jpegxl/fixtures_test.go` makes: 64 × 48 white pixels onto which the two squares of 8 × 8 pixels at the top left of `odd-17x13` are stamped in turn, 12 times in rows of 4, 6 pixels apart and from the edges. SHA-256 `6d10ea7bde70d623973c5bf5e2c0b5eb5b2ca49c2dd26be518ed184161d20ad2`
 
 The JPEG XL files were encoded by the pinned `cjxl` 0.13.0 that `scripts/install-reference-codecs.sh` installs, and are kept unmodified. Each command also had `--quiet` and ended with the output file:
 
@@ -275,6 +276,8 @@ The JPEG XL files were encoded by the pinned `cjxl` 0.13.0 that `scripts/install
 | `hdr-int24.jxl`          | `cjxl -d 0 --override_bitdepth=24 float-17x13.pfm`          | `b2df3878e6172cdcc3b3214e0e7bbb7cb2d388df6266d98329459c3f0dc80b83` |
 | `anim-lossless.jxl`      | `cjxl -d 0 anim-17x13.png`                                  | `5775746bd10f6019cbdeef54b169f01b8a59a1877e7a6b79f44aeef0bbda9a56` |
 | `anim-lossy.jxl`         | `cjxl -d 1 anim-17x13.png`                                  | `07406df5ea653f8ff1e857df218755d12ab99252d7b0bd48ce5779d5ca3363e6` |
+| `patches-lossless.jxl`   | `cjxl -d 0 stamped-64x48.png`                               | `20dfd4ef071a388b0aa5c4ca5f7c5df6cc1f925c88b0a3917b6cb4fff0be2e31` |
+| `patches-lossy.jxl`      | `cjxl -d 1 stamped-64x48.png`                               | `d2c645249392cf254662f9b61750dfc4466ce1ae9059781f950629cb26c909fe` |
 
 The licences of libjxl and of the libraries it links apply to their source code, which is not part of the repository; only the files `cjxl` wrote are.
 

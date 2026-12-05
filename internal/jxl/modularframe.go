@@ -67,30 +67,31 @@ const almostZero = 1e-8
 // It returns a FormatError for a malformed stream, io.ErrUnexpectedEOF
 // when a section ends early, and an UnsupportedError for a frame that
 // the package cannot decode yet: a VarDCT frame and one with patches,
-// splines or noise.
+// which are drawn from earlier frames, splines or noise.
 func DecodeModular(codestream []byte, h *Headers, fr *Frame) ([]Channel, error) {
-	chans, _, err := decodeModularFrame(codestream, h, fr)
+	chans, _, err := decodeModularFrame(codestream, h, fr, nil)
 	return chans, err
 }
 
 // decodeModularFrame decodes the channels of the Modular frame fr as
-// DecodeModular does, and returns with them the dequantisation factors
-// of the LF image that LfGlobal codes, which scale the channels of an XYB
-// frame.
-func decodeModularFrame(codestream []byte, h *Headers, fr *Frame) ([]Channel, [3]float32, error) {
+// DecodeModular does, and returns with them what LfGlobal codes besides:
+// the dequantisation factors of the LF image, which scale the channels of
+// an XYB frame, and the patch dictionary of a frame with patches, drawn
+// from the frames that refs holds, which readLFGlobal checks.
+func decodeModularFrame(codestream []byte, h *Headers, fr *Frame, refs *[4]reference) ([]Channel, *lfGlobal, error) {
 	if fr.Header.Encoding != Modular {
-		return nil, [3]float32{}, UnsupportedError("VarDCT frame")
+		return nil, nil, UnsupportedError("VarDCT frame")
 	}
-	g, err := readLFGlobal(codestream, h, fr)
+	g, err := readLFGlobal(codestream, h, fr, refs)
 	if err != nil {
-		return nil, [3]float32{}, err
+		return nil, nil, err
 	}
 	sd := g.modular
 	if err := sd.decodeGroups(); err != nil {
-		return nil, [3]float32{}, err
+		return nil, nil, err
 	}
 	chans, err := sd.finish()
-	return chans, g.lfFactors, err
+	return chans, g, err
 }
 
 // lfGlobal is what the LfGlobal section of a frame codes (Sneyers et al.
@@ -110,6 +111,9 @@ type lfGlobal struct {
 	// LfGlobal codes the global tree and stream: the extra channels, and
 	// in a Modular frame the colour channels before them.
 	modular *sectionDecoder
+	// patches is the patch dictionary of a frame with patches, and nil
+	// otherwise.
+	patches *patchDictionary
 }
 
 // defaultLFFactors are the dequantisation factors of the LF image that
@@ -124,13 +128,18 @@ var defaultLFFactors = [3]float32{1.0 / 4096, 1.0 / 512, 1.0 / 256}
 // section is kept in the sectionDecoder that it returns, for a frame of
 // a single section, which codes the other sections after it.
 //
-// It returns an UnsupportedError for a frame with patches, splines or
-// noise, which LfGlobal codes first.
-func readLFGlobal(codestream []byte, h *Headers, fr *Frame) (*lfGlobal, error) {
+// LfGlobal codes the patch dictionary of a frame with patches first,
+// which readPatches reads and checks against the frames that refs holds,
+// of the size at which the frame is coded, padded to whole blocks for a
+// VarDCT frame (FrameDimensions::Set in libjxl's
+// lib/jxl/frame_dimensions.h). readLFGlobal returns an UnsupportedError
+// for a frame with patches if refs is nil, and for one with splines or
+// noise, which LfGlobal codes next.
+func readLFGlobal(codestream []byte, h *Headers, fr *Frame, refs *[4]reference) (*lfGlobal, error) {
 	f := &fr.Header
 	d := &fr.Dimensions
 	switch {
-	case f.Flags&FlagPatches != 0:
+	case f.Flags&FlagPatches != 0 && refs == nil:
 		return nil, UnsupportedError("patches")
 	case f.Flags&FlagSplines != 0:
 		return nil, UnsupportedError("splines")
@@ -142,10 +151,24 @@ func readLFGlobal(codestream []byte, h *Headers, fr *Frame) (*lfGlobal, error) {
 		return nil, err
 	}
 
+	g := &lfGlobal{lfFactors: defaultLFFactors}
+	m := &h.Metadata
+	if f.Flags&FlagPatches != 0 {
+		width, height := d.Width, d.Height
+		if f.Encoding == VarDCT {
+			width, height = d.BlocksX*8, d.BlocksY*8
+		}
+		if g.patches = readPatches(r, d, width, height, len(m.ExtraChannels), refs); g.patches == nil {
+			return nil, r.err
+		}
+		if err := checkPatchUpsampling(f); err != nil {
+			return nil, err
+		}
+	}
+
 	// The dequantisation factors of the LF image (DequantMatrices::DecodeDC
 	// in lib/jxl/quant_weights.cc): an all_default bit, or an F16 for each
 	// channel, which is divided by 128 and must be positive.
-	g := &lfGlobal{lfFactors: defaultLFFactors}
 	if !r.bool() {
 		for c := range g.lfFactors {
 			v := r.f16() * (1.0 / 128)
@@ -155,7 +178,6 @@ func readLFGlobal(codestream []byte, h *Headers, fr *Frame) (*lfGlobal, error) {
 			g.lfFactors[c] = v
 		}
 	}
-	m := &h.Metadata
 	if f.Encoding == VarDCT {
 		g.readVarDCT(r)
 	}

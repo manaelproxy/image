@@ -64,7 +64,10 @@
 // 3.2.4 and 9.3.2). A frame may code its colour and extra channels at a
 // half, a quarter or an eighth of its resolution, as cjxl --resampling
 // and --ec_resampling write them, which Decode upsamples to it (Sections
-// 3.2.3 and 7.3). It returns the image turned
+// 3.2.3 and 7.3), and may draw patches, rectangles of the frames kept in
+// the reference slots, blended onto it at the positions that it lists
+// (Section 7.1.2), as cjxl codes repeated content such as text. It
+// returns the image turned
 // by the orientation of the image header (Section 3.1.2), as libjxl's
 // decoder turns it by default, so that the image and the size that
 // DecodeConfig reports are those for display. It returns the standard
@@ -175,7 +178,8 @@
 //
 //   - More than 65536 frames, and, from Decode and DecodeConfig, an
 //     animation, which DecodeAll decodes.
-//   - Patches, splines and noise.
+//   - Splines and noise, and patches that draw more than 16 times the
+//     pixels of their frame, which libjxl's decoder draws.
 //   - Floating-point samples and integers of more than 16 bits, in the
 //     colour channels or the alpha channel, and the PQ and HLG transfer
 //     functions, of high bit depth and HDR images, which DecodeHDR
@@ -473,7 +477,9 @@
 // do: a file of a few
 // bytes for each frame can declare frames of the largest size that the
 // level allows, as it can for libjxl's decoder. AnimationConfig.FramePixels
-// from DecodeAllConfig bounds it. An LF frame, of which there is at most
+// from DecodeAllConfig bounds it, and the patches of a frame may draw at
+// most 16 times its pixels, beyond which Decode returns an
+// UnsupportedError. An LF frame, of which there is at most
 // one of each level before each frame, is the image scaled down by 8 or
 // more on each side. Where an int is 32 bits, an image or a frame of more
 // samples than an int counts, or frames of more pixels together, return

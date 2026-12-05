@@ -521,8 +521,8 @@ func varDCTSeeds(f *testing.F) [][]byte {
 // Decode decodes being its image. It starts from the
 // fixtures, lossless and lossy, the Modular and VarDCT frames that the
 // tests write, the codestreams of several frames of layerSeeds and
-// animationSeeds, the spot colour channels of spotSeeds, the frames in
-// YCbCr of ycbcrCodestreams, and the files that RecompressJPEG writes
+// animationSeeds, the spot colour channels of spotSeeds, the patches of
+// patchSeeds, the frames in YCbCr of ycbcrCodestreams, and the files that RecompressJPEG writes
 // of the JPEG files of the tests and that cjxl recompressed jpeg-cfl.jpg
 // to. It skips images and frames of
 // more than maxFuzzSamples samples, as FuzzDecodeModular does, and
@@ -546,6 +546,9 @@ func FuzzDecode(f *testing.F) {
 		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
 	for _, cs := range spotSeeds(f) {
+		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
+	}
+	for _, cs := range patchSeeds(f) {
 		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
 	for _, cs := range ycbcrCodestreams(f) {

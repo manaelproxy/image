@@ -61,7 +61,7 @@ func readReconstructed(t *testing.T, data []byte) *testReconstructed {
 		t.Fatal("no 'jbrd' box")
 	}
 	fr := p.frames[len(p.frames)-1]
-	if r.lf, err = decodeLF(p.codestream, p.headers, fr, nil, true); err != nil {
+	if r.lf, err = decodeLF(p.codestream, p.headers, fr, nil, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if r.hf, err = DecodeHF(p.codestream, p.headers, fr, r.lf); err != nil {

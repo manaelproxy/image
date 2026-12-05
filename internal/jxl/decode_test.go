@@ -829,7 +829,7 @@ func TestReconstructJPEGFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lf, err := decodeLF(p.codestream, p.headers, p.frames[0], nil, false)
+	lf, err := decodeLF(p.codestream, p.headers, p.frames[0], nil, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
