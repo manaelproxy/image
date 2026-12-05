@@ -771,28 +771,102 @@ func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, e
 // parseFrame is ParseFrame, and also returns the position, in bits after
 // offset, at which the table of contents starts.
 func parseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, uint64, error) {
-	limits, err := limitsOf(level)
-	if err != nil {
-		return nil, 0, err
-	}
 	if offset < h.Len || offset > len(codestream) {
 		return nil, 0, errors.New("jxl: frame offset outside the codestream")
 	}
-	preview := h.Metadata.Preview != nil && offset == h.Len
+	t, err := readFrameTOC(codestream[offset:], offset == h.Len && h.Metadata.Preview != nil, h, level)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// The sections follow the table of contents in the order of the
+	// sizes. Their sum is compared with what is left of the codestream as
+	// it grows, so that it cannot overflow. With a permutation, section i
+	// is the one at position perm[i].
+	fr, n := t.frame, len(t.sizes)
+	start := offset + t.headerLen
+	left := uint64(len(codestream) - start)
+	stored := make([]Section, n)
+	var sum uint64
+	for i, size := range t.sizes {
+		if uint64(size) > left-sum {
+			return nil, 0, io.ErrUnexpectedEOF
+		}
+		stored[i] = Section{Start: start + int(sum), End: start + int(sum) + int(size)}
+		sum += uint64(size)
+	}
+	fr.Sections = stored
+	if t.perm != nil {
+		fr.Sections = make([]Section, n)
+		for i, p := range t.perm {
+			fr.Sections[i] = stored[p]
+		}
+	}
+	fr.End = start + int(sum)
+	return fr, t.tocPos, nil
+}
+
+// ParseFrameHeader reads the frame header and the table of contents of
+// the frame at the start of data, for an image with headers h, read by
+// ParseHeaders for the same level, as ParseFrame reads them, without the
+// sections, which data need not hold. preview reports whether the frame
+// is the preview frame: the first frame, when h.Metadata.Preview is set.
+// It returns the frame without its Sections and End, the bytes of data
+// that the header and the table of contents take, after which the
+// sections start, and the bytes of the sections together, which follow
+// them, so that a reader can skip the frame without holding it.
+//
+// It returns the errors of ParseFrame, io.ErrUnexpectedEOF when data ends
+// before the table of contents does.
+func ParseFrameHeader(data []byte, preview bool, h *Headers, level int) (fr *Frame, headerLen int, sectionsLen uint64, err error) {
+	t, err := readFrameTOC(data, preview, h, level)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	for _, size := range t.sizes {
+		sectionsLen += uint64(size)
+	}
+	return t.frame, t.headerLen, sectionsLen, nil
+}
+
+// frameTOC is the frame header and the table of contents of a frame.
+type frameTOC struct {
+	// frame holds the header and the dimensions of the frame, and
+	// whether it is the preview frame, without its sections.
+	frame *Frame
+	// perm is the permutation of the sections, or nil, and sizes the size
+	// of each section in the order in which they are stored.
+	perm  []uint32
+	sizes []uint32
+	// tocPos is the position, in bits after the start of the frame, at
+	// which the table of contents starts, and headerLen the bytes that
+	// the header and the table of contents take.
+	tocPos    uint64
+	headerLen int
+}
+
+// readFrameTOC reads the frame header and the table of contents at the
+// start of data, of the preview frame if preview is set, for an image
+// with headers h at the given level.
+func readFrameTOC(data []byte, preview bool, h *Headers, level int) (*frameTOC, error) {
+	limits, err := limitsOf(level)
+	if err != nil {
+		return nil, err
+	}
 	image := h.Size
 	if preview {
 		image = *h.Metadata.Preview
 	}
 
-	r := newBitReader(codestream[offset:])
+	r := newBitReader(data)
 	fr := &Frame{Preview: preview}
 	fr.Header = readFrameHeader(r, &h.Metadata, image, preview)
 	if r.err != nil {
-		return nil, 0, r.err
+		return nil, r.err
 	}
 	f := &fr.Header
 	if !preview && f.Type.displayed() && f.Duration > 0 && !f.IsLast {
-		return nil, 0, UnsupportedError("animation of more than one frame")
+		return nil, UnsupportedError("animation of more than one frame")
 	}
 
 	// The frame is checked against the limits of the image, so that what
@@ -804,7 +878,7 @@ func parseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, u
 	d := &fr.Dimensions
 	uw, uh := uint64(d.UpsampledWidth), uint64(d.UpsampledHeight)
 	if uw > limits.maxDimension || uh > limits.maxDimension || uw*uh > limits.maxPixels {
-		return nil, 0, UnsupportedError(fmt.Sprintf("frame of %d×%d at level %d", uw, uh, level))
+		return nil, UnsupportedError(fmt.Sprintf("frame of %d×%d at level %d", uw, uh, level))
 	}
 
 	// The table of contents follows the header: a bit for the permutation,
@@ -821,23 +895,23 @@ func parseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, u
 	tocPos := r.pos
 	permuted := r.bool()
 	if r.err != nil {
-		return nil, 0, r.err
+		return nil, r.err
 	}
 	var perm []uint32
 	if permuted {
 		if n > r.remaining()/minTOCEntryBits {
-			return nil, 0, io.ErrUnexpectedEOF
+			return nil, io.ErrUnexpectedEOF
 		}
 		if perm = readPermutation(r, n); r.err != nil {
-			return nil, 0, r.err
+			return nil, r.err
 		}
 	}
 	r.zeroPadToByte()
 	if r.err != nil {
-		return nil, 0, r.err
+		return nil, r.err
 	}
 	if n > r.remaining()/minTOCEntryBits {
-		return nil, 0, io.ErrUnexpectedEOF
+		return nil, io.ErrUnexpectedEOF
 	}
 	sizes := make([]uint32, n)
 	for i := range sizes {
@@ -845,31 +919,7 @@ func parseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, u
 	}
 	r.zeroPadToByte()
 	if r.err != nil {
-		return nil, 0, r.err
+		return nil, r.err
 	}
-
-	// The sections follow the table of contents in the order of the
-	// sizes. Their sum is compared with what is left of the codestream as
-	// it grows, so that it cannot overflow. With a permutation, section i
-	// is the one at position perm[i].
-	start := offset + int(r.pos/8)
-	left := uint64(len(codestream) - start)
-	stored := make([]Section, n)
-	var sum uint64
-	for i, size := range sizes {
-		if uint64(size) > left-sum {
-			return nil, 0, io.ErrUnexpectedEOF
-		}
-		stored[i] = Section{Start: start + int(sum), End: start + int(sum) + int(size)}
-		sum += uint64(size)
-	}
-	fr.Sections = stored
-	if perm != nil {
-		fr.Sections = make([]Section, n)
-		for i, p := range perm {
-			fr.Sections[i] = stored[p]
-		}
-	}
-	fr.End = start + int(sum)
-	return fr, tocPos, nil
+	return &frameTOC{frame: fr, perm: perm, sizes: sizes, tocPos: tocPos, headerLen: int(r.pos / 8)}, nil
 }

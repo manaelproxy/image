@@ -894,3 +894,80 @@ func TestPassShifts(t *testing.T) {
 		}
 	}
 }
+
+// TestParseFrameHeader checks that ParseFrameHeader reads what ParseFrame
+// reads of each frame without its sections, the bytes that the header
+// and the table of contents take and those of the sections, and that it
+// returns io.ErrUnexpectedEOF for data that end before the table of
+// contents does, in the frame header or in the table of contents, but
+// not for data that end in the sections.
+func TestParseFrameHeader(t *testing.T) {
+	for name, s := range sequences(t) {
+		t.Run(name, func(t *testing.T) {
+			offset := s.h.Len
+			for i, want := range s.frames {
+				data := s.in[offset:want.End]
+				fr, headerLen, sectionsLen, err := ParseFrameHeader(data, want.Preview, s.h, 5)
+				if err != nil {
+					t.Fatalf("frame %d: %v", i, err)
+				}
+				start := want.End
+				for _, sec := range want.Sections {
+					start = min(start, sec.Start)
+				}
+				if !reflect.DeepEqual(fr.Header, want.Header) || fr.Dimensions != want.Dimensions || fr.Preview != want.Preview || fr.Sections != nil {
+					t.Errorf("frame %d\n got %+v\nwant %+v without its sections", i, fr, want)
+				}
+				if offset+headerLen != start || uint64(want.End-start) != sectionsLen {
+					t.Errorf("frame %d: %d bytes of header and %d of sections, want %d and %d", i, headerLen, sectionsLen, start-offset, want.End-start)
+				}
+				for n := range headerLen {
+					if _, _, _, err := ParseFrameHeader(data[:n], want.Preview, s.h, 5); err != io.ErrUnexpectedEOF {
+						t.Errorf("frame %d cut at %d of %d bytes of header: %v", i, n, headerLen, err)
+					}
+				}
+				if _, n, _, err := ParseFrameHeader(data[:headerLen], want.Preview, s.h, 5); err != nil || n != headerLen {
+					t.Errorf("frame %d without its sections: %d bytes, %v", i, n, err)
+				}
+				offset = want.End
+			}
+		})
+	}
+}
+
+// TestParseFrameHeaderPermuted checks that ParseFrameHeader reads a
+// permuted table of contents, and returns io.ErrUnexpectedEOF for one
+// cut short in the permutation and in the sizes.
+func TestParseFrameHeaderPermuted(t *testing.T) {
+	g := gray()
+	f := defaultFrameHeader(&g.Metadata, g.Size)
+	f.Encoding = Modular
+	f.GroupSizeShift = 0
+	f.CustomSizeOrOrigin = true
+	f.Width, f.Height = 300, 200
+	in := encodeHeaders(g)
+	h, err := ParseHeaders(in, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(emptySections(&f))
+	var w bitWriter
+	w.frameHeader(&f, &h.Metadata, g.Size)
+	w.bool(true)
+	w.permutation([]uint32{3, 0, 8, 1, 7, 2, 6, 4, 5})
+	w.pad()
+	for i := range n {
+		w.u32(tocDist, uint32(i+1))
+	}
+	w.pad()
+	header := w.b
+	_, headerLen, sectionsLen, err := ParseFrameHeader(header, false, h, 5)
+	if err != nil || headerLen != len(header) || sectionsLen != uint64(n*(n+1)/2) {
+		t.Fatalf("ParseFrameHeader = %d, %d, %v, want %d, %d", headerLen, sectionsLen, err, len(header), n*(n+1)/2)
+	}
+	for k := range len(header) {
+		if _, _, _, err := ParseFrameHeader(header[:k], false, h, 5); err != io.ErrUnexpectedEOF {
+			t.Errorf("cut at %d of %d bytes: %v", k, len(header), err)
+		}
+	}
+}

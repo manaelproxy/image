@@ -148,6 +148,15 @@
 //     checked to lie within the codestream as their sizes are added, so
 //     that the sum cannot overflow.
 //
+// ParseFrameHeader reads the frame header and the table of contents as
+// ParseFrame does, with the same errors, without the sections, and
+// returns the bytes they take and those of the sections, so that a reader
+// of a stream can skip each frame without holding it. A FrameScan checks
+// the frames that either reads one after another as Decode checks them
+// before it decodes any, with the same errors, and counts the pixels that
+// decoding them takes, so that such a reader reports them, and the errors
+// of the frame headers, without decoding a section.
+//
 // # Entropy coding
 //
 // An entropy-coded stream (Section 8) starts with its entropy code: LZ77
@@ -644,7 +653,7 @@
 // conversion depends on the luminance of the display.
 //
 // Decode takes untrusted input, and returns the errors of ParseFrame,
-// DecodeModular, DecodeLF and DecodeHF. What it allocates and the work it
+// FrameScan, DecodeModular, DecodeLF and DecodeHF. What it allocates and the work it
 // does are bounded by the size of the image, which ParseHeaders checks
 // against the level of the codestream, and the number of extra channels.
 // libjxl's decoder decodes every LF frame, and a frame cropped from the

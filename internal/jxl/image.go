@@ -49,7 +49,31 @@ type Samples struct {
 
 // stillFrame returns the frame of the still image of codestream, which
 // must be the only one besides the preview frame and LF frames, and the
-// LF frames before it, in order.
+// LF frames before it, in order, as a FrameScan checks them.
+func stillFrame(codestream []byte, h *Headers, level int) (*Frame, []*Frame, error) {
+	s := NewFrameScan(h)
+	for offset := h.Len; ; {
+		fr, err := ParseFrame(codestream, offset, h, level)
+		if err != nil {
+			return nil, nil, err
+		}
+		done, err := s.Next(fr)
+		if err != nil {
+			return nil, nil, err
+		}
+		if done {
+			return fr, s.lfFrames, nil
+		}
+		offset = fr.End
+	}
+}
+
+// A FrameScan checks the frames of a codestream one after another, from
+// their headers alone, as Decode reads them before it decodes any, and
+// counts the pixels that decoding them takes, so that a reader that
+// skips the sections of each frame, without keeping them, returns the
+// errors that Decode returns for the frame headers and reports what
+// decoding the frames would cost.
 //
 // A second LF frame of a level, which only the frames after it could
 // use, and a frame wider or taller than the image are unsupported, where
@@ -59,37 +83,62 @@ type Samples struct {
 // DecodeConfig reports: a few bytes can code an LF frame, each of which
 // is decoded, and a frame cropped from the canvas can be larger than
 // the canvas, up to the limits of the level.
-func stillFrame(codestream []byte, h *Headers, level int) (*Frame, []*Frame, error) {
-	offset := h.Len
-	var lfFrames []*Frame
-	var lfLevels [4]bool
-	for {
-		fr, err := ParseFrame(codestream, offset, h, level)
-		if err != nil {
-			return nil, nil, err
-		}
-		f := &fr.Header
-		switch {
-		case fr.Preview:
-		case f.Type == LFFrame:
-			// readFrameHeader reads a level from 1 to 4.
-			if lfLevels[f.LFLevel-1] {
-				return nil, nil, UnsupportedError(fmt.Sprintf("more than one LF frame of level %d", f.LFLevel))
-			}
-			lfLevels[f.LFLevel-1] = true
-			lfFrames = append(lfFrames, fr)
-		case !f.IsLast:
-			return nil, nil, UnsupportedError("image of several frames")
-		default:
-			d := &fr.Dimensions
-			if d.UpsampledWidth > h.Size.Width || d.UpsampledHeight > h.Size.Height {
-				return nil, nil, UnsupportedError(fmt.Sprintf("frame of %d×%d larger than the image of %d×%d", d.UpsampledWidth, d.UpsampledHeight, h.Size.Width, h.Size.Height))
-			}
-			return fr, lfFrames, nil
-		}
-		offset = fr.End
-	}
+type FrameScan struct {
+	h *Headers
+	// lfFrames are the LF frames read so far, in order, and lfLevels
+	// reports, for each level from 1 to 4, whether one of them is of it.
+	lfFrames []*Frame
+	lfLevels [4]bool
+	pixels   uint64
 }
+
+// NewFrameScan returns a FrameScan of the frames of an image with
+// headers h.
+func NewFrameScan(h *Headers) *FrameScan { return &FrameScan{h: h} }
+
+// Next checks fr, the next frame of the codestream, which ParseFrame or
+// ParseFrameHeader read, and reports whether it is the last frame that
+// Decode reads, the frame of the image. It returns the UnsupportedError
+// that Decode returns for a frame that it does not decode, such as a
+// second displayed frame, and a FormatError for a frame that uses an LF
+// frame that no frame before it coded.
+func (s *FrameScan) Next(fr *Frame) (done bool, err error) {
+	if fr.Preview {
+		return false, nil
+	}
+	f := &fr.Header
+	if f.Flags&FlagUseLFFrame != 0 && (f.LFLevel >= uint32(len(s.lfLevels)) || !s.lfLevels[f.LFLevel]) {
+		return false, FormatError(fmt.Sprintf("frame uses an LF frame of level %d that no frame coded", f.LFLevel+1))
+	}
+	if err := checkRendered(fr); err != nil {
+		return false, err
+	}
+	if f.Type == LFFrame {
+		// readFrameHeader reads a level from 1 to 4.
+		if s.lfLevels[f.LFLevel-1] {
+			return false, UnsupportedError(fmt.Sprintf("more than one LF frame of level %d", f.LFLevel))
+		}
+		s.lfLevels[f.LFLevel-1] = true
+		s.lfFrames = append(s.lfFrames, fr)
+		return false, nil
+	}
+	if !f.IsLast {
+		return false, UnsupportedError("image of several frames")
+	}
+	d := &fr.Dimensions
+	if d.UpsampledWidth > s.h.Size.Width || d.UpsampledHeight > s.h.Size.Height {
+		return false, UnsupportedError(fmt.Sprintf("frame of %d×%d larger than the image of %d×%d", d.UpsampledWidth, d.UpsampledHeight, s.h.Size.Width, s.h.Size.Height))
+	}
+	// A frame is decoded at its upsampled size and composited onto a
+	// canvas of the size of the image, so it takes the larger of the two.
+	s.pixels += max(uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight), uint64(s.h.Size.Width)*uint64(s.h.Size.Height))
+	return true, nil
+}
+
+// FramePixels returns the pixels of the frames that Next has checked,
+// all of them together, but the preview frame and LF frames: for each,
+// the larger of its upsampled size and the size of the image.
+func (s *FrameScan) FramePixels() uint64 { return s.pixels }
 
 // checkRendered returns an UnsupportedError for a frame that is decoded
 // with a stage that the package does not apply.

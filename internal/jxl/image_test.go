@@ -437,3 +437,86 @@ func TestDecodeUpsampledAlpha(t *testing.T) {
 		}
 	}
 }
+
+// TestFrameScan checks the frames that a FrameScan, given what
+// ParseFrameHeader reads of each, accepts and the pixels it counts for
+// them, and that it returns for the others the error that Decode returns,
+// before Decode decodes a section: the sections are empty, so a Decode
+// that went on would fail on them otherwise.
+func TestFrameScan(t *testing.T) {
+	h := rgba(Dimensions{4, 3})
+	frame := func(set func(*FrameHeader)) FrameHeader {
+		f := plainFrame(h)
+		if set != nil {
+			set(&f)
+		}
+		return f
+	}
+	lf := func(level uint32, set func(*FrameHeader)) FrameHeader {
+		return frame(func(f *FrameHeader) {
+			f.Type, f.LFLevel, f.IsLast = LFFrame, level, false
+			if set != nil {
+				set(f)
+			}
+		})
+	}
+	useLF := func(f *FrameHeader) { f.Encoding = VarDCT; f.Flags |= FlagUseLFFrame }
+	for _, tt := range []struct {
+		name   string
+		frames []FrameHeader
+		want   error
+		pixels uint64
+	}{
+		{"one frame", []FrameHeader{frame(nil)}, nil, 12},
+		{"cropped frame", []FrameHeader{frame(func(f *FrameHeader) {
+			f.CustomSizeOrOrigin = true
+			f.X0, f.Y0, f.Width, f.Height = 1, 1, 2, 1
+		})}, nil, 12},
+		{"LF frame", []FrameHeader{lf(1, nil), frame(useLF)}, nil, 12},
+		{"LF frames of two levels", []FrameHeader{lf(2, nil), lf(1, useLF), frame(useLF)}, nil, 12},
+		{"YCbCr", []FrameHeader{frame(func(f *FrameHeader) { f.ColorTransform = ColorTransformYCbCr })}, UnsupportedError("YCbCr in a Modular frame"), 0},
+		{"upsampling", []FrameHeader{frame(func(f *FrameHeader) { f.Upsampling = 2 })}, UnsupportedError("upsampling of the colour channels"), 0},
+		{"upsampled LF frame", []FrameHeader{lf(1, func(f *FrameHeader) { f.Upsampling = 2 }), frame(useLF)}, UnsupportedError("upsampling of the colour channels"), 0},
+		{"wider frame", []FrameHeader{frame(func(f *FrameHeader) {
+			f.CustomSizeOrOrigin = true
+			f.X0, f.Width, f.Height = -1, 5, 3
+		})}, UnsupportedError("frame of 5×3 larger than the image of 4×3"), 0},
+		{"several frames", []FrameHeader{frame(func(f *FrameHeader) { f.IsLast = false }), frame(nil)}, UnsupportedError("image of several frames"), 0},
+		{"two LF frames of a level", []FrameHeader{lf(1, nil), lf(1, nil), frame(useLF)}, UnsupportedError("more than one LF frame of level 1"), 0},
+		{"no LF frame", []FrameHeader{frame(useLF)}, FormatError("frame uses an LF frame of level 1 that no frame coded"), 0},
+		{"LF frame of another level", []FrameHeader{lf(2, nil), frame(useLF)}, FormatError("frame uses an LF frame of level 1 that no frame coded"), 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			in := encodeHeaders(h)
+			parsed, err := ParseHeaders(in, 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range tt.frames {
+				in = append(in, encodeFrame(&tt.frames[i], parsed, false, emptySections(&tt.frames[i])...)...)
+			}
+			s := NewFrameScan(parsed)
+			var serr error
+			for offset, done := parsed.Len, false; !done && serr == nil; {
+				fr, headerLen, sectionsLen, err := ParseFrameHeader(in[offset:], false, parsed, 5)
+				if err != nil {
+					t.Fatalf("ParseFrameHeader at %d: %v", offset, err)
+				}
+				offset += headerLen + int(sectionsLen)
+				done, serr = s.Next(fr)
+			}
+			if serr != tt.want {
+				t.Fatalf("Next returned %v, want %v", serr, tt.want)
+			}
+			if tt.want != nil {
+				if _, err := Decode(in, parsed, 5); err != tt.want {
+					t.Errorf("Decode returned %v, want %v", err, tt.want)
+				}
+				return
+			}
+			if got := s.FramePixels(); got != tt.pixels {
+				t.Errorf("FramePixels = %d, want %d", got, tt.pixels)
+			}
+		})
+	}
+}

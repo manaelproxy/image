@@ -28,6 +28,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 
 	"manael.org/x/image/internal/brotli"
 	"manael.org/x/image/internal/jxl"
@@ -77,7 +78,8 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 	if err != nil {
 		return image.Config{}, convertError(err)
 	}
-	h, err := readHeaders(z)
+	z.StopAtCodestreamEnd()
+	h, _, err := readHeaders(z)
 	if err != nil {
 		return image.Config{}, err
 	}
@@ -181,6 +183,102 @@ func ReconstructJPEG(w io.Writer, r io.Reader) error {
 	}
 	_, err = w.Write(buf.Bytes())
 	return err
+}
+
+// DecodeAllConfig returns the colour model and size of a JPEG XL image,
+// the number of its displayed frames and the pixels of its frames
+// together, without decoding any frame, so that a caller can check them
+// against its budget before calling Decode or DecodeAll. A still image is
+// reported as the one frame that DecodeAll returns for it.
+//
+// It reads the headers of the codestream, the embedded ICC profile
+// included, and the header and table of contents of each frame up to the
+// last, skipping the sections of each by the sizes that its table of
+// contents gives, and returns the errors that Decode and DecodeAll return
+// for them, such as the UnsupportedError of an image of several frames or
+// of a frame larger than the image, and io.ErrUnexpectedEOF for a file
+// that ends before the last section of the last frame. It keeps no
+// section and decodes none, so it allocates in proportion to the headers
+// and the tables of contents, whatever the size of the frames. It reads
+// no box after the codestream, so DecodeAll may fail on a file that
+// DecodeAllConfig reads, on its metadata as on a section that only
+// decoding finds malformed or unsupported.
+func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
+	z, err := jxlcontainer.NewReader(r, false)
+	if err != nil {
+		return AnimationConfig{}, convertError(err)
+	}
+	// readHeaders and readUntil read ahead of the headers, which would
+	// otherwise read every box after a short codestream.
+	z.StopAtCodestreamEnd()
+	h, buf, err := readHeaders(z)
+	if err != nil {
+		return AnimationConfig{}, err
+	}
+	l, err := layoutOf(h)
+	if err != nil {
+		return AnimationConfig{}, err
+	}
+	s := jxl.NewFrameScan(h)
+	preview := h.Metadata.Preview != nil
+	for {
+		var (
+			fr          *jxl.Frame
+			headerLen   int
+			sectionsLen uint64
+		)
+		buf, err = readUntil(z, buf, func(buf []byte) error {
+			var err error
+			fr, headerLen, sectionsLen, err = jxl.ParseFrameHeader(buf, preview, h, z.Level())
+			return convertError(err)
+		})
+		if err != nil {
+			return AnimationConfig{}, err
+		}
+		preview = false
+		done, err := s.Next(fr)
+		if err != nil {
+			return AnimationConfig{}, convertError(err)
+		}
+		// The sections that buf holds are dropped, and the rest skipped.
+		buf = buf[headerLen:]
+		if sectionsLen <= uint64(len(buf)) {
+			buf = buf[sectionsLen:]
+		} else {
+			if err := skip(z, sectionsLen-uint64(len(buf))); err != nil {
+				return AnimationConfig{}, err
+			}
+			buf = nil
+		}
+		if done {
+			break
+		}
+	}
+	pixels := s.FramePixels()
+	if pixels > math.MaxInt {
+		// The frames that Decode decodes are no larger than the image,
+		// which layoutOf checks an int counts.
+		return AnimationConfig{}, UnsupportedError("frames too large for the address space")
+	}
+	// DecodeAll returns a still image as one frame.
+	return AnimationConfig{Config: l.config(), Frames: 1, FramePixels: int(pixels)}, nil
+}
+
+// skip reads n bytes of the codestream from z and drops them, and returns
+// io.ErrUnexpectedEOF when it ends before them.
+func skip(z *jxlcontainer.Reader, n uint64) error {
+	for n > 0 {
+		k := int64(min(n, math.MaxInt64))
+		m, err := io.CopyN(io.Discard, z, k)
+		n -= uint64(m)
+		switch {
+		case err == io.EOF:
+			return io.ErrUnexpectedEOF
+		case err != nil:
+			return convertError(err)
+		}
+	}
+	return nil
 }
 
 // metadata returns the Exif of the first 'Exif' box of boxes, from its
@@ -324,21 +422,47 @@ const headerChunk = 1 << 10
 // readHeaders reads the codestream from z up to the end of its headers,
 // and parses them. It reads as many bytes again as it holds each time the
 // headers end past them, so that it reads at most twice the bytes of the
-// headers, and parses them as many times as the bytes double.
-func readHeaders(z *jxlcontainer.Reader) (*jxl.Headers, error) {
-	var buf []byte
-	for n := headerChunk; ; n = len(buf) {
+// headers, and parses them as many times as the bytes double. It returns
+// the bytes that it read past the headers besides them.
+func readHeaders(z *jxlcontainer.Reader) (*jxl.Headers, []byte, error) {
+	var h *jxl.Headers
+	buf, err := readUntil(z, nil, func(buf []byte) error {
+		var err error
+		h, err = parseHeaders(buf, z.Level())
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return h, buf[h.Len:], nil
+}
+
+// readUntil reads the codestream from z after the bytes of buf, which it
+// has read already, until parse, given every byte read so far, returns
+// anything but io.ErrUnexpectedEOF, and returns those bytes and its
+// error. It reads at least headerChunk bytes and as many again as it
+// holds each time parse asks for more, so that it holds at most twice the
+// bytes that parse needs, besides those of buf, and a stream that ends
+// before parse has what it needs returns io.ErrUnexpectedEOF.
+func readUntil(z *jxlcontainer.Reader, buf []byte, parse func([]byte) error) ([]byte, error) {
+	if len(buf) > 0 {
+		if err := parse(buf); !errors.Is(err, io.ErrUnexpectedEOF) {
+			return buf, err
+		}
+	}
+	for {
+		n := max(len(buf), headerChunk)
 		buf = append(buf, make([]byte, n)...)
 		start := len(buf) - n
 		m, rerr := io.ReadFull(z, buf[start:])
 		buf = buf[:start+m]
-		h, err := parseHeaders(buf, z.Level())
+		err := parse(buf)
 		if !errors.Is(err, io.ErrUnexpectedEOF) {
-			return h, err
+			return buf, err
 		}
 		switch rerr {
 		case nil:
-		case io.EOF:
+		case io.EOF, io.ErrUnexpectedEOF:
 			return nil, io.ErrUnexpectedEOF
 		default:
 			return nil, convertError(rerr)
