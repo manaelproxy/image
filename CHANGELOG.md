@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.2.0](https://github.com/manaelproxy/image/compare/v0.1.6...v0.2.0) (2026-12-05)
+
+
+### ⚠ BREAKING CHANGES
+
+* **png:** the `apng` and `hdrpng` packages are removed. Use `png` instead: `apng.DecodeAll`, `DecodeAllConfig` and `EncodeAll` become `png.DecodeAll`, `DecodeAllConfig` and `EncodeAll`, with `Animation.Color.ICCProfile` in place of `Animation.ICCProfile`, and `hdrpng.Decode`, `DecodeConfig`, `Encode`, `Image` and `Config` become `png.DecodeHDR`, `DecodeHDRConfig`, `EncodeHDR`, `HDRImage` and `HDRConfig`.
+
+### Features
+
+* **avif:** decode AV1 High and Professional profile images ([#454](https://github.com/manaelproxy/image/issues/454)) ([a6f6328](https://github.com/manaelproxy/image/commit/a6f6328fb0add997c530dc3ee8bcb0c1511e94a2)), closes [#58](https://github.com/manaelproxy/image/issues/58)
+* **avif:** decode gain maps ([#457](https://github.com/manaelproxy/image/issues/457)) ([2c0a59e](https://github.com/manaelproxy/image/commit/2c0a59e7359b7fc50beacc6ccc649c787bb67358)), closes [#451](https://github.com/manaelproxy/image/issues/451)
+* **avif:** decode grid derived images ([#438](https://github.com/manaelproxy/image/issues/438)) ([ebf4f40](https://github.com/manaelproxy/image/commit/ebf4f40828a9178caaf105cfbd753383b629a9a7)), closes [#57](https://github.com/manaelproxy/image/issues/57)
+* **avif:** encode gain maps ([#462](https://github.com/manaelproxy/image/issues/462)) ([10c52ca](https://github.com/manaelproxy/image/commit/10c52caa5729f0b37c9a9cbf9b53f3a1fffaaa5a)), closes [#452](https://github.com/manaelproxy/image/issues/452)
+* **jpegxl:** decode high-bit-depth and HDR images with DecodeHDR ([#463](https://github.com/manaelproxy/image/issues/463)) ([731ea07](https://github.com/manaelproxy/image/commit/731ea071aeaabd0da2066e1cbfc68c17101cd01e)), closes [#460](https://github.com/manaelproxy/image/issues/460)
+* **jpegxl:** decode still images of several frames ([#464](https://github.com/manaelproxy/image/issues/464)) ([dcb1d19](https://github.com/manaelproxy/image/commit/dcb1d191e8256cc3222314d94c5dd69250241ec0)), closes [#418](https://github.com/manaelproxy/image/issues/418)
+* **jpegxl:** decode XYB-encoded PQ and HLG images with DecodeHDR ([#468](https://github.com/manaelproxy/image/issues/468)) ([ec093e6](https://github.com/manaelproxy/image/commit/ec093e61e843da67da5917cc6681c859fcdeaf1f)), closes [#461](https://github.com/manaelproxy/image/issues/461)
+* **jpegxl:** decompress Brotli-compressed Exif and XMP boxes ([#449](https://github.com/manaelproxy/image/issues/449)) ([664fac1](https://github.com/manaelproxy/image/commit/664fac1ff10b2f0b7327672684c5dd4b24bea95c)), closes [#400](https://github.com/manaelproxy/image/issues/400)
+* **jpegxl:** parse JPEG files into the data that writes them again byte for byte ([#432](https://github.com/manaelproxy/image/issues/432)) ([73cf4f6](https://github.com/manaelproxy/image/commit/73cf4f689f40e434577a09a2c63c590419bbe4e7)), closes [#412](https://github.com/manaelproxy/image/issues/412)
+* **jpegxl:** recompress JPEG files losslessly with RecompressJPEG ([#456](https://github.com/manaelproxy/image/issues/456)) ([98f3161](https://github.com/manaelproxy/image/commit/98f316167fcffa24747e32fa28e090f55478cdab)), closes [#415](https://github.com/manaelproxy/image/issues/415)
+* **jpegxl:** reconstruct JPEG files with ReconstructJPEG ([#458](https://github.com/manaelproxy/image/issues/458)) ([df31d42](https://github.com/manaelproxy/image/commit/df31d428d1e08f4354c047b73d67b67c59f0d716)), closes [#416](https://github.com/manaelproxy/image/issues/416)
+* **jpegxl:** report what decoding takes with DecodeAllConfig ([#459](https://github.com/manaelproxy/image/issues/459)) ([559e7d1](https://github.com/manaelproxy/image/commit/559e7d1d858f0c77fc2e3faf762fd9e3d62e851f)), closes [#417](https://github.com/manaelproxy/image/issues/417)
+* **jxl:** recompress JPEG files losslessly to JPEG XL ([#447](https://github.com/manaelproxy/image/issues/447)) ([ef7a9f7](https://github.com/manaelproxy/image/commit/ef7a9f7193f4351900d13769ae56702e2142aa79)), closes [#413](https://github.com/manaelproxy/image/issues/413)
+* **jxl:** reconstruct JPEG files from JPEG XL files ([#455](https://github.com/manaelproxy/image/issues/455)) ([0f5d00f](https://github.com/manaelproxy/image/commit/0f5d00ff60db8b5d348d1ea3ba605e91c8799d37)), closes [#414](https://github.com/manaelproxy/image/issues/414)
+* **png:** merge apng and hdrpng into a png package ([#434](https://github.com/manaelproxy/image/issues/434)) ([e6483b7](https://github.com/manaelproxy/image/commit/e6483b7e024e4065bd4d9b8a2dd7c1a60350487f))
+
+
+### Bug Fixes
+
+* **jpegxl:** return unrounded colour of lossy frames in FloatImage ([#467](https://github.com/manaelproxy/image/issues/467)) ([313ff96](https://github.com/manaelproxy/image/commit/313ff96fd72efad59eaa01fe7a31843aad2164bb)), closes [#466](https://github.com/manaelproxy/image/issues/466)
+* **jxlcontainer:** read 'jbrd' boxes between 'jxlp' boxes ([#448](https://github.com/manaelproxy/image/issues/448)) ([aa58fcc](https://github.com/manaelproxy/image/commit/aa58fcccb4883bbecef918ebf4c9ca66325ba764)), closes [#443](https://github.com/manaelproxy/image/issues/443)
+* **jxl:** predict B from Y by default in VarDCT frames without XYB ([#465](https://github.com/manaelproxy/image/issues/465)) ([23faf99](https://github.com/manaelproxy/image/commit/23faf996d41fdbaa386a44245ff7f931c225b0a8)), closes [#444](https://github.com/manaelproxy/image/issues/444)
+
 ## [0.1.6](https://github.com/manaelproxy/image/compare/v0.1.5...v0.1.6) (2026-12-04)
 
 
