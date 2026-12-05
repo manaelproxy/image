@@ -468,6 +468,18 @@ func TestDecodeFrames(t *testing.T) {
 			{layer(h, animationFrame(5, false, kept(1, func(f *FrameHeader) { f.SaveBeforeColorTransform = true }))), colour(10, 20)},
 			{layer(h, animationFrame(5, true, add(0, func(f *FrameHeader) { f.ExtraChannelBlending[0].Source = 1 }))), colour(1, 2)},
 		}, []decodedFrame{{px(10, 20), 5}, {two(1, 22, 2, 24), 5}}},
+		{"frame blended onto the slot it is kept in before the colour transform", []testLayer{
+			{layer(h, animationFrame(5, false, kept(1, func(f *FrameHeader) { f.SaveBeforeColorTransform = true }))), colour(10, 20)},
+			// The colour replaces the canvas, as a frame kept before its
+			// colour transform must, and the alpha is blended onto slot 1,
+			// which then keeps the alpha of the frame as it is decoded,
+			// for the next frame.
+			{layer(h, animationFrame(6, false, kept(1, func(f *FrameHeader) {
+				f.SaveBeforeColorTransform = true
+				f.ExtraChannelBlending[0] = BlendingInfo{Mode: BlendAdd, Source: 1}
+			}))), colour(1, 2)},
+			{layer(h, animationFrame(7, true, add(0, func(f *FrameHeader) { f.ExtraChannelBlending[0].Source = 1 }))), colour(3, 4)},
+		}, []decodedFrame{{px(10, 20), 5}, {two(1, 22, 2, 24), 6}, {two(3, 6, 4, 8), 7}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := decodeAnimation(t, h, tt.layers...)

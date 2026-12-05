@@ -381,11 +381,15 @@ func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool
 	}
 	beforeCT := r.f.SaveBeforeColorTransform
 	if save && (beforeCT || !blend) {
-		// A frame that is shown keeps its channels for the image.
-		*slot = r.reference(!show)
+		// A frame that is shown keeps its channels for the image, and
+		// replaces what its slot holds once it is composited, since its
+		// extra channels may be blended onto it.
+		ref := r.reference(!show)
 		if !show {
+			*slot = ref
 			return nil, nil
 		}
+		defer func() { *slot = ref }()
 	}
 	img := &Image{Width: width, Height: height, Channels: make([]Samples, len(chans))}
 	if blend {

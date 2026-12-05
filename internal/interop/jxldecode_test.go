@@ -1103,6 +1103,110 @@ func jxlLayerSamples(hd *jxl.Headers, w, h, seed int) []jxl.Channel {
 	return chans
 }
 
+// TestJXLDecodeFramesLayers decodes animations that jxl.EncodeLayers
+// writes, of lossless Modular frames of 8-bit RGB with alpha, with
+// jxl.DecodeFrames, which must return the frames that djxl decodes with
+// coalescing, sample for sample, with the durations of their headers:
+// frames of no duration that are layers of the next, cropped and blended
+// onto a frame kept in a slot; a frame that is shown and blended onto
+// the slot that it is kept in, which no later frame uses; and one that
+// is shown, kept before its colour transform and whose alpha is blended
+// onto that slot, which a later frame uses. Both of the last two must
+// blend onto what the slot held before them.
+func TestJXLDecodeFramesLayers(t *testing.T) {
+	const w, h = 40, 30
+	hd := jxlEncodeHeaders(w, h, 8, false, true)
+	hd.Metadata.Animation = &jxl.AnimationHeader{TicksPerSecondNumerator: 1000, TicksPerSecondDenominator: 1}
+	// frame returns set after which the frame has duration d, is the
+	// last if last is set and is kept in slot otherwise, and is blended
+	// by colour and alpha.
+	frame := func(d uint32, last bool, slot uint32, colour, alpha jxl.BlendingInfo, set func(*jxl.FrameHeader)) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.Duration, f.IsLast, f.SaveAsReference = d, last, slot
+			f.Blending, f.ExtraChannelBlending[0] = colour, alpha
+			if set != nil {
+				set(f)
+			}
+		}
+	}
+	crop := func(x0, y0 int32, cw, ch uint32) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.CustomSizeOrOrigin = true
+			f.X0, f.Y0, f.Width, f.Height = x0, y0, cw, ch
+		}
+	}
+	before := func(f *jxl.FrameHeader) { f.SaveBeforeColorTransform = true }
+	replace := jxl.BlendingInfo{}
+	add := func(slot uint32) jxl.BlendingInfo { return jxl.BlendingInfo{Mode: jxl.BlendAdd, Source: slot} }
+	over := func(slot uint32) jxl.BlendingInfo { return jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: slot} }
+	for _, tt := range []struct {
+		name   string
+		layers []func(*jxl.FrameHeader)
+	}{
+		{"layers", []func(*jxl.FrameHeader){
+			frame(5, false, 1, replace, replace, nil),
+			frame(0, false, 0, over(1), over(1), crop(5, 3, 20, 15)),
+			frame(7, false, 2, over(0), add(0), crop(-4, 10, 30, 30)),
+			frame(0, false, 0, over(2), over(2), crop(30, 20, 20, 20)),
+			frame(9, true, 0, add(0), over(0), crop(0, 0, 10, 10)),
+		}},
+		{"shown frame blended onto the slot it is kept in, used by no later frame", []func(*jxl.FrameHeader){
+			frame(5, false, 1, replace, replace, nil),
+			frame(6, false, 1, add(1), add(1), crop(5, 3, 20, 15)),
+			frame(7, true, 0, replace, replace, nil),
+		}},
+		{"shown frame kept before its colour transform, alpha blended onto its slot", []func(*jxl.FrameHeader){
+			frame(5, false, 1, replace, replace, before),
+			frame(6, false, 1, replace, add(1), before),
+			frame(7, true, 0, replace, add(1), nil),
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var ls []jxl.Layer
+			for i, set := range tt.layers {
+				f := jxl.LayerHeader(hd)
+				set(&f)
+				ls = append(ls, jxl.Layer{Header: f, Channels: jxlLayerSamples(hd, int(f.Width), int(f.Height), i+1)})
+			}
+			data, _, err := jxl.EncodeLayers(hd, ls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := parseJXL(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var frames []*jxl.Image
+			var durations []uint32
+			err = jxl.DecodeFrames(p.codestream, p.headers, p.level, func(img *jxl.Image, d uint32) error {
+				frames, durations = append(frames, img), append(durations, d)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want []uint32
+			for _, l := range ls {
+				if l.Header.Duration > 0 || l.Header.IsLast {
+					want = append(want, l.Header.Duration)
+				}
+			}
+			if !slices.Equal(durations, want) {
+				t.Errorf("durations %v, want %v", durations, want)
+			}
+			ref := djxlNPY(t, data)
+			if ref.frames != len(frames) {
+				t.Fatalf("djxl decoded %d frames, jxl.DecodeFrames %d", ref.frames, len(frames))
+			}
+			for i, img := range frames {
+				t.Run(fmt.Sprintf("frame-%d", i), func(t *testing.T) {
+					compareDjxl(t, ref.frame(i), p.headers, img, 0)
+				})
+			}
+		})
+	}
+}
+
 // TestJXLDecodeLayers composites the frames of codestreams that
 // jxl.EncodeLayers writes, lossless Modular frames of 8-bit RGB with
 // alpha, associated with the colour or not, and of 12-bit greyscale with

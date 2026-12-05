@@ -79,13 +79,15 @@ type Layer struct {
 // Modular frame for each of layers, of its header and channels, coded as
 // EncodeModular codes the channels of its frame, so that internal/interop
 // can check how the reference decoder composites frames before an entry
-// point of the package writes them. It returns the errors of
-// EncodeModular for the headers, and an error for a frame header that
+// point of the package writes them. The headers may describe an
+// animation, whose frames have the durations of their headers. It
+// returns the errors of EncodeModular for the other headers, and an
+// error for a frame header that
 // does not survive coding, for an upsampled frame, and for channels that
 // do not match the frame or have samples outside the range of their bit
 // depth. It is built only with the interop build tag.
 func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
-	out, parsed, level, err := encodeModularHeaders(h)
+	out, parsed, level, err := encodeModularHeaders(h, true)
 	if err != nil {
 		return nil, 0, err
 	}
