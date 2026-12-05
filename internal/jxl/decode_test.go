@@ -169,10 +169,10 @@ func TestDecodeLFFrame(t *testing.T) {
 		t.Errorf("Decode without the LF frame returned %v", err)
 	}
 	// Each LF frame is decoded, and a few bytes can code one, so a second
-	// of the same level, which only the frames after it could use, is
-	// unsupported.
+	// of the same level before the same frame, which only that frame
+	// could use, is unsupported.
 	twice := slices.Concat(p.codestream[:lf.End], p.codestream[p.headers.Len:])
-	if _, err := Decode(twice, p.headers, p.z.Level()); err != UnsupportedError("more than one LF frame of level 1") {
+	if _, err := Decode(twice, p.headers, p.z.Level()); err != UnsupportedError("more than one LF frame of level 1 before a frame") {
 		t.Errorf("Decode with the LF frame twice returned %v", err)
 	}
 }
@@ -244,7 +244,6 @@ func TestDecodeFixturesMalformed(t *testing.T) {
 
 func TestDecodeUnsupported(t *testing.T) {
 	h := rgba(Dimensions{2, 2})
-	colour := make([]int32, 4)
 	for _, tt := range []struct {
 		name string
 		set  func(*FrameHeader)
@@ -252,16 +251,6 @@ func TestDecodeUnsupported(t *testing.T) {
 	}{
 		{"YCbCr", func(f *FrameHeader) { f.ColorTransform = ColorTransformYCbCr }, "YCbCr in a Modular frame"},
 		{"upsampling", func(f *FrameHeader) { f.Upsampling = 2 }, "upsampling of the colour channels"},
-		// A frame cropped from the canvas may be larger than the image, up
-		// to the limits of the level, which DecodeConfig does not see.
-		{"wider frame", func(f *FrameHeader) {
-			f.CustomSizeOrOrigin = true
-			f.X0, f.Width, f.Height = -1, 3, 2
-		}, "frame of 3×2 larger than the image of 2×2"},
-		{"taller frame", func(f *FrameHeader) {
-			f.CustomSizeOrOrigin = true
-			f.Width, f.Height = 1, 1<<14
-		}, "frame of 1×16384 larger than the image of 2×2"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := plainFrame(h)
@@ -279,14 +268,6 @@ func TestDecodeUnsupported(t *testing.T) {
 			}
 		})
 	}
-
-	// A frame that is not the last is one of several.
-	f := plainFrame(h)
-	f.IsLast = false
-	codestream, parsed, _ := modularFrame(t, h, &f, nil, []testNode{leaf(predictorZero)}, residuals(0, slices.Concat(colour, colour, colour)...))
-	if _, err := Decode(codestream, parsed, 5); err != UnsupportedError("image of several frames") {
-		t.Fatalf("returned %v for the first of several frames", err)
-	}
 }
 
 // TestDecodeAddressSpace checks that Decode returns an UnsupportedError,
@@ -294,9 +275,9 @@ func TestDecodeUnsupported(t *testing.T) {
 // samples than maxDecodedSamples, which only an int of 32 bits reaches:
 // 2^27 pixels of three channels and 2^26 of four with an alpha channel.
 // The sections are empty, so that a decoder that went on would fail on
-// them. CheckImageSize returns the same error from the headers alone. A
-// frame larger than the image is unsupported, which TestDecodeUnsupported
-// checks, so no frame is larger than the image that CheckImageSize checks.
+// them. CheckImageSize returns the same error from the headers alone.
+// A frame of more samples, larger than an image that has fewer, returns
+// one too.
 func TestDecodeAddressSpace(t *testing.T) {
 	if strconv.IntSize != 32 {
 		t.Skip("only an int of 32 bits reaches maxDecodedSamples")
@@ -324,6 +305,21 @@ func TestDecodeAddressSpace(t *testing.T) {
 			w.toc(emptySections(&f)...)
 			if _, err := Decode(append(in, w.b...), parsed, 5); err != want {
 				t.Fatalf("returned %v", err)
+			}
+
+			small := rgba(Dimensions{1, 1}, tt.h.Metadata.ExtraChannels...)
+			in = encodeHeaders(small)
+			if parsed, err = ParseHeaders(in, 5); err != nil {
+				t.Fatal(err)
+			}
+			f = plainFrame(parsed)
+			f.CustomSizeOrOrigin = true
+			f.Width, f.Height = tt.h.Size.Width, tt.h.Size.Height
+			w = bitWriter{}
+			w.frameHeader(&f, &parsed.Metadata, parsed.Size)
+			w.toc(emptySections(&f)...)
+			if _, err := Decode(append(in, w.b...), parsed, 5); err != UnsupportedError("frame too large for the address space") {
+				t.Fatalf("returned %v for a frame of %d×%d", err, f.Width, f.Height)
 			}
 		})
 	}

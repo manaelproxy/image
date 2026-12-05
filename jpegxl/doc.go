@@ -50,10 +50,16 @@
 //
 // # Decoding
 //
-// Decode decodes a still image: a codestream of one frame, Modular or
-// VarDCT, besides a preview frame, which it skips, and the LF frames that
-// code the LF image of a VarDCT frame, in a naked codestream or a file in
-// the container format, of level 5 or 10. It returns the image turned
+// Decode decodes a still image, in a naked codestream or a file in the
+// container format, of level 5 or 10: a codestream of one frame, Modular
+// or VarDCT, or of several that it composites into one image as libjxl's
+// decoder does by default, besides a preview frame, which it skips, and
+// the LF frames that code the LF images of VarDCT frames. Frames are
+// layers blended onto each other by the blend mode of each channel, or
+// reference frames that are kept and not displayed; they may be cropped,
+// larger than the image or at negative offsets, and are kept in four
+// reference slots, before or after their colour transform (Sections
+// 3.2.4 and 9.3.2). It returns the image turned
 // by the orientation of the image header (Section 3.1.2), as libjxl's
 // decoder turns it by default, so that the image and the size that
 // DecodeConfig reports are those for display. It returns the standard
@@ -95,9 +101,7 @@
 // than an image they would misread, for what the package does not
 // decode, which README.md lists:
 //
-//   - An animation, and an image of several displayed frames, such as
-//     layers or the reference frames of patches, which cjxl may write at
-//     effort 9.
+//   - An animation, and a still image of more than 65536 frames.
 //   - Patches, splines and noise, upsampled colour channels, such as
 //     cjxl --resampling writes, and YCbCr in a Modular frame.
 //   - Floating-point samples and integers of more than 16 bits, in the
@@ -109,9 +113,8 @@
 //     than RGB and greyscale, and an XYB image of an ICC profile or of
 //     another colour encoding that libjxl's decoder converts to only with
 //     a colour management system.
-//   - More than one LF frame of a level, and a frame wider or taller
-//     than the image, which cjxl does not write in a still image, so
-//     that the size that DecodeConfig reports bounds what Decode does.
+//   - More than one LF frame of a level before the frame that uses it,
+//     which cjxl does not write.
 //   - A file whose 'jxlp' boxes are out of order.
 //
 // DecodeConfig reads only the headers, and returns the errors that Decode
@@ -132,7 +135,8 @@
 // returns those images, and those that Decode returns, as an HDRImage:
 // the Pixels, the colour encoding of the image header in Color, and the
 // Exif and XMP that DecodeAll returns. DecodeHDRConfig returns the size,
-// the colour model and the Color without decoding the image.
+// the colour model and the Color, and the pixels of the frames as
+// DecodeAllConfig counts them, without decoding the image.
 //
 // The Pixels of an image of floating-point samples, or of integers of
 // more than 16 bits in its colour or alpha channel, are a *FloatImage:
@@ -350,17 +354,17 @@
 // # Untrusted input
 //
 // Decode, DecodeConfig, DecodeAll, DecodeAllConfig, DecodeHDR and
-// DecodeHDRConfig are written to be fed arbitrary bytes: malformed input returns an error rather than a
-// panic, and no allocation is sized from a field of the file before it
-// is checked against the limits of the format and the bytes it describes
-// are known to be present.
+// DecodeHDRConfig are written to be fed arbitrary bytes: malformed input
+// returns an error rather than a panic, and no allocation is sized from a
+// field of the file before it is checked against the limits of the format
+// and the bytes it describes are known to be present.
 //
 // Decode and DecodeAll read the file to its end and keep its codestream
 // in memory, and DecodeAll the boxes of the container besides, which add
 // up to no more than the file, and the Exif and XMP that it decompresses
 // from 'brob' boxes, of up to 16 MiB each, which a few bytes of Brotli
 // can expand to. DecodeHDR reads and keeps what DecodeAll does.
-// DecodeConfig and DecodeHDRConfig read past the boxes before
+// DecodeConfig reads past the boxes before
 // the codestream without keeping them, and the codestream up to the end
 // of its headers, the embedded ICC profile included,
 // and at most 1 KiB or twice their bytes, whichever is more, and
@@ -374,32 +378,38 @@
 // skips the sections by the sizes that the table of contents gives
 // without keeping them, so that it allocates in proportion to the
 // headers and the tables of contents, whatever the size of the frames.
+// DecodeHDRConfig reads what DecodeAllConfig reads.
 //
 // The size of the image is bounded by the level of the codestream (Section
 // 2.4.6): 2^18 pixels on a side and 2^28 in all for level 5, the level of
-// a file without a 'jxll' box, and 2^30 and 2^40 for level 10. A frame is
-// no larger than the image, and an LF frame, of which there is at most one
-// of each level, is the image scaled down by 8 or more on each side, or
-// Decode returns an UnsupportedError, so that the size DecodeConfig
-// reports bounds the frames that Decode decodes. Where an int is 32 bits,
-// an image of more samples than an int counts returns an UnsupportedError,
-// from DecodeConfig too, so that the size DecodeConfig reports is one that
-// Decode counts.
+// a file without a 'jxll' box, and 2^30 and 2^40 for level 10, and so is
+// the size of each frame, which may be larger than the image. A still
+// image may be composited from up to 65536 frames, so the size that
+// DecodeConfig reports does not bound what Decode does: a file of a few
+// bytes for each frame can declare frames of the largest size that the
+// level allows, as it can for libjxl's decoder. AnimationConfig.FramePixels
+// from DecodeAllConfig bounds it. An LF frame, of which there is at most
+// one of each level before each frame, is the image scaled down by 8 or
+// more on each side. Where an int is 32 bits, an image or a frame of more
+// samples than an int counts, or frames of more pixels together, return
+// an UnsupportedError, the image from DecodeConfig too, so that the sizes
+// reported are ones that Decode counts.
 //
 // What Decode and DecodeAll allocate grows with the pixels of the frames
 // they decode, which AnimationConfig.FramePixels from DecodeAllConfig
 // counts: for each frame but the preview frame and LF frames, the larger
 // of its upsampled size and the size of the image, onto which it is
-// composited, which for the still images that the package decodes is
-// the size of the image. Decoding the files that cjxl and Encode write
+// composited. Decoding the files that cjxl and Encode write
 // of the images of the corpus of the tests, of 8 and 16 bits, with and
 // without alpha, lossy and lossless, takes in all at most 160 bytes for
 // each of these pixels and 1 MiB besides about twice the file, with
 // Decode and with DecodeAll alike, as the interop tests check, and so
-// does decoding with DecodeHDR the files that cjxl writes of them as
-// 32-bit floating-point samples, lossy and lossless, and as 16-bit PQ,
-// of whose pixels the *FloatImage holds 16 bytes each. HDRImage.Linear
-// allocates 12 bytes for each pixel besides. That is a
+// does decoding the still images of several frames of the conformance
+// suite and of the tests, with frames larger than the image and many
+// small ones, and decoding with DecodeHDR the files that cjxl writes of
+// the corpus as 32-bit floating-point samples, lossy and lossless, and
+// as 16-bit PQ, of whose pixels the *FloatImage holds 16 bytes each.
+// HDRImage.Linear allocates 12 bytes for each pixel besides. That is a
 // measure of those files, not a bound: the internal/jxl package
 // documents the bounds of each part of the decoder for any file.
 //
@@ -416,8 +426,7 @@
 //     than reading the input twice. DecodeAllConfig reads the codestream
 //     to the end of its last frame, so those bytes are about the file.
 //     Before DecodeHDR, whose images DecodeAllConfig may reject, it calls
-//     DecodeHDRConfig, whose size bounds the frames that DecodeHDR
-//     decodes as that of DecodeConfig bounds those of Decode.
+//     DecodeHDRConfig and checks its FramePixels in the same way.
 //   - It bounds how many decodes run at once. Like image/jpeg and
 //     image/png, Decode takes no context: a reader that returns an error,
 //     such as one that checks a context, stops Decode only while it is

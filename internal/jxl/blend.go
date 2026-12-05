@@ -20,39 +20,104 @@
 
 package jxl
 
-// blend draws the frame on the canvas of img, which it fills: the frame
-// at its origin, blended with the mode of each channel onto a canvas of
-// zeros, and zeros where the frame does not cover it (Sneyers et al.
-// 2025, Sections 3.2.4 and 9.3.2; BlendingStage in libjxl's
-// lib/jxl/render_pipeline/stage_blending.cc). The canvas is the
-// reference frame that the frame blends onto, which no earlier frame
-// filled and which is therefore zero. The samples of the frame that land
-// on the canvas are converted to floating point, blended as libjxl's
-// PerformBlending in lib/jxl/blending.cc blends them, and converted to
-// samples again.
-func (r *renderer) blend(img *Image) {
-	m := &r.h.Metadata
-	// The part of the frame that lands on the canvas, in the coordinates
-	// of the frame.
-	fx0, fy0 := max(0, -int(r.f.X0)), max(0, -int(r.f.Y0))
-	fx1 := min(r.width, img.Width-int(r.f.X0))
-	fy1 := min(r.height, img.Height-int(r.f.Y0))
+// A compositor composites the frames of a still image as libjxl's
+// decoder composites them by default, with coalescing (Sneyers et al.
+// 2025, Sections 3.2.4 and 9.3.2; PassesDecoderState::PreparePipeline in
+// lib/jxl/dec_cache.cc and FrameDecoder::FinalizeFrame in
+// lib/jxl/dec_frame.cc): a displayed frame is blended onto the reference
+// slots that its blending info names, and a frame that can be referenced
+// is kept in the slot that its header names, as blended if it is
+// blended after its colour transform, and otherwise as it is decoded,
+// before its colour transform if its header says so. The last frame,
+// blended, is the image.
+type compositor struct {
+	h    *Headers
+	refs [4]reference
+}
+
+// A reference is what a reference slot holds: nothing, which is a canvas
+// of zeros, or the samples of a frame of width × height in floating
+// point, one slice for each channel of the image, the colour channels
+// first. The colour channels of a frame kept before its colour transform
+// are nil, since no frame is blended onto them, which FrameScan checks.
+type reference struct {
+	width, height int
+	chans         [][]float32
+}
+
+// save keeps the frame of r in its reference slot: its extra channels if
+// it is kept before its colour transform, the frame blended onto the
+// canvas if it is blended, and otherwise each of its channels.
+func (c *compositor) save(r *renderer, blend bool) {
 	n := len(r.chans)
-	size := img.Width * img.Height
-	var planes [][]float32
-	if fx0 < fx1 && fy0 < fy1 {
-		planes = make([][]float32, n)
-		for c := range planes {
-			planes[c] = r.plane(c, fx0, fy0, fx1, fy1)
-			r.chans[c].Pix = nil
-			if c < len(r.filtered) {
-				r.filtered[c].Pix = nil
+	ref := reference{width: r.width, height: r.height, chans: make([][]float32, n)}
+	switch {
+	case r.f.SaveBeforeColorTransform:
+		for ch := r.numColor; ch < n; ch++ {
+			ref.chans[ch] = r.plane(ch, 0, 0, r.width, r.height)
+			r.chans[ch].Pix = nil
+		}
+	case blend:
+		ref.width, ref.height = int(c.h.Size.Width), int(c.h.Size.Height)
+		ref.chans = c.blend(r)
+	default:
+		for ch := range n {
+			ref.chans[ch] = r.plane(ch, 0, 0, r.width, r.height)
+			r.chans[ch].Pix = nil
+			if ch < len(r.filtered) {
+				r.filtered[ch].Pix = nil
 			}
 		}
 	}
+	c.refs[r.f.SaveAsReference] = ref
+}
+
+// blend returns the channels of the canvas once the frame of r is blended
+// onto it (Sneyers et al. 2025, Sections 3.2.4 and 9.3.2; BlendingStage
+// in libjxl's lib/jxl/render_pipeline/stage_blending.cc): each channel of
+// the canvas starts as that of the reference slot that the blending info
+// of the channel names, from its top left corner, or as zeros for an
+// empty slot, and the frame is blended onto it at its origin, with the
+// mode of each channel. The part of the frame off the canvas is dropped.
+// The samples of the frame that land on the canvas are converted to
+// floating point, blended as libjxl's PerformBlending in
+// lib/jxl/blending.cc blends them, and their channels released.
+func (c *compositor) blend(r *renderer) [][]float32 {
+	m := &c.h.Metadata
+	width, height := int(c.h.Size.Width), int(c.h.Size.Height)
+	n := len(r.chans)
 	out := make([][]float32, n)
-	for c := range out {
-		out[c] = make([]float32, size)
+	for ch := range out {
+		out[ch] = make([]float32, width*height)
+		src := r.f.Blending.Source
+		if ch >= r.numColor {
+			src = r.f.ExtraChannelBlending[ch-r.numColor].Source
+		}
+		// FrameScan checked that a slot that is not empty covers the
+		// canvas, and holds the colour channels of a frame kept after its
+		// colour transform.
+		if ref := &c.refs[src]; ref.chans != nil && ref.chans[ch] != nil {
+			for y := range height {
+				copy(out[ch][y*width:(y+1)*width], ref.chans[ch][y*ref.width:])
+			}
+		}
+	}
+	// The part of the frame that lands on the canvas, in the coordinates
+	// of the frame.
+	fx0, fy0 := max(0, -int(r.f.X0)), max(0, -int(r.f.Y0))
+	fx1 := min(r.width, width-int(r.f.X0))
+	fy1 := min(r.height, height-int(r.f.Y0))
+	if fx0 >= fx1 || fy0 >= fy1 {
+		r.release()
+		return out
+	}
+	planes := make([][]float32, n)
+	for ch := range planes {
+		planes[ch] = r.plane(ch, fx0, fy0, fx1, fy1)
+		r.chans[ch].Pix = nil
+		if ch < len(r.filtered) {
+			r.filtered[ch].Pix = nil
+		}
 	}
 	b := blender{
 		color:    r.f.Blending,
@@ -66,27 +131,32 @@ func (r *renderer) blend(img *Image) {
 	for _, e := range m.ExtraChannels {
 		b.hasAlpha = b.hasAlpha || e.Type == Alpha
 	}
-	if planes != nil {
-		w := fx1 - fx0
-		for y := fy0; y < fy1; y++ {
-			cy := y + int(r.f.Y0)
-			for x := fx0; x < fx1; x++ {
-				i := (y-fy0)*w + x - fx0
-				for c := range n {
-					b.fg[c] = planes[c][i]
-				}
-				// The canvas is zero, as b.bg stays.
-				b.pixel()
-				o := cy*img.Width + x + int(r.f.X0)
-				for c := range n {
-					out[c][o] = b.out[c]
-				}
+	w := fx1 - fx0
+	for y := fy0; y < fy1; y++ {
+		cy := y + int(r.f.Y0)
+		for x := fx0; x < fx1; x++ {
+			i := (y-fy0)*w + x - fx0
+			o := cy*width + x + int(r.f.X0)
+			for ch := range n {
+				b.fg[ch] = planes[ch][i]
+				b.bg[ch] = out[ch][o]
+			}
+			b.pixel()
+			for ch := range n {
+				out[ch][o] = b.out[ch]
 			}
 		}
 	}
-	for c := range out {
-		img.Channels[c] = fromFloat(out[c], r.bitDepth(c))
-		out[c] = nil
+	return out
+}
+
+// release drops the channels of the frame of r.
+func (r *renderer) release() {
+	for ch := range r.chans {
+		r.chans[ch].Pix = nil
+	}
+	for ch := range r.filtered {
+		r.filtered[ch].Pix = nil
 	}
 }
 

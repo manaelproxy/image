@@ -39,14 +39,16 @@ import (
 )
 
 // maxFuzzSamples bounds the pixels of the image and of each frame that
-// FuzzDecode decodes, as a caller with a budget bounds them, so that a
-// small file that declares a large image does not stall the fuzzer.
+// FuzzDecode decodes, and those of its frames together, as a caller with
+// a budget bounds them, so that a small file that declares a large image
+// or many frames does not stall the fuzzer.
 const maxFuzzSamples = 1 << 18
 
-// withinFuzzBudget reports whether the image of data and each of its
-// frames that Decode reads have at most maxFuzzSamples pixels. It parses
-// the frames with internal/jxl, since a frame may be larger than the
-// image that DecodeConfig reports.
+// withinFuzzBudget reports whether the image of data, each of its frames
+// that Decode reads, and those frames together, as FramePixels counts
+// them, have at most maxFuzzSamples pixels. It parses the frames with
+// internal/jxl, since a frame may be larger than the image that
+// DecodeConfig reports.
 func withinFuzzBudget(data []byte) bool {
 	z, err := jxlcontainer.NewReader(bytes.NewReader(data), false)
 	if err != nil {
@@ -63,6 +65,7 @@ func withinFuzzBudget(data []byte) bool {
 	if uint64(h.Size.Width)*uint64(h.Size.Height) > maxFuzzSamples {
 		return false
 	}
+	s := jxl.NewFrameScan(h)
 	for offset := h.Len; ; {
 		fr, err := jxl.ParseFrame(codestream, offset, h, z.Level())
 		if err != nil {
@@ -71,7 +74,11 @@ func withinFuzzBudget(data []byte) bool {
 		if d := &fr.Dimensions; uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight) > maxFuzzSamples {
 			return false
 		}
-		if fr.Header.IsLast && !fr.Preview {
+		done, err := s.Next(fr)
+		if s.FramePixels() > maxFuzzSamples {
+			return false
+		}
+		if err != nil || done {
 			return true
 		}
 		offset = fr.End
@@ -128,8 +135,8 @@ func fuzzSeeds(tb testing.TB) [][]byte {
 // does, and Decode and DecodeAll where DecodeAllConfig does, since each
 // reads what the one before it reads; and that whenever Decode returns
 // an image, DecodeConfig reports its colour model and size,
-// DecodeAllConfig them, one frame and its pixels, and DecodeAll returns
-// it unless the metadata makes it fail.
+// DecodeAllConfig them, one frame and at least its pixels, and DecodeAll
+// returns it unless the metadata makes it fail.
 func FuzzDecode(f *testing.F) {
 	for _, s := range fuzzSeeds(f) {
 		f.Add(s)
@@ -168,7 +175,7 @@ func FuzzDecode(f *testing.F) {
 		if b := m.Bounds(); b.Min != (image.Point{}) || b.Dx() != c.Width || b.Dy() != c.Height || m.ColorModel() != c.ColorModel {
 			t.Fatalf("%T of bounds %v, but DecodeConfig %d × %d with %v", m, b, c.Width, c.Height, c.ColorModel)
 		}
-		if ac.Frames != 1 || ac.FramePixels != c.Width*c.Height {
+		if ac.Frames != 1 || ac.FramePixels < c.Width*c.Height {
 			t.Fatalf("DecodeAllConfig reported %d frames of %d pixels for an image of %d × %d", ac.Frames, ac.FramePixels, c.Width, c.Height)
 		}
 		if aerr != nil {
@@ -190,10 +197,11 @@ func FuzzDecode(f *testing.F) {
 // DecodeHDR fails where DecodeHDRConfig does, since it reads what
 // DecodeHDRConfig reads; that whenever DecodeHDR returns an image,
 // DecodeHDRConfig reports its colour model, size, type and colour
-// encoding, and Linear converts it or returns an error of the package;
-// and that DecodeHDR returns the image that Decode returns, unless the
-// metadata makes it fail as it makes DecodeAll fail. It starts from the
-// seeds of FuzzDecode and the HDR files under testdata.
+// encoding, and frame pixels no fewer than those of the image, and Linear
+// converts it or returns an error of the package; and that DecodeHDR
+// returns the image that Decode returns, unless the metadata makes it
+// fail as it makes DecodeAll fail. It starts from the seeds of FuzzDecode
+// and the HDR files under testdata.
 func FuzzDecodeHDR(f *testing.F) {
 	for _, s := range fuzzSeeds(f) {
 		f.Add(s)
@@ -233,6 +241,9 @@ func FuzzDecodeHDR(f *testing.F) {
 		}
 		if !reflect.DeepEqual(m.Color, c.Color) {
 			t.Fatalf("DecodeHDR returned %+v, but DecodeHDRConfig %+v", m.Color, c.Color)
+		}
+		if c.FramePixels < c.Width*c.Height {
+			t.Fatalf("DecodeHDRConfig reports %d frame pixels for an image of %d×%d", c.FramePixels, c.Width, c.Height)
 		}
 		if serr == nil && !sameSamples(sdr, px) {
 			t.Fatalf("DecodeHDR returned a %T unlike the %T of Decode", px, sdr)

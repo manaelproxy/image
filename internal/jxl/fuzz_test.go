@@ -510,10 +510,11 @@ func varDCTSeeds(f *testing.F) [][]byte {
 // and an 'xml ' box, reconstructs the JPEG file that it recompressed,
 // which must return nil or a documented error. It starts from the
 // fixtures, lossless and lossy, the Modular and VarDCT frames that the
-// tests write, and the files that RecompressJPEG writes of the JPEG files
-// of the tests and that cjxl recompressed jpeg-cfl.jpg to. It skips images
-// and frames of more than maxFuzzSamples samples, as FuzzDecodeModular
-// does.
+// tests write, the codestreams of several frames of layerSeeds, and the
+// files that RecompressJPEG writes of the JPEG files of the tests and
+// that cjxl recompressed jpeg-cfl.jpg to. It skips images and frames of
+// more than maxFuzzSamples samples, as FuzzDecodeModular does, and
+// codestreams whose frames count more pixels than that in FramePixels.
 func FuzzDecode(f *testing.F) {
 	codestreams, _ := fixtureCodestreams(f)
 	for _, cs := range codestreams {
@@ -524,6 +525,9 @@ func FuzzDecode(f *testing.F) {
 		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
 	for _, cs := range varDCTSeeds(f) {
+		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
+	}
+	for _, cs := range layerSeeds(f) {
 		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
 	recompressed := [][]byte{readFixture(f, "jpeg-cfl.jxl")}
@@ -564,19 +568,29 @@ func FuzzDecode(f *testing.F) {
 		if err != nil || uint64(h.Size.Width)*uint64(h.Size.Height) > maxFuzzSamples {
 			return
 		}
+		// Every frame is decoded, each at the larger of its size and the
+		// image's, which FramePixels counts.
+		s := NewFrameScan(h)
 		for offset := h.Len; ; {
 			fr, err := ParseFrame(data, offset, h, 5)
 			if err != nil {
-				return
+				break
 			}
 			d := &fr.Dimensions
 			if uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight) > maxFuzzSamples {
 				return
 			}
-			if !fr.Preview {
+			done, err := s.Next(fr)
+			if err != nil || done {
 				break
 			}
+			if s.FramePixels() > maxFuzzSamples {
+				return
+			}
 			offset = fr.End
+		}
+		if s.FramePixels() > maxFuzzSamples {
+			return
 		}
 		if jbrd != nil {
 			boxes := []jxlcontainer.Box{

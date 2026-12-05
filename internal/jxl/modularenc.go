@@ -70,14 +70,38 @@ type encodeOptions struct {
 
 // encodeModular is EncodeModular with the choices of opts.
 func encodeModular(h *Headers, chans []Channel, opts encodeOptions) ([]byte, int, error) {
+	out, parsed, level, err := encodeModularHeaders(h)
+	if err != nil {
+		return nil, 0, err
+	}
+	shapes, err := frameChannels(parsed, chans)
+	if err != nil {
+		return nil, 0, err
+	}
+	shift := uint32(opts.groupShift)
+	if opts.groupShift < 0 {
+		shift = chooseGroupShift(parsed.Size)
+	}
+	f := losslessFrameHeader(&parsed.Metadata, parsed.Size, shift)
+	out, err = appendModularFrame(out, parsed, &f, shapes, opts)
+	if err != nil {
+		return nil, 0, err
+	}
+	return out, level, nil
+}
+
+// encodeModularHeaders returns the headers h as EncodeModular writes
+// them, the headers that ParseHeaders reads of them and the level that
+// they need, and the errors of EncodeModular for headers.
+func encodeModularHeaders(h *Headers) ([]byte, *Headers, int, error) {
 	hh := *h
 	hh.Len = 0
 	m := &hh.Metadata
 	if err := checkEncodable(&hh); err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	if w, ht := uint64(hh.Size.Width), uint64(hh.Size.Height); w > level5.maxDimension || ht > level5.maxDimension || w*ht > level5.maxPixels {
-		return nil, 0, errBeyondLevel5
+		return nil, nil, 0, errBeyondLevel5
 	}
 	m.Modular16BitBuffers = m.BitDepth.BitsPerSample <= max16BitBufferBits
 	for _, e := range m.ExtraChannels {
@@ -93,30 +117,27 @@ func encodeModular(h *Headers, chans []Channel, opts encodeOptions) ([]byte, int
 	w.transform(hh.Transform, false)
 	if m.Color.WantICC {
 		if err := writeICC(&w, hh.ICC); err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 	}
 	w.pad()
 	parsed, err := ParseHeaders(w.b, level)
 	if err != nil {
-		return nil, 0, fmt.Errorf("jxl: headers that cannot be encoded: %w", err)
+		return nil, nil, 0, fmt.Errorf("jxl: headers that cannot be encoded: %w", err)
 	}
 	if !sameHeaders(parsed, &hh) {
-		return nil, 0, errors.New("jxl: headers that do not survive coding")
+		return nil, nil, 0, errors.New("jxl: headers that do not survive coding")
 	}
+	return w.b, parsed, level, nil
+}
 
-	shapes, err := frameChannels(parsed, chans)
-	if err != nil {
-		return nil, 0, err
-	}
-	shift := uint32(opts.groupShift)
-	if opts.groupShift < 0 {
-		shift = chooseGroupShift(parsed.Size)
-	}
-	f := losslessFrameHeader(&parsed.Metadata, parsed.Size, shift)
+// appendModularFrame appends to out the lossless Modular frame of header
+// f of an image of headers h, with the channels shapes, which
+// frameChannels checks against the size of the frame, coded as
+// EncodeModular codes them with the choices of opts.
+func appendModularFrame(out []byte, h *Headers, f *FrameHeader, shapes []Channel, opts encodeOptions) ([]byte, error) {
 	d := f.dimensions()
-	numColor, bits := numColorChannels(&parsed.Metadata), encodedBits(&parsed.Metadata)
-
+	numColor, bits := numColorChannels(&h.Metadata), encodedBits(&h.Metadata)
 	var sections [][]byte
 	if d.NumGroups() == 1 {
 		// LfGlobal: the default LF dequantisation factors, no global
@@ -136,20 +157,22 @@ func encodeModular(h *Headers, chans []Channel, opts encodeOptions) ([]byte, int
 	total := 0
 	for i, s := range sections {
 		if uint64(len(s)) > maxSectionSize {
-			return nil, 0, fmt.Errorf("jxl: section of %d bytes", len(s))
+			return nil, fmt.Errorf("jxl: section of %d bytes", len(s))
 		}
 		sizes[i] = uint32(len(s))
 		total += len(s)
 	}
-	w.frameHeader(&f, &parsed.Metadata, parsed.Size)
+	var w bitWriter
+	w.frameHeader(f, &h.Metadata, h.Size)
 	if err := writeTOC(&w, sizes, nil); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	out := slices.Grow(w.b, total)
+	out = slices.Grow(out, len(w.b)+total)
+	out = append(out, w.b...)
 	for _, s := range sections {
 		out = append(out, s...)
 	}
-	return out, level, nil
+	return out, nil
 }
 
 // chooseGroupShift returns the GroupSizeShift of the frame of an image

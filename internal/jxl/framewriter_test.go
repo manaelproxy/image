@@ -20,6 +20,8 @@
 
 package jxl
 
+import "testing"
+
 // toc writes a table of contents without a permutation for sections of
 // the given sizes, with its padding.
 func (w *bitWriter) toc(sizes ...uint32) {
@@ -48,4 +50,41 @@ func encodeFrame(f *FrameHeader, h *Headers, preview bool, sizes ...uint32) []by
 		}
 	}
 	return w.b
+}
+
+// A testLayer is a Modular frame of a codestream that layers writes: its
+// header, and the samples of each of its channels, one after another,
+// coded with predictor 0 so that each residual is a sample.
+type testLayer struct {
+	f     FrameHeader
+	chans [][]int32
+}
+
+// layers returns a codestream of the headers h and the frames of ls, each
+// of a single section, and the headers that ParseHeaders reads of it.
+func layers(tb testing.TB, h *Headers, ls ...testLayer) ([]byte, *Headers) {
+	tb.Helper()
+	in := encodeHeaders(h)
+	parsed, err := ParseHeaders(in, 5)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for _, l := range ls {
+		var res []residual
+		for _, c := range l.chans {
+			res = append(res, residuals(0, c...)...)
+		}
+		// LZ77 distances count rows of the widest channel, that of the
+		// frame.
+		var sec bitWriter
+		sec.bool(true)  // default LF dequantisation factors
+		sec.bool(false) // no global tree
+		sec.modularStream(tb, nil, []testNode{leaf(predictorZero)}, res, l.f.Width)
+		sec.pad()
+		var w bitWriter
+		w.frameHeader(&l.f, &parsed.Metadata, parsed.Size)
+		w.toc(uint32(len(sec.b)))
+		in = append(append(in, w.b...), sec.b...)
+	}
+	return in, parsed
 }

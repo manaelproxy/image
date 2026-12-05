@@ -44,6 +44,7 @@ import (
 
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
+	"manael.org/x/image/jpegxl"
 	"manael.org/x/image/png"
 )
 
@@ -136,15 +137,15 @@ func jxlBitDepth(h *jxl.Headers, numColor, c int) jxl.BitDepth {
 }
 
 // checkAgainstDjxl compares img, which jxl.Decode decoded from data of
-// headers h, with what djxl decodes from data: each floating-point sample
-// exactly, as its bits, and each integer sample with that of djxl
-// converted as jxlToInt converts it. A channel of channels lists the
-// channels whose integer samples may differ from djxl's by tolerance;
-// the rest must be equal.
+// headers h, turned by the orientation of h as djxl turns it, with what
+// djxl decodes from data: each floating-point sample exactly, as its
+// bits, and each integer sample with that of djxl converted as jxlToInt
+// converts it. A channel of channels lists the channels whose integer
+// samples may differ from djxl's by tolerance; the rest must be equal.
 func checkAgainstDjxl(t *testing.T, data []byte, h *jxl.Headers, img *jxl.Image, tolerance int32, channels ...int) {
 	t.Helper()
-	if h.Metadata.Orientation != 1 {
-		t.Fatalf("orientation %d, which djxl applies", h.Metadata.Orientation)
+	if o := h.Metadata.Orientation; o != 1 {
+		img = orientImage(img, o)
 	}
 	ref := djxlNPY(t, data)
 	if ref.width != img.Width || ref.height != img.Height || ref.channels != len(img.Channels) {
@@ -456,6 +457,18 @@ var jxlDecodeConformance = []string{
 	"lz77_flower",                 // 8 bits
 }
 
+// jxlLayerConformance are the test cases of the conformance suite of
+// several lossless Modular frames that jxl.Decode composites, whose
+// reference image is reference_image.npy, the floating-point samples
+// that the suite checks decoders against; their ref.png is a preview,
+// of 8 bits, that differs from it.
+var jxlLayerConformance = []string{
+	"blendmodes",            // 12 bits with alpha, layers blended by each mode
+	"blendmodes_5",          // the same at level 5
+	"mul_no_extra_channels", // 8 bits, a layer multiplied without alpha
+	"sunset_logo",           // 10 bits with alpha, layers larger than the image, oriented
+}
+
 // jxlLossyConformance are the test cases of the conformance suite whose
 // lossy frame jxl.Decode decodes. Each is 8 bits. The others hold
 // several frames, patches, noise or upsampled colour channels, or are XYB
@@ -482,8 +495,13 @@ var jxlLossyConformance = []string{
 // jxlLossyConformance, oriented as their headers say, must match the
 // samples that djxl decodes within the tolerance of
 // TestJXLDecodeLossyCjxl, and their reference image, if they have one,
-// within the peak error that their test case allows. The others must
-// return an UnsupportedError.
+// within the peak error that their test case allows. Those of
+// jxlLayerConformance must match the samples that djxl decodes and those
+// of reference_image.npy, each converted as jxlToInt converts it, and so
+// must the image that jpegxl.Decode returns of those of 8 or 16 bits.
+// For the others jpegxl.Decode must return an UnsupportedError:
+// jxl.Decode returns one for most of them, and decodes the extra channels
+// of spot colour and black that jpegxl.Decode does not return.
 func TestJXLDecodeConformance(t *testing.T) {
 	dir := jxlConformanceDir(t)
 	tests, err := filepath.Glob(filepath.Join(dir, "testcases", "*", "input.jxl"))
@@ -496,15 +514,30 @@ func TestJXLDecodeConformance(t *testing.T) {
 			data := readFile(t, path)
 			p, img, err := decodeJXL(t, data)
 			lossy := slices.Contains(jxlLossyConformance, name)
-			if !lossy && !slices.Contains(jxlDecodeConformance, name) {
+			layers := slices.Contains(jxlLayerConformance, name)
+			if !lossy && !layers && !slices.Contains(jxlDecodeConformance, name) {
 				var ue jxl.UnsupportedError
-				if !errors.As(err, &ue) {
+				if err != nil && !errors.As(err, &ue) {
 					t.Fatalf("returned %v, want an UnsupportedError", err)
+				}
+				var pe jpegxl.UnsupportedError
+				if _, err := jpegxl.Decode(bytes.NewReader(data)); !errors.As(err, &pe) {
+					t.Fatalf("jpegxl.Decode returned %v, want an UnsupportedError", err)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if layers {
+				checkAgainstDjxl(t, data, p.headers, img, 0)
+				checkReferenceNPY(t, filepath.Dir(path), p.headers, orientImage(img, p.headers.Metadata.Orientation))
+				// jpegxl.Decode scales samples of other bit depths to 8
+				// or 16 bits, which djxl does not.
+				if bits := p.headers.Metadata.BitDepth.BitsPerSample; bits == 8 || bits == 16 {
+					checkJPEGXLDecode(t, data, p.headers, 0)
+				}
+				return
 			}
 			if lossy {
 				img = orientImage(img, p.headers.Metadata.Orientation)
@@ -672,6 +705,30 @@ func checkConformanceImage(t *testing.T, dir string, h *jxl.Headers, img *jxl.Im
 			f := float32(v) * float32(1/float64(uint64(1)<<bd.BitsPerSample-1))
 			if got := jxlToInt(f, depth); uint32(got) != want {
 				t.Fatalf("channel %d, pixel %d, %d: %d of %d bits is %d of %d, want %d", c, x, y, v, bd.BitsPerSample, got, depth, want)
+			}
+		}
+	}
+}
+
+// checkReferenceNPY compares img, the oriented image of a test case of
+// the conformance suite in dir, of headers h, with its reference image,
+// reference_image.npy: each integer sample with that of the reference
+// converted as jxlToInt converts it.
+func checkReferenceNPY(t *testing.T, dir string, h *jxl.Headers, img *jxl.Image) {
+	t.Helper()
+	ref := readNPY(t, readFile(t, filepath.Join(dir, "reference_image.npy")))
+	if ref.width != img.Width || ref.height != img.Height || ref.channels != len(img.Channels) {
+		t.Fatalf("reference of %d×%d with %d channels for an image of %d×%d with %d", ref.width, ref.height, ref.channels, img.Width, img.Height, len(img.Channels))
+	}
+	numColor := len(img.Channels) - len(h.Metadata.ExtraChannels)
+	for c, s := range img.Channels {
+		bd := jxlBitDepth(h, numColor, c)
+		if s.Int == nil {
+			t.Fatalf("channel %d of floating-point samples", c)
+		}
+		for i, v := range s.Int {
+			if want := jxlToInt(ref.pix[i*ref.channels+c], bd.BitsPerSample); int32(v) != want {
+				t.Fatalf("channel %d, pixel %d, %d: %d of %d bits, reference %d", c, i%img.Width, i/img.Width, v, bd.BitsPerSample, want)
 			}
 		}
 	}
@@ -896,6 +953,213 @@ func TestJXLDecodeLossyColor(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkLossy(t, data, p.headers, img, jxlLossyTolerance)
+			})
+		}
+	}
+}
+
+// jxlLayerSamples returns the channels of a frame of w × h pixels of an
+// image of headers hd, the colour channels and an alpha channel, of
+// samples that vary with seed across the range of their bit depth.
+func jxlLayerSamples(hd *jxl.Headers, w, h, seed int) []jxl.Channel {
+	n := len(hd.Metadata.ExtraChannels) + 3
+	if hd.Metadata.Color.ColorSpace == jxl.Gray {
+		n -= 2
+	}
+	top := int32(1)<<hd.Metadata.BitDepth.BitsPerSample - 1
+	chans := make([]jxl.Channel, n)
+	for c := range chans {
+		pix := make([]int32, w*h)
+		for i := range pix {
+			x, y := i%w, i/w
+			pix[i] = int32((x*(37+c*11)+y*(53+seed*7)+seed*97+c*41)*4099) % (top + 1)
+		}
+		chans[c] = jxl.Channel{Width: w, Height: h, Pix: pix}
+	}
+	return chans
+}
+
+// TestJXLDecodeLayers composites the frames of codestreams that
+// jxl.EncodeLayers writes, lossless Modular frames of 8-bit RGB with
+// alpha, associated with the colour or not, and of 12-bit greyscale with
+// alpha. jxl.Decode must decode the samples that djxl decodes, and so
+// must jpegxl.Decode for the 8-bit images, of frames blended by each mode
+// onto a frame kept in a reference slot, clamped or not, with the colour
+// and the alpha blended by different modes and onto different slots;
+// frames cropped inside the canvas, across its edges, larger than it, in
+// several groups, and outside it; ReferenceOnly frames; empty slots;
+// frames kept as they are blended; and frames kept before their colour
+// transform, larger than the canvas, of which a later frame blends onto
+// the alpha. A frame blended onto the colour of a frame kept before its
+// colour transform, or onto a frame smaller than the canvas, which djxl
+// refuses, must return a FormatError.
+func TestJXLDecodeLayers(t *testing.T) {
+	const w, h = 40, 30
+	type layer struct {
+		set  func(*jxl.FrameHeader)
+		seed int
+	}
+	keep := func(slot uint32, set func(*jxl.FrameHeader)) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.IsLast, f.SaveAsReference = false, slot
+			if set != nil {
+				set(f)
+			}
+		}
+	}
+	crop := func(x0, y0 int32, cw, ch uint32, set func(*jxl.FrameHeader)) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.CustomSizeOrOrigin = true
+			f.X0, f.Y0, f.Width, f.Height = x0, y0, cw, ch
+			if set != nil {
+				set(f)
+			}
+		}
+	}
+	blend := func(colour, alpha jxl.BlendingInfo, set func(*jxl.FrameHeader)) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.Blending, f.ExtraChannelBlending[0] = colour, alpha
+			if set != nil {
+				set(f)
+			}
+		}
+	}
+	reference := func(set func(*jxl.FrameHeader)) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.Type = jxl.ReferenceOnly
+			if set != nil {
+				set(f)
+			}
+		}
+	}
+	before := func(f *jxl.FrameHeader) { f.SaveBeforeColorTransform = true }
+	type testCase struct {
+		name   string
+		layers []layer
+		want   error
+	}
+	var cases []testCase
+	modes := []struct {
+		name  string
+		mode  jxl.BlendMode
+		clamp bool
+	}{
+		{"replace", jxl.BlendReplace, false},
+		{"add", jxl.BlendAdd, false},
+		{"blend", jxl.BlendBlend, false},
+		{"blend clamped", jxl.BlendBlend, true},
+		{"alpha-weighted add", jxl.BlendAlphaWeightedAdd, false},
+		{"alpha-weighted add clamped", jxl.BlendAlphaWeightedAdd, true},
+		{"multiply", jxl.BlendMul, false},
+		{"multiply clamped", jxl.BlendMul, true},
+	}
+	for _, m := range modes {
+		b := jxl.BlendingInfo{Mode: m.mode, Clamp: m.clamp, Source: 1}
+		cases = append(cases, testCase{name: m.name, layers: []layer{
+			{keep(1, nil), 1},
+			{crop(5, 3, 20, 15, blend(b, b, nil)), 2},
+		}})
+	}
+	cases = append(cases,
+		testCase{name: "colour blended, alpha replaced", layers: []layer{
+			{keep(1, nil), 1},
+			{crop(5, 3, 20, 15, blend(jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 1}, jxl.BlendingInfo{Source: 1}, nil)), 2},
+		}},
+		testCase{name: "colour multiplied, alpha added", layers: []layer{
+			{keep(1, nil), 1},
+			{crop(5, 3, 20, 15, blend(jxl.BlendingInfo{Mode: jxl.BlendMul, Source: 1}, jxl.BlendingInfo{Mode: jxl.BlendAdd, Source: 1}, nil)), 2},
+		}},
+	)
+	for _, c := range []struct {
+		x0, y0 int32
+		cw, ch uint32
+	}{{-7, -4, 30, 20}, {25, 20, 30, 20}, {-10, -10, 60, 50}, {-100, -60, 200, 160}, {45, 0, 5, 5}} {
+		b := jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 2}
+		cases = append(cases, testCase{name: fmt.Sprintf("%d×%d at %d, %d", c.cw, c.ch, c.x0, c.y0), layers: []layer{
+			{keep(2, nil), 1},
+			{crop(c.x0, c.y0, c.cw, c.ch, blend(b, b, nil)), 2},
+		}})
+	}
+	cases = append(cases,
+		testCase{name: "several slots", layers: []layer{
+			{keep(1, nil), 1},
+			{reference(keep(2, crop(0, 0, 50, 40, nil))), 2},
+			{crop(-3, 4, 30, 30, blend(jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 1}, jxl.BlendingInfo{Mode: jxl.BlendAdd, Source: 2}, keep(3, nil))), 3},
+			{crop(10, -5, 35, 20, blend(jxl.BlendingInfo{Mode: jxl.BlendAlphaWeightedAdd, Source: 3}, jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 3}, nil)), 4},
+		}},
+		testCase{name: "empty slot", layers: []layer{
+			{keep(1, nil), 1},
+			{crop(5, 3, 20, 15, blend(jxl.BlendingInfo{Mode: jxl.BlendAdd, Source: 2}, jxl.BlendingInfo{Mode: jxl.BlendAdd, Source: 2}, nil)), 2},
+		}},
+		testCase{name: "kept before the colour transform", layers: []layer{
+			{reference(keep(1, before)), 1},
+			{keep(2, nil), 2},
+			{crop(4, 4, 30, 20, blend(jxl.BlendingInfo{Mode: jxl.BlendMul, Source: 2}, jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 1}, nil)), 3},
+		}},
+		// A frame that covers the canvas and replaces its colour may be
+		// kept before its colour transform, as it is before it is
+		// blended: at its own size, from its top left corner.
+		testCase{name: "larger frame kept before the colour transform", layers: []layer{
+			{crop(-6, -2, 50, 35, blend(jxl.BlendingInfo{}, jxl.BlendingInfo{Mode: jxl.BlendAdd}, keep(1, before))), 1},
+			{crop(0, 0, 20, 10, blend(jxl.BlendingInfo{Mode: jxl.BlendAdd}, jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 1}, nil)), 2},
+		}},
+		testCase{name: "colour onto a frame kept before the colour transform", layers: []layer{
+			{reference(keep(1, before)), 1},
+			{crop(5, 3, 20, 15, blend(jxl.BlendingInfo{Mode: jxl.BlendAdd, Source: 1}, jxl.BlendingInfo{Mode: jxl.BlendAdd}, nil)), 2},
+		}, want: jxl.FormatError("frame blended onto reference slot 1, which holds a frame kept before its colour transform")},
+		testCase{name: "alpha onto a smaller frame", layers: []layer{
+			{reference(keep(1, crop(0, 0, 20, 30, before))), 1},
+			{crop(5, 3, 20, 15, blend(jxl.BlendingInfo{Mode: jxl.BlendAdd}, jxl.BlendingInfo{Mode: jxl.BlendAdd, Source: 1}, nil)), 2},
+		}, want: jxl.FormatError(fmt.Sprintf("frame blended onto reference slot 1, which holds a frame of 20×30 smaller than the image of %d×%d", w, h))},
+	)
+	for _, img := range []struct {
+		name          string
+		bits          uint32
+		gray          bool
+		premultiplied bool
+	}{
+		{"rgba", 8, false, false},
+		{"premultiplied", 8, false, true},
+		{"gray-12", 12, true, false},
+	} {
+		hd := jxlEncodeHeaders(w, h, img.bits, img.gray, true)
+		hd.Metadata.ExtraChannels[0].AlphaAssociated = img.premultiplied
+		for _, tt := range cases {
+			t.Run(img.name+"/"+tt.name, func(t *testing.T) {
+				var ls []jxl.Layer
+				for _, l := range tt.layers {
+					f := jxl.LayerHeader(hd)
+					l.set(&f)
+					ls = append(ls, jxl.Layer{Header: f, Channels: jxlLayerSamples(hd, int(f.Width), int(f.Height), l.seed)})
+				}
+				data, level, err := jxl.EncodeLayers(hd, ls)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if level != 5 {
+					t.Fatalf("level %d", level)
+				}
+				p, got, err := decodeJXL(t, data)
+				if tt.want != nil {
+					if err != tt.want {
+						t.Errorf("returned %v, want %v", err, tt.want)
+					}
+					dir := t.TempDir()
+					writeFile(t, dir, "in.jxl", data)
+					if _, err := djxl.tryRun(t, dir, "--quiet", "in.jxl", "out.npy"); err == nil {
+						t.Error("djxl decoded the file")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkAgainstDjxl(t, data, p.headers, got, 0)
+				if img.bits == 8 {
+					// jpegxl.Decode scales 12-bit samples to 16 bits,
+					// which djxl does not.
+					checkJPEGXLDecode(t, data, p.headers, 0)
+				}
 			})
 		}
 	}

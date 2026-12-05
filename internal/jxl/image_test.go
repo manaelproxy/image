@@ -166,25 +166,16 @@ func plainFrame(h *Headers) FrameHeader {
 // predictor 0 so that each residual is a sample.
 func decodeFrame(t *testing.T, h *Headers, f *FrameHeader, chans ...[]int32) (*Image, error) {
 	t.Helper()
-	var res []residual
-	for _, c := range chans {
-		res = append(res, residuals(0, c...)...)
-	}
-	// LZ77 distances count rows of the widest channel, that of the frame.
-	var sec bitWriter
-	sec.bool(true)  // default LF dequantisation factors
-	sec.bool(false) // no global tree
-	sec.modularStream(t, nil, []testNode{leaf(predictorZero)}, res, f.Width)
-	sec.pad()
-	in := encodeHeaders(h)
-	parsed, err := ParseHeaders(in, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var w bitWriter
-	w.frameHeader(f, &parsed.Metadata, parsed.Size)
-	w.toc(uint32(len(sec.b)))
-	img, err := Decode(slices.Concat(in, w.b, sec.b), parsed, 5)
+	return decodeLayers(t, h, testLayer{*f, chans})
+}
+
+// decodeLayers decodes the codestream of headers h and the frames of ls,
+// which layers writes, and checks the image it returns, if it returns
+// one.
+func decodeLayers(t *testing.T, h *Headers, ls ...testLayer) (*Image, error) {
+	t.Helper()
+	in, parsed := layers(t, h, ls...)
+	img, err := Decode(in, parsed, 5)
 	if err == nil {
 		checkImage(t, img, parsed)
 	}
@@ -477,12 +468,23 @@ func TestFrameScan(t *testing.T) {
 		{"YCbCr", []FrameHeader{frame(func(f *FrameHeader) { f.ColorTransform = ColorTransformYCbCr })}, UnsupportedError("YCbCr in a Modular frame"), 0},
 		{"upsampling", []FrameHeader{frame(func(f *FrameHeader) { f.Upsampling = 2 })}, UnsupportedError("upsampling of the colour channels"), 0},
 		{"upsampled LF frame", []FrameHeader{lf(1, func(f *FrameHeader) { f.Upsampling = 2 }), frame(useLF)}, UnsupportedError("upsampling of the colour channels"), 0},
+		// A frame counts the larger of its size and the canvas's.
 		{"wider frame", []FrameHeader{frame(func(f *FrameHeader) {
 			f.CustomSizeOrOrigin = true
 			f.X0, f.Width, f.Height = -1, 5, 3
-		})}, UnsupportedError("frame of 5×3 larger than the image of 4×3"), 0},
-		{"several frames", []FrameHeader{frame(func(f *FrameHeader) { f.IsLast = false }), frame(nil)}, UnsupportedError("image of several frames"), 0},
-		{"two LF frames of a level", []FrameHeader{lf(1, nil), lf(1, nil), frame(useLF)}, UnsupportedError("more than one LF frame of level 1"), 0},
+		})}, nil, 15},
+		{"several frames", []FrameHeader{frame(func(f *FrameHeader) { f.IsLast = false }), frame(nil)}, nil, 24},
+		{"reference-only frame", []FrameHeader{frame(func(f *FrameHeader) {
+			f.Type, f.IsLast, f.SaveAsReference, f.SaveBeforeColorTransform = ReferenceOnly, false, 1, true
+			f.CustomSizeOrOrigin = true
+			f.Width, f.Height = 1, 1
+		}), frame(nil)}, nil, 24},
+		{"LF frames of two frames", []FrameHeader{lf(1, nil), frame(func(f *FrameHeader) { useLF(f); f.IsLast = false }), lf(1, nil), frame(useLF)}, nil, 24},
+		{"two LF frames of a level", []FrameHeader{lf(1, nil), lf(1, nil), frame(useLF)}, UnsupportedError("more than one LF frame of level 1 before a frame"), 0},
+		{"colour blended onto a frame kept before its colour transform", []FrameHeader{
+			frame(func(f *FrameHeader) { f.IsLast, f.SaveAsReference, f.SaveBeforeColorTransform = false, 1, true }),
+			frame(func(f *FrameHeader) { f.Blending = BlendingInfo{Mode: BlendAdd, Source: 1} }),
+		}, FormatError("frame blended onto reference slot 1, which holds a frame kept before its colour transform"), 0},
 		{"no LF frame", []FrameHeader{frame(useLF)}, FormatError("frame uses an LF frame of level 1 that no frame coded"), 0},
 		{"LF frame of another level", []FrameHeader{lf(2, nil), frame(useLF)}, FormatError("frame uses an LF frame of level 1 that no frame coded"), 0},
 	} {
@@ -518,5 +520,48 @@ func TestFrameScan(t *testing.T) {
 				t.Errorf("FramePixels = %d, want %d", got, tt.pixels)
 			}
 		})
+	}
+}
+
+// TestFrameScanLimit checks that a FrameScan reads up to maxFrames
+// frames, but for the preview frame, LF frames among them, and returns
+// an UnsupportedError for one more.
+func TestFrameScanLimit(t *testing.T) {
+	h := gray()
+	h.Size = Dimensions{2, 1}
+	h.Metadata.Preview = &Dimensions{1, 1}
+	s := NewFrameScan(h)
+	if done, err := s.Next(&Frame{Preview: true, Header: plainFrame(h)}); done || err != nil {
+		t.Fatalf("Next returned %v, %v for the preview frame", done, err)
+	}
+	lf := plainFrame(h)
+	lf.Type, lf.LFLevel, lf.IsLast = LFFrame, 1, false
+	if done, err := s.Next(&Frame{Header: lf}); done || err != nil {
+		t.Fatalf("Next returned %v, %v for an LF frame", done, err)
+	}
+	kept := plainFrame(h)
+	kept.IsLast, kept.SaveAsReference = false, 1
+	fr := &Frame{Header: kept, Dimensions: kept.dimensions()}
+	for i := 2; i < maxFrames; i++ {
+		if done, err := s.Next(fr); done || err != nil {
+			t.Fatalf("Next returned %v, %v for frame %d", done, err, i)
+		}
+	}
+	last := &Frame{Header: plainFrame(h), Dimensions: kept.dimensions()}
+	if done, err := s.Next(last); !done || err != nil {
+		t.Fatalf("Next returned %v, %v for frame %d", done, err, maxFrames)
+	}
+	if got, want := s.FramePixels(), uint64(2*(maxFrames-1)); got != want {
+		t.Errorf("FramePixels = %d, want %d", got, want)
+	}
+
+	s = NewFrameScan(h)
+	for i := 1; i <= maxFrames; i++ {
+		if _, err := s.Next(fr); err != nil {
+			t.Fatalf("Next returned %v for frame %d", err, i)
+		}
+	}
+	if _, err := s.Next(last); err != UnsupportedError("more than 65536 frames") {
+		t.Fatalf("Next returned %v for frame %d", err, maxFrames+1)
 	}
 }
