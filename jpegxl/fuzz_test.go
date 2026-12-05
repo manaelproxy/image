@@ -127,8 +127,47 @@ func fuzzSeeds(tb testing.TB) [][]byte {
 	hd := baseHeaders(tb, 3, 2)
 	hd.Metadata.Orientation = 6
 	seeds = append(seeds, modularFile(tb, hd, [][]int32{{1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}, {0, 0, 0, 0, 0, 0}, {255, 0, 255, 0, 255, 0}}))
+	seeds = append(seeds, cmykSeeds(tb)...)
 	for _, fx := range animationFixtures {
 		seeds = append(seeds, readFixture(tb, fx.name))
+	}
+	return seeds
+}
+
+// cmykSeeds returns files of a CMYK ICC profile: a CMYK image that
+// Decode returns, turned by its orientation, and those that it rejects,
+// with an alpha channel, without a black channel, and with a black
+// channel and a profile too short for its header or of another colour
+// space.
+func cmykSeeds(tb testing.TB) [][]byte {
+	tb.Helper()
+	var seeds [][]byte
+	for _, set := range []func(hd *jxl.Headers){
+		func(hd *jxl.Headers) {
+			hd.Metadata.Orientation = 3
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+		},
+		func(hd *jxl.Headers) {
+			hd.Metadata.ExtraChannels = append(hd.Metadata.ExtraChannels, extraChannel(tb, jxl.Black, 8, false))
+		},
+		func(hd *jxl.Headers) { hd.Metadata.ExtraChannels[0].Type = jxl.Depth },
+		func(hd *jxl.Headers) {
+			hd.ICC = hd.ICC[:100]
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+		},
+		func(hd *jxl.Headers) {
+			copy(hd.ICC[16:], "GRAY")
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+		},
+	} {
+		hd := baseHeaders(tb, 3, 2)
+		setCMYK(hd, cmykTestProfile(160))
+		set(hd)
+		var chans [][]int32
+		for i := range numChannels(hd) {
+			chans = append(chans, ramp(6, 8, 40*i))
+		}
+		seeds = append(seeds, modularFile(tb, hd, chans))
 	}
 	return seeds
 }

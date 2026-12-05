@@ -79,11 +79,20 @@
 //   - Colour, or greyscale, with an alpha channel that is not associated:
 //     an *image.NRGBA, or an *image.NRGBA64, which keeps the colour of
 //     transparent pixels.
+//   - CMYK, an image of a CMYK ICC profile whose colour channels are C,
+//     M and Y and whose black extra channel is K: an *image.CMYK, as
+//     image/jpeg returns an Adobe CMYK JPEG file, of 8 bits whatever the
+//     bit depth. JPEG XL codes the most ink as 0 (libjxl's
+//     lib/include/jxl/cms_interface.h), so each sample is inverted, from
+//     v to 255 − v once scaled, into the convention of image.CMYK. The
+//     profile is recognised by the colour space of its header, CMYK, and
+//     is not applied; DecodeAll returns it.
 //
 // Integer samples of other bit depths, from 1 to 16 bits, are scaled to
-// 8 bits, or to 16 when a channel has more than 8, by v · (2^n − 1) /
-// (2^b − 1), rounded to the nearest. The alpha is that of the first
-// alpha channel; other extra channels, such as depth, are not returned.
+// 8 bits, or to 16 when a channel has more than 8 and the image is not
+// CMYK, by v · (2^n − 1) / (2^b − 1), rounded to the nearest. The alpha
+// is that of the first alpha channel, and K that of the first black
+// channel; other extra channels, such as depth, are not returned.
 // Colour premultiplied by alpha is clamped to the alpha, which lossy
 // coding or scaling may make it exceed.
 //
@@ -156,11 +165,15 @@
 //     colour channels or the alpha channel, and the PQ and HLG transfer
 //     functions, of high bit depth and HDR images, which DecodeHDR
 //     returns.
-//   - A spot colour or black channel, which libjxl renders into the
-//     colour channels or which makes the image CMYK, a colour space other
-//     than RGB and greyscale, and an XYB image of an ICC profile or of
-//     another colour encoding that libjxl's decoder converts to only with
-//     a colour management system.
+//   - A spot colour channel, which libjxl renders into the colour
+//     channels, a colour space other than RGB and greyscale, and an XYB
+//     image of an ICC profile or of another colour encoding that libjxl's
+//     decoder converts to only with a colour management system.
+//   - A CMYK image with an alpha channel, which image.CMYK does not hold,
+//     or of floating-point samples or integers of more than 16 bits,
+//     which DecodeHDR does not return either; a CMYK profile without a
+//     black channel, which libjxl's decoder rejects too, or of a
+//     greyscale image; and a black channel without a CMYK profile.
 //   - More than one LF frame of a level before the frame that uses it,
 //     which cjxl does not write.
 //   - A file whose 'jxlp' boxes are out of order.
