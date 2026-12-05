@@ -23,6 +23,7 @@ package jxl
 import (
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"manael.org/x/image/internal/imagetest"
@@ -508,8 +509,9 @@ func TestDecodePatchesMalformed(t *testing.T) {
 // the patches, bounded by a number that doubles from 1, once for each
 // rectangle, as long as the patches exceed it, up to 4 · (1024 + 144 /
 // 4) = 4240, which times 5 blendings may be at most 4 · 4240, as libjxl
-// bounds it; and the pixels that the patches draw, at most 16 times those
-// of the frame, 2304.
+// bounds it; the blendings of the patches themselves, at most 4 · 4240,
+// which that bound may fall behind of, for 3392 patches; and the pixels
+// that the patches draw, at most 16 times those of the frame, 2304.
 func TestPatchBounds(t *testing.T) {
 	extra := ExtraChannelInfo{Type: Depth, BitDepth: defaultBitDepth}
 	h := rgba(Dimensions{12, 12}, defaultExtraChannelInfo, extra, extra, extra)
@@ -554,6 +556,15 @@ func TestPatchBounds(t *testing.T) {
 	}
 	if err := decode(patches(append(counts, 1023)...)); err != nil {
 		t.Errorf("blendings of 2048 patches: %v", err)
+	}
+	// The patches of one rectangle double the bound only once. 3393 of
+	// them hold too many blendings, and 3392 do not, but draw too many
+	// pixels.
+	if err := decode(patches(3393)); errorKind(err) != "unsupported" || !strings.Contains(err.Error(), "blendings") {
+		t.Errorf("3393 patches of a rectangle: returned %v, want the UnsupportedError of blendings", err)
+	}
+	if err := decode(patches(3392)); errorKind(err) != "unsupported" || strings.Contains(err.Error(), "blendings") {
+		t.Errorf("3392 patches of a rectangle: returned %v, want the UnsupportedError of the pixels drawn", err)
 	}
 }
 

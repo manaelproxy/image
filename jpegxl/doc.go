@@ -179,7 +179,8 @@
 //   - More than 65536 frames, and, from Decode and DecodeConfig, an
 //     animation, which DecodeAll decodes.
 //   - Splines and noise, and patches that draw more than 16 times the
-//     pixels of their frame, which libjxl's decoder draws.
+//     pixels of their frame or hold more blendings than the bound that
+//     libjxl's decoder checks as they grow, both of which it decodes.
 //   - Floating-point samples and integers of more than 16 bits, in the
 //     colour channels or the alpha channel, and the PQ and HLG transfer
 //     functions, of high bit depth and HDR images, which DecodeHDR

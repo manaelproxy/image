@@ -576,8 +576,11 @@
 // to whole blocks for a VarDCT frame; a malformed dictionary is a
 // FormatError, as libjxl's decoder rejects it. The rectangles and the
 // patches are bounded as libjxl bounds them, by 1024 and a quarter of the
-// pixels of the frame, and 4 times that, and so are their blendings. The
-// pixels that the patches draw, clipped to the frame, may be at most 16
+// pixels of the frame, and 4 times that. libjxl bounds their blendings
+// by 4 times the patches by a count that doubles once for each rectangle
+// and may fall behind them, so that a rectangle of many patches stores
+// more; the package returns an UnsupportedError for more blendings than
+// that bound. The pixels that the patches draw, clipped to the frame, may be at most 16
 // times those of the frame, beyond which readPatches returns an
 // UnsupportedError: libjxl draws as many as the bounds of the patches
 // allow, each up to the size of the frame, which makes the work of a
@@ -765,7 +768,8 @@
 // The package returns an UnsupportedError for what it cannot decode yet:
 // more than 65536 frames, more than one LF frame of a level before the
 // frame that uses it, splines and noise, and patches that draw more than
-// 16 times the pixels of their frame. It returns one too
+// 16 times the pixels of their frame or that hold more blendings than
+// libjxl's bound. It returns one too
 // for an XYB image whose colour libjxl's decoder converts only with a
 // colour management system, which the package does not have: one of an
 // ICC profile, of greyscale of another white point than D65, or of
@@ -800,7 +804,9 @@
 // frame may draw patches from, for its colour channels before that
 // transform. The extra channels of a frame with patches take 4 bytes for
 // each sample at the size at which the colour channels are coded while
-// patches are drawn onto them. The colour channels
+// patches are drawn onto them, and the patch dictionary 12 bytes for each
+// of its blendings, at most 16 times 1024 and a quarter of the pixels of
+// the frame. The colour channels
 // of a frame with restoration filters, of a VarDCT frame and of an XYB
 // Modular one take 12 bytes for each pixel of the frame, rounded up to
 // whole blocks, and 12 more while they are filtered, and 4 bytes for each

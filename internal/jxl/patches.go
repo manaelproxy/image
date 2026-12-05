@@ -161,7 +161,9 @@ const maxPatchArea = 16
 // quarter of the pixels of the frame, and their patches four times that,
 // so that what is read is bounded by the size of the frame, and the
 // stride of their blendings times a bound of the patches that doubles up
-// to that limit is at most four times the limit. Each rectangle must lie
+// to that limit is at most four times the limit. That bound may fall
+// behind the patches, which libjxl allows; more blendings than four times
+// the limit are unsupported. Each rectangle must lie
 // within the frame that its slot holds, which a frame kept before its
 // colour transform must be, and each patch within the frame, before
 // anything is kept of it. Patches that draw more than maxPatchArea times
@@ -234,6 +236,13 @@ func readPatches(r *bitReader, d *FrameDimensions, width, height uint32, numExtr
 		}
 		if next*uint64(p.stride) > maxBlendings {
 			r.invalid("%d patches of %d blendings each", total, p.stride)
+			return nil
+		}
+		// next doubles once for each rectangle, so that the patches of
+		// one rectangle may hold more blendings than it bounds, which
+		// libjxl stores; the package stores no more than maxBlendings.
+		if total*uint64(p.stride) > maxBlendings {
+			r.fail(UnsupportedError(fmt.Sprintf("patches of more than %d blendings", maxBlendings)))
 			return nil
 		}
 		for i := range count {

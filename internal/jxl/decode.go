@@ -71,7 +71,8 @@ const maxDecodedSamples = math.MaxInt / 8
 // cannot decode yet: an animation of more than one displayed frame,
 // which DecodeFrames decodes, more than 65536 frames, more than one
 // LF frame of a level before the same frame, a frame with splines or
-// noise or whose patches draw more than 16 times its pixels, and an XYB
+// noise or whose patches draw more than 16 times its pixels or hold more
+// blendings than libjxl's bound, and an XYB
 // image of a colour encoding that libjxl converts to only with a colour
 // management system. An image or a frame of more samples than an int
 // counts, or frames of more pixels together, which only a 32-bit platform
