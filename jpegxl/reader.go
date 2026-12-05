@@ -29,6 +29,8 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"math/bits"
+	"time"
 
 	"manael.org/x/image/internal/brotli"
 	"manael.org/x/image/internal/jxl"
@@ -58,7 +60,7 @@ func init() {
 // package's scope, which the package documentation lists, such as an
 // animation.
 func Decode(r io.Reader) (image.Image, error) {
-	f, err := read(r, false, false)
+	f, err := read(r, false, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -83,16 +85,24 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 	if err != nil {
 		return image.Config{}, err
 	}
-	l, err := layoutOf(h, false)
+	l, err := layoutOf(h, false, false)
 	if err != nil {
 		return image.Config{}, err
 	}
 	return l.config(), nil
 }
 
-// DecodeAll reads a JPEG XL file from r and returns its image as an
-// Animation of one frame, as Decode returns it, with the ICC profile
-// embedded in the codestream and the Exif and XMP of the file's boxes.
+// DecodeAll reads a JPEG XL file from r and returns its frames, with the
+// ICC profile embedded in the codestream and the Exif and XMP of the
+// file's boxes. A still image is an Animation of one frame, as Decode
+// returns it. An animation is returned frame by frame as a decoder that
+// coalesces frames returns it, as djxl decodes it by default (Sneyers et
+// al. 2025, Sections 3.1.3 and 3.2.4): each displayed frame that has a
+// duration or is the last, as the canvas once it and the frames of
+// duration 0 before it, its layers, are composited, turned by the
+// orientation of the image header, with its duration and the loop count
+// of the animation header. Each frame is an image of its own, which
+// shares no samples with another.
 //
 // Of several 'Exif' boxes, or several 'xml ' boxes, the first is
 // returned and the others are not read. Exif or XMP that the file holds
@@ -101,10 +111,13 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 // a FormatError, so DecodeAll can fail on a file that Decode reads. An
 // 'Exif' box whose offset to the TIFF header lies past its end returns a
 // FormatError, and an ICC profile, Exif or XMP of more than 16 MiB an
-// UnsupportedError, a compressed box once it decompresses to more. It
-// returns the other errors of Decode.
+// UnsupportedError, a compressed box once it decompresses to more. A
+// loop count that an int cannot hold, which only a 32-bit platform
+// meets, and a frame duration that a time.Duration cannot hold return an
+// UnsupportedError. It returns the other errors of Decode, but those of
+// an animation, which Decode does not return.
 func DecodeAll(r io.Reader) (*Animation, error) {
-	f, err := read(r, true, false)
+	f, err := read(r, true, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -112,21 +125,59 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 	if err != nil {
 		return nil, err
 	}
-	m, err := f.decode()
-	if err != nil {
-		return nil, err
-	}
+	anim := f.h.Metadata.Animation
 	a := &Animation{
 		Config:    f.layout.config(),
 		LoopCount: 1,
-		Frames:    []Frame{{Image: m}},
 		Exif:      exif,
 		XMP:       xmp,
+	}
+	if anim != nil {
+		// layoutOf checked that an int holds the count.
+		a.LoopCount = int(anim.NumLoops)
 	}
 	if len(f.h.ICC) != 0 {
 		a.ICCProfile = f.h.ICC
 	}
+	err = jxl.DecodeFrames(f.codestream, f.h, f.level, func(m *jxl.Image, ticks uint32) error {
+		d, err := frameDuration(ticks, anim)
+		if err != nil {
+			return err
+		}
+		a.Frames = append(a.Frames, Frame{Image: f.layout.toImage(m), Duration: d})
+		return nil
+	})
+	if err != nil {
+		return nil, convertError(err)
+	}
 	return a, nil
+}
+
+// frameDuration returns the duration of a frame of ticks ticks of
+// animation a, nil for a still image: ticks times the denominator over
+// the numerator of the ticks per second of the animation header (Sneyers
+// et al. 2025, Section 3.1.3), rounded to the nearest nanosecond, as
+// avif.DecodeAll rounds the duration of a sample. A duration of more
+// than a time.Duration holds, of up to 2^32 − 1 ticks of 1024 seconds,
+// returns an UnsupportedError.
+func frameDuration(ticks uint32, a *jxl.AnimationHeader) (time.Duration, error) {
+	if a == nil || ticks == 0 {
+		return 0, nil
+	}
+	// The numerator and the denominator are at least 1, and the
+	// denominator at most 1024, so that ticks times it fits in 42 bits,
+	// and times a second in 72.
+	num := uint64(a.TicksPerSecondNumerator)
+	hi, lo := bits.Mul64(uint64(ticks)*uint64(a.TicksPerSecondDenominator), uint64(time.Second))
+	var carry uint64
+	lo, carry = bits.Add64(lo, num/2, 0)
+	hi += carry
+	if hi < num {
+		if q, _ := bits.Div64(hi, lo, num); q <= math.MaxInt64 {
+			return time.Duration(q), nil
+		}
+	}
+	return 0, UnsupportedError(fmt.Sprintf("frame duration of %d ticks of %d/%d s, more than a time.Duration holds", ticks, a.TicksPerSecondDenominator, a.TicksPerSecondNumerator))
 }
 
 // ReconstructJPEG reads a JPEG XL file from r that holds a JPEG file
@@ -188,17 +239,20 @@ func ReconstructJPEG(w io.Writer, r io.Reader) error {
 // DecodeAllConfig returns the colour model and size of a JPEG XL image,
 // the number of its displayed frames and the pixels of its frames
 // together, without decoding any frame, so that a caller can check them
-// against its budget before calling Decode or DecodeAll. A still image is
-// reported as the one frame that DecodeAll returns for it, and its
-// FramePixels count each frame that is composited into it.
+// against its budget before calling Decode or DecodeAll. It reports the
+// frames that DecodeAll returns: one for a still image, and for an
+// animation each displayed frame that has a duration or is the last.
+// Its FramePixels count every frame of the codestream, those composited
+// into a frame that DecodeAll returns too.
 //
 // It reads the headers of the codestream, the embedded ICC profile
 // included, and the header and table of contents of each frame up to the
 // last, skipping the sections of each by the sizes that its table of
 // contents gives, and returns the errors that Decode and DecodeAll return
-// for them, such as the UnsupportedError of an animation or of more than
-// 65536 frames, and io.ErrUnexpectedEOF for a file that ends before the
-// last section of the last frame. It keeps no
+// for them, such as the UnsupportedError of more than 65536 frames, of a
+// loop count that an int cannot hold or of a frame duration that a
+// time.Duration cannot hold, and io.ErrUnexpectedEOF for a file that
+// ends before the last section of the last frame. It keeps no
 // section and decodes none, so it allocates in proportion to the headers
 // and the tables of contents, whatever the size of the frames. It reads
 // no box after the codestream, so DecodeAll may fail on a file that
@@ -216,27 +270,27 @@ func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 	if err != nil {
 		return AnimationConfig{}, err
 	}
-	l, err := layoutOf(h, false)
+	l, err := layoutOf(h, false, true)
 	if err != nil {
 		return AnimationConfig{}, err
 	}
-	pixels, err := framePixels(z, h, buf)
+	frames, pixels, err := scanFrames(z, h, buf)
 	if err != nil {
 		return AnimationConfig{}, err
 	}
-	// DecodeAll returns a still image as one frame, however many frames
-	// are composited into it.
-	return AnimationConfig{Config: l.config(), Frames: 1, FramePixels: pixels}, nil
+	return AnimationConfig{Config: l.config(), Frames: frames, FramePixels: pixels}, nil
 }
 
-// framePixels reads the header and the table of contents of each frame
+// scanFrames reads the header and the table of contents of each frame
 // of the codestream of z, whose headers h buf begins with, up to the
 // last, checks them with a FrameScan and skips the sections by the sizes
-// that the table of contents gives, and returns the pixels of the frames
-// that FrameScan counts. It holds at most twice the bytes of one frame
-// header and table of contents, at least 1 KiB, besides those of the
-// sections it reads with them, and keeps none of them.
-func framePixels(z *jxlcontainer.Reader, h *jxl.Headers, buf []byte) (int, error) {
+// that the table of contents gives, and returns the displayed frames and
+// the pixels of the frames that FrameScan counts. It checks the duration
+// of each frame of an animation as DecodeAll converts it. It holds at
+// most twice the bytes of one frame header and table of contents, at
+// least 1 KiB, besides those of the sections it reads with them, and
+// keeps none of them.
+func scanFrames(z *jxlcontainer.Reader, h *jxl.Headers, buf []byte) (frames, pixels int, err error) {
 	s := jxl.NewFrameScan(h)
 	preview := h.Metadata.Preview != nil
 	for {
@@ -252,12 +306,17 @@ func framePixels(z *jxlcontainer.Reader, h *jxl.Headers, buf []byte) (int, error
 			return convertError(err)
 		})
 		if err != nil {
-			return 0, err
+			return 0, 0, err
+		}
+		if !fr.Preview {
+			if _, err := frameDuration(fr.Header.Duration, h.Metadata.Animation); err != nil {
+				return 0, 0, err
+			}
 		}
 		preview = false
 		done, err := s.Next(fr)
 		if err != nil {
-			return 0, convertError(err)
+			return 0, 0, convertError(err)
 		}
 		// The sections that buf holds are dropped, and the rest skipped.
 		buf = buf[headerLen:]
@@ -265,14 +324,14 @@ func framePixels(z *jxlcontainer.Reader, h *jxl.Headers, buf []byte) (int, error
 			buf = buf[sectionsLen:]
 		} else {
 			if err := skip(z, sectionsLen-uint64(len(buf))); err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 			buf = nil
 		}
 		if done {
 			// FrameScan returns an UnsupportedError for frames of more
 			// pixels than an int counts.
-			return int(s.FramePixels()), nil
+			return s.Frames(), int(s.FramePixels()), nil
 		}
 	}
 }
@@ -289,7 +348,7 @@ func framePixels(z *jxlcontainer.Reader, h *jxl.Headers, buf []byte) (int, error
 // It returns the errors that DecodeAll returns, and an UnsupportedError
 // for what neither decodes, such as an animation.
 func DecodeHDR(r io.Reader) (*HDRImage, error) {
-	f, err := read(r, true, true)
+	f, err := read(r, true, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -327,11 +386,11 @@ func DecodeHDRConfig(r io.Reader) (HDRConfig, error) {
 	if err != nil {
 		return HDRConfig{}, err
 	}
-	l, err := layoutOf(h, true)
+	l, err := layoutOf(h, true, false)
 	if err != nil {
 		return HDRConfig{}, err
 	}
-	pixels, err := framePixels(z, h, buf)
+	_, pixels, err := scanFrames(z, h, buf)
 	if err != nil {
 		return HDRConfig{}, err
 	}
@@ -461,8 +520,9 @@ type file struct {
 
 // read reads the file from r to its end, keeping its boxes if keep is
 // set, and parses and checks the headers of its codestream, for DecodeHDR
-// if hdr is set, as layoutOf checks them.
-func read(r io.Reader, keep, hdr bool) (*file, error) {
+// if hdr is set and for DecodeAll if anim is set, as layoutOf checks
+// them.
+func read(r io.Reader, keep, hdr, anim bool) (*file, error) {
 	z, err := jxlcontainer.NewReader(r, keep)
 	if err != nil {
 		return nil, convertError(err)
@@ -475,7 +535,7 @@ func read(r io.Reader, keep, hdr bool) (*file, error) {
 	if err != nil {
 		return nil, err
 	}
-	l, err := layoutOf(h, hdr)
+	l, err := layoutOf(h, hdr, anim)
 	if err != nil {
 		return nil, err
 	}
@@ -593,8 +653,10 @@ type layout struct {
 // return or that has more samples than jxl.Decode counts. Unless hdr is
 // set, for DecodeHDR, the samples that only DecodeHDR returns are
 // unsupported too: the PQ and HLG transfer functions, floating-point
-// samples and integers of more than 16 bits.
-func layoutOf(h *jxl.Headers, hdr bool) (layout, error) {
+// samples and integers of more than 16 bits. Unless anim is set, for
+// DecodeAll and DecodeAllConfig, an animation is unsupported, and
+// otherwise one of a loop count that an int cannot hold.
+func layoutOf(h *jxl.Headers, hdr, anim bool) (layout, error) {
 	md := &h.Metadata
 	c := &md.Color
 	l := layout{
@@ -613,8 +675,10 @@ func layoutOf(h *jxl.Headers, hdr bool) (layout, error) {
 		return l, UnsupportedError("colour space other than RGB and greyscale")
 	}
 	switch {
-	case md.Animation != nil:
+	case md.Animation != nil && !anim:
 		return l, UnsupportedError("animation")
+	case md.Animation != nil && uint64(md.Animation.NumLoops) > math.MaxInt:
+		return l, UnsupportedError(fmt.Sprintf("loop count %d, more than an int holds", md.Animation.NumLoops))
 	case !hdr && !c.WantICC && !c.HaveGamma && (c.TransferFunction == jxl.PQ || c.TransferFunction == jxl.HLG):
 		return l, UnsupportedError("PQ or HLG transfer function")
 	}

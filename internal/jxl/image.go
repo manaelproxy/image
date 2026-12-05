@@ -23,6 +23,7 @@ package jxl
 import (
 	"fmt"
 	"math"
+	"slices"
 )
 
 // An Image is the image that a codestream decodes to, on the canvas of
@@ -48,12 +49,12 @@ type Samples struct {
 	Float []float32
 }
 
-// A stillFrame is what Decode keeps of a frame of a still image, but the
-// preview frame, from reading the frame headers to decoding the frames,
-// so that it holds a few bytes for each frame rather than its header and
-// table of contents: where the frame starts and what it does with the
-// reference slots.
-type stillFrame struct {
+// A plannedFrame is what Decode and DecodeFrames keep of a frame, but
+// the preview frame, from reading the frame headers to decoding the
+// frames, so that they hold a few bytes for each frame rather than its
+// header and table of contents: where the frame starts and what it does
+// with the reference slots.
+type plannedFrame struct {
 	offset int
 	// xyb reports whether the frame is not an LF frame and is XYB.
 	xyb bool
@@ -67,11 +68,11 @@ type stillFrame struct {
 	keep bool
 }
 
-// newStillFrame returns the stillFrame of a frame of header f that
+// newPlannedFrame returns the plannedFrame of a frame of header f that
 // starts at offset. A blended frame is blended onto the slot of its
 // colour channels and onto that of each extra channel.
-func newStillFrame(offset int, f *FrameHeader) stillFrame {
-	s := stillFrame{offset: offset, xyb: f.Type != LFFrame && f.ColorTransform == ColorTransformXYB, slot: -1}
+func newPlannedFrame(offset int, f *FrameHeader) plannedFrame {
+	s := plannedFrame{offset: offset, xyb: f.Type != LFFrame && f.ColorTransform == ColorTransformXYB, slot: -1}
 	if f.canBeReferenced() {
 		s.slot = int8(f.SaveAsReference)
 	}
@@ -84,11 +85,11 @@ func newStillFrame(offset int, f *FrameHeader) stillFrame {
 	return s
 }
 
-// markReferenced sets keep for each of frames, the frames of a still
-// image in order, that a later frame is blended onto before another frame
-// replaces what it leaves in its slot, so that a frame is kept only when
-// it is used.
-func markReferenced(frames []stillFrame) {
+// markReferenced sets keep for each of frames, the frames of a
+// codestream in order, that a later frame is blended onto before another
+// frame replaces what it leaves in its slot, so that a frame is kept only
+// when it is used.
+func markReferenced(frames []plannedFrame) {
 	var used uint8
 	for i := len(frames) - 1; i >= 0; i-- {
 		s := &frames[i]
@@ -100,13 +101,14 @@ func markReferenced(frames []stillFrame) {
 	}
 }
 
-// stillFrames returns the frames of the still image of codestream, in
-// order, as a FrameScan checks them: every frame but the preview frame,
-// the LF frames among them, up to the last, with keep set by
-// markReferenced.
-func stillFrames(codestream []byte, h *Headers, level int) ([]stillFrame, error) {
+// planFrames returns the frames of codestream, in order, as a FrameScan
+// checks them: every frame but the preview frame, the LF frames among
+// them, up to the last, with keep set by markReferenced. Unless anim is
+// set, for DecodeFrames, it returns an UnsupportedError for an animation
+// of more than one displayed frame, which Decode does not decode.
+func planFrames(codestream []byte, h *Headers, level int, anim bool) ([]plannedFrame, error) {
 	s := NewFrameScan(h)
-	var frames []stillFrame
+	var frames []plannedFrame
 	for offset := h.Len; ; {
 		fr, err := ParseFrame(codestream, offset, h, level)
 		if err != nil {
@@ -116,8 +118,11 @@ func stillFrames(codestream []byte, h *Headers, level int) ([]stillFrame, error)
 		if err != nil {
 			return nil, err
 		}
+		if !anim && s.Frames() > 1 {
+			return nil, UnsupportedError("animation of more than one frame")
+		}
 		if !fr.Preview {
-			frames = append(frames, newStillFrame(offset, &fr.Header))
+			frames = append(frames, newPlannedFrame(offset, &fr.Header))
 		}
 		if done {
 			markReferenced(frames)
@@ -160,8 +165,10 @@ type FrameScan struct {
 	// the last frame that is not an LF frame.
 	lfLevels, lfPending [4]bool
 	refs                [4]refSlot
-	frames              int
-	pixels              uint64
+	// frames counts the frames, but the preview frame, and displayed
+	// those that a decoder that coalesces frames returns.
+	frames, displayed int
+	pixels            uint64
 }
 
 // A refSlot is what a FrameScan knows of a reference slot from the frame
@@ -197,6 +204,9 @@ func (s *FrameScan) Next(fr *Frame) (done bool, err error) {
 	}
 	if s.frames++; s.frames > maxFrames {
 		return false, UnsupportedError(fmt.Sprintf("more than %d frames", maxFrames))
+	}
+	if f.shown() {
+		s.displayed++
 	}
 	if f.Type == LFFrame {
 		// readFrameHeader reads a level from 1 to 4.
@@ -266,6 +276,12 @@ func (s *FrameScan) checkSources(f *FrameHeader) error {
 	return nil
 }
 
+// Frames returns the number of displayed frames among those that Next
+// has checked: the frames that DecodeFrames returns, each frame that has
+// a duration or is the last, and so 1 for a still image once Next has
+// checked its last frame.
+func (s *FrameScan) Frames() int { return s.displayed }
+
 // FramePixels returns the pixels of the frames that Next has checked,
 // all of them together, but the preview frame and LF frames: for each,
 // the larger of its upsampled size and the size of the image.
@@ -321,12 +337,16 @@ type renderer struct {
 }
 
 // render returns the image that the channels chans of frame fr decode
-// to, if fr is the last frame, and otherwise keeps what later frames
-// blend onto in the reference slot of fr, if save is set, and returns
-// nil. If color is not nil, it holds the colour channels in floating
-// point, filtered and in the colour space of the image, and the colour
-// channels of chans are not used; otherwise those of chans are
-// filtered, if the frame has restoration filters, or used as they are.
+// to, the canvas once fr is composited, if fr is shown, and nil
+// otherwise, and keeps what later frames blend onto in the reference
+// slot of fr if save is set: the frame blended onto the canvas if it is
+// blended after its colour transform, its extra channels if it is kept
+// before its colour transform, and otherwise each of its channels as it
+// is decoded. The image shares no samples with what is kept. If color is
+// not nil, it holds the colour channels in floating point, filtered and
+// in the colour space of the image, and the colour channels of chans are
+// not used; otherwise those of chans are filtered, if the frame has
+// restoration filters, or used as they are.
 func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool) (*Image, error) {
 	h := c.h
 	m := &h.Metadata
@@ -343,12 +363,15 @@ func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool
 	if r.f.Type.displayed() && !blend && (r.width != width || r.height != height) {
 		return nil, FormatError(fmt.Sprintf("frame of %d×%d replaces an image of %d×%d", r.width, r.height, width, height))
 	}
-	if !r.f.IsLast && !save {
+	slot := &c.refs[r.f.SaveAsReference]
+	if !save && r.f.canBeReferenced() {
 		// No later frame blends onto what the frame leaves in its slot,
-		// so it is dropped, and whatever the slot held with it.
-		if r.f.canBeReferenced() {
-			c.refs[r.f.SaveAsReference] = reference{}
-		}
+		// so whatever the slot held is dropped with it, once the frame,
+		// which may blend onto it, is composited.
+		defer func() { *slot = reference{} }()
+	}
+	show := r.f.shown()
+	if !show && !save {
 		return nil, nil
 	}
 	if color != nil {
@@ -356,16 +379,39 @@ func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool
 	} else {
 		r.filter()
 	}
-	if !r.f.IsLast {
-		c.save(r, blend)
-		return nil, nil
+	beforeCT := r.f.SaveBeforeColorTransform
+	if save && (beforeCT || !blend) {
+		// A frame that is shown keeps its channels for the image, and
+		// replaces what its slot holds once it is composited, since its
+		// extra channels may be blended onto it.
+		ref := r.reference(!show)
+		if !show {
+			*slot = ref
+			return nil, nil
+		}
+		defer func() { *slot = ref }()
 	}
 	img := &Image{Width: width, Height: height, Channels: make([]Samples, len(chans))}
 	if blend {
-		out := c.blend(r)
-		for ch := range out {
-			img.Channels[ch] = r.output(out[ch], r.bitDepth(ch))
-			out[ch] = nil
+		canvas := c.blend(r)
+		kept := save && !beforeCT
+		if kept {
+			*slot = reference{width: width, height: height, chans: canvas}
+			if !show {
+				return nil, nil
+			}
+		}
+		for ch, pix := range canvas {
+			bd := r.bitDepth(ch)
+			// output returns floating-point samples as they are, which
+			// the slot keeps.
+			if kept && (r.float || bd.FloatingPoint || bd.BitsPerSample > 16) {
+				pix = slices.Clone(pix)
+			}
+			img.Channels[ch] = r.output(pix, bd)
+			if !kept {
+				canvas[ch] = nil
+			}
 		}
 		return img, nil
 	}
@@ -591,4 +637,28 @@ func (r *renderer) plane(c, x0, y0, x1, y1 int) []float32 {
 		shift++
 	}
 	return upsample(src, ch.Width, ch.Height, shift, upsamplingKernels(shift, &r.h.Transform), x0, y0, x1, y1)
+}
+
+// reference returns the frame of r as its reference slot keeps it when it
+// is not blended onto the canvas, at the size of the frame: its extra
+// channels if it is kept before its colour transform, and otherwise each
+// of its channels, in floating point, copied from those of r, which are
+// released if release is set.
+func (r *renderer) reference(release bool) reference {
+	n := len(r.chans)
+	ref := reference{width: r.width, height: r.height, chans: make([][]float32, n)}
+	first := 0
+	if r.f.SaveBeforeColorTransform {
+		first = r.numColor
+	}
+	for ch := first; ch < n; ch++ {
+		ref.chans[ch] = r.plane(ch, 0, 0, r.width, r.height)
+		if release {
+			r.chans[ch].Pix = nil
+			if ch < len(r.filtered) {
+				r.filtered[ch].Pix = nil
+			}
+		}
+	}
+	return ref
 }

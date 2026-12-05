@@ -66,7 +66,8 @@ const maxDecodedSamples = math.MaxInt / 8
 //
 // It returns a FormatError for a malformed codestream, io.ErrUnexpectedEOF
 // when it ends early, and an UnsupportedError for one that the package
-// cannot decode yet: an animation, more than 65536 frames, more than one
+// cannot decode yet: an animation of more than one displayed frame,
+// which DecodeFrames decodes, more than 65536 frames, more than one
 // LF frame of a level before the same frame, YCbCr in a Modular frame, a
 // frame with patches, splines or noise, the colour channels upsampled,
 // and an XYB image of a colour encoding that libjxl converts to only
@@ -94,33 +95,63 @@ func DecodeFloat(codestream []byte, h *Headers, level int) (*Image, error) {
 	return decode(codestream, h, level, true)
 }
 
+// DecodeFrames decodes the frames of codestream, whose headers h
+// ParseHeaders read for the given level, as Decode decodes those of a
+// still image, and calls yield with each frame that a decoder that
+// coalesces frames returns, in order, and its duration in ticks of the
+// animation (Sneyers et al. 2025, Sections 3.1.3 and 3.2.4;
+// JxlDecoderProcessCodestream in libjxl's lib/jxl/decode.cc): each
+// displayed frame that has a duration or is the last, as the canvas once
+// it and the frames of duration 0 before it, its layers, are composited,
+// with the samples of Decode. A still image is the one frame of its last,
+// of duration 0. The canvas and the reference slots are held from one
+// frame to the next, and an Image given to yield shares no samples with
+// them, so that yield may keep it. An error from yield stops decoding and
+// is returned.
+//
+// It returns the errors of Decode, but decodes an animation of any number
+// of displayed frames up to the 65536 frames of the codestream that
+// Decode decodes.
+func DecodeFrames(codestream []byte, h *Headers, level int, yield func(img *Image, duration uint32) error) error {
+	return decodeFrames(codestream, h, level, false, true, yield)
+}
+
 // decode decodes the image of codestream, as DecodeFloat does if float
 // is set and as Decode does otherwise.
 func decode(codestream []byte, h *Headers, level int, float bool) (*Image, error) {
+	var img *Image
+	err := decodeFrames(codestream, h, level, float, false, func(m *Image, _ uint32) error {
+		img = m
+		return nil
+	})
+	return img, err
+}
+
+// decodeFrames decodes the frames of codestream, as DecodeFrames does if
+// anim is set and as Decode does otherwise, with every channel in
+// floating point, as DecodeFloat returns them, if float is set.
+func decodeFrames(codestream []byte, h *Headers, level int, float, anim bool, yield func(*Image, uint32) error) error {
 	if err := CheckImageSize(h); err != nil {
-		return nil, err
+		return err
 	}
-	frames, err := stillFrames(codestream, h, level)
+	frames, err := planFrames(codestream, h, level, anim)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var out *xybOutput
-	if slices.ContainsFunc(frames, func(s stillFrame) bool { return s.xyb }) {
+	if slices.ContainsFunc(frames, func(s plannedFrame) bool { return s.xyb }) {
 		if out, err = newXYBOutput(h); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	c := &compositor{h: h, float: float}
-	var (
-		lf  lfImages
-		img *Image
-	)
+	var lf lfImages
 	for _, s := range frames {
-		// The frame is read again, as stillFrames read it, rather than
+		// The frame is read again, as planFrames read it, rather than
 		// kept from then.
 		fr, err := ParseFrame(codestream, s.offset, h, level)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		f := &fr.Header
 		if f.Type == LFFrame {
@@ -133,18 +164,23 @@ func decode(codestream []byte, h *Headers, level int, float bool) (*Image, error
 			// channels are decoded and dropped.
 			color, _, err := frameColor(codestream, h, fr, &lf)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			lf[f.LFLevel-1] = &color
 			continue
 		}
-		// The last frame, which stillFrames returns last, returns the
-		// image, and the others nil.
-		if img, err = c.decodeFrame(codestream, fr, &lf, out, s.keep); err != nil {
-			return nil, err
+		// A frame that is shown returns its image, and the others nil.
+		img, err := c.decodeFrame(codestream, fr, &lf, out, s.keep)
+		if err != nil {
+			return err
+		}
+		if img != nil {
+			if err := yield(img, f.Duration); err != nil {
+				return err
+			}
 		}
 	}
-	return img, nil
+	return nil
 }
 
 // decodeFrame decodes frame fr, which is not an LF frame, and renders it

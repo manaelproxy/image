@@ -126,17 +126,25 @@ func fuzzSeeds(tb testing.TB) [][]byte {
 	hd := baseHeaders(tb, 3, 2)
 	hd.Metadata.Orientation = 6
 	seeds = append(seeds, modularFile(tb, hd, [][]int32{{1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}, {0, 0, 0, 0, 0, 0}, {255, 0, 255, 0, 255, 0}}))
+	for _, fx := range animationFixtures {
+		seeds = append(seeds, readFixture(tb, fx.name))
+	}
 	return seeds
 }
 
 // FuzzDecode checks that Decode, DecodeConfig, DecodeAll and
 // DecodeAllConfig return only the errors that they document, without a
 // panic, for any input; that DecodeAllConfig fails where DecodeConfig
-// does, and Decode and DecodeAll where DecodeAllConfig does, since each
-// reads what the one before it reads; and that whenever Decode returns
-// an image, DecodeConfig reports its colour model and size,
-// DecodeAllConfig them, one frame and at least its pixels, and DecodeAll
-// returns it unless the metadata makes it fail.
+// does, but for the UnsupportedError of an animation, which only
+// DecodeConfig returns, and Decode and DecodeAll where DecodeAllConfig
+// does, since each reads what the one before it reads; that whenever
+// Decode returns an image, DecodeConfig reports its colour model and
+// size, DecodeAllConfig them, one frame and at least its pixels, and
+// DecodeAll returns it unless the metadata makes it fail; and that
+// whenever DecodeAll returns frames, of a still image or an animation,
+// DecodeAllConfig reports their colour model, size and number, and at
+// least their pixels. It starts from the files that Encode writes and
+// the animations under testdata.
 func FuzzDecode(f *testing.F) {
 	for _, s := range fuzzSeeds(f) {
 		f.Add(s)
@@ -154,7 +162,7 @@ func FuzzDecode(f *testing.F) {
 				t.Fatalf("%s returned %v", fn, e)
 			}
 		}
-		if cerr != nil && acerr == nil {
+		if cerr != nil && cerr != UnsupportedError("animation") && acerr == nil {
 			t.Fatalf("DecodeAllConfig returned %+v, but DecodeConfig %v", ac, cerr)
 		}
 		if acerr != nil && err == nil {
@@ -163,11 +171,21 @@ func FuzzDecode(f *testing.F) {
 		if acerr != nil && aerr == nil {
 			t.Fatalf("DecodeAll returned an image, but DecodeAllConfig %v", acerr)
 		}
-		if acerr == nil && ac.Config != c {
+		if acerr == nil && cerr == nil && ac.Config != c {
 			t.Fatalf("DecodeAllConfig returned %+v, but DecodeConfig %+v", ac.Config, c)
 		}
+		if aerr == nil {
+			if a.Config != ac.Config || len(a.Frames) != ac.Frames || ac.FramePixels < ac.Frames*ac.Config.Width*ac.Config.Height {
+				t.Fatalf("DecodeAll returned %d frames of %+v, but DecodeAllConfig %+v", len(a.Frames), a.Config, ac)
+			}
+			for i, fr := range a.Frames {
+				if b := fr.Image.Bounds(); b.Min != (image.Point{}) || b.Dx() != a.Config.Width || b.Dy() != a.Config.Height || fr.Image.ColorModel() != a.Config.ColorModel || fr.Duration < 0 {
+					t.Fatalf("frame %d: %T of bounds %v and duration %v, but DecodeAllConfig %+v", i, fr.Image, b, fr.Duration, ac.Config)
+				}
+			}
+		}
 		if err != nil {
-			if aerr == nil {
+			if aerr == nil && err != UnsupportedError("animation") {
 				t.Fatalf("DecodeAll returned an image, but Decode %v", err)
 			}
 			return

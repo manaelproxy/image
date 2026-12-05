@@ -41,7 +41,8 @@ type FormatError string
 func (e FormatError) Error() string { return "jpegxl: invalid format: " + string(e) }
 
 // UnsupportedError reports that the input is a valid JPEG XL file that
-// uses a feature outside the package's scope, such as an animation, that
+// uses a feature outside the package's scope, such as patches, or an
+// animation given to Decode, which DecodeAll decodes, that
 // Encode was given an image or options that the package does not
 // encode, such as an ICC profile with lossy coding, that RecompressJPEG
 // was given a JPEG file that it does not recompress, or that
@@ -55,19 +56,21 @@ func (e UnsupportedError) Error() string { return "jpegxl: unsupported feature: 
 // the module applies to metadata.
 const maxMetadataSize = 16 << 20
 
-// Animation is a JPEG XL file as DecodeAll returns it: the image of a
-// still file as an animation of one frame, as webp.DecodeAll and
-// avif.DecodeAll return a still file, so that a caller reads the
-// metadata of every JPEG XL file in one way, and so that the animations
-// that the package does not decode yet can be returned in the same form.
+// Animation is a JPEG XL file as DecodeAll returns it: the frames of an
+// animation, or the image of a still file as an animation of one frame,
+// as webp.DecodeAll and avif.DecodeAll return a still file, so that a
+// caller reads every JPEG XL file and its metadata in one way.
 type Animation struct {
 	// Config is the colour model and size of the image, as DecodeConfig
 	// returns them.
 	Config image.Config
-	// LoopCount is the number of times the animation is played, 0
+	// LoopCount is the number of times the animation is played, as its
+	// animation header gives it (Sneyers et al. 2025, Section 3.1.3), 0
 	// meaning without end. It is 1 for a still file.
 	LoopCount int
-	// Frames are the frames in display order: one, for a still file.
+	// Frames are the frames in display order, coalesced: each displayed
+	// frame that has a duration or is the last, composited with the
+	// frames of no duration before it. There is one for a still file.
 	Frames []Frame
 
 	// ICCProfile is the ICC profile embedded in the codestream, which
@@ -91,11 +94,13 @@ type AnimationConfig struct {
 	// Config is the colour model and size of the image, as
 	// Animation.Config holds it.
 	Config image.Config
-	// Frames is the number of displayed frames, 1 for a still image.
+	// Frames is the number of frames that DecodeAll returns, 1 for a
+	// still image.
 	Frames int
 	// FramePixels is the number of pixels of the frames that Decode and
 	// DecodeAll decode, all of them together: the sum, over every frame
-	// of the codestream but the preview frame and LF frames, of the
+	// of the codestream but the preview frame and LF frames, layers and
+	// frames that are not displayed included, of the
 	// larger of the frame's upsampled size and the size of the image,
 	// so that it bounds compositing a frame onto the image as well as
 	// decoding it. For a still image of one frame it is the size of the
@@ -108,10 +113,14 @@ type AnimationConfig struct {
 
 // Frame is one frame of an Animation.
 type Frame struct {
-	// Image is the frame as Decode returns it, turned by the orientation
-	// of the image header.
+	// Image is the whole image once the frame is composited, as Decode
+	// returns a still image, turned by the orientation of the image
+	// header. Each frame has an image of its own.
 	Image image.Image
-	// Duration is how long the frame is displayed, 0 for a still file.
+	// Duration is how long the frame is displayed: its ticks times the
+	// denominator over the numerator of the ticks per second of the
+	// animation header, rounded to the nearest nanosecond. It is 0 for a
+	// still file.
 	Duration time.Duration
 }
 

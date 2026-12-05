@@ -41,6 +41,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
@@ -49,11 +50,18 @@ import (
 )
 
 // npyImage is an image that djxl writes as a NumPy array: the samples of
-// its first frame, each a float32 of every channel of each pixel, row by
-// row, with the colour channels first and the extra channels after them.
+// each of its frames, one after another, each a float32 of every channel
+// of each pixel, row by row, with the colour channels first and the extra
+// channels after them. pix begins with the first frame.
 type npyImage struct {
-	width, height, channels int
-	pix                     []float32
+	frames, width, height, channels int
+	pix                             []float32
+}
+
+// frame returns frame i of m as an npyImage of one frame.
+func (m *npyImage) frame(i int) *npyImage {
+	n := m.width * m.height * m.channels
+	return &npyImage{frames: 1, width: m.width, height: m.height, channels: m.channels, pix: m.pix[i*n : (i+1)*n]}
 }
 
 // npyShapeRE matches the shape of the header of a NumPy file that djxl
@@ -80,9 +88,9 @@ func readNPY(tb testing.TB, data []byte) *npyImage {
 	for i := range shape {
 		shape[i], _ = strconv.Atoi(m[i+1])
 	}
-	img := &npyImage{height: shape[1], width: shape[2], channels: shape[3]}
+	img := &npyImage{frames: shape[0], height: shape[1], width: shape[2], channels: shape[3]}
 	body := data[10+n:]
-	count := img.width * img.height * img.channels
+	count := img.frames * img.width * img.height * img.channels
 	if len(body) < 4*count {
 		tb.Fatalf("NumPy file of %d bytes for shape %v", len(body), shape)
 	}
@@ -94,7 +102,7 @@ func readNPY(tb testing.TB, data []byte) *npyImage {
 }
 
 // djxlNPY decodes data with djxl to the floating-point samples of its
-// render pipeline.
+// render pipeline, every frame that it returns with coalescing.
 func djxlNPY(tb testing.TB, data []byte) *npyImage {
 	tb.Helper()
 	dir := tb.TempDir()
@@ -144,10 +152,16 @@ func jxlBitDepth(h *jxl.Headers, numColor, c int) jxl.BitDepth {
 // samples may differ from djxl's by tolerance; the rest must be equal.
 func checkAgainstDjxl(t *testing.T, data []byte, h *jxl.Headers, img *jxl.Image, tolerance int32, channels ...int) {
 	t.Helper()
+	compareDjxl(t, djxlNPY(t, data), h, img, tolerance, channels...)
+}
+
+// compareDjxl compares img as checkAgainstDjxl does with ref, the first
+// frame of what djxl decodes.
+func compareDjxl(t *testing.T, ref *npyImage, h *jxl.Headers, img *jxl.Image, tolerance int32, channels ...int) {
+	t.Helper()
 	if o := h.Metadata.Orientation; o != 1 {
 		img = orientImage(img, o)
 	}
-	ref := djxlNPY(t, data)
 	if ref.width != img.Width || ref.height != img.Height || ref.channels != len(img.Channels) {
 		t.Fatalf("djxl decoded %d×%d with %d channels, jxl.Decode %d×%d with %d", ref.width, ref.height, ref.channels, img.Width, img.Height, len(img.Channels))
 	}
@@ -487,6 +501,16 @@ var jxlLossyConformance = []string{
 	"opsin_inverse_5",      // the same at level 5
 }
 
+// jxlAnimationConformance are the test cases of the conformance suite of
+// animations, whose frames jxl.DecodeFrames returns, and whose reference
+// image, reference_image.npy, holds each frame that a decoder that
+// coalesces frames returns.
+var jxlAnimationConformance = []string{
+	"animation_icos4d",         // 8 bits with alpha, lossy frames cropped
+	"animation_icos4d_5",       // the same at level 5, of a larger peak error
+	"animation_newtons_cradle", // 8 bits with alpha, lossless frames cropped
+}
+
 // TestJXLDecodeConformance decodes the bitstreams of the libjxl
 // conformance suite. Those of jxlDecodeConformance must match the
 // reference image of their test case, ref.pfm for floating-point samples
@@ -499,6 +523,9 @@ var jxlLossyConformance = []string{
 // jxlLayerConformance must match the samples that djxl decodes and those
 // of reference_image.npy, each converted as jxlToInt converts it, and so
 // must the image that jpegxl.Decode returns of those of 8 or 16 bits.
+// Those of jxlAnimationConformance are checked by
+// checkAnimationConformance, and jxl.Decode and jpegxl.Decode must
+// return an UnsupportedError for them, as for animations.
 // For the others jpegxl.Decode must return an UnsupportedError:
 // jxl.Decode returns one for most of them, and decodes the extra channels
 // of spot colour and black that jpegxl.Decode does not return.
@@ -515,6 +542,16 @@ func TestJXLDecodeConformance(t *testing.T) {
 			p, img, err := decodeJXL(t, data)
 			lossy := slices.Contains(jxlLossyConformance, name)
 			layers := slices.Contains(jxlLayerConformance, name)
+			if slices.Contains(jxlAnimationConformance, name) {
+				if !isUnsupported(err, "animation of more than one frame") {
+					t.Errorf("jxl.Decode returned %v for an animation", err)
+				}
+				if _, err := jpegxl.Decode(bytes.NewReader(data)); err != jpegxl.UnsupportedError("animation") {
+					t.Errorf("jpegxl.Decode returned %v for an animation", err)
+				}
+				checkAnimationConformance(t, filepath.Dir(path), data, p)
+				return
+			}
 			if !lossy && !layers && !slices.Contains(jxlDecodeConformance, name) {
 				var ue jxl.UnsupportedError
 				if err != nil && !errors.As(err, &ue) {
@@ -548,6 +585,72 @@ func TestJXLDecodeConformance(t *testing.T) {
 			checkConformanceImage(t, filepath.Dir(path), p.headers, img)
 			checkAgainstDjxl(t, data, p.headers, img, 0)
 		})
+	}
+}
+
+// checkAnimationConformance decodes data, the animation of the test case
+// of the conformance suite in dir, which parseJXL parsed to p, with
+// jxl.DecodeFrames, and compares each frame, oriented, with the frame of
+// reference_image.npy within the peak error that test.json gives for it,
+// and with the frame that djxl decodes: those of a lossless animation
+// exactly, and those of a lossy one within the tolerance of
+// TestJXLDecodeLossyCjxl. The frames that jpegxl.DecodeAll returns, of 8
+// bits, must be those of djxl, with the durations of test.json and the
+// loop count of the animation header, and DecodeAllConfig must count them.
+func checkAnimationConformance(t *testing.T, dir string, data []byte, p *parsedJXL) {
+	t.Helper()
+	var ref conformanceTest
+	if err := json.Unmarshal(readFile(t, filepath.Join(dir, "test.json")), &ref); err != nil {
+		t.Fatal(err)
+	}
+	h := p.headers
+	var frames []*jxl.Image
+	err := jxl.DecodeFrames(p.codestream, h, p.level, func(img *jxl.Image, _ uint32) error {
+		frames = append(frames, img)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refImage := readNPY(t, readFile(t, filepath.Join(dir, "reference_image.npy")))
+	djxlImage := djxlNPY(t, data)
+	if len(frames) != len(ref.Frames) || len(frames) != refImage.frames || len(frames) != djxlImage.frames {
+		t.Fatalf("%d frames, test.json %d, reference image %d, djxl %d", len(frames), len(ref.Frames), refImage.frames, djxlImage.frames)
+	}
+	lossy := h.Metadata.XYBEncoded
+	for i, img := range frames {
+		t.Run(fmt.Sprintf("frame-%d", i), func(t *testing.T) {
+			oriented := orientImage(img, h.Metadata.Orientation)
+			compareReferenceNPY(t, refImage.frame(i), h, oriented, ref.Frames[i].PeakError)
+			// compareDjxl orients the image itself.
+			if lossy {
+				compareLossy(t, djxlImage.frame(i), h, oriented, jxlLossyTolerance)
+			} else {
+				compareDjxl(t, djxlImage.frame(i), h, img, 0)
+			}
+		})
+	}
+
+	a, err := jpegxl.DecodeAll(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("jpegxl.DecodeAll: %v", err)
+	}
+	ac, err := jpegxl.DecodeAllConfig(bytes.NewReader(data))
+	if err != nil || ac.Config != a.Config || ac.Frames != len(a.Frames) {
+		t.Errorf("jpegxl.DecodeAllConfig = %+v, %v, for %d frames of %+v", ac, err, len(a.Frames), a.Config)
+	}
+	if len(a.Frames) != len(frames) || a.LoopCount != int(h.Metadata.Animation.NumLoops) {
+		t.Fatalf("jpegxl.DecodeAll returned %d frames, looped %d times; want %d, %d", len(a.Frames), a.LoopCount, len(frames), h.Metadata.Animation.NumLoops)
+	}
+	tolerance := int32(0)
+	if lossy {
+		tolerance = jpegxlLossyTolerance(8)
+	}
+	for i, f := range a.Frames {
+		if want := time.Duration(math.Round(*ref.Frames[i].Duration * 1e9)); f.Duration != want {
+			t.Errorf("frame %d of duration %v, want %v", i, f.Duration, want)
+		}
+		compareJPEGXL(t, f.Image, h, djxlImage.frame(i), tolerance)
 	}
 }
 
@@ -716,7 +819,15 @@ func checkConformanceImage(t *testing.T, dir string, h *jxl.Headers, img *jxl.Im
 // converted as jxlToInt converts it.
 func checkReferenceNPY(t *testing.T, dir string, h *jxl.Headers, img *jxl.Image) {
 	t.Helper()
-	ref := readNPY(t, readFile(t, filepath.Join(dir, "reference_image.npy")))
+	compareReferenceNPY(t, readNPY(t, readFile(t, filepath.Join(dir, "reference_image.npy"))), h, img, 0)
+}
+
+// compareReferenceNPY compares img as checkReferenceNPY does with ref,
+// the first frame of a reference image: each integer sample within
+// peakError, as a fraction of the range, of that of the reference
+// converted as jxlToInt converts it, and so exactly when peakError is 0.
+func compareReferenceNPY(t *testing.T, ref *npyImage, h *jxl.Headers, img *jxl.Image, peakError float64) {
+	t.Helper()
 	if ref.width != img.Width || ref.height != img.Height || ref.channels != len(img.Channels) {
 		t.Fatalf("reference of %d×%d with %d channels for an image of %d×%d with %d", ref.width, ref.height, ref.channels, img.Width, img.Height, len(img.Channels))
 	}
@@ -726,10 +837,22 @@ func checkReferenceNPY(t *testing.T, dir string, h *jxl.Headers, img *jxl.Image)
 		if s.Int == nil {
 			t.Fatalf("channel %d of floating-point samples", c)
 		}
+		// Each of the two samples is rounded to an integer.
+		var tolerance int32
+		if peakError > 0 {
+			tolerance = int32(peakError*float64(uint64(1)<<bd.BitsPerSample-1)) + 1
+		}
+		var worst int32
 		for i, v := range s.Int {
-			if want := jxlToInt(ref.pix[i*ref.channels+c], bd.BitsPerSample); int32(v) != want {
+			want := jxlToInt(ref.pix[i*ref.channels+c], bd.BitsPerSample)
+			if d := int32(v) - want; d < -tolerance || d > tolerance {
 				t.Fatalf("channel %d, pixel %d, %d: %d of %d bits, reference %d", c, i%img.Width, i/img.Width, v, bd.BitsPerSample, want)
+			} else {
+				worst = max(worst, d, -d)
 			}
+		}
+		if worst > 0 {
+			t.Logf("channel %d: largest difference from the reference %d of %d bits", c, worst, bd.BitsPerSample)
 		}
 	}
 }
@@ -833,7 +956,13 @@ const jxlLossyTolerance = 1e-4
 // those of djxl, converted as jxlToInt converts them.
 func checkLossy(t *testing.T, data []byte, h *jxl.Headers, img *jxl.Image, tolerance float64) {
 	t.Helper()
-	ref := djxlNPY(t, data)
+	compareLossy(t, djxlNPY(t, data), h, img, tolerance)
+}
+
+// compareLossy compares img as checkLossy does with ref, the first frame
+// of what djxl decodes.
+func compareLossy(t *testing.T, ref *npyImage, h *jxl.Headers, img *jxl.Image, tolerance float64) {
+	t.Helper()
 	if ref.width != img.Width || ref.height != img.Height || ref.channels != len(img.Channels) {
 		t.Fatalf("djxl decoded %d×%d with %d channels, jxl.Decode %d×%d with %d", ref.width, ref.height, ref.channels, img.Width, img.Height, len(img.Channels))
 	}
@@ -972,6 +1101,110 @@ func jxlLayerSamples(hd *jxl.Headers, w, h, seed int) []jxl.Channel {
 		chans[c] = jxl.Channel{Width: w, Height: h, Pix: pix}
 	}
 	return chans
+}
+
+// TestJXLDecodeFramesLayers decodes animations that jxl.EncodeLayers
+// writes, of lossless Modular frames of 8-bit RGB with alpha, with
+// jxl.DecodeFrames, which must return the frames that djxl decodes with
+// coalescing, sample for sample, with the durations of their headers:
+// frames of no duration that are layers of the next, cropped and blended
+// onto a frame kept in a slot; a frame that is shown and blended onto
+// the slot that it is kept in, which no later frame uses; and one that
+// is shown, kept before its colour transform and whose alpha is blended
+// onto that slot, which a later frame uses. Both of the last two must
+// blend onto what the slot held before them.
+func TestJXLDecodeFramesLayers(t *testing.T) {
+	const w, h = 40, 30
+	hd := jxlEncodeHeaders(w, h, 8, false, true)
+	hd.Metadata.Animation = &jxl.AnimationHeader{TicksPerSecondNumerator: 1000, TicksPerSecondDenominator: 1}
+	// frame returns set after which the frame has duration d, is the
+	// last if last is set and is kept in slot otherwise, and is blended
+	// by colour and alpha.
+	frame := func(d uint32, last bool, slot uint32, colour, alpha jxl.BlendingInfo, set func(*jxl.FrameHeader)) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.Duration, f.IsLast, f.SaveAsReference = d, last, slot
+			f.Blending, f.ExtraChannelBlending[0] = colour, alpha
+			if set != nil {
+				set(f)
+			}
+		}
+	}
+	crop := func(x0, y0 int32, cw, ch uint32) func(*jxl.FrameHeader) {
+		return func(f *jxl.FrameHeader) {
+			f.CustomSizeOrOrigin = true
+			f.X0, f.Y0, f.Width, f.Height = x0, y0, cw, ch
+		}
+	}
+	before := func(f *jxl.FrameHeader) { f.SaveBeforeColorTransform = true }
+	replace := jxl.BlendingInfo{}
+	add := func(slot uint32) jxl.BlendingInfo { return jxl.BlendingInfo{Mode: jxl.BlendAdd, Source: slot} }
+	over := func(slot uint32) jxl.BlendingInfo { return jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: slot} }
+	for _, tt := range []struct {
+		name   string
+		layers []func(*jxl.FrameHeader)
+	}{
+		{"layers", []func(*jxl.FrameHeader){
+			frame(5, false, 1, replace, replace, nil),
+			frame(0, false, 0, over(1), over(1), crop(5, 3, 20, 15)),
+			frame(7, false, 2, over(0), add(0), crop(-4, 10, 30, 30)),
+			frame(0, false, 0, over(2), over(2), crop(30, 20, 20, 20)),
+			frame(9, true, 0, add(0), over(0), crop(0, 0, 10, 10)),
+		}},
+		{"shown frame blended onto the slot it is kept in, used by no later frame", []func(*jxl.FrameHeader){
+			frame(5, false, 1, replace, replace, nil),
+			frame(6, false, 1, add(1), add(1), crop(5, 3, 20, 15)),
+			frame(7, true, 0, replace, replace, nil),
+		}},
+		{"shown frame kept before its colour transform, alpha blended onto its slot", []func(*jxl.FrameHeader){
+			frame(5, false, 1, replace, replace, before),
+			frame(6, false, 1, replace, add(1), before),
+			frame(7, true, 0, replace, add(1), nil),
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var ls []jxl.Layer
+			for i, set := range tt.layers {
+				f := jxl.LayerHeader(hd)
+				set(&f)
+				ls = append(ls, jxl.Layer{Header: f, Channels: jxlLayerSamples(hd, int(f.Width), int(f.Height), i+1)})
+			}
+			data, _, err := jxl.EncodeLayers(hd, ls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := parseJXL(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var frames []*jxl.Image
+			var durations []uint32
+			err = jxl.DecodeFrames(p.codestream, p.headers, p.level, func(img *jxl.Image, d uint32) error {
+				frames, durations = append(frames, img), append(durations, d)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want []uint32
+			for _, l := range ls {
+				if l.Header.Duration > 0 || l.Header.IsLast {
+					want = append(want, l.Header.Duration)
+				}
+			}
+			if !slices.Equal(durations, want) {
+				t.Errorf("durations %v, want %v", durations, want)
+			}
+			ref := djxlNPY(t, data)
+			if ref.frames != len(frames) {
+				t.Fatalf("djxl decoded %d frames, jxl.DecodeFrames %d", ref.frames, len(frames))
+			}
+			for i, img := range frames {
+				t.Run(fmt.Sprintf("frame-%d", i), func(t *testing.T) {
+					compareDjxl(t, ref.frame(i), p.headers, img, 0)
+				})
+			}
+		})
+	}
 }
 
 // TestJXLDecodeLayers composites the frames of codestreams that

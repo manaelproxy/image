@@ -53,6 +53,9 @@ JXL_CONFORMANCE_COMMIT=b1d0f990b03e57bf6d137c365cd5dc8b470b9191
 JXL_CONFORMANCE_SHA256=5d006fb1e709e9736499b945044f41a2b9e4d9d9c403469fa849138e9559bef0
 JXL_REFERENCE_BLENDMODES=6ef265631818f313a70cb23788d1185408ce07243db8d5940553e7ea7467b786
 JXL_REFERENCE_SUNSET_LOGO=bf1c1d5626ced3746df867cf3e3a25f3d17512c2e837b5e3a04743660e42ad81
+JXL_REFERENCE_ANIMATION_ICOS4D=77a060cfa0d4df183255424e13e4f41a90b3edcea1248e3f22a3b7fcafe89e49
+JXL_REFERENCE_ANIMATION_ICOS4D_5=ddf2d3c90f64e55a4701c86fe603846d1d515e147e83e1f9cb6ea925d6266cf9
+JXL_REFERENCE_ANIMATION_NEWTONS_CRADLE=4309286cd22fa4008db3dcceee6a72a806c9291bd7e035cf555f3b470d0693d8
 
 LIBULTRAHDR_VERSION=2.0.2
 LIBULTRAHDR_SHA256=aa8d193bb887c348c419780511dd03b374f4e07af8812b6d3f80c8537cf1ef2c
@@ -146,12 +149,16 @@ echo "$JXL_CONFORMANCE_COMMIT" >"$dest/share/jxl-conformance/COMMIT"
 # The reference image of a test case, reference_image.npy, is not in the
 # archive but in the suite's bucket, named by the SHA-256 that the
 # test.json of the case gives at the pinned commit. The tests compare the
-# images that they composite of layers with theirs; ref.png is a preview
-# that differs from them. blendmodes and blendmodes_5 share theirs.
+# images that they composite of layers, and the frames of animations,
+# with theirs; ref.png is a preview that differs from them. blendmodes and
+# blendmodes_5 share theirs.
 for ref in \
 	blendmodes:$JXL_REFERENCE_BLENDMODES \
 	blendmodes_5:$JXL_REFERENCE_BLENDMODES \
-	sunset_logo:$JXL_REFERENCE_SUNSET_LOGO; do
+	sunset_logo:$JXL_REFERENCE_SUNSET_LOGO \
+	animation_icos4d:$JXL_REFERENCE_ANIMATION_ICOS4D \
+	animation_icos4d_5:$JXL_REFERENCE_ANIMATION_ICOS4D_5 \
+	animation_newtons_cradle:$JXL_REFERENCE_ANIMATION_NEWTONS_CRADLE; do
 	fetch "https://storage.googleapis.com/jxl-conformance/objects/${ref#*:}" "${ref#*:}" \
 		"$dest/share/jxl-conformance/testcases/${ref%%:*}/reference_image.npy"
 done

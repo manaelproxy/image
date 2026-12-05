@@ -70,7 +70,7 @@ type encodeOptions struct {
 
 // encodeModular is EncodeModular with the choices of opts.
 func encodeModular(h *Headers, chans []Channel, opts encodeOptions) ([]byte, int, error) {
-	out, parsed, level, err := encodeModularHeaders(h)
+	out, parsed, level, err := encodeModularHeaders(h, false)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -92,12 +92,13 @@ func encodeModular(h *Headers, chans []Channel, opts encodeOptions) ([]byte, int
 
 // encodeModularHeaders returns the headers h as EncodeModular writes
 // them, the headers that ParseHeaders reads of them and the level that
-// they need, and the errors of EncodeModular for headers.
-func encodeModularHeaders(h *Headers) ([]byte, *Headers, int, error) {
+// they need, and the errors of EncodeModular for headers, an animation
+// header among them unless anim is set.
+func encodeModularHeaders(h *Headers, anim bool) ([]byte, *Headers, int, error) {
 	hh := *h
 	hh.Len = 0
 	m := &hh.Metadata
-	if err := checkEncodable(&hh); err != nil {
+	if err := checkEncodable(&hh, anim); err != nil {
 		return nil, nil, 0, err
 	}
 	if w, ht := uint64(hh.Size.Width), uint64(hh.Size.Height); w > level5.maxDimension || ht > level5.maxDimension || w*ht > level5.maxPixels {
@@ -192,15 +193,16 @@ func chooseGroupShift(size Dimensions) uint32 {
 }
 
 // checkEncodable returns an error for headers that the encoder does not
-// write, or whose fields do not fit their coding.
-func checkEncodable(h *Headers) error {
+// write, an animation header among them unless anim is set, or whose
+// fields do not fit their coding.
+func checkEncodable(h *Headers, anim bool) error {
 	m := &h.Metadata
 	switch {
 	case m.XYBEncoded || m.Color.ColorSpace == XYB:
 		return UnsupportedError("encoding XYB")
 	case m.Preview != nil:
 		return UnsupportedError("encoding a preview")
-	case m.Animation != nil:
+	case m.Animation != nil && !anim:
 		return UnsupportedError("encoding an animation")
 	case m.Extensions != 0:
 		return UnsupportedError("encoding extensions")

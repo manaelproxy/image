@@ -20,7 +20,7 @@
 
 package jxl
 
-// A compositor composites the frames of a still image as libjxl's
+// A compositor composites the frames of a codestream as libjxl's
 // decoder composites them by default, with coalescing (Sneyers et al.
 // 2025, Sections 3.2.4 and 9.3.2; PassesDecoderState::PreparePipeline in
 // lib/jxl/dec_cache.cc and FrameDecoder::FinalizeFrame in
@@ -28,8 +28,9 @@ package jxl
 // slots that its blending info names, and a frame that can be referenced
 // is kept in the slot that its header names, as blended if it is
 // blended after its colour transform, and otherwise as it is decoded,
-// before its colour transform if its header says so. The last frame,
-// blended, is the image.
+// before its colour transform if its header says so. Each frame that is
+// shown, blended, is an image: the last frame of a still image, and each
+// frame of an animation that has a duration or is the last.
 type compositor struct {
 	h    *Headers
 	refs [4]reference
@@ -47,33 +48,6 @@ type compositor struct {
 type reference struct {
 	width, height int
 	chans         [][]float32
-}
-
-// save keeps the frame of r in its reference slot: its extra channels if
-// it is kept before its colour transform, the frame blended onto the
-// canvas if it is blended, and otherwise each of its channels.
-func (c *compositor) save(r *renderer, blend bool) {
-	n := len(r.chans)
-	ref := reference{width: r.width, height: r.height, chans: make([][]float32, n)}
-	switch {
-	case r.f.SaveBeforeColorTransform:
-		for ch := r.numColor; ch < n; ch++ {
-			ref.chans[ch] = r.plane(ch, 0, 0, r.width, r.height)
-			r.chans[ch].Pix = nil
-		}
-	case blend:
-		ref.width, ref.height = int(c.h.Size.Width), int(c.h.Size.Height)
-		ref.chans = c.blend(r)
-	default:
-		for ch := range n {
-			ref.chans[ch] = r.plane(ch, 0, 0, r.width, r.height)
-			r.chans[ch].Pix = nil
-			if ch < len(r.filtered) {
-				r.filtered[ch].Pix = nil
-			}
-		}
-	}
-	c.refs[r.f.SaveAsReference] = ref
 }
 
 // blend returns the channels of the canvas once the frame of r is blended

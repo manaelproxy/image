@@ -249,13 +249,18 @@ The licences of libjxl and of the libraries it links, such as Brotli, apply to t
 
 ## `jpegxl/testdata/*.jxl`
 
-Seven small JPEG XL files of high bit depth and HDR images written by an encoder independent of this repository, so that `jpegxl.DecodeHDR` is tested by `go test` on files it did not write, of the PQ and HLG transfer functions, of 32-bit floating-point samples, lossless and lossy, and of 24-bit integers, and their truncated and corrupted copies are checked as malformed input.
+Small JPEG XL files written by an encoder independent of this repository, so that `go test` tests the package on files it did not write, and checks their truncated and corrupted copies as malformed input.
+
+Seven are of high bit depth and HDR images, for `jpegxl.DecodeHDR`: of the PQ and HLG transfer functions, of 32-bit floating-point samples, lossless and lossy, and of 24-bit integers.
+
+Two are animations, for `jpegxl.DecodeAll`, lossless and lossy, of four frames that are cropped, translucent and of no duration, which `cjxl` codes as a layer of the next frame.
 
 Their pixels are those of `odd-17x13` of the generated corpus, written in these ways:
 
 - `pq-17x13.png`, the input of `pq.jxl` under `internal/jxl/testdata/*.jxl` above: SHA-256 `daf76b7a68a93a30884854aada36bf5a21b92fd01ccc2ac1a2384d3d836ec18b`
 - `hlg-17x13.png`, the input of `hlg.jxl` under `internal/jxl/testdata/*.jxl` above: SHA-256 `0b6890959f81b408b1fd40a2330dbe17841680d8be83171a4ac3fa027c65c2a5`
 - `float-17x13.pfm`, a PFM file of little-endian 32-bit floating-point RGB whose samples are those of `odd-17x13`, each 8-bit sample v as `float32(v) / 255 * 4`, so that most lie above 1: SHA-256 `f607137e5f1aa2d29e2c0beb18cc45cad307baed64c97e6c6cbf322756cd4ed5`
+- `anim-17x13.png`, an APNG file of a 17 × 13 canvas written by `png.EncodeAll` from the frames that `anim17x13` in `jpegxl/fixtures_test.go` cuts from `odd-17x13`, played without end: the whole image for 100 ms; 8 × 6 pixels of alpha 128 for 0 ms, blended over it; 9 × 7 pixels at the origin, of alpha growing to the right, for 50 ms, blended over it and disposed to the background; and 5 × 5 opaque pixels at (12, 8) for 30 ms. SHA-256 `62923a117285de6a4d339ae03ee6ce5826ee247667d62cd219b9c46de56e3246`
 
 The JPEG XL files were encoded by the pinned `cjxl` 0.13.0 that `scripts/install-reference-codecs.sh` installs, and are kept unmodified. Each command also had `--quiet` and ended with the output file:
 
@@ -268,6 +273,8 @@ The JPEG XL files were encoded by the pinned `cjxl` 0.13.0 that `scripts/install
 | `hdr-float-lossless.jxl` | `cjxl -d 0 float-17x13.pfm`                                 | `585016ba879e9a0d9b0901a7eb1d81b0f72f6f1e473e6182c4c8744c80f7c09f` |
 | `hdr-float-lossy.jxl`    | `cjxl -d 1 float-17x13.pfm`                                 | `639a61d72dff001b2b060393c557a44e603084bc1460c47afe9f3091e0d5ad69` |
 | `hdr-int24.jxl`          | `cjxl -d 0 --override_bitdepth=24 float-17x13.pfm`          | `b2df3878e6172cdcc3b3214e0e7bbb7cb2d388df6266d98329459c3f0dc80b83` |
+| `anim-lossless.jxl`      | `cjxl -d 0 anim-17x13.png`                                  | `5775746bd10f6019cbdeef54b169f01b8a59a1877e7a6b79f44aeef0bbda9a56` |
+| `anim-lossy.jxl`         | `cjxl -d 1 anim-17x13.png`                                  | `07406df5ea653f8ff1e857df218755d12ab99252d7b0bd48ce5779d5ca3363e6` |
 
 The licences of libjxl and of the libraries it links apply to their source code, which is not part of the repository; only the files `cjxl` wrote are.
 
@@ -283,7 +290,7 @@ The IETF Trust licenses the Code Components of an RFC, which include tables of v
 
 The reference codecs that the interoperability tests run are downloaded, and in the case of libultrahdr and FFmpeg built from source, by `scripts/install-reference-codecs.sh`, which pins each release by version and SHA-256, and are not part of the repository.
 
-The same script downloads the bitstreams and reference values of the [libjxl conformance suite](https://github.com/libjxl/conformance), pinned by commit and by the SHA-256 of GitHub's archive of it, which the tests read where it is installed and which are not part of the repository either. The suite is under the BSD-3-Clause licence, and the images its bitstreams were made from are under the licences that its `testcases/README.md` lists. The reference images of its test cases of layers, which the archive does not hold, are downloaded from the suite's bucket by the SHA-256 that the `test.json` of each test case gives at that commit, and are not part of the repository either.
+The same script downloads the bitstreams and reference values of the [libjxl conformance suite](https://github.com/libjxl/conformance), pinned by commit and by the SHA-256 of GitHub's archive of it, which the tests read where it is installed and which are not part of the repository either. The suite is under the BSD-3-Clause licence, and the images its bitstreams were made from are under the licences that its `testcases/README.md` lists. The reference images of its test cases of layers and of animations, which the archive does not hold, are downloaded from the suite's bucket by the SHA-256 that the `test.json` of each test case gives at that commit, and are not part of the repository either.
 
 The script also runs `scripts/install-argon-streams.sh`, which downloads the streams and the reference MD5s (`streams/*.obu` and `md5_ref/*.md5`) of the `core`, `core_special`, `not_annexb`, `not_annexb_special` and `stress` sets of each profile, `profile0_*` to `profile2_*`, and of the `profile_switching` set, and the streams of the `profile0_error`, `profile1_error` and `profile2_error` sets, which have no reference MD5, of the [Argon conformance suite](https://aomedia.org/av1-video-decoder-verification-tool/) for AV1, from AOMedia's `argon_coveragetool_av1_base_and_extended_profiles_v2.1.1.zip`, version 2.1.1. They are pinned by the ETag of that archive and by the SHA-256 of each file, listed with its place in the archive in `scripts/argon-streams.txt`, and are not part of the repository; only that list, written for the repository, is.
 

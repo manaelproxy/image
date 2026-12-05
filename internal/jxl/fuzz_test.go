@@ -509,9 +509,14 @@ func varDCTSeeds(f *testing.F) [][]byte {
 // their bit depth says, and which DecodeFloat must decode to the same
 // samples before Decode rounds them, as checkFloatImage checks, and, given the payloads of a 'jbrd', an 'Exif'
 // and an 'xml ' box, reconstructs the JPEG file that it recompressed,
-// which must return nil or a documented error. It starts from the
+// which must return nil or a documented error. DecodeFrames must return
+// the error of Decode, but for the UnsupportedError of an animation,
+// which it decodes, and otherwise each frame that a FrameScan counts,
+// each an image of the size of the image, the one frame of an image that
+// Decode decodes being its image. It starts from the
 // fixtures, lossless and lossy, the Modular and VarDCT frames that the
-// tests write, the codestreams of several frames of layerSeeds, and the
+// tests write, the codestreams of several frames of layerSeeds and
+// animationSeeds, and the
 // files that RecompressJPEG writes of the JPEG files of the tests and
 // that cjxl recompressed jpeg-cfl.jpg to. It skips images and frames of
 // more than maxFuzzSamples samples, as FuzzDecodeModular does, and
@@ -529,6 +534,9 @@ func FuzzDecode(f *testing.F) {
 		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
 	for _, cs := range layerSeeds(f) {
+		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
+	}
+	for _, cs := range animationSeeds(f) {
 		f.Add(cs, []byte(nil), []byte(nil), []byte(nil))
 	}
 	recompressed := [][]byte{readFixture(f, "jpeg-cfl.jxl")}
@@ -609,6 +617,22 @@ func FuzzDecode(f *testing.F) {
 		fimg, ferr := DecodeFloat(data, h, 5)
 		if ferr != err {
 			t.Fatalf("DecodeFloat returned %v, Decode %v", ferr, err)
+		}
+		var frames []*Image
+		aerr := DecodeFrames(data, h, 5, func(m *Image, _ uint32) error {
+			checkImage(t, m, h)
+			frames = append(frames, m)
+			return nil
+		})
+		switch {
+		case err == UnsupportedError("animation of more than one frame"):
+			if aerr == nil && len(frames) != s.Frames() {
+				t.Fatalf("DecodeFrames returned %d frames, FrameScan counts %d", len(frames), s.Frames())
+			}
+		case aerr != err:
+			t.Fatalf("DecodeFrames returned %v, Decode %v", aerr, err)
+		case err == nil && (len(frames) != 1 || !reflect.DeepEqual(frames[0], img)):
+			t.Fatalf("DecodeFrames returned %d frames, unlike the image of Decode", len(frames))
 		}
 		if err != nil {
 			if k := errorKind(err); k != "format" && k != "unsupported" && k != "eof" {
