@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"strconv"
 	"testing"
@@ -213,9 +214,48 @@ func TestDecodeLFFrame(t *testing.T) {
 	}
 }
 
+// TestDecodeHDRFixtures decodes the fixtures that cjxl encoded at a
+// distance of 1 from odd-17x13 as 16-bit PQ and HLG, which it codes in
+// XYB, and converts back to the PQ and HLG signal: those of the corpus
+// image, on average within 1% of the range and each within 5%, above the
+// errors of up to 0.63% and 3.1% that a distance of 1 leaves in the
+// signal of these small images. The interop tests compare them with
+// djxl.
+func TestDecodeHDRFixtures(t *testing.T) {
+	for _, name := range []string{"pq.jxl", "hlg.jxl"} {
+		t.Run(name, func(t *testing.T) {
+			p, err := parseFile(readFixture(t, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := Decode(p.codestream, p.headers, p.z.Level())
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkImage(t, img, p.headers)
+			want := corpusChannels(t, "odd-17x13", false)
+			if len(img.Channels) != len(want) {
+				t.Fatalf("%d channels, want %d", len(img.Channels), len(want))
+			}
+			var sum, worst float64
+			for c, s := range img.Channels {
+				for i, v := range s.Int {
+					d := math.Abs(float64(v)/0xffff - float64(want[c][i])/0xff)
+					sum += d
+					worst = max(worst, d)
+				}
+			}
+			mean := sum / float64(len(want)*img.Width*img.Height)
+			t.Logf("mean error %.4f, largest %.4f", mean, worst)
+			if mean > 0.01 || worst > 0.05 {
+				t.Errorf("mean error %.4f and largest %.4f, want at most 0.01 and 0.05", mean, worst)
+			}
+		})
+	}
+}
+
 func TestDecodeFixturesUnsupported(t *testing.T) {
 	for name, want := range map[string]string{
-		"pq.jxl":        "XYB image of the PQ transfer function",
 		"upsampled.jxl": "upsampling of the colour channels",
 	} {
 		t.Run(name, func(t *testing.T) {

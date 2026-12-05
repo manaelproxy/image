@@ -129,6 +129,23 @@ func TestDecodeHDRFixtures(t *testing.T) {
 			},
 		},
 		{
+			// An XYB image, converted to the PQ signal, which cjxl -d 1
+			// keeps within 0.031 of that given to it in these small
+			// images.
+			name: "hdr-pq-lossy.jxl", color: bt2100(TransferFunctionPQ, 10000),
+			decodeErr: "PQ or HLG transfer function", p: BT2100, tf: TransferPQ,
+			check: func(t *testing.T, m image.Image, x, y int) {
+				checkNear(t, m, x, y, sample, 0.04)
+			},
+		},
+		{
+			name: "hdr-hlg-lossy.jxl", color: bt2100(TransferFunctionHLG, 1000),
+			decodeErr: "PQ or HLG transfer function", p: BT2100, tf: TransferHLG,
+			check: func(t *testing.T, m image.Image, x, y int) {
+				checkNear(t, m, x, y, sample, 0.04)
+			},
+		},
+		{
 			name: "hdr-float-lossless.jxl", color: srgbColor, float: true,
 			decodeErr: "floating-point colour samples", p: BT709, tf: TransferSRGB,
 			check: func(t *testing.T, m image.Image, x, y int) {
@@ -276,20 +293,19 @@ func checkLinear(t *testing.T, m *HDRImage, l *LinearImage, tf Transfer) {
 	}
 }
 
-// TestDecodeHDRXYB checks that DecodeHDR returns an UnsupportedError for
-// an XYB image of the PQ transfer function, which it does not convert
-// yet, and Decode the error of the PQ transfer function.
-func TestDecodeHDRXYB(t *testing.T) {
-	data := readFixture(t, "hdr-pq-lossy.jxl")
-	const want = UnsupportedError("XYB image of the PQ transfer function")
-	if _, err := DecodeHDR(bytes.NewReader(data)); err != want {
-		t.Errorf("DecodeHDR returned %v, want %v", err, want)
+// checkNear checks that the samples of m, an *image.RGBA64, at (x, y)
+// are within tol of those given to cjxl, of which sample returns the
+// 8-bit ones.
+func checkNear(t *testing.T, m image.Image, x, y int, sample func(x, y, c int) uint32, tol float64) {
+	t.Helper()
+	c := m.(*image.RGBA64).RGBA64At(x, y)
+	for i, v := range []uint16{c.R, c.G, c.B} {
+		if want := float64(sample(x, y, i)) / 255; math.Abs(float64(v)/0xffff-want) > tol {
+			t.Fatalf("(%d, %d) channel %d: %v, want about %v", x, y, i, float64(v)/0xffff, want)
+		}
 	}
-	if _, err := DecodeHDRConfig(bytes.NewReader(data)); err != want {
-		t.Errorf("DecodeHDRConfig returned %v, want %v", err, want)
-	}
-	if _, err := Decode(bytes.NewReader(data)); err != UnsupportedError("PQ or HLG transfer function") {
-		t.Errorf("Decode returned %v", err)
+	if c.A != 0xffff {
+		t.Fatalf("(%d, %d) alpha %d, want opaque", x, y, c.A)
 	}
 }
 
@@ -298,7 +314,7 @@ func TestDecodeHDRXYB(t *testing.T) {
 // DecodeHDRConfig an error of the kinds that they document, and that
 // DecodeHDR returns one for every prefix.
 func TestDecodeHDRMalformed(t *testing.T) {
-	for _, name := range []string{"hdr-pq-lossless.jxl", "hdr-float-lossless.jxl", "hdr-float-lossy.jxl", "hdr-int24.jxl"} {
+	for _, name := range []string{"hdr-pq-lossless.jxl", "hdr-pq-lossy.jxl", "hdr-hlg-lossy.jxl", "hdr-float-lossless.jxl", "hdr-float-lossy.jxl", "hdr-int24.jxl"} {
 		t.Run(name, func(t *testing.T) {
 			data := readFixture(t, name)
 			for n := range len(data) {

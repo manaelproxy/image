@@ -70,10 +70,10 @@ const maxDecodedSamples = math.MaxInt / 8
 // LF frame of a level before the same frame, YCbCr in a Modular frame, a
 // frame with patches, splines or noise, the colour channels upsampled,
 // and an XYB image of a colour encoding that libjxl converts to only
-// with a colour management system, or of the PQ or HLG transfer
-// function. An image or a frame of more samples than an int counts, or
-// frames of more pixels together, which only a 32-bit platform reaches
-// within the limits of a level, are unsupported too.
+// with a colour management system. An image or a frame of more samples
+// than an int counts, or frames of more pixels together, which only a
+// 32-bit platform reaches within the limits of a level, are unsupported
+// too.
 func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 	return decode(codestream, h, level, false)
 }

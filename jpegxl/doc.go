@@ -178,11 +178,16 @@
 // luminance of SDR white.
 //
 // An XYB image of the PQ or HLG transfer function, which cjxl writes of
-// an HDR image unless it is lossless, returns an UnsupportedError from
-// DecodeHDR too, since libjxl's decoder converts its colour from XYB for
-// a display of the intensity target of the image, which the package
-// does not do yet. The package does not encode high bit depth and HDR
-// images either.
+// an HDR image unless it is lossless, is converted from XYB to the PQ or
+// HLG signal as libjxl's decoder converts it: linear light of 1 at the
+// intensity target of the image, encoded by the inverse of the PQ EOTF
+// of ITU-R BT.2100, or taken to scene light by the inverse of the HLG
+// OOTF for a display of the intensity target and encoded by the HLG
+// OETF. Nothing else is tone-mapped. A pixel whose luminance is at most
+// 0, which only the ringing of lossy coding gives, is black, where libjxl
+// below an intensity target of about 300 cd/m² multiplies it by a
+// meaningless ratio. The package does not encode high bit depth and HDR
+// images.
 //
 // # Metadata
 //

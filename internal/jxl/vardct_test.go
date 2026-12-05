@@ -37,6 +37,7 @@ var varDCTFixtures = []struct {
 	{"lossy.jxl", "nil"},
 	{"metadata.jxl", "nil"},
 	{"pq.jxl", "nil"},
+	{"hlg.jxl", "nil"},
 	{"upsampled.jxl", "nil"},
 	{"progressive.jxl", "unsupported"},
 }
