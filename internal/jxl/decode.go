@@ -75,6 +75,28 @@ const maxDecodedSamples = math.MaxInt / 8
 // frames of more pixels together, which only a 32-bit platform reaches
 // within the limits of a level, are unsupported too.
 func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
+	return decode(codestream, h, level, false)
+}
+
+// DecodeFloat decodes the image of codestream as Decode does, with the
+// errors of Decode, but returns every channel in floating point, as
+// libjxl's decoder returns floating-point output (WriteToOutputStage in
+// lib/jxl/render_pipeline/stage_write.cc, which writes the samples of a
+// floating-point buffer as the render pipeline gives them): the samples
+// that Decode rounds to integers of at most 16 bits are returned as they
+// are, neither rounded nor clamped, and the integers of a lossless frame
+// are multiplied by 1 / (2^bits − 1), as libjxl converts them
+// (ModularFrameDecoder::ModularImageToDecodedRect in
+// lib/jxl/dec_modular.cc), without being clamped to the range of the bit
+// depth. It is for an image whose colour or alpha samples are returned
+// in floating point, so that the others are those of libjxl too.
+func DecodeFloat(codestream []byte, h *Headers, level int) (*Image, error) {
+	return decode(codestream, h, level, true)
+}
+
+// decode decodes the image of codestream, as DecodeFloat does if float
+// is set and as Decode does otherwise.
+func decode(codestream []byte, h *Headers, level int, float bool) (*Image, error) {
 	if err := CheckImageSize(h); err != nil {
 		return nil, err
 	}
@@ -88,7 +110,7 @@ func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 			return nil, err
 		}
 	}
-	c := &compositor{h: h}
+	c := &compositor{h: h, float: float}
 	var (
 		lf  lfImages
 		img *Image

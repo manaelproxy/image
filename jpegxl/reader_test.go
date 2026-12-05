@@ -27,7 +27,9 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"io"
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1273,12 +1275,103 @@ func TestDecodeConfigsStopAtCodestream(t *testing.T) {
 	}
 }
 
+// floatAlphaCodestream returns the codestream that
+// jxl.EncodeLossyImageCodestream writes of m, of 8-bit colour coded
+// lossily and an alpha channel of 8 bits coded losslessly, and a copy of
+// it whose headers declare the alpha channel of binary16 samples, so that
+// its samples a, from 0 to 255, are the binary16 subnormals a · 2^−24.
+// No encoder writes such an image, of integer colour and floating-point
+// alpha, from a PNG, PAM or PFM file. m must need no more than level 5.
+func floatAlphaCodestream(tb testing.TB, m image.Image) (codestream, float []byte) {
+	tb.Helper()
+	codestream, level, err := jxl.EncodeLossyImageCodestream(m, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if level != 5 {
+		tb.Fatalf("codestream of level %d", level)
+	}
+	float, err = jxl.RewriteHeaders(codestream, level, func(h *jxl.Headers) {
+		h.Metadata.ExtraChannels[0].BitDepth = jxl.BitDepth{FloatingPoint: true, BitsPerSample: 16, ExponentBits: 5}
+		h.Metadata.Modular16BitBuffers = false
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return codestream, float
+}
+
+// TestDecodeHDRLossyFloatAlpha decodes with DecodeHDR an image of 8-bit
+// colour coded lossily, with an alpha channel of binary16 samples, which
+// it returns as a *FloatImage. The colour must be the floating-point
+// samples that the VarDCT frame reconstructs, which jxl.DecodeFloat
+// returns for the same frame with an 8-bit alpha channel: within half a
+// step of 8 bits of the integers that jxl.Decode rounds them to, and not
+// those integers divided by 255. The alpha must be the binary16 samples.
+func TestDecodeHDRLossyFloatAlpha(t *testing.T) {
+	src := odd17x13(t)
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	m := image.NewNRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(m, m.Bounds(), src, b.Min, draw.Src)
+	for i := 3; i < len(m.Pix); i += 4 {
+		m.Pix[i] = uint8(i * 7)
+	}
+	codestream, float := floatAlphaCodestream(t, m)
+
+	hdr, err := DecodeHDR(bytes.NewReader(float))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, ok := hdr.Pixels.(*FloatImage)
+	if !ok {
+		t.Fatalf("DecodeHDR returned a %T", hdr.Pixels)
+	}
+	if c, err := DecodeHDRConfig(bytes.NewReader(float)); err != nil || !c.Float {
+		t.Errorf("DecodeHDRConfig = %+v, %v, want a FloatImage", c, err)
+	}
+	hd, err := jxl.ParseHeaders(codestream, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := jxl.DecodeFloat(codestream, hd, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ints, err := jxl.Decode(codestream, hd, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrounded := false
+	for y := range h {
+		for x := range w {
+			i := y*w + x
+			r, g, bl, a := f.FloatAt(x, y)
+			for c, v := range [3]float32{r, g, bl} {
+				if want := ref.Channels[c].Float[i]; math.Float32bits(v) != math.Float32bits(want) {
+					t.Fatalf("(%d, %d) channel %d: %v, want %v", x, y, c, v, want)
+				}
+				k := ints.Channels[c].Int[i]
+				if d := float64(min(max(v, 0), 1))*255 - float64(k); d < -0.5001 || d > 0.5001 {
+					t.Fatalf("(%d, %d) channel %d: %v, %v steps from %d of jxl.Decode", x, y, c, v, d, k)
+				}
+				unrounded = unrounded || v != float32(k)*float32(1.0/255)
+			}
+			if want := float32(m.Pix[4*i+3]) * 0x1p-24; a != want {
+				t.Fatalf("(%d, %d) alpha %v, want %v", x, y, a, want)
+			}
+		}
+	}
+	if !unrounded {
+		t.Error("every colour sample is an integer divided by 255")
+	}
+}
+
 // TestToFloatImage checks the FloatImage that toFloatImage makes of the
-// channels of an image whose colour or alpha samples are in floating
-// point and the other integers, of colour premultiplied by the alpha and
-// not, of greyscale, and turned by an orientation. Integers are converted
-// in float64 when the colour channels have 23 bits or more, as libjxl
-// converts them, and in float32 otherwise.
+// channels that jxl.DecodeFloat returns, every one in floating point: of
+// colour premultiplied by the alpha and not, of greyscale, with an alpha
+// channel that is not the first extra channel, and turned by an
+// orientation.
 func TestToFloatImage(t *testing.T) {
 	const w, h = 3, 2
 	floats := func(off float32) []float32 {
@@ -1287,13 +1380,6 @@ func TestToFloatImage(t *testing.T) {
 			f[i] = off + float32(i)*0.75
 		}
 		return f
-	}
-	ints := func(bits uint32) []uint16 {
-		s := make([]uint16, w*h)
-		for i := range s {
-			s[i] = uint16((i * 5) % (1 << bits))
-		}
-		return s
 	}
 	for _, tc := range []struct {
 		name  string
@@ -1304,24 +1390,24 @@ func TestToFloatImage(t *testing.T) {
 		want func(i int) [4]float32
 	}{
 		{
-			name:  "float RGB, 8-bit alpha",
+			name:  "RGB, alpha",
 			l:     layout{width: w, height: h, orientation: 1, numColor: 3, alpha: 3, colorBits: 32, alphaBits: 8},
-			chans: []jxl.Samples{{Float: floats(0)}, {Float: floats(-1)}, {Float: floats(2)}, {Int: ints(8)}},
+			chans: []jxl.Samples{{Float: floats(0)}, {Float: floats(-1)}, {Float: floats(2)}, {Float: floats(0.25)}},
 			want: func(i int) [4]float32 {
-				return [4]float32{floats(0)[i], floats(-1)[i], floats(2)[i], float32(float64(ints(8)[i]) / 255)}
+				return [4]float32{floats(0)[i], floats(-1)[i], floats(2)[i], floats(0.25)[i]}
 			},
 		},
 		{
-			name:  "12-bit grey, float premultiplied alpha",
+			name:  "grey, premultiplied alpha after another extra channel",
 			l:     layout{width: w, height: h, orientation: 1, numColor: 1, alpha: 2, associated: true, colorBits: 12, alphaBits: 16},
-			chans: []jxl.Samples{{Int: ints(12)}, {Int: ints(3)}, {Float: floats(0.5)}},
+			chans: []jxl.Samples{{Float: floats(0.125)}, {Float: floats(3)}, {Float: floats(0.5)}},
 			want: func(i int) [4]float32 {
-				g := float32(ints(12)[i]) * float32(1.0/4095)
+				g := floats(0.125)[i]
 				return [4]float32{g, g, g, floats(0.5)[i]}
 			},
 		},
 		{
-			name:  "float grey, no alpha, turned",
+			name:  "grey, no alpha, turned",
 			l:     layout{width: w, height: h, orientation: 6, numColor: 1, alpha: -1, colorBits: 16},
 			chans: []jxl.Samples{{Float: floats(-3)}},
 			want: func(i int) [4]float32 {

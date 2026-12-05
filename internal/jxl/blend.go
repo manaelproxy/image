@@ -33,6 +33,10 @@ package jxl
 type compositor struct {
 	h    *Headers
 	refs [4]reference
+	// float reports whether the image is returned with every channel in
+	// floating point, as DecodeFloat returns it. The reference slots hold
+	// floating-point samples either way.
+	float bool
 }
 
 // A reference is what a reference slot holds: nothing, which is a canvas

@@ -142,11 +142,14 @@
 // more than 16 bits in its colour or alpha channel, are a *FloatImage:
 // four float32 samples for each pixel, red, green, blue and alpha, grey
 // in the first three for a greyscale image and an alpha of 1 for an
-// opaque one, premultiplied when the alpha channel is associated. The
-// floating-point samples are those that libjxl's decoder returns, which
-// lie outside [0, 1] where the image codes them so, such as HDR values
-// of linear light or colours outside the gamut of the primaries, and an
-// integer of n bits is v / (2^n − 1), as libjxl converts it. Every other
+// opaque one, premultiplied when the alpha channel is associated. Its
+// samples are the floating-point samples that libjxl's decoder returns,
+// of every channel, which lie outside [0, 1] where the image codes them
+// so, such as HDR values of linear light or colours outside the gamut of
+// the primaries: an integer of n bits that a lossless frame codes is
+// v / (2^n − 1), as libjxl converts it, and a channel of integers that a
+// lossy frame reconstructs in floating point, such as 8-bit colour with
+// a floating-point alpha channel, is not rounded to n bits. Every other
 // image, PQ and HLG of 16 bits or fewer among them, is in the types and
 // with the samples that Decode returns: their non-linear signal.
 //

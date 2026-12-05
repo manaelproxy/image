@@ -547,9 +547,15 @@ func readUntil(z *jxlcontainer.Reader, buf []byte, parse func([]byte) error) ([]
 	}
 }
 
-// decode decodes the image of the codestream.
+// decode decodes the image of the codestream: with jxl.DecodeFloat for
+// a *FloatImage, so that every sample is the floating-point sample of
+// libjxl's decoder, and with jxl.Decode otherwise.
 func (f *file) decode() (image.Image, error) {
-	m, err := jxl.Decode(f.codestream, f.h, f.level)
+	dec := jxl.Decode
+	if f.layout.float {
+		dec = jxl.DecodeFloat
+	}
+	m, err := dec(f.codestream, f.h, f.level)
 	if err != nil {
 		return nil, convertError(err)
 	}
@@ -704,7 +710,7 @@ func (l *layout) colorModel() color.Model {
 	return color.NRGBAModel
 }
 
-// toImage returns the samples of m, which jxl.Decode decoded from an
+// toImage returns the samples of m, which file.decode decoded from an
 // image of this layout, as an image.Image of the colour model of the
 // layout, turned by its orientation.
 func (l *layout) toImage(m *jxl.Image) image.Image {
@@ -785,24 +791,19 @@ func (l *layout) toImage(m *jxl.Image) image.Image {
 	return out
 }
 
-// toFloatImage returns the samples of m, which jxl.Decode decoded from an
-// image of this layout, as a *FloatImage turned by the orientation of the
-// layout. Floating-point samples and integers of more than 16 bits are
-// those that jxl.Decode returns in floating point; integers of at most 16
-// bits, of the colour or the alpha channel when the other is in floating
-// point, are multiplied by 1 / (2^bits − 1) in float32, as libjxl's
-// decoder converts them to floating-point output.
+// toFloatImage returns the samples of m, which jxl.DecodeFloat decoded
+// from an image of this layout, every channel in floating point, as a
+// *FloatImage turned by the orientation of the layout.
 func (l *layout) toFloatImage(m *jxl.Image) *FloatImage {
 	w, h := l.orientedSize()
 	out := NewFloatImage(image.Rect(0, 0, w, h))
 	out.Premultiplied = l.alpha >= 0 && l.associated
 	var ch [4][]float32
-	accurate := l.colorBits >= 23
 	for c := range l.numColor {
-		ch[c] = floatSamples(m.Channels[c], l.colorBits, accurate)
+		ch[c] = m.Channels[c].Float
 	}
 	if l.alpha >= 0 {
-		ch[3] = floatSamples(m.Channels[l.alpha], l.alphaBits, accurate)
+		ch[3] = m.Channels[l.alpha].Float
 	}
 	i := 0
 	for y := range h {
@@ -824,32 +825,6 @@ func (l *layout) toFloatImage(m *jxl.Image) *FloatImage {
 		}
 	}
 	return out
-}
-
-// floatSamples returns the samples s of a channel in floating point: as
-// they are, or integers of bits bits multiplied by 1 / (2^bits − 1), as
-// internal/jxl converts those of more bits and libjxl's decoder converts
-// every channel (ModularFrameDecoder::ModularImageToDecodedRect in
-// lib/jxl/dec_modular.cc): in float32, or in float64 when accurate, which
-// libjxl is for every channel of an image whose colour channels have 23
-// bits or more.
-func floatSamples(s jxl.Samples, bits uint32, accurate bool) []float32 {
-	if s.Float != nil {
-		return s.Float
-	}
-	f := make([]float32, len(s.Int))
-	k := 1 / float64(uint32(1)<<bits-1)
-	if accurate {
-		for i, v := range s.Int {
-			f[i] = float32(float64(v) * k)
-		}
-		return f
-	}
-	k32 := float32(k)
-	for i, v := range s.Int {
-		f[i] = float32(v) * k32
-	}
-	return f
 }
 
 // put stores v at byte i of p, in one byte, or in two big-endian bytes,

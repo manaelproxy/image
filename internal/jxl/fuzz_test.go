@@ -506,7 +506,8 @@ func varDCTSeeds(f *testing.F) [][]byte {
 
 // FuzzDecode decodes a codestream to its image, which must have a channel
 // of samples of the size of the image for each channel it has, held as
-// their bit depth says, and, given the payloads of a 'jbrd', an 'Exif'
+// their bit depth says, and which DecodeFloat must decode to the same
+// samples before Decode rounds them, as checkFloatImage checks, and, given the payloads of a 'jbrd', an 'Exif'
 // and an 'xml ' box, reconstructs the JPEG file that it recompressed,
 // which must return nil or a documented error. It starts from the
 // fixtures, lossless and lossy, the Modular and VarDCT frames that the
@@ -605,6 +606,10 @@ func FuzzDecode(f *testing.F) {
 			}
 		}
 		img, err := Decode(data, h, 5)
+		fimg, ferr := DecodeFloat(data, h, 5)
+		if ferr != err {
+			t.Fatalf("DecodeFloat returned %v, Decode %v", ferr, err)
+		}
 		if err != nil {
 			if k := errorKind(err); k != "format" && k != "unsupported" && k != "eof" {
 				t.Fatalf("returned %v", err)
@@ -612,6 +617,7 @@ func FuzzDecode(f *testing.F) {
 			return
 		}
 		checkImage(t, img, h)
+		checkFloatImage(t, img, fimg, h)
 	})
 }
 
