@@ -31,7 +31,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
@@ -89,10 +92,18 @@ func checkJPEGXLDecode(t *testing.T, data []byte, h *jxl.Headers, tolerance int3
 		t.Errorf("image.Decode: %q, %v", format, err)
 	}
 
-	ref := djxlNPY(t, data)
+	compareJPEGXL(t, m, h, djxlNPY(t, data), tolerance)
+}
+
+// compareJPEGXL compares m, an image that jpegxl.Decode or
+// jpegxl.DecodeAll returns of a file of headers h, with ref, the first
+// frame of the samples that djxl decodes from it, as checkJPEGXLDecode
+// compares them.
+func compareJPEGXL(t *testing.T, m image.Image, h *jxl.Headers, ref *npyImage, tolerance int32) {
+	t.Helper()
 	b := m.Bounds()
 	if ref.width != b.Dx() || ref.height != b.Dy() {
-		t.Fatalf("djxl decoded %d×%d, jpegxl.Decode %v", ref.width, ref.height, b)
+		t.Fatalf("djxl decoded %d×%d, jpegxl %v", ref.width, ref.height, b)
 	}
 	numColor := 3
 	if h.Metadata.Color.ColorSpace == jxl.Gray {
@@ -272,6 +283,154 @@ func TestJPEGXLDecodeAllCjxl(t *testing.T) {
 	checkJPEGXLDecode(t, data, p.headers, 0)
 }
 
+// jxlAnimationInput returns the APNG file that png.EncodeAll writes of s,
+// played without end: each frame at its offset on the canvas, of its
+// duration, with its blending and disposal.
+func jxlAnimationInput(tb testing.TB, s *imagetest.Sequence) []byte {
+	tb.Helper()
+	a := &png.Animation{Config: image.Config{Width: s.Width, Height: s.Height}, DefaultIsFrame: true}
+	for _, f := range s.Frames {
+		fr := png.Frame{Image: f.Image, DelayNum: uint16(f.DurationMS), DelayDen: 1000, Blend: png.BlendOver}
+		if f.Overwrite {
+			fr.Blend = png.BlendSource
+		}
+		if f.DisposeBackground {
+			fr.Dispose = png.DisposalBackground
+		}
+		a.Frames = append(a.Frames, fr)
+	}
+	var buf bytes.Buffer
+	if err := png.EncodeAll(&buf, a, nil); err != nil {
+		tb.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// jxlinfoFrames returns the durations of the frames that a decoder that
+// coalesces frames returns, from the lines that jxlinfo prints of the
+// frames of a file, and its loop count: each frame that it prints as a
+// Frame, which has a duration, and the last, which it may print as a
+// Layer, of no duration. A duration is printed in milliseconds to a
+// tenth.
+func jxlinfoFrames(tb testing.TB, info jxlInfo) (durations []string, loops int) {
+	tb.Helper()
+	loops = -1
+	var last string
+	for _, line := range info.codestream {
+		if n, ok := strings.CutPrefix(line, "Num loops: "); ok {
+			loops, _ = strconv.Atoi(n)
+		}
+		if !strings.HasPrefix(line, "Frame: ") && !strings.HasPrefix(line, "Layer: ") {
+			continue
+		}
+		_, d, ok := strings.Cut(line, ", duration: ")
+		if !ok {
+			tb.Fatalf("jxlinfo printed %q without a duration", line)
+		}
+		d, _, _ = strings.Cut(d, " ms")
+		if strings.HasPrefix(line, "Frame: ") {
+			durations = append(durations, d)
+			last = ""
+		} else {
+			last = d
+		}
+	}
+	if last != "" {
+		durations = append(durations, last)
+	}
+	if loops < 0 {
+		tb.Fatal("jxlinfo printed no loop count")
+	}
+	return durations, loops
+}
+
+// TestJPEGXLDecodeAllAnimationCjxl encodes every sequence of
+// imagetest.Sequences with cjxl, from the APNG file that png.EncodeAll
+// writes of it, with alpha, losslessly and lossily, played without end
+// and three times, and decodes it with jpegxl.DecodeAll. cjxl 0.13 does
+// not keep the loop count of an APNG file, so the animation header of
+// the codestream that it writes is given the count with
+// jxl.RewriteHeaders. Its frames must
+// be those that djxl decodes, coalesced: those of a lossless file
+// exactly, and those of a lossy one with the colour within the tolerance
+// of jpegxlLossyTolerance and alpha exactly. Their durations and the loop
+// count must be those that jxlinfo prints, and DecodeAllConfig must count
+// the frames. jxl.Decode and jpegxl.Decode must return an UnsupportedError
+// for a file of more than one frame.
+func TestJPEGXLDecodeAllAnimationCjxl(t *testing.T) {
+	for _, s := range imagetest.Sequences() {
+		for _, c := range []struct {
+			name  string
+			opts  []string
+			loops int
+		}{
+			{"lossless/loop-3", []string{"-d", "0"}, 3},
+			{"lossless/loop-forever", []string{"-d", "0"}, 0},
+			{"lossy/loop-3", []string{"-d", "1"}, 3},
+			{"lossy/loop-forever", []string{"-d", "1"}, 0},
+		} {
+			t.Run(s.Name+"/"+c.name, func(t *testing.T) {
+				data := cjxlEncode(t, t.TempDir(), jxlAnimationInput(t, &s), c.opts...)
+				p, err := parseJXL(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if p.headers.Metadata.Animation == nil {
+					t.Fatal("cjxl wrote no animation")
+				}
+				if data, err = jxl.RewriteHeaders(p.codestream, p.level, func(h *jxl.Headers) {
+					h.Metadata.Animation.NumLoops = uint32(c.loops)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if p, err = parseJXL(data); err != nil {
+					t.Fatal(err)
+				}
+				a, err := jpegxl.DecodeAll(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ref := djxlNPY(t, data)
+				if len(a.Frames) != ref.frames {
+					t.Fatalf("%d frames, djxl %d", len(a.Frames), ref.frames)
+				}
+				durations, loops := jxlinfoFrames(t, runJXLInfo(t, data))
+				if a.LoopCount != loops || a.LoopCount != c.loops {
+					t.Errorf("LoopCount %d, jxlinfo %d, given to cjxl %d", a.LoopCount, loops, c.loops)
+				}
+				var got []string
+				for _, f := range a.Frames {
+					got = append(got, fmt.Sprintf("%.1f", float64(f.Duration)/float64(time.Millisecond)))
+				}
+				if !slices.Equal(got, durations) {
+					t.Errorf("durations %q ms, jxlinfo %q", got, durations)
+				}
+				ac, err := jpegxl.DecodeAllConfig(bytes.NewReader(data))
+				if err != nil || ac.Config != a.Config || ac.Frames != len(a.Frames) || ac.FramePixels < ac.Frames*s.Width*s.Height {
+					t.Errorf("DecodeAllConfig = %+v, %v, for %d frames of %+v", ac, err, len(a.Frames), a.Config)
+				}
+				tolerance := int32(0)
+				if p.headers.Metadata.XYBEncoded {
+					tolerance = jpegxlLossyTolerance(8)
+				}
+				for i, f := range a.Frames {
+					t.Run(fmt.Sprintf("frame-%d", i), func(t *testing.T) {
+						compareJPEGXL(t, f.Image, p.headers, ref.frame(i), tolerance)
+					})
+				}
+				if len(a.Frames) > 1 {
+					if _, err := jxl.Decode(p.codestream, p.headers, p.level); err != jxl.UnsupportedError("animation of more than one frame") {
+						t.Errorf("jxl.Decode returned %v", err)
+					}
+				}
+				if _, err := jpegxl.Decode(bytes.NewReader(data)); err != jpegxl.UnsupportedError("animation") {
+					t.Errorf("jpegxl.Decode returned %v", err)
+				}
+			})
+		}
+	}
+}
+
 // ppm returns m as a binary PPM file of its 8-bit samples, a format for
 // which cjxl takes an ICC profile.
 func ppm(m image.Image) []byte {
@@ -323,7 +482,10 @@ func djxlProfile(tb testing.TB, data []byte) []byte {
 // that jpegxl.DecodeAllConfig counts in FramePixels and 1 MiB besides
 // twice the file, for every corpus image, the 16-bit copies of the small
 // ones, and 16-bit copies of the photograph with and without alpha,
-// lossy and lossless, with an LF frame, progressive and lossy Modular.
+// lossy and lossless, with an LF frame, progressive and lossy Modular;
+// of still images of several frames; and of the animations of the
+// conformance suite and those that cjxl writes of the sequences of
+// imagetest, lossless and lossy, which only jpegxl.DecodeAll decodes.
 func TestJPEGXLDecodeAllocations(t *testing.T) {
 	cases := append(imagetest.Corpus(), jxlDeepImages()...)
 	photo := imagetest.Corpus()[0].Image
@@ -368,8 +530,13 @@ func TestJPEGXLDecodeAllocations(t *testing.T) {
 	// image, and of many frames smaller than it, each of which counts the
 	// image in FramePixels.
 	dir := jxlConformanceDir(t)
-	for _, name := range jxlLayerConformance {
+	for _, name := range append(slices.Clone(jxlLayerConformance), jxlAnimationConformance...) {
 		checkJPEGXLAllocations(t, name, readFile(t, filepath.Join(dir, "testcases", name, "input.jxl")))
+	}
+	for _, s := range imagetest.Sequences() {
+		for _, d := range []string{"0", "1"} {
+			checkJPEGXLAllocations(t, s.Name+" -d "+d, cjxlEncode(t, t.TempDir(), jxlAnimationInput(t, &s), "-d", d))
+		}
 	}
 	hd := jxlEncodeHeaders(64, 48, 8, false, true)
 	large := jxl.LayerHeader(hd)
@@ -405,19 +572,24 @@ func TestJPEGXLDecodeAllocations(t *testing.T) {
 // jpegxl.DecodeHDR allocate at most 160 bytes for each pixel that
 // jpegxl.DecodeAllConfig counts in FramePixels of data, and 1 MiB besides
 // twice the file, that jpegxl.DecodeHDRConfig counts as many, and returns
-// FramePixels.
+// FramePixels. Of an animation, which only jpegxl.DecodeAll decodes, it
+// checks jpegxl.DecodeAll alone.
 func checkJPEGXLAllocations(t *testing.T, name string, data []byte) int {
 	t.Helper()
 	ac, err := jpegxl.DecodeAllConfig(bytes.NewReader(data))
 	if err != nil {
 		t.Fatalf("%s: jpegxl.DecodeAllConfig: %v", name, err)
 	}
-	hc, err := jpegxl.DecodeHDRConfig(bytes.NewReader(data))
-	if err != nil {
-		t.Fatalf("%s: jpegxl.DecodeHDRConfig: %v", name, err)
-	}
-	if hc.FramePixels != ac.FramePixels {
-		t.Errorf("%s: jpegxl.DecodeHDRConfig reports %d frame pixels, jpegxl.DecodeAllConfig %d", name, hc.FramePixels, ac.FramePixels)
+	_, err = jpegxl.DecodeConfig(bytes.NewReader(data))
+	anim := err == jpegxl.UnsupportedError("animation")
+	if !anim {
+		hc, err := jpegxl.DecodeHDRConfig(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("%s: jpegxl.DecodeHDRConfig: %v", name, err)
+		}
+		if hc.FramePixels != ac.FramePixels {
+			t.Errorf("%s: jpegxl.DecodeHDRConfig reports %d frame pixels, jpegxl.DecodeAllConfig %d", name, hc.FramePixels, ac.FramePixels)
+		}
 	}
 	limit := 160*uint64(ac.FramePixels) + 1<<20 + 2*uint64(len(data))
 	for fn, decode := range map[string]func(io.Reader) error{
@@ -434,6 +606,9 @@ func checkJPEGXLAllocations(t *testing.T, name string, data []byte) int {
 			return err
 		},
 	} {
+		if anim && fn != "jpegxl.DecodeAll" {
+			continue
+		}
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		err := decode(bytes.NewReader(data))

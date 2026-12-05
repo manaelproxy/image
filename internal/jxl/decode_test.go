@@ -346,6 +346,197 @@ func TestDecodeUnsupported(t *testing.T) {
 	}
 }
 
+// animationFrame returns set, after which the frame has duration ticks
+// and, if last is not set, is not the last frame.
+func animationFrame(duration uint32, last bool, set func(*FrameHeader)) func(*FrameHeader) {
+	return func(f *FrameHeader) {
+		f.Duration, f.IsLast = duration, last
+		if set != nil {
+			set(f)
+		}
+	}
+}
+
+// decodedFrame is a frame that DecodeFrames returns: its pixels, as
+// pixels gives them, and its duration.
+type decodedFrame struct {
+	pixels   [][]uint16
+	duration uint32
+}
+
+// decodeAnimation decodes the codestream of headers h and the frames ls with
+// DecodeFrames, and returns the frames it returns, which must be whole
+// images of the size of h.
+func decodeAnimation(t *testing.T, h *Headers, ls ...testLayer) ([]decodedFrame, error) {
+	t.Helper()
+	in, parsed := layers(t, h, ls...)
+	var got []decodedFrame
+	err := DecodeFrames(in, parsed, 5, func(img *Image, d uint32) error {
+		checkImage(t, img, parsed)
+		got = append(got, decodedFrame{pixels(img), d})
+		return nil
+	})
+	return got, err
+}
+
+// animationSeeds returns the codestreams of animations of 2 × 1 pixels of
+// RGB with alpha that FuzzDecode starts from: frames that replace the
+// canvas, and frames and layers kept in reference slots and blended onto
+// them, one of them kept before its colour transform.
+func animationSeeds(tb testing.TB) [][]byte {
+	tb.Helper()
+	h := rgba(Dimensions{2, 1}, defaultExtraChannelInfo)
+	h.Metadata.Animation = &AnimationHeader{TicksPerSecondNumerator: 1000, TicksPerSecondDenominator: 1}
+	colour := func(r, a int32) [][]int32 { return [][]int32{{r, r + 1}, {0, 0}, {0, 0}, {a, a + 1}} }
+	add := func(slot uint32, set func(*FrameHeader)) func(*FrameHeader) {
+		return blendedOnto(slot, BlendAdd, false, set)
+	}
+	var seeds [][]byte
+	for _, ls := range [][]testLayer{
+		{
+			{layer(h, animationFrame(5, false, nil)), colour(10, 20)},
+			{layer(h, animationFrame(7, true, nil)), colour(30, 40)},
+		},
+		{
+			{layer(h, animationFrame(5, false, kept(1, nil))), colour(10, 20)},
+			{layer(h, animationFrame(0, false, add(1, nil))), colour(1, 2)},
+			{layer(h, animationFrame(7, false, add(0, kept(2, func(f *FrameHeader) { f.SaveBeforeColorTransform = true })))), colour(3, 4)},
+			{layer(h, animationFrame(9, true, add(0, func(f *FrameHeader) { f.ExtraChannelBlending[0].Source = 2 }))), colour(5, 6)},
+		},
+	} {
+		in, _ := layers(tb, h, ls...)
+		seeds = append(seeds, in)
+	}
+	return seeds
+}
+
+// TestDecodeFrames decodes animations of 2 × 1 pixels of RGB with alpha,
+// whose frames DecodeFrames must return as a decoder that coalesces them
+// does: each frame that has a duration or is the last, as the canvas once
+// it and its layers, the frames of duration 0 before it, are composited.
+// A frame that has a duration is kept in a slot only if its header names
+// one other than 0, as libjxl's FrameHeader::CanBeReferenced decides,
+// and a frame kept as blended is returned as blended. Decode returns an
+// UnsupportedError for each animation, and DecodeFrames returns a still
+// image as Decode does.
+func TestDecodeFrames(t *testing.T) {
+	h := rgba(Dimensions{2, 1}, defaultExtraChannelInfo)
+	h.Metadata.Animation = &AnimationHeader{TicksPerSecondNumerator: 1000, TicksPerSecondDenominator: 1}
+	colour := func(r, a int32) [][]int32 { return [][]int32{{r, r + 1}, {0, 0}, {0, 0}, {a, a + 1}} }
+	px := func(r, a uint16) [][]uint16 { return [][]uint16{{r, 0, 0, a}, {r + 1, 0, 0, a + 1}} }
+	// two returns the pixels (r0, a0) and (r1, a1).
+	two := func(r0, a0, r1, a1 uint16) [][]uint16 { return [][]uint16{{r0, 0, 0, a0}, {r1, 0, 0, a1}} }
+	add := func(slot uint32, set func(*FrameHeader)) func(*FrameHeader) {
+		return blendedOnto(slot, BlendAdd, false, set)
+	}
+	for _, tt := range []struct {
+		name   string
+		layers []testLayer
+		want   []decodedFrame
+	}{
+		{"frames that replace the canvas", []testLayer{
+			{layer(h, animationFrame(5, false, nil)), colour(10, 20)},
+			{layer(h, animationFrame(7, true, nil)), colour(30, 40)},
+		}, []decodedFrame{{px(10, 20), 5}, {px(30, 40), 7}}},
+		{"layers", []testLayer{
+			{layer(h, animationFrame(5, false, kept(1, nil))), colour(10, 20)},
+			// A layer, kept in slot 0, blended onto the frame before.
+			{layer(h, animationFrame(0, false, add(1, nil))), colour(1, 2)},
+			{layer(h, animationFrame(7, false, add(0, kept(2, nil)))), colour(3, 4)},
+			{layer(h, animationFrame(0, true, add(2, nil))), colour(5, 6)},
+		}, []decodedFrame{{px(10, 20), 5}, {two(14, 26, 17, 29), 7}, {two(19, 32, 23, 36), 0}}},
+		{"frame kept in no slot", []testLayer{
+			{layer(h, animationFrame(5, false, kept(1, nil))), colour(10, 20)},
+			// The frame names slot 0, which a frame of a duration is not
+			// kept in, so the next frame blends onto the first.
+			{layer(h, animationFrame(5, false, add(1, nil))), colour(1, 2)},
+			{layer(h, animationFrame(5, true, add(1, nil))), colour(3, 4)},
+		}, []decodedFrame{{px(10, 20), 5}, {two(11, 22, 13, 24), 5}, {two(13, 24, 15, 26), 5}}},
+		{"frame kept as blended", []testLayer{
+			{layer(h, animationFrame(5, false, kept(1, nil))), colour(10, 20)},
+			{layer(h, animationFrame(6, false, add(1, kept(1, nil)))), colour(1, 2)},
+			{layer(h, animationFrame(7, true, add(1, nil))), colour(3, 4)},
+		}, []decodedFrame{{px(10, 20), 5}, {two(11, 22, 13, 24), 6}, {two(14, 26, 17, 29), 7}}},
+		{"alpha kept before the colour transform", []testLayer{
+			{layer(h, animationFrame(5, false, kept(1, func(f *FrameHeader) { f.SaveBeforeColorTransform = true }))), colour(10, 20)},
+			{layer(h, animationFrame(5, true, add(0, func(f *FrameHeader) { f.ExtraChannelBlending[0].Source = 1 }))), colour(1, 2)},
+		}, []decodedFrame{{px(10, 20), 5}, {two(1, 22, 2, 24), 5}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := decodeAnimation(t, h, tt.layers...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.EqualFunc(got, tt.want, func(a, b decodedFrame) bool {
+				return a.duration == b.duration && slices.EqualFunc(a.pixels, b.pixels, slices.Equal)
+			}) {
+				t.Errorf("decoded %v, want %v", got, tt.want)
+			}
+			in, parsed := layers(t, h, tt.layers...)
+			if _, err := Decode(in, parsed, 5); err != UnsupportedError("animation of more than one frame") {
+				t.Errorf("Decode returned %v", err)
+			}
+		})
+	}
+
+	// A still image of layers is returned as Decode returns it, as one
+	// frame of duration 0, and so is an animation of one frame.
+	still := rgba(Dimensions{2, 1}, defaultExtraChannelInfo)
+	for _, hd := range []*Headers{still, h} {
+		ls := []testLayer{
+			{layer(hd, animationFrame(0, false, kept(1, nil))), colour(10, 20)},
+			{layer(hd, animationFrame(0, true, add(1, nil))), colour(1, 2)},
+		}
+		got, err := decodeAnimation(t, hd, ls...)
+		img, derr := decodeLayers(t, hd, ls...)
+		if err != nil || derr != nil || len(got) != 1 || got[0].duration != 0 || !slices.EqualFunc(got[0].pixels, pixels(img), slices.Equal) {
+			t.Errorf("animation %v: decoded %v, %v; Decode %v, %v", hd.Metadata.Animation != nil, got, err, pixels(img), derr)
+		}
+	}
+}
+
+// TestDecodeFramesYield checks that an error from yield stops DecodeFrames
+// and is returned, and that the images given to yield share no samples
+// with what the compositor keeps: changing the floating-point samples of
+// a frame kept as blended, which decodeFrames returns as they are blended
+// for DecodeFloat, leaves the frames after it as they are decoded.
+func TestDecodeFramesYield(t *testing.T) {
+	h := rgba(Dimensions{2, 1}, defaultExtraChannelInfo)
+	h.Metadata.Animation = &AnimationHeader{TicksPerSecondNumerator: 1000, TicksPerSecondDenominator: 1}
+	colour := func(r, a int32) [][]int32 { return [][]int32{{r, r + 1}, {0, 0}, {0, 0}, {a, a + 1}} }
+	in, parsed := layers(t, h,
+		testLayer{layer(h, animationFrame(5, false, kept(1, nil))), colour(10, 20)},
+		testLayer{layer(h, animationFrame(5, false, blendedOnto(1, BlendAdd, false, kept(1, nil)))), colour(1, 2)},
+		testLayer{layer(h, animationFrame(5, true, blendedOnto(1, BlendAdd, false, nil))), colour(3, 4)},
+	)
+	stop := errors.New("stop")
+	n := 0
+	if err := DecodeFrames(in, parsed, 5, func(*Image, uint32) error { n++; return stop }); err != stop || n != 1 {
+		t.Errorf("returned %v after %d frames, want the error of yield after 1", err, n)
+	}
+	decode := func(change bool) [][]float32 {
+		var out [][]float32
+		err := decodeFrames(in, parsed, 5, true, true, func(img *Image, _ uint32) error {
+			for _, c := range img.Channels {
+				out = append(out, slices.Clone(c.Float))
+				if change {
+					for i := range c.Float {
+						c.Float[i] = 0.5
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if got, want := decode(true), decode(false); !slices.EqualFunc(got, want, slices.Equal) {
+		t.Errorf("changing the frames returned changed those after them: %v, want %v", got, want)
+	}
+}
+
 // TestDecodeAddressSpace checks that Decode returns an UnsupportedError,
 // before it decodes a section, for an image within level 5 of more
 // samples than maxDecodedSamples, which only an int of 32 bits reaches:

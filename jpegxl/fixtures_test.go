@@ -22,15 +22,22 @@ package jpegxl
 
 import (
 	"bytes"
+	"fmt"
 	"image"
+	"image/color"
+	"image/draw"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/jxl"
+	"manael.org/x/image/png"
 )
 
 // readFixture returns the file name under testdata.
@@ -332,5 +339,231 @@ func TestDecodeHDRMalformed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// animationFixtures are the animations under testdata that cjxl wrote of
+// anim17x13, losslessly and lossily, and the most that a colour sample of
+// a frame that DecodeAll returns may differ from the canvas of the APNG
+// file, of 8 bits: none for the lossless file, and for the lossy one the
+// error of cjxl's distance 1 on it, at most 6 in each.
+var animationFixtures = []struct {
+	name      string
+	tolerance int
+}{
+	{"anim-lossless.jxl", 0},
+	{"anim-lossy.jxl", 6},
+}
+
+// anim17x13 returns the APNG animation of the odd-17x13 image of the
+// corpus that the animations under testdata were encoded from, as
+// THIRD_PARTY.md describes it, and the indices of its frames that are
+// displayed once cjxl has made a frame of no duration a layer of the
+// next.
+func anim17x13(tb testing.TB) (*png.Animation, []int) {
+	tb.Helper()
+	src := odd17x13(tb)
+	// frame returns the w × h pixels of src from (sx, sy) at (x, y) on
+	// the canvas, of alpha a(px, py), or opaque when a is nil.
+	frame := func(sx, sy, w, h, x, y int, a func(px, py int) uint8) *image.NRGBA {
+		m := image.NewNRGBA(image.Rect(x, y, x+w, y+h))
+		for py := range h {
+			for px := range w {
+				c := color.NRGBAModel.Convert(src.At(sx+px, sy+py)).(color.NRGBA)
+				if a != nil {
+					c.A = a(px, py)
+				}
+				m.SetNRGBA(x+px, y+py, c)
+			}
+		}
+		return m
+	}
+	a := &png.Animation{Config: image.Config{Width: 17, Height: 13}, DefaultIsFrame: true}
+	a.Frames = []png.Frame{
+		{Image: frame(0, 0, 17, 13, 0, 0, nil), DelayNum: 100, DelayDen: 1000, Blend: png.BlendSource},
+		{Image: frame(2, 2, 8, 6, 8, 6, func(int, int) uint8 { return 128 }), DelayDen: 1000, Blend: png.BlendOver},
+		{Image: frame(5, 3, 9, 7, 0, 0, func(px, _ int) uint8 { return uint8(px * 30) }), DelayNum: 50, DelayDen: 1000, Blend: png.BlendOver, Dispose: png.DisposalBackground},
+		{Image: frame(0, 0, 5, 5, 12, 8, nil), DelayNum: 30, DelayDen: 1000, Blend: png.BlendSource},
+	}
+	return a, []int{0, 2, 3}
+}
+
+// TestDecodeAllAnimationFixtures decodes the animations under testdata
+// with DecodeAll, which must return the displayed frames of the APNG
+// file that cjxl encoded, each an image of its own, its canvas once the
+// frame is drawn, within the tolerance of animationFixtures where the
+// canvas is not transparent and with its alpha exactly, of the durations
+// of the APNG frames, the frame of no duration being a layer of the
+// next, and played without end, as cjxl writes every animation.
+// DecodeAllConfig must report the frames, and every frame that cjxl
+// coded in FramePixels; Decode, DecodeConfig, DecodeHDR and
+// DecodeHDRConfig must return the UnsupportedError of an animation.
+func TestDecodeAllAnimationFixtures(t *testing.T) {
+	src, shown := anim17x13(t)
+	var canvases []*image.NRGBA
+	for _, c := range src.Canvases() {
+		m := image.NewNRGBA(c.Bounds())
+		draw.Draw(m, m.Rect, c, image.Point{}, draw.Src)
+		canvases = append(canvases, m)
+	}
+	for _, fx := range animationFixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			data := readFixture(t, fx.name)
+			a, err := DecodeAll(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := image.Config{ColorModel: color.NRGBAModel, Width: 17, Height: 13}
+			if a.Config != want || a.LoopCount != 0 || len(a.Frames) != len(shown) || a.ICCProfile != nil || a.Exif != nil || a.XMP != nil {
+				t.Fatalf("DecodeAll returned %+v", a)
+			}
+			ac, err := DecodeAllConfig(bytes.NewReader(data))
+			// cjxl codes 5 frames, each of which takes the pixels of the
+			// image: the layer of no duration, and one that clears the
+			// canvas where the APNG frame is disposed of.
+			if err != nil || ac != (AnimationConfig{Config: want, Frames: len(shown), FramePixels: 5 * 17 * 13}) {
+				t.Errorf("DecodeAllConfig = %+v, %v", ac, err)
+			}
+			for i, f := range a.Frames {
+				fr := &src.Frames[shown[i]]
+				if f.Duration != fr.Duration() {
+					t.Errorf("frame %d of duration %v, want %v", i, f.Duration, fr.Duration())
+				}
+				m, ok := f.Image.(*image.NRGBA)
+				if !ok || m.Rect != image.Rect(0, 0, 17, 13) {
+					t.Fatalf("frame %d is a %T of %v", i, f.Image, f.Image.Bounds())
+				}
+				if i > 0 && &m.Pix[0] == &a.Frames[i-1].Image.(*image.NRGBA).Pix[0] {
+					t.Errorf("frame %d shares its samples with frame %d", i, i-1)
+				}
+				ref := canvases[shown[i]]
+				for j := 0; j < len(m.Pix); j += 4 {
+					got, want := m.Pix[j:j+4], ref.Pix[j:j+4]
+					for k := range 4 {
+						d := int(got[k]) - int(want[k])
+						if k == 3 && d != 0 || k < 3 && want[3] != 0 && (d < -fx.tolerance || d > fx.tolerance) {
+							t.Fatalf("frame %d, pixel %d: %v, want %v", i, j/4, got, want)
+						}
+					}
+				}
+			}
+			for fn, err := range decodeErrors(data) {
+				if fn == "DecodeAll" || fn == "DecodeAllConfig" {
+					continue
+				}
+				if err != UnsupportedError("animation") {
+					t.Errorf("%s returned %v, want the UnsupportedError of an animation", fn, err)
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeAllAnimationMalformed checks that every prefix of the
+// animations under testdata, and each with a byte inverted, returns from
+// every decoding function an error of the kinds that they document, or
+// an image, and that DecodeAll and DecodeAllConfig return
+// io.ErrUnexpectedEOF for every prefix.
+func TestDecodeAllAnimationMalformed(t *testing.T) {
+	for _, fx := range animationFixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			data := readFixture(t, fx.name)
+			for n := range len(data) {
+				for _, d := range [][]byte{data[:n], flip(data, n)} {
+					for fn, err := range decodeErrors(d) {
+						if err != nil && !documented(err) {
+							t.Fatalf("%s of %d bytes: %v", fn, n, err)
+						}
+					}
+				}
+				if _, err := DecodeAll(bytes.NewReader(data[:n])); err != io.ErrUnexpectedEOF {
+					t.Fatalf("DecodeAll of the first %d bytes of %d returned %v", n, len(data), err)
+				}
+				if _, err := DecodeAllConfig(bytes.NewReader(data[:n])); err != io.ErrUnexpectedEOF {
+					t.Fatalf("DecodeAllConfig of the first %d bytes of %d returned %v", n, len(data), err)
+				}
+			}
+		})
+	}
+}
+
+// animationFrames returns the lossless animation under testdata with
+// copies of its fourth frame, a layer of 18 bytes that clears the canvas,
+// after it, so that its codestream holds n frames, and the number of
+// them that are displayed, which the copies do not change.
+func animationFrames(tb testing.TB, n int) ([]byte, int) {
+	tb.Helper()
+	data := readFixture(tb, "anim-lossless.jxl")
+	h, err := jxl.ParseHeaders(data, 5)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	var offsets []int
+	for off := h.Len; ; {
+		fr, err := jxl.ParseFrame(data, off, h, 5)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		offsets = append(offsets, off, fr.End)
+		if fr.Header.IsLast {
+			break
+		}
+		off = fr.End
+	}
+	if len(offsets) != 10 {
+		tb.Fatalf("%d frames", len(offsets)/2)
+	}
+	layer := data[offsets[6]:offsets[7]]
+	out := slices.Clone(data[:offsets[7]])
+	for range n - 5 {
+		out = append(out, layer...)
+	}
+	return append(out, data[offsets[8]:]...), 3
+}
+
+// TestDecodeAllAnimationLimits checks the limits of an animation:
+// DecodeAll and DecodeAllConfig take 65536 frames and return the
+// UnsupportedError of more, which DecodeAllConfig finds without decoding
+// a frame; a loop count beyond what an int of 32 bits holds, which the
+// animation header codes up to 2^32 − 1, is returned on a platform of
+// 64 bits and is an UnsupportedError on one of 32.
+func TestDecodeAllAnimationLimits(t *testing.T) {
+	data, shown := animationFrames(t, 65536)
+	if ac, err := DecodeAllConfig(bytes.NewReader(data)); err != nil || ac.Frames != shown || ac.FramePixels != 65536*17*13 {
+		t.Errorf("DecodeAllConfig of 65536 frames = %+v, %v", ac, err)
+	}
+	if !raceEnabled {
+		if a, err := DecodeAll(bytes.NewReader(data)); err != nil || len(a.Frames) != shown {
+			t.Errorf("DecodeAll of 65536 frames returned %v", err)
+		}
+	}
+	data, _ = animationFrames(t, 65537)
+	want := UnsupportedError("more than 65536 frames")
+	if _, err := DecodeAllConfig(bytes.NewReader(data)); err != want {
+		t.Errorf("DecodeAllConfig of 65537 frames returned %v", err)
+	}
+	if _, err := DecodeAll(bytes.NewReader(data)); err != want {
+		t.Errorf("DecodeAll of 65537 frames returned %v", err)
+	}
+
+	for _, loops := range []uint32{1<<31 - 1, 1 << 31, 1<<32 - 1} {
+		data, err := jxl.RewriteHeaders(readFixture(t, "anim-lossless.jxl"), 5, func(h *jxl.Headers) {
+			h.Metadata.Animation.NumLoops = loops
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := DecodeAll(bytes.NewReader(data))
+		_, cerr := DecodeAllConfig(bytes.NewReader(data))
+		if uint64(loops) > math.MaxInt {
+			want := UnsupportedError(fmt.Sprintf("loop count %d, more than an int holds", loops))
+			if err != want || cerr != want {
+				t.Errorf("loop count %d: DecodeAll returned %v, DecodeAllConfig %v", loops, err, cerr)
+			}
+			continue
+		}
+		if err != nil || cerr != nil || a.LoopCount != int(loops) {
+			t.Errorf("loop count %d: DecodeAll returned %v, DecodeAllConfig %v", loops, err, cerr)
+		}
 	}
 }

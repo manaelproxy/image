@@ -397,7 +397,6 @@ func checkJXLContainer(t *testing.T, p *parsedJXL, info jxlInfo) {
 // Reasons for which the Go packages return an UnsupportedError for a
 // valid file, as their documentation lists them.
 const (
-	unsupportedAnimation = "animation of more than one frame"
 	unsupportedJXLPOrder = "'jxlp' boxes out of order"
 )
 
@@ -418,11 +417,11 @@ func isUnsupported(err error, reason string) bool {
 // checkJXLInfo parses data with the Go packages and checks what they read
 // against what jxlinfo reads: the container, the headers and the frames.
 //
-// An animation of more than one frame must give an UnsupportedError, and
-// so may a file for any of the reasons in allowed. What was parsed before
-// the error is still checked, and the error is returned with what was
-// parsed and what jxlinfo printed; any other error fails the test. An
-// embedded ICC profile must be the one that djxl reads.
+// A file may give an UnsupportedError for any of the reasons in allowed.
+// What was parsed before the error is still checked, and the error is
+// returned with what was parsed and what jxlinfo printed; any other
+// error fails the test. An embedded ICC profile must be the one that
+// djxl reads.
 func checkJXLInfo(t *testing.T, data []byte, allowed ...string) (*parsedJXL, jxlInfo, error) {
 	t.Helper()
 	info := runJXLInfo(t, data)
@@ -430,15 +429,8 @@ func checkJXLInfo(t *testing.T, data []byte, allowed ...string) (*parsedJXL, jxl
 	if p == nil {
 		t.Fatalf("NewReader: %v", err)
 	}
-	var want string
-	if info.count("Frame: ") > 1 {
-		want = unsupportedAnimation
-	}
 	switch {
-	case err == nil && want != "":
-		t.Fatalf("parsed a file the Go packages cannot parse yet (%s)", want)
 	case err == nil:
-	case isUnsupported(err, want):
 	case slices.ContainsFunc(allowed, func(r string) bool { return isUnsupported(err, r) }):
 		t.Logf("unsupported, as allowed: %v", err)
 	default:
@@ -784,11 +776,14 @@ func jxlConformanceDir(tb testing.TB) string {
 }
 
 // conformanceTest holds the reference values of a test case of the
-// conformance suite, from its test.json, that the headers determine.
+// conformance suite, from its test.json, that the headers determine, and
+// the peak error of each frame, the most that a sample of a decoder may
+// differ from the reference image, as a fraction of the range.
 type conformanceTest struct {
 	Frames []struct {
-		Name     string   `json:"name"`
-		Duration *float64 `json:"duration"`
+		Name      string   `json:"name"`
+		Duration  *float64 `json:"duration"`
+		PeakError float64  `json:"peak_error"`
 	} `json:"frames"`
 	IntensityTarget      float32  `json:"intensity_target"`
 	MinNits              float32  `json:"min_nits"`

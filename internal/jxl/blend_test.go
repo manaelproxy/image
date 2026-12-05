@@ -333,11 +333,11 @@ func TestCompositeLastFrame(t *testing.T) {
 // before another frame replaces what the slot holds.
 func TestMarkReferenced(t *testing.T) {
 	h := rgba(Dimensions{2, 1}, defaultExtraChannelInfo)
-	frame := func(set func(*FrameHeader)) stillFrame {
+	frame := func(set func(*FrameHeader)) plannedFrame {
 		f := layer(h, set)
-		return newStillFrame(0, &f)
+		return newPlannedFrame(0, &f)
 	}
-	frames := []stillFrame{
+	frames := []plannedFrame{
 		frame(kept(1, nil)), // replaced in slot 1 before it is used
 		frame(kept(1, nil)), // the colour of frame 4
 		frame(kept(2, nil)), // the alpha of frame 4

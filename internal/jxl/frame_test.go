@@ -609,13 +609,10 @@ func TestFrameUnsupported(t *testing.T) {
 	next := defaultFrameHeader(&r.Metadata, r.Size)
 	next.Duration = 1
 	next.IsLast = false
-	in, h := frameCodestream(t, r, &next, emptySections(&next)...)
-	if _, err := ParseFrame(in, h.Len, h, 10); err != UnsupportedError("animation of more than one frame") {
-		t.Errorf("animation: %v", err)
-	}
-	// A frame of no duration is a layer, and a frame of an animation that
-	// is the last is the only one displayed.
+	// A displayed frame of an animation that is not the last is parsed,
+	// as are a frame of no duration, a layer, and the last frame.
 	for _, change := range []func(f *FrameHeader){
+		func(f *FrameHeader) {},
 		func(f *FrameHeader) { f.Duration = 0 },
 		func(f *FrameHeader) { f.IsLast = true },
 	} {

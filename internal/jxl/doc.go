@@ -138,8 +138,7 @@
 //     malformed.
 //   - A frame larger than the level allows the image to be is
 //     unsupported, so that it bounds what is allocated for the frame as
-//     the image is. So is a displayed frame of an animation that is not
-//     the last, since the package decodes still images.
+//     the image is.
 //   - A permutation is a Lehmer code, of which each number must be less
 //     than the number of sections not yet placed.
 //   - The number of sections follows from the checked dimensions, and the
@@ -158,7 +157,8 @@
 // of the frame headers, without decoding a section. It follows what each
 // frame leaves in the reference slots, so that it returns the FormatError
 // of a frame blended onto a slot that libjxl's decoder refuses to blend
-// onto, and returns an UnsupportedError past 65536 frames.
+// onto, and returns an UnsupportedError past 65536 frames. Its Frames
+// counts the frames that DecodeFrames returns.
 //
 // # Entropy coding
 //
@@ -565,7 +565,13 @@
 // not apply the orientation of the image metadata, and returns the
 // samples in the colour space of the image: it does not render spot
 // colours into the colour channels, and leaves premultiplied colour
-// premultiplied.
+// premultiplied. DecodeFrames decodes an animation in the same way, and
+// returns each frame that the render pipeline shows with coalescing as an
+// image of its own, with its duration in ticks: each displayed frame that
+// has a duration or is the last, once it and the frames of duration 0
+// before it, its layers, are composited (JxlDecoderProcessCodestream in
+// lib/jxl/decode.cc). Decode returns an UnsupportedError for a
+// codestream that shows more than one frame.
 //
 //   - The samples of a channel of integers of at most 16 bits of a
 //     lossless Modular frame are those that DecodeModular decodes,
@@ -674,7 +680,7 @@
 //     fraction of the range.
 //
 // The package returns an UnsupportedError for what it cannot decode yet:
-// animations, more than 65536 frames, more than one LF frame of a level
+// more than 65536 frames, more than one LF frame of a level
 // before the frame that uses it, YCbCr in a Modular frame, patches,
 // splines and noise, and upsampling of the colour channels. It returns one too for an XYB image
 // whose colour libjxl's decoder converts only with a colour management
@@ -682,9 +688,9 @@
 // greyscale of another white point than D65, or of primaries that do not
 // convert from sRGB.
 //
-// Decode takes untrusted input, and returns the errors of ParseFrame,
-// FrameScan, DecodeModular, DecodeLF and DecodeHF. What it allocates and the work it
-// does are bounded by the size of the image, which ParseHeaders checks
+// Decode and DecodeFrames take untrusted input, and return the errors of
+// ParseFrame, FrameScan, DecodeModular, DecodeLF and DecodeHF. What they
+// allocate and the work they do are bounded by the size of the image, which ParseHeaders checks
 // against the level of the codestream, the number of extra channels, and
 // the size of each frame, which ParseFrame checks against the level as
 // it checks the image, and which may be larger than the image. What each
@@ -699,7 +705,8 @@
 // each sample of the frame, or what DecodeLF, DecodeHF and
 // ReconstructColor allocate for a VarDCT frame, it allocates the samples
 // of the image, 2 bytes each for integers of at most 16 bits and 4 for the
-// others. A channel that it upsamples or blends takes, in addition, 4
+// others, and DecodeFrames as many for each frame that it returns. A
+// channel that it upsamples or blends takes, in addition, 4
 // bytes for each of its samples at the resolution at which it is coded and
 // for each sample of the frame on the canvas, and a blended frame 4 bytes
 // for each sample of the canvas while it is converted. Each of the four

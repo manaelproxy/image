@@ -330,6 +330,16 @@ func (f *FrameHeader) canBeReferenced() bool {
 	return !f.IsLast && f.Type != LFFrame && (f.Duration == 0 || f.SaveAsReference != 0)
 }
 
+// shown reports whether the frame is one that a decoder that coalesces
+// frames returns: a displayed frame that has a duration or is the last
+// (Sneyers et al. 2025, Section 3.2.4; JxlDecoderProcessCodestream in
+// libjxl's lib/jxl/decode.cc, which with coalescing returns no other
+// frame). A frame of duration 0 that is not the last is a layer of the
+// next frame shown, and every frame of a still image but the last is one.
+func (f *FrameHeader) shown() bool {
+	return f.Type.displayed() && (f.IsLast || f.Duration > 0)
+}
+
 // Distributions of frame header fields, from FrameHeader::VisitFields
 // and its helpers in libjxl's lib/jxl/frame_header.cc.
 var (
@@ -760,9 +770,8 @@ const minTOCEntryBits = 12
 // It returns a FormatError for a malformed frame header or table of
 // contents, io.ErrUnexpectedEOF when codestream ends before the last
 // section of the frame does, and an UnsupportedError for a valid frame
-// that this package cannot handle: one of an animation that is displayed
-// but is not the last, since the package decodes still images, or one
-// larger than the level allows the image to be.
+// that this package cannot handle: one larger than the level allows the
+// image to be.
 func ParseFrame(codestream []byte, offset int, h *Headers, level int) (*Frame, error) {
 	fr, _, err := parseFrame(codestream, offset, h, level)
 	return fr, err
@@ -865,9 +874,6 @@ func readFrameTOC(data []byte, preview bool, h *Headers, level int) (*frameTOC, 
 		return nil, r.err
 	}
 	f := &fr.Header
-	if !preview && f.Type.displayed() && f.Duration > 0 && !f.IsLast {
-		return nil, UnsupportedError("animation of more than one frame")
-	}
 
 	// The frame is checked against the limits of the image, so that what
 	// is allocated for it later is bounded as the image is. libjxl's

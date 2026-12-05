@@ -35,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/internal/jxlcontainer"
@@ -369,10 +370,19 @@ func TestLayoutUnsupported(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			hd := baseHeaders(t, 4, 3)
 			c.set(hd)
-			if _, err := layoutOf(hd, false); err != UnsupportedError(c.want) {
+			if _, err := layoutOf(hd, false, false); err != UnsupportedError(c.want) {
 				t.Errorf("layoutOf: %v, want an UnsupportedError for %s", err, c.want)
 			}
-			l, err := layoutOf(hd, true)
+			// DecodeAll and DecodeAllConfig return an animation, and
+			// reject the others.
+			_, err := layoutOf(hd, false, true)
+			switch {
+			case c.name == "animation" && err != nil:
+				t.Errorf("layoutOf for DecodeAll: %v for an animation", err)
+			case c.name != "animation" && err != UnsupportedError(c.want):
+				t.Errorf("layoutOf for DecodeAll: %v, want an UnsupportedError for %s", err, c.want)
+			}
+			l, err := layoutOf(hd, true, false)
 			switch {
 			case !c.hdr && err != UnsupportedError(c.want):
 				t.Errorf("layoutOf for DecodeHDR: %v, want an UnsupportedError for %s", err, c.want)
@@ -382,7 +392,7 @@ func TestLayoutUnsupported(t *testing.T) {
 		})
 	}
 	for _, hdr := range []bool{false, true} {
-		if l, err := layoutOf(baseHeaders(t, 4, 3), hdr); err != nil || l.float {
+		if l, err := layoutOf(baseHeaders(t, 4, 3), hdr, false); err != nil || l.float {
 			t.Errorf("layoutOf(hdr %t): float %t, %v for the headers of the encoder", hdr, l.float, err)
 		}
 	}
@@ -1443,5 +1453,40 @@ func TestToFloatImage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestFrameDuration converts durations in ticks to time.Duration, rounded
+// to the nearest nanosecond, up to the most that a time.Duration holds:
+// 2^32 − 1 ticks of 2 s, but not of 3 s, nor of the 1024 s that the
+// animation header codes at most.
+func TestFrameDuration(t *testing.T) {
+	tps := func(num, den uint32) *jxl.AnimationHeader {
+		return &jxl.AnimationHeader{TicksPerSecondNumerator: num, TicksPerSecondDenominator: den}
+	}
+	for _, c := range []struct {
+		ticks uint32
+		a     *jxl.AnimationHeader
+		want  time.Duration
+		ok    bool
+	}{
+		{100, nil, 0, true},
+		{0, tps(1000, 1), 0, true},
+		{50, tps(1000, 1), 50 * time.Millisecond, true},
+		{1, tps(30000, 1001), 33366667, true},
+		{1, tps(3, 1), 333333333, true},
+		{2, tps(3, 1), 666666667, true},
+		{1, tps(1<<30, 1), 1, true},
+		{1<<32 - 1, tps(1, 2), (1<<32 - 1) * 2 * time.Second, true},
+		{1<<32 - 1, tps(1, 3), 0, false},
+		{1<<32 - 1, tps(1, 1024), 0, false},
+	} {
+		got, err := frameDuration(c.ticks, c.a)
+		if c.ok && (err != nil || got != c.want) || !c.ok && err == nil {
+			t.Errorf("frameDuration(%d, %+v) = %v, %v; want %v", c.ticks, c.a, got, err, c.want)
+		}
+		if !c.ok && err != UnsupportedError(fmt.Sprintf("frame duration of %d ticks of %d/%d s, more than a time.Duration holds", c.ticks, c.a.TicksPerSecondDenominator, c.a.TicksPerSecondNumerator)) {
+			t.Errorf("frameDuration(%d, %+v) returned %v", c.ticks, c.a, err)
+		}
 	}
 }

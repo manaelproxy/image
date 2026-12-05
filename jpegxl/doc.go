@@ -31,8 +31,9 @@
 // instead. It imports nothing outside the standard library.
 //
 // Decode, DecodeConfig and Encode follow image/jpeg and image/png, and
-// DecodeAll returns a file as an Animation of one frame, with its ICC
-// profile, Exif and XMP, as webp.DecodeAll and avif.DecodeAll do.
+// DecodeAll returns the frames of an animation, or a still image as an
+// Animation of one frame, with its ICC profile, Exif and XMP, as
+// webp.DecodeAll and avif.DecodeAll do.
 // DecodeAllConfig reports, from the headers of the codestream and of its
 // frames, what Decode and DecodeAll decode, so that a caller can check it
 // against its budget, as webp.DecodeAllConfig and avif.DecodeAllConfig
@@ -89,6 +90,24 @@
 // the rounding of float32, rounded to the nearest integer; libjxl dithers
 // those of 8-bit output, which the package does not.
 //
+// # Animation
+//
+// DecodeAll decodes an animation as libjxl's decoder does by default,
+// with coalescing: each displayed frame that has a duration or is the
+// last is returned as a Frame whose image is the whole image, once that
+// frame and the frames of no duration before it, which are its layers,
+// are composited as the frames of a still image are, turned by the
+// orientation as Decode turns a still image. Frame.Duration is the ticks
+// of the frame times the denominator over the numerator of the ticks per
+// second of the animation header (Section 3.1.3), rounded to the nearest
+// nanosecond, and Animation.LoopCount is the loop count of that header,
+// 0 meaning without end, or 1 for a still image. A loop count that an int
+// cannot hold, and a duration that a time.Duration cannot hold, return an
+// UnsupportedError; timecodes and the names of frames are not returned.
+// Decode and DecodeConfig return an UnsupportedError for an animation, as
+// webp.Decode and avif.Decode do, so that a caller can tell it from a
+// still image.
+//
 // The samples are in the colour space of the image, which the colour
 // encoding of the image header or the embedded ICC profile describes
 // (Sections 4.1.2 and 4.1.3). The colour of an XYB image is converted to
@@ -101,7 +120,8 @@
 // than an image they would misread, for what the package does not
 // decode, which README.md lists:
 //
-//   - An animation, and a still image of more than 65536 frames.
+//   - More than 65536 frames, and, from Decode and DecodeConfig, an
+//     animation, which DecodeAll decodes.
 //   - Patches, splines and noise, upsampled colour channels, such as
 //     cjxl --resampling writes, and YCbCr in a Modular frame.
 //   - Floating-point samples and integers of more than 16 bits, in the
@@ -392,8 +412,9 @@
 // 2.4.6): 2^18 pixels on a side and 2^28 in all for level 5, the level of
 // a file without a 'jxll' box, and 2^30 and 2^40 for level 10, and so is
 // the size of each frame, which may be larger than the image. A still
-// image may be composited from up to 65536 frames, so the size that
-// DecodeConfig reports does not bound what Decode does: a file of a few
+// image or an animation may be composited from up to 65536 frames, so the
+// size that DecodeConfig reports does not bound what Decode and DecodeAll
+// do: a file of a few
 // bytes for each frame can declare frames of the largest size that the
 // level allows, as it can for libjxl's decoder. AnimationConfig.FramePixels
 // from DecodeAllConfig bounds it. An LF frame, of which there is at most
@@ -412,8 +433,8 @@
 // without alpha, lossy and lossless, takes in all at most 160 bytes for
 // each of these pixels and 1 MiB besides about twice the file, with
 // Decode and with DecodeAll alike, as the interop tests check, and so
-// does decoding the still images of several frames of the conformance
-// suite and of the tests, with frames larger than the image and many
+// does decoding the still images of several frames and the animations of
+// the conformance suite and of the tests, with frames larger than the image and many
 // small ones, and decoding with DecodeHDR the files that cjxl writes of
 // the corpus as 32-bit floating-point samples, lossy and lossless, and
 // as 16-bit PQ, of whose pixels the *FloatImage holds 16 bytes each.
