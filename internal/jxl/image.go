@@ -366,8 +366,9 @@ func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool
 	slot := &c.refs[r.f.SaveAsReference]
 	if !save && r.f.canBeReferenced() {
 		// No later frame blends onto what the frame leaves in its slot,
-		// so whatever the slot held is dropped with it.
-		*slot = reference{}
+		// so whatever the slot held is dropped with it, once the frame,
+		// which may blend onto it, is composited.
+		defer func() { *slot = reference{} }()
 	}
 	show := r.f.shown()
 	if !show && !save {

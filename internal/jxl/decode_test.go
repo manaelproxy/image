@@ -457,6 +457,13 @@ func TestDecodeFrames(t *testing.T) {
 			{layer(h, animationFrame(6, false, add(1, kept(1, nil)))), colour(1, 2)},
 			{layer(h, animationFrame(7, true, add(1, nil))), colour(3, 4)},
 		}, []decodedFrame{{px(10, 20), 5}, {two(11, 22, 13, 24), 6}, {two(14, 26, 17, 29), 7}}},
+		{"frame blended onto the slot it is kept in, used by no later frame", []testLayer{
+			{layer(h, animationFrame(5, false, kept(1, nil))), colour(10, 20)},
+			// No later frame blends onto slot 1, so the frame is not kept,
+			// but it still blends onto what the slot holds.
+			{layer(h, animationFrame(6, false, add(1, kept(1, nil)))), colour(1, 2)},
+			{layer(h, animationFrame(7, true, nil)), colour(3, 4)},
+		}, []decodedFrame{{px(10, 20), 5}, {two(11, 22, 13, 24), 6}, {px(3, 4), 7}}},
 		{"alpha kept before the colour transform", []testLayer{
 			{layer(h, animationFrame(5, false, kept(1, func(f *FrameHeader) { f.SaveBeforeColorTransform = true }))), colour(10, 20)},
 			{layer(h, animationFrame(5, true, add(0, func(f *FrameHeader) { f.ExtraChannelBlending[0].Source = 1 }))), colour(1, 2)},
