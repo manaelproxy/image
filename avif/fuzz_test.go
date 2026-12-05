@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"manael.org/x/image/internal/gainmap"
 	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/ycbcr"
 )
@@ -783,6 +784,148 @@ func FuzzDecodeGainMap(f *testing.F) {
 			if _, err := g.HDR(boost); err != nil && !errors.As(err, &ue) {
 				t.Fatalf("HDR(%g): %v", boost, err)
 			}
+		}
+	})
+}
+
+// fuzzGainMap returns a gain map of w × h pixels whose samples repeat
+// pix: an *image.Gray, an *image.Gray16 or, for a multi-channel gain map,
+// an *image.NRGBA, whose alpha comes from pix too, as kind selects.
+func fuzzGainMap(kind uint8, w, h int, pix []byte) image.Image {
+	if len(pix) == 0 {
+		pix = []byte{0x80}
+	}
+	r := image.Rect(0, 0, w, h)
+	var m image.Image
+	var dst []byte
+	switch kind % 3 {
+	case 0:
+		g := image.NewGray(r)
+		m, dst = g, g.Pix
+	case 1:
+		g := image.NewGray16(r)
+		m, dst = g, g.Pix
+	default:
+		g := image.NewNRGBA(r)
+		m, dst = g, g.Pix
+	}
+	for i := range dst {
+		dst[i] = pix[i%len(pix)]
+	}
+	return m
+}
+
+// FuzzEncodeGainMap encodes base images of each type, content and origin
+// with gain maps of each kind and of sizes from the base image's to a
+// quarter of it, at each pair of qualities, with metadata and colour
+// descriptions of any values, and checks the properties that
+// EncodeGainMap documents: it fails, with a FormatError or an
+// UnsupportedError and without writing anything, exactly for the inputs
+// that it documents as errors, the colour primaries of the base image,
+// the dimensions of the gain map, its metadata, as Ultra HDR v1.1 and the
+// fractions of ISO 21496-1 constrain it, and a gain map whose alpha does
+// not round to 255; and otherwise writes a file that DecodeGainMap reads
+// with a gain map, of the sizes and colour descriptions of the input,
+// whose metadata is the input's rounded to fractions, and whose gain map
+// is returned as an *image.Gray when it is single-channel and an
+// *image.YCbCr otherwise.
+func FuzzEncodeGainMap(f *testing.F) {
+	f.Add(uint8(0), uint8(15), int8(0), int8(0), uint8(0), uint8(3), uint8(80), uint8(60), uint8(1), uint16(1), uint16(9), uint16(16),
+		-0.5, 2.0, 1.0, 1.0/64, 1.0/64, 0.0, 2.0, gradient(16, 9, 0xff), []byte{0x20, 0x90, 0xf0})
+	f.Add(uint8(4), uint8(8), int8(-3), int8(5), uint8(2), uint8(0), uint8(fuzzNilOptions), uint8(100), uint8(0), uint16(12), uint16(2), uint16(2),
+		0.25, 3.5, 2.0, 0.0, 0.5, 0.5, 3.0, gradient(9, 4, 0x40), []byte{0x10, 0x20, 0x30, 0xff})
+	f.Add(uint8(8), uint8(5), int8(1), int8(1), uint8(1), uint8(1), uint8(100), uint8(1), uint8(4), uint16(9), uint16(1), uint16(18),
+		0.0, 1.0, 0.5, 1.0, 1.0, 1.0, 1.0000001, gradient(6, 7, 0xff), []byte{0x00, 0x01, 0x02})
+	f.Add(uint8(2), uint8(7), int8(0), int8(0), uint8(2), uint8(1), uint8(50), uint8(50), uint8(2), uint16(1), uint16(1), uint16(16),
+		-1.0, 1.0, 1.0, 0.1, 0.1, 0.0, 1.0, gradient(8, 8, 0xff), []byte{0x80, 0x80, 0x80, 0xfe})
+	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, gmKind, scale, quality, gmQuality, flags uint8, cp, altCP, altTC uint16,
+		gmMin, gmMax, gamma, offSDR, offHDR, capMin, capMax float64, pix, gpix []byte) {
+		base := fuzzImage(kind, int(width)%64+1, int(x0), int(y0), pix)
+		if base == nil {
+			return
+		}
+		b := base.Bounds()
+		s := int(scale)%4 + 1
+		gw, gh := (b.Dx()-1)/s+1, (b.Dy()-1)/s+1
+		if flags&4 != 0 {
+			// A gain map one pixel wider, whose aspect ratio may differ.
+			gw++
+		}
+		gm := fuzzGainMap(gmKind, gw, gh, gpix)
+		md := &GainMapMetadata{HDRCapacityMin: capMin, HDRCapacityMax: capMax, UseBaseColorSpace: flags&1 != 0}
+		for c := range 3 {
+			md.GainMapMin[c], md.GainMapMax[c], md.Gamma[c], md.OffsetSDR[c], md.OffsetHDR[c] = gmMin, gmMax, gamma, offSDR, offHDR
+		}
+		if flags&2 != 0 {
+			// Metadata of three channels.
+			md.GainMapMax[1] = gmMax * 2
+		}
+		m := &GainMapImage{
+			Base: base, Color: Color{CICP: CICP{ColorPrimaries: cp, TransferCharacteristics: cicpSRGB}},
+			GainMap: gm, Metadata: md,
+			Alternate: Color{CICP: CICP{ColorPrimaries: altCP, TransferCharacteristics: altTC, MatrixCoefficients: 9, FullRange: true}},
+		}
+		o := &Options{Quality: int(quality), GainMapQuality: int(gmQuality)}
+		if quality == fuzzNilOptions {
+			o = nil
+		}
+		var buf bytes.Buffer
+		err := EncodeGainMap(&buf, m, o)
+
+		// EncodeGainMap checks the colour description of the base
+		// image, then the dimensions of the gain map, then its metadata
+		// and then its alpha.
+		in := md.internal()
+		iso, isoErr := gainmap.ToISO(&in)
+		rounded := iso.Metadata()
+		_, alpha, _ := ycbcr.FromImage(gm, ycbcr.Format{MatrixCoefficients: ycbcr.BT601, FullRange: true})
+		_, _, spaceErr := m.Color.CICP.space()
+		dimErr := gainmap.CheckDimensions(b.Dx(), b.Dy(), gw, gh)
+		var wantErr error
+		switch {
+		case spaceErr != nil:
+			wantErr = UnsupportedError("")
+		case dimErr != nil:
+			wantErr = convertError(dimErr)
+		case in.Validate() != nil || isoErr != nil || rounded.Validate() != nil:
+			wantErr = FormatError("")
+		case alpha != nil:
+			wantErr = UnsupportedError("")
+		}
+		if wantErr != nil {
+			if reflect.TypeOf(err) != reflect.TypeOf(wantErr) || buf.Len() != 0 {
+				t.Fatalf("EncodeGainMap of %v with a %T gain map of %dx%d, metadata %+v and primaries %d: %v, %d bytes written; want a %T and none",
+					b, gm, gw, gh, md, cp, err, buf.Len(), wantErr)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("EncodeGainMap of %v with a %T gain map of %dx%d and metadata %+v: %v", b, gm, gw, gh, md, err)
+		}
+		d, err := DecodeGainMap(bytes.NewReader(buf.Bytes()))
+		if err != nil || d.GainMapError != nil || d.GainMap == nil {
+			t.Fatalf("DecodeGainMap: %v, gain map %T, %v", err, d.GainMap, d.GainMapError)
+		}
+		p, _, _ := m.Color.CICP.space()
+		_, matrix := codePoints(p)
+		wantColor := Color{CICP: CICP{ColorPrimaries: cp, TransferCharacteristics: cicpSRGB, MatrixCoefficients: matrix, FullRange: true}}
+		wantMD := &GainMapMetadata{
+			GainMapMin: rounded.GainMapMin, GainMapMax: rounded.GainMapMax, Gamma: rounded.Gamma,
+			OffsetSDR: rounded.OffsetSDR, OffsetHDR: rounded.OffsetHDR,
+			HDRCapacityMin: rounded.HDRCapacityMin, HDRCapacityMax: rounded.HDRCapacityMax,
+			UseBaseColorSpace: md.UseBaseColorSpace,
+		}
+		if !reflect.DeepEqual(d.Color, wantColor) || !reflect.DeepEqual(d.Alternate, m.Alternate) || !reflect.DeepEqual(d.Metadata, wantMD) {
+			t.Fatalf("DecodeGainMap returned %s, %s and %+v; want %s, %s and %+v",
+				describeColor(d.Color), describeColor(d.Alternate), d.Metadata, describeColor(wantColor), describeColor(m.Alternate), wantMD)
+		}
+		if d.Base.Bounds().Size() != b.Size() || d.GainMap.Bounds().Size() != image.Pt(gw, gh) {
+			t.Fatalf("DecodeGainMap returned a base image of %v and a gain map of %v; want %v and %dx%d", d.Base.Bounds(), d.GainMap.Bounds(), b, gw, gh)
+		}
+		_, gray := d.GainMap.(*image.Gray)
+		_, ycc := d.GainMap.(*image.YCbCr)
+		if grayModel(gm) != gray || !gray && !ycc {
+			t.Fatalf("gain map %T returned as %T", gm, d.GainMap)
 		}
 	})
 }

@@ -46,6 +46,7 @@ var containers = map[string]func(p []byte) int{
 	"meta": func([]byte) int { return 4 },
 	"iref": func([]byte) int { return 4 },
 	"iprp": func([]byte) int { return 0 },
+	"grpl": func([]byte) int { return 0 },
 	"ipco": func([]byte) int { return 0 },
 	"iinf": func(p []byte) int {
 		if len(p) > 0 && p[0] == 0 {

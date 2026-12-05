@@ -269,9 +269,9 @@ func FuzzGenerate(f *testing.F) {
 // UnsupportedError for arbitrary bytes, or valid metadata, read from no
 // more bytes than it was given, which ToISO holds exactly, since the
 // nearest fraction to each value is the one it was read from, and which
-// AppendISO writes as metadata that is read as the same, so that a gain
-// map read from ISO 21496-1 metadata is written again with the metadata
-// it had.
+// AppendISO writes, with its use base colour space flag, as metadata that
+// is read as the same, so that a gain map read from ISO 21496-1 metadata
+// is written again with the metadata it had.
 func FuzzParseISO(f *testing.F) {
 	f.Add([]byte{0, 0, 0, 0})
 	f.Add(commonDenominatorISO)
@@ -280,7 +280,7 @@ func FuzzParseISO(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	f.Add(AppendISO(nil, &fr))
+	f.Add(AppendISO(nil, &fr, true))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		m, n, err := ParseISO(b)
 		if err != nil {
@@ -304,9 +304,9 @@ func FuzzParseISO(f *testing.F) {
 		if got := fr.Metadata(); got != m.Metadata {
 			t.Fatalf("metadata %+v rounded to fractions as %+v", m.Metadata, got)
 		}
-		w := AppendISO(nil, &fr)
+		w := AppendISO(nil, &fr, m.UseBaseColorSpace)
 		again, n, err := ParseISO(w)
-		if err != nil || n != len(w) || again.Metadata != m.Metadata || !again.UseBaseColorSpace {
+		if err != nil || n != len(w) || again != m {
 			t.Fatalf("metadata %+v written by AppendISO is read as %+v from %d of %d bytes (%v)", m.Metadata, again, n, len(w), err)
 		}
 	})

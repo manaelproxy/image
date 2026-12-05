@@ -41,8 +41,10 @@
 // rejects, with their colour description, and EncodeHDR writes them,
 // which Encode does not, as png.DecodeHDR, png.DecodeHDRConfig and
 // png.EncodeHDR read and write PNG images. DecodeGainMap reads the gain
-// map of a file whose primary image is SDR, and GainMapImage.HDR applies
-// it, as ultrahdr.DecodeAll and ultrahdr.Image.HDR do for Ultra HDR JPEG
+// map of a file whose primary image is SDR, GainMapImage.HDR applies it,
+// GenerateGainMap makes one from an SDR and an HDR rendition, and
+// EncodeGainMap writes it, as ultrahdr.DecodeAll, ultrahdr.Image.HDR,
+// ultrahdr.GenerateGainMap and ultrahdr.EncodeAll do for Ultra HDR JPEG
 // files. Importing the
 // package registers the "avif" format with image.RegisterFormat, for a
 // file whose 'ftyp' box has the major brand 'avif'. The AV1 decoder
@@ -206,8 +208,7 @@
 // the base image as Decode returns it, with the gain map, its metadata
 // and the colour description of the alternate rendition, in a
 // GainMapImage, or, for a gain map that it does not apply, the base image
-// alone and the reason in GainMapError. The package does not write gain
-// maps.
+// alone and the reason in GainMapError.
 //
 // GainMapImage.HDR applies the gain map for a display of a given max
 // display boost, as ultrahdr.Image.HDR does, with the same code, and
@@ -215,18 +216,30 @@
 // and LinearImage.ToneMap fits to a display. GainMapMetadata has the
 // fields and units of ultrahdr.Metadata, and UseBaseColorSpace besides.
 //
+// GenerateGainMap makes the gain map and its metadata from an SDR
+// rendition and an HDR one in linear light, as ultrahdr.GenerateGainMap
+// does, with the same code and GainMapOptions of the same defaults, and
+// EncodeGainMap writes a GainMapImage, the one that DecodeGainMap or
+// GenerateGainMap returns, with the base image as the primary image, so
+// that a decoder that does not know the 'tmap' item shows the SDR
+// rendition. Both images are coded with the AV1 encoder of Encode at 8
+// bits, the base image at Options.Quality and the gain map at
+// Options.GainMapQuality.
+//
 // AVIF leaves the syntax of the 'tmap' item, and of the entity group
 // that makes it the preferred alternative to the primary item, to HEIF,
-// whose text on them is not used here; DecodeGainMap reads them as
-// libavif v1.4.2 reads and writes them, and the metadata as libultrahdr
-// reads ISO 21496-1 metadata, whose text is not used either. The
-// repository's CONTRIBUTING.md lists the sources.
+// whose text on them is not used here; DecodeGainMap and EncodeGainMap
+// read and write them as libavif v1.4.2 reads and writes them, and the
+// metadata as libultrahdr reads and writes ISO 21496-1 metadata, whose
+// text is not used either. The repository's CONTRIBUTING.md lists the
+// sources.
 //
 // This product includes Gain Map technology under license by Adobe.
 //
 // The notice is the one that Adobe's Gain Map Specification Patent
 // License requires; PATENTS.md records why the package relies on it, and
-// the other patents that concern decoding gain maps.
+// the other patents that concern decoding, generating and encoding gain
+// maps.
 //
 // # Image sequences
 //
@@ -467,12 +480,13 @@
 //
 // The package keeps no mutable state, so Decode, DecodeConfig,
 // DecodeFrameConfig, DecodeAll, DecodeAllConfig, DecodeHDR,
-// DecodeHDRConfig, DecodeGainMap, Encode, EncodeAll and EncodeHDR may be
-// called from any number of goroutines at once, each with its own reader
-// or writer, and the methods of HDRImage and LinearImage on different
-// images. GainMapImage.HDR only reads its GainMapImage, so it may be
-// called from several goroutines on the same one, as long as none of
-// them changes it.
+// DecodeHDRConfig, DecodeGainMap, Encode, EncodeAll, EncodeHDR and
+// EncodeGainMap may be called from any number of goroutines at once, each
+// with its own reader or writer, and the methods of HDRImage and
+// LinearImage on different images. GainMapImage.HDR, GenerateGainMap and
+// EncodeGainMap only read the GainMapImage and LinearImage they are
+// given, so they may be called from several goroutines on the same ones,
+// as long as none of them changes them.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and like Decode runs to its end
@@ -504,4 +518,16 @@
 // what Encode rejects of a frame and an animation that the file cannot
 // hold as its documentation lists, and with an UnsupportedError more
 // than 65536 frames, which DecodeAll does not decode.
+//
+// EncodeGainMap checks the GainMapImage before it codes anything, codes
+// the gain map and then the base image as Encode codes an 8-bit image,
+// each with its search in as many goroutines, and holds the coded gain
+// map while it codes the base image. The gain map is no larger than the
+// base image, so EncodeGainMap takes at most twice the time and memory
+// of Encode for the base image, and about 1.5 times for a gain map of a
+// quarter of its width and height. GenerateGainMap allocates what
+// ultrahdr.GenerateGainMap does: about 30 bytes per pixel of the base
+// image with the default options, up to 80 for a multi-channel gain map
+// of its full size, and 12 more when it converts the HDR rendition to
+// the primaries of the SDR one.
 package avif

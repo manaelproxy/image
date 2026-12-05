@@ -258,7 +258,7 @@ func encode(m *Image, o *Options) ([]byte, error) {
 	var gainMap []byte
 	gainMap = append(gainMap, gm[:2]...)
 	gainMap = appendSegment(gainMap, markerAPP1, xmpNamespace, gainMapXMP(&md))
-	gainMap = appendSegment(gainMap, markerAPP2, isoNamespace, gainmap.AppendISO(nil, &iso))
+	gainMap = appendSegment(gainMap, markerAPP2, isoNamespace, gainmap.AppendISO(nil, &iso, true))
 	gainMap = append(gainMap, gm[2:]...)
 
 	var p []byte

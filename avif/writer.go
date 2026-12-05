@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"manael.org/x/image/internal/av1"
+	"manael.org/x/image/internal/gainmap"
 	"manael.org/x/image/internal/heif"
 	"manael.org/x/image/internal/ycbcr"
 )
@@ -81,6 +82,13 @@ type Options struct {
 	ICCProfile []byte
 	Exif       []byte
 	XMP        []byte
+
+	// GainMapQuality is the quality of the gain map image that
+	// EncodeGainMap writes, which it ranges and clamps as Quality, the
+	// quality of the base image; the other functions do not read it. Its
+	// error is an error in the log2 gain, which the range of the gain
+	// map, GainMapMax − GainMapMin, scales.
+	GainMapQuality int
 
 	// MaxGoroutines is the most goroutines that the AV1 encoder's search
 	// runs in, as libavif's maxThreads and avifenc's -j set the threads
@@ -291,19 +299,32 @@ func (c *Color) target() (*target, error) {
 		item:     heif.NCLX{ColourPrimaries: cp, TransferCharacteristics: tc, MatrixCoefficients: mc, FullRange: true},
 		bitDepth: 10,
 	}
+	if t.masteringDisplay, t.lightLevel, err = c.hdrMetadata(); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// hdrMetadata returns the MasteringDisplay and ContentLightLevel of c as
+// the 'mdcv' and 'clli' properties that EncodeHDR writes, each nil when c
+// has none, and a FormatError for a mastering display that ITU-T H.265
+// forbids.
+func (c *Color) hdrMetadata() (*heif.MasteringDisplay, *heif.ContentLightLevel, error) {
+	var md *heif.MasteringDisplay
+	var cl *heif.ContentLightLevel
 	if d := c.MasteringDisplay; d != nil {
 		// ITU-T H.265, Section D.3.28: when
 		// max_display_mastering_luminance is 50 000,
 		// min_display_mastering_luminance shall not be 50 000.
 		if d.MaxLuminance == mdcvLuminanceBound && d.MinLuminance == mdcvLuminanceBound {
-			return nil, FormatError(fmt.Sprintf("mastering display of maximum and minimum luminance %d", mdcvLuminanceBound))
+			return nil, nil, FormatError(fmt.Sprintf("mastering display of maximum and minimum luminance %d", mdcvLuminanceBound))
 		}
-		t.masteringDisplay = &heif.MasteringDisplay{Primaries: d.Primaries, WhitePoint: d.WhitePoint, MaxLuminance: d.MaxLuminance, MinLuminance: d.MinLuminance}
+		md = &heif.MasteringDisplay{Primaries: d.Primaries, WhitePoint: d.WhitePoint, MaxLuminance: d.MaxLuminance, MinLuminance: d.MinLuminance}
 	}
 	if l := c.ContentLightLevel; l != nil {
-		t.lightLevel = &heif.ContentLightLevel{MaxCLL: l.MaxCLL, MaxFALL: l.MaxFALL}
+		cl = &heif.ContentLightLevel{MaxCLL: l.MaxCLL, MaxFALL: l.MaxFALL}
 	}
-	return t, nil
+	return md, cl, nil
 }
 
 // mdcvLuminanceBound is 5 cd/m² in the units of 0.0001 cd/m² of a
@@ -372,6 +393,220 @@ func checkImage(m image.Image) error {
 	// The colour image and the alpha image are frames of the same
 	// size, so one check covers both before anything is allocated.
 	return convertError(av1.CheckSize(b.Dx(), b.Dy()))
+}
+
+// The colour description of a gain map image, in its sequence header and
+// its 'colr' property: the colour primaries and transfer characteristics
+// unspecified (2), since its samples are gains rather than colours, as
+// libavif requires of a gain map image (avifEncoderAddImageInternal in
+// src/write.c), and the matrix coefficients of BT.601 (6) in the full
+// range, by which a multi-channel gain map is converted to Y′CbCr as
+// Encode converts an image.
+var (
+	gainMapSequenceColor = av1.Color{ColorPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: ycbcr.BT601, FullRange: true}
+	gainMapItemColor     = heif.NCLX{ColourPrimaries: 2, TransferCharacteristics: 2, MatrixCoefficients: ycbcr.BT601, FullRange: true}
+)
+
+// EncodeGainMap writes m to w as a still AVIF file with a gain map: the
+// base image as the primary image, which every AVIF decoder shows, and
+// the gain map as a hidden image item, which a tone map derived image
+// item ('tmap', AVIF Section 4.2.2) applies to the primary image with
+// the gain map metadata, to make the alternate rendition that
+// m.Alternate describes. A nil o encodes both images at DefaultQuality,
+// as libavif codes a gain map at the quality of the colour image unless
+// it is given another. EncodeGainMap writes what DecodeGainMap reads, so a
+// GainMapImage that DecodeGainMap or GenerateGainMap returns is written
+// again, with both images coded anew.
+//
+// The base image is coded as EncodeHDR codes an image, but at 8 bits,
+// with its alpha, which it keeps as Encode keeps it: the colour values of
+// m.Base are taken to be the signal that m.Color describes, whose colour
+// primaries and transfer characteristics are written in the sequence
+// header and a 'colr' property of colour_type 'nclx', with the matrix
+// coefficients that EncodeHDR writes for those primaries in the full
+// range, and the MasteringDisplay, ContentLightLevel and ICCProfile of
+// m.Color, m.Exif and m.XMP as EncodeHDR writes those of an HDRImage. The
+// base image is the SDR rendition, so its transfer characteristics are
+// those of sRGB (13).
+//
+// The gain map is coded with the same AV1 encoder at 8 bits, at the
+// GainMapQuality of o: a gain map whose colour model is color.GrayModel
+// or color.Gray16Model, a single-channel one, as a monochrome frame, and
+// any other as a multi-channel one in 4:2:0, the subsampling of the
+// encoder, converted to Y′CbCr by the BT.601 matrix in the full range as
+// Encode converts an image, as ultrahdr.EncodeAll codes a gain map in
+// JPEG. It is written as libavif v1.4.2 writes a gain map image
+// (avifEncoderAddImage in src/write.c), a hidden AV1 image item with its
+// 'av1C', 'ispe' and 'pixi' properties and a 'colr' property of the
+// BT.601 matrix in the full range whose colour primaries and transfer
+// characteristics are unspecified (2). The 'tmap' item has the 'ispe'
+// property of the primary item, and the colour description of
+// m.Alternate as it is given, as libavif writes that of the alternate
+// rendition: its CICP in a 'colr' property of colour_type 'nclx', which
+// it always has, and its ICCProfile, MasteringDisplay and
+// ContentLightLevel each in a property of its own when it has them. Its
+// item data is its version, 0, and the gain map metadata, written as
+// ISO 21496-1 metadata in the layout that libultrahdr writes and libavif
+// reads: minimum and writer versions 0, each value as the nearest
+// fraction of 32-bit integers with a denominator of its own, as
+// ultrahdr.EncodeAll writes it, for one channel when the channels have
+// the same values and three otherwise, and the use base colour space flag
+// of m.Metadata.UseBaseColorSpace. The 'ftyp' box lists the 'tmap' brand,
+// and an 'altr' entity group (AVIF Section 5.1) lists the 'tmap' item
+// before the primary item, so that a decoder that knows it shows the
+// alternate rendition.
+//
+// A GainMapImage whose GainMap is nil is written as EncodeHDR would write
+// its base image at 8 bits, without a gain map, which DecodeGainMap reads
+// as such; its Metadata must be nil too. Alternate is then ignored, and
+// so is GainMapError always. The ICCProfile, Exif and XMP of o must be
+// empty, since m carries them, and only the Quality, GainMapQuality and
+// MaxGoroutines of o are read.
+//
+// EncodeGainMap checks m before anything is written, and returns the
+// errors of EncodeHDR for m.Base, m.Color and the metadata, a FormatError
+// for a nil m, and:
+//
+//   - an UnsupportedError for transfer characteristics of m.Color other
+//     than those of sRGB, since the base image is the SDR rendition;
+//   - a FormatError for a gain map without metadata or metadata without a
+//     gain map, an empty gain map or one of another aspect ratio than the
+//     base image, which gainmap metadata cannot scale to it, metadata
+//     that breaks the constraints of Ultra HDR v1.1, "HDR Gain map
+//     metadata", or whose values the fractions of ISO 21496-1 metadata
+//     cannot hold or round to values that break them, and a MaxLuminance
+//     and MinLuminance of the mastering display of m.Alternate that are
+//     both 50 000, as EncodeHDR rejects them;
+//   - an UnsupportedError for a gain map larger than the base image in
+//     either direction, which DecodeGainMap does not read, a gain map
+//     whose alpha does not round to 255 everywhere, which Encode would
+//     keep in an alpha image, since a gain map image has none, and an ICC
+//     profile of m.Alternate of more than 16 MiB.
+//
+// The other values of the CICP, MasteringDisplay and ContentLightLevel of
+// m.Alternate are written as they are given. An error from w is returned
+// as is.
+func EncodeGainMap(w io.Writer, m *GainMapImage, o *Options) error {
+	f, err := encodeGainMap(m, o)
+	if err != nil {
+		return err
+	}
+	return convertError(heif.Write(w, f))
+}
+
+// encodeGainMap checks m and o, as EncodeGainMap documents, codes the
+// gain map and then the base image, so that a gain map that is not
+// opaque is rejected before the base image is coded, and lays out the
+// file. Its gain map is converted to 8-bit samples as encode8 converts
+// an image, but coded without an alpha image.
+func encodeGainMap(m *GainMapImage, o *Options) (*heif.File, error) {
+	if m == nil {
+		return nil, FormatError("nil image")
+	}
+	if err := checkImage(m.Base); err != nil {
+		return nil, err
+	}
+	if o != nil && (len(o.ICCProfile) != 0 || len(o.Exif) != 0 || len(o.XMP) != 0) {
+		return nil, FormatError("Options with an ICC profile, Exif or XMP, which EncodeGainMap takes from the GainMapImage")
+	}
+	md, err := (&Options{ICCProfile: m.Color.ICCProfile, Exif: m.Exif, XMP: m.XMP}).metadata()
+	if err != nil {
+		return nil, err
+	}
+	t, err := m.Color.target()
+	if err != nil {
+		return nil, err
+	}
+	if tc := m.Color.CICP.TransferCharacteristics; tc != cicpSRGB {
+		return nil, UnsupportedError(fmt.Sprintf("transfer characteristics %d of the base image, which is the SDR rendition", tc))
+	}
+	t.metadata, t.bitDepth = md, 8
+	g, err := m.checkGainMap()
+	if err != nil {
+		return nil, err
+	}
+	if g != nil {
+		quality, goroutines := DefaultQuality, 0
+		if o != nil {
+			quality = min(max(o.GainMapQuality, av1.MinQuality), av1.MaxQuality)
+			goroutines = o.MaxGoroutines
+		}
+		c := gainMapSequenceColor
+		planes, alpha, err := ycbcr.FromImage(m.GainMap, ycbcr.Format{MatrixCoefficients: c.MatrixCoefficients, FullRange: c.FullRange})
+		switch {
+		case err != nil:
+			return nil, convertError(err)
+		case alpha != nil:
+			return nil, UnsupportedError("gain map that is not opaque, which has no alpha image")
+		}
+		ce, err := av1.Encode(planes, &av1.Options{Quality: quality, Color: &c, MaxGoroutines: goroutines})
+		if err != nil {
+			return nil, convertError(err)
+		}
+		g.Image = item(ce)
+		n := gainMapItemColor
+		g.Image.Color = &n
+	}
+	e, err := encodeImage(m.Base, o, t)
+	if err != nil {
+		return nil, err
+	}
+	e.file.GainMap = g
+	return e.file, nil
+}
+
+// checkGainMap checks the gain map of m, its metadata and the colour
+// description of the alternate rendition as EncodeGainMap documents, and
+// returns the 'tmap' item that EncodeGainMap writes for them, but for the
+// gain map image, which it codes, or nil for an image without a gain map.
+func (m *GainMapImage) checkGainMap() (*heif.GainMap, error) {
+	switch {
+	case m.GainMap == nil && m.Metadata == nil:
+		return nil, nil
+	case m.GainMap == nil:
+		return nil, FormatError("gain map metadata without a gain map")
+	case m.Metadata == nil:
+		return nil, FormatError("gain map without metadata")
+	}
+	bb, gb := m.Base.Bounds(), m.GainMap.Bounds()
+	if gb.Empty() {
+		return nil, FormatError("empty gain map")
+	}
+	if err := gainmap.CheckDimensions(bb.Dx(), bb.Dy(), gb.Dx(), gb.Dy()); err != nil {
+		return nil, convertError(err)
+	}
+	md := m.Metadata.internal()
+	if err := md.Validate(); err != nil {
+		return nil, convertError(err)
+	}
+	iso, err := gainmap.ToISO(&md)
+	if err != nil {
+		return nil, convertError(err)
+	}
+	// The rounding to fractions must not make the metadata invalid, for
+	// example by making HDRCapacityMax equal HDRCapacityMin.
+	if rounded := iso.Metadata(); rounded.Validate() != nil {
+		return nil, convertError(rounded.Validate())
+	}
+	alt := &m.Alternate
+	if err := (&heif.Metadata{ICCProfile: alt.ICCProfile}).Check(); err != nil {
+		return nil, convertError(err)
+	}
+	mdcv, clli, err := alt.hdrMetadata()
+	if err != nil {
+		return nil, err
+	}
+	c := alt.CICP
+	g := &heif.GainMap{
+		Metadata:          gainmap.AppendISO(nil, &iso, m.Metadata.UseBaseColorSpace),
+		Color:             &heif.NCLX{ColourPrimaries: c.ColorPrimaries, TransferCharacteristics: c.TransferCharacteristics, MatrixCoefficients: c.MatrixCoefficients, FullRange: c.FullRange},
+		MasteringDisplay:  mdcv,
+		ContentLightLevel: clli,
+	}
+	if len(alt.ICCProfile) != 0 {
+		g.ICCProfile = alt.ICCProfile
+	}
+	return g, nil
 }
 
 // encodeImage converts m, which checkImage has checked, to Y′CbCr

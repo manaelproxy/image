@@ -64,6 +64,14 @@ func writeHDRInputPNG(tb testing.TB, dir, name string, m image.Image, p png.Prim
 			tb.Fatal(err)
 		}
 	}
+	return writePQPNG(tb, dir, name, hdr, p)
+}
+
+// writePQPNG writes hdr, linear light in the primaries p, to dir/name as
+// the 16-bit PNG of PQ that png.LinearImage.PQImage encodes with
+// hdrcolor.ReferenceWhite, with its cICP chunk.
+func writePQPNG(tb testing.TB, dir, name string, hdr *hdrcolor.Image, p png.Primaries) string {
+	tb.Helper()
 	lin := &png.LinearImage{Pix: hdr.Pix, Stride: hdr.Stride, Rect: hdr.Rect, Primaries: p}
 	pq, _, err := lin.PQImage(hdrcolor.ReferenceWhite)
 	if err != nil {

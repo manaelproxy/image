@@ -23,14 +23,16 @@ package heif
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math"
 	"math/bits"
 )
 
-// primaryID is the item ID Write gives the primary item. The alpha image
-// and the metadata items, those of the File's that it has, take the IDs
-// after it in that order.
+// primaryID is the item ID Write gives the primary item. The alpha image,
+// the 'tmap' item and the gain map image, and the metadata items, those of
+// the File's that it has, take the IDs after it in that order, as libavif
+// v1.4.2 numbers them (avifEncoderAddImage in src/write.c).
 const primaryID = 1
 
 // The track_IDs that Write gives the colour track and the alpha track of
@@ -41,23 +43,26 @@ const (
 )
 
 // item is an item that Write writes: its ID, the fields of its
-// ItemInfoEntry after item_type, and its data, the one extent of size
-// bytes at offset off of the payload of the 'mdat' box.
+// ItemInfoEntry after item_type, whether it is hidden, and its data, the
+// one extent of size bytes at offset off of the payload of the 'mdat' box.
 type item struct {
 	id        uint16
 	typ       string
 	info      []byte
+	hidden    bool
 	off, size uint64
 }
 
 // items is the layout of the 'mdat' box of a File: data, whose
 // concatenation is its payload, and size, their size together; the
-// items, the primary item's first, and the IDs of the alpha image and of
-// the metadata items, 0 for those the File does not have; and for a
-// Sequence the offsets in the payload of the chunk of each track.
+// items, the primary item's first, and the IDs of the alpha image, of the
+// 'tmap' item and the gain map image, and of the metadata items, 0 for
+// those the File does not have; and for a Sequence the offsets in the
+// payload of the chunk of each track.
 type items struct {
 	list             []item
 	alpha, exif, xmp uint16
+	tmap, gainMap    uint16
 	data             [][]byte
 	size             uint64
 	colorChunk       uint64
@@ -89,7 +94,11 @@ func (l *items) add(typ string, info []byte, off, size uint64) uint16 {
 // the samples of the colour track come first and then those of the alpha
 // track, each track in one chunk, and the image items take the data of
 // the first sample of each, as AVIF Section 6.3 expects of the image
-// item of a sequence file. The metadata items, whose data follows, are
+// item of a sequence file. The 'tmap' item and the gain map image follow
+// them, the gain map hidden, as AVIF Section 4.2.2 says it should be; the
+// data of the 'tmap' item is its 8-bit version, 0, and the gain map
+// metadata, as libavif writes it (avifWriteToneMappedImagePayload in
+// src/write.c). The metadata items, whose data follows, are
 // those of ISO/IEC 23008-12, Annex A, which AVIF Section 2.3 refers to:
 // an 'Exif' item whose data is an ExifDataBlock, the Exif behind an
 // exif_tiff_header_offset of 0, since Metadata.Exif starts at its TIFF
@@ -116,6 +125,11 @@ func layout(f *File) *items {
 		if f.Alpha != nil {
 			l.alpha = l.add("av01", []byte{0}, l.put(f.Alpha.Data), uint64(len(f.Alpha.Data)))
 		}
+	}
+	if g := f.GainMap; g != nil {
+		l.tmap = l.add("tmap", []byte{0}, l.put([]byte{0}, g.Metadata), 1+uint64(len(g.Metadata)))
+		l.gainMap = l.add("av01", []byte{0}, l.put(g.Image.Data), uint64(len(g.Image.Data)))
+		l.list[len(l.list)-1].hidden = true
 	}
 	if md := &f.Metadata; len(md.Exif) != 0 {
 		l.exif = l.add("Exif", []byte{0}, l.put([]byte{0, 0, 0, 0}, md.Exif), 4+uint64(len(md.Exif)))
@@ -148,8 +162,24 @@ func layout(f *File) *items {
 // samples, and the File has an alpha image and is premultiplied exactly
 // when the Sequence is. The ICC profile is written in the sample entry
 // of the colour track too, where Read takes it from.
+//
+// A File with a GainMap is written as libavif v1.4.2 writes a gain map
+// (avifEncoderAddImage, avifWriteAltrGroup and avifRWStreamWriteProperties
+// in src/write.c), so that Read returns it WithGainMap: the 'ftyp' box
+// lists the 'tmap' brand too; a 'tmap' item, whose 'dimg' inputs are the
+// primary item and then the gain map image, carries the 'ispe' property
+// of the primary item and the colour properties of GainMap, its Color,
+// ICCProfile, MasteringDisplay and ContentLightLevel, and no 'av1C'; the
+// gain map image has the properties of an image item, without the ICC
+// profile of the primary item; and an 'altr' entity group (AVIF Section
+// 5.1) in a 'grpl' box lists the 'tmap' item and then the primary item, so
+// that a reader that knows the 'tmap' item prefers it. Write checks the
+// GainMap as Read would read it: an AV1 image item, not a grid, with data,
+// and Metadata and an ICCProfile of at most MaxMetadataSize bytes each. A
+// Sequence with a GainMap returns an UnsupportedError, since Read does not
+// read a gain map from a sequence file.
 func Write(w io.Writer, f *File) error {
-	if f.Primary.Grid != nil || f.Alpha != nil && f.Alpha.Grid != nil {
+	if f.Primary.Grid != nil || f.Alpha != nil && f.Alpha.Grid != nil || f.GainMap != nil && f.GainMap.Image.Grid != nil {
 		return UnsupportedError("grid derived image")
 	}
 	if err := checkFile(f); err != nil {
@@ -161,6 +191,9 @@ func Write(w io.Writer, f *File) error {
 	if len(f.Primary.Data) == 0 || f.Alpha != nil && len(f.Alpha.Data) == 0 {
 		return FormatError("item without data")
 	}
+	if err := checkGainMap(f); err != nil {
+		return err
+	}
 	var mv *movie
 	if f.Sequence != nil {
 		var err error
@@ -171,7 +204,7 @@ func Write(w io.Writer, f *File) error {
 	l := layout(f)
 
 	head := appendFileType(nil, f)
-	props, assocs := itemProperties(f)
+	props, assocs := itemProperties(f, l)
 	// The offsets of the item data and of the chunks depend on the
 	// sizes of the 'meta' and 'moov' boxes, which depend on the size of
 	// their offset fields: the boxes are laid out with 32-bit fields
@@ -258,7 +291,10 @@ func fullBox(version uint8, flags uint32) []byte {
 // level index is 4 × (X − 2) + Y for level X.Y,
 // so 5.1 is 13 and 6.0 is 16. The alpha image and the alpha track do not
 // change the brand: Section 8.1 allows an auxiliary image that the
-// profile does not.
+// profile does not. Nor does a gain map image, since Section 8.1 asks of a
+// profile only that it enable decoding of the primary item. A still file
+// with a gain map lists the 'tmap' brand last, as libavif v1.4.2 lists it
+// (avifEncoderFinish in src/write.c).
 func appendFileType(dst []byte, f *File) []byte {
 	c := &f.Primary.Config
 	var brands []byte
@@ -290,6 +326,9 @@ func appendFileType(dst []byte, f *File) []byte {
 	case c.SeqProfile == 1 && c.SeqLevelIdx0 <= 16:
 		brands = append(brands, "MA1A"...)
 	}
+	if f.GainMap != nil {
+		brands = append(brands, "tmap"...)
+	}
 	return appendBox(dst, "ftyp", brands)
 }
 
@@ -299,12 +338,25 @@ type itemAssociation struct {
 	essential bool
 }
 
-// itemProperties returns the properties of the image items of f, each
-// distinct property once, and the associations of each image item, the
-// primary item's first; the metadata items have none. 'av1C' is marked essential, as AVIF Section 2.2.1 recommends,
-// and so are the transformative properties, which a reader must not
-// ignore.
-func itemProperties(f *File) (props [][]byte, assocs [][]itemAssociation) {
+// itemAssociations are the properties of the item of ID id.
+type itemAssociations struct {
+	id   uint16
+	list []itemAssociation
+}
+
+// The kinds of image item whose properties itemProperties writes.
+const (
+	primaryImage = iota
+	alphaImage
+	gainMapImage
+)
+
+// itemProperties returns the properties of the image items of f, whose
+// IDs l gives, each distinct property once, and the associations of each
+// image item, the primary item's first; the metadata items have none.
+// 'av1C' is marked essential, as AVIF Section 2.2.1 recommends, and so are
+// the transformative properties, which a reader must not ignore.
+func itemProperties(f *File, l *items) (props [][]byte, assocs []itemAssociations) {
 	add := func(as []itemAssociation, p []byte, essential bool) []itemAssociation {
 		i := 0
 		for i < len(props) && !bytes.Equal(props[i], p) {
@@ -315,11 +367,23 @@ func itemProperties(f *File) (props [][]byte, assocs [][]itemAssociation) {
 		}
 		return append(as, itemAssociation{index: i + 1, essential: essential})
 	}
-	image := func(m *Image, alpha bool) []itemAssociation {
-		var as []itemAssociation
-		ispe := binary.BigEndian.AppendUint32(fullBox(0, 0), m.Width)
-		ispe = binary.BigEndian.AppendUint32(ispe, m.Height)
-		as = add(as, appendBox(nil, "ispe", ispe), false)
+	ispe := func(as []itemAssociation, m *Image) []itemAssociation {
+		p := binary.BigEndian.AppendUint32(fullBox(0, 0), m.Width)
+		p = binary.BigEndian.AppendUint32(p, m.Height)
+		return add(as, appendBox(nil, "ispe", p), false)
+	}
+	hdr := func(as []itemAssociation, d *MasteringDisplay, c *ContentLightLevel) []itemAssociation {
+		if d != nil {
+			as = add(as, appendBox(nil, "mdcv", appendMDCV(nil, d)), false)
+		}
+		if c != nil {
+			p := binary.BigEndian.AppendUint16(nil, c.MaxCLL)
+			as = add(as, appendBox(nil, "clli", binary.BigEndian.AppendUint16(p, c.MaxFALL)), false)
+		}
+		return as
+	}
+	image := func(m *Image, kind int) []itemAssociation {
+		as := ispe(nil, m)
 		pixi := append(fullBox(0, 0), uint8(m.Config.NumPlanes()))
 		for range m.Config.NumPlanes() {
 			pixi = append(pixi, uint8(m.Config.BitDepth()))
@@ -329,19 +393,15 @@ func itemProperties(f *File) (props [][]byte, assocs [][]itemAssociation) {
 		if m.Color != nil {
 			as = add(as, appendBox(nil, "colr", appendNCLX(nil, m.Color)), false)
 		}
-		// The alpha image has no ICC profile: AVIF Section 4.1 says its
-		// 'colr' property should be omitted.
-		if icc := f.Metadata.ICCProfile; !alpha && len(icc) != 0 {
+		// The ICC profile is the primary item's: the alpha image has
+		// none, since AVIF Section 4.1 says its 'colr' property should be
+		// omitted, and the gain map image none, since its samples are
+		// not colours.
+		if icc := f.Metadata.ICCProfile; kind == primaryImage && len(icc) != 0 {
 			as = add(as, appendBox(nil, "colr", []byte("prof"), icc), false)
 		}
-		if d := m.MasteringDisplay; d != nil {
-			as = add(as, appendBox(nil, "mdcv", appendMDCV(nil, d)), false)
-		}
-		if l := m.ContentLightLevel; l != nil {
-			p := binary.BigEndian.AppendUint16(nil, l.MaxCLL)
-			as = add(as, appendBox(nil, "clli", binary.BigEndian.AppendUint16(p, l.MaxFALL)), false)
-		}
-		if alpha {
+		as = hdr(as, m.MasteringDisplay, m.ContentLightLevel)
+		if kind == alphaImage {
 			auxC := append(fullBox(0, 0), AlphaAuxType+"\x00"...)
 			as = add(as, appendBox(nil, "auxC", auxC), false)
 		}
@@ -350,11 +410,51 @@ func itemProperties(f *File) (props [][]byte, assocs [][]itemAssociation) {
 		}
 		return as
 	}
-	assocs = append(assocs, image(&f.Primary, false))
+	assocs = append(assocs, itemAssociations{primaryID, image(&f.Primary, primaryImage)})
 	if f.Alpha != nil {
-		assocs = append(assocs, image(f.Alpha, true))
+		assocs = append(assocs, itemAssociations{l.alpha, image(f.Alpha, alphaImage)})
+	}
+	if g := f.GainMap; g != nil {
+		// The 'tmap' item has the size of the primary item, the image it
+		// derives, and the colour properties of the alternate rendition,
+		// but no 'pixi' property, which libavif writes only when it is
+		// given the bit depth and channels of that rendition.
+		as := ispe(nil, &f.Primary)
+		if g.Color != nil {
+			as = add(as, appendBox(nil, "colr", appendNCLX(nil, g.Color)), false)
+		}
+		if len(g.ICCProfile) != 0 {
+			as = add(as, appendBox(nil, "colr", []byte("prof"), g.ICCProfile), false)
+		}
+		as = hdr(as, g.MasteringDisplay, g.ContentLightLevel)
+		assocs = append(assocs, itemAssociations{l.tmap, as}, itemAssociations{l.gainMap, image(&g.Image, gainMapImage)})
 	}
 	return props, assocs
+}
+
+// checkGainMap reports a GainMap of f that Read would not return, or that
+// Write does not write, as Write describes.
+func checkGainMap(f *File) error {
+	g := f.GainMap
+	if g == nil {
+		return nil
+	}
+	if f.Sequence != nil {
+		return UnsupportedError("gain map of an image sequence")
+	}
+	if err := checkImage(&g.Image, false); err != nil {
+		return err
+	}
+	if len(g.Image.Data) == 0 {
+		return FormatError("gain map image without data")
+	}
+	if len(g.Metadata) > MaxMetadataSize {
+		return UnsupportedError(fmt.Sprintf("gain map metadata of %d bytes, more than %d", len(g.Metadata), MaxMetadataSize))
+	}
+	if len(g.ICCProfile) > MaxMetadataSize {
+		return UnsupportedError(fmt.Sprintf("ICC profile of the alternate rendition of %d bytes, more than %d", len(g.ICCProfile), MaxMetadataSize))
+	}
+	return nil
 }
 
 // appendAV1Config appends an AV1CodecConfigurationRecord (AV1-ISOBMFF,
@@ -421,7 +521,7 @@ func appendTransform(dst []byte, t *Transform) []byte {
 // appendMeta appends the 'meta' box of f, whose items l lays out, and
 // whose 'iloc' box places the item data from offset start on, with offset
 // and length fields of fieldSize bytes.
-func appendMeta(dst []byte, f *File, l *items, props [][]byte, assocs [][]itemAssociation, fieldSize int, start uint64) []byte {
+func appendMeta(dst []byte, f *File, l *items, props [][]byte, assocs []itemAssociations, fieldSize int, start uint64) []byte {
 	// HandlerBox with handler_type 'pict' and an empty name.
 	hdlr := append(fullBox(0, 0), 0, 0, 0, 0, 'p', 'i', 'c', 't')
 	hdlr = append(hdlr, make([]byte, 13)...)
@@ -443,7 +543,12 @@ func appendMeta(dst []byte, f *File, l *items, props [][]byte, assocs [][]itemAs
 	iinf := binary.BigEndian.AppendUint16(fullBox(0, 0), uint16(len(l.list)))
 	for i := range l.list {
 		m := &l.list[i]
-		infe := binary.BigEndian.AppendUint16(fullBox(2, 0), m.id)
+		var flags uint32
+		if m.hidden {
+			// A hidden image item (ISO/IEC 23008-12, Section 6.4.2).
+			flags = 1
+		}
+		infe := binary.BigEndian.AppendUint16(fullBox(2, flags), m.id)
 		infe = append(infe, 0, 0) // item_protection_index
 		infe = append(infe, m.typ...)
 		infe = append(infe, m.info...)
@@ -458,12 +563,11 @@ func appendMeta(dst []byte, f *File, l *items, props [][]byte, assocs [][]itemAs
 	if len(props) > 0x7f {
 		flags = 1
 	}
-	ids := []uint16{primaryID, l.alpha}
 	ipma := binary.BigEndian.AppendUint32(fullBox(0, flags), uint32(len(assocs)))
-	for i, as := range assocs {
-		ipma = binary.BigEndian.AppendUint16(ipma, ids[i])
-		ipma = append(ipma, uint8(len(as)))
-		for _, a := range as {
+	for _, as := range assocs {
+		ipma = binary.BigEndian.AppendUint16(ipma, as.id)
+		ipma = append(ipma, uint8(len(as.list)))
+		for _, a := range as.list {
 			x := uint16(a.index)
 			if flags&1 != 0 {
 				if a.essential {
@@ -480,10 +584,15 @@ func appendMeta(dst []byte, f *File, l *items, props [][]byte, assocs [][]itemAs
 	}
 	iprp := appendBox(appendBox(nil, "ipco", ipco), "ipma", ipma)
 
-	// SingleItemTypeReferenceBoxes, each from one item to one other.
+	// SingleItemTypeReferenceBoxes, each from one item to others.
 	var iref []byte
-	ref := func(typ string, from, to uint16) {
-		iref = appendBox(iref, typ, []byte{byte(from >> 8), byte(from), 0, 1, byte(to >> 8), byte(to)})
+	ref := func(typ string, from uint16, to ...uint16) {
+		p := binary.BigEndian.AppendUint16(nil, from)
+		p = binary.BigEndian.AppendUint16(p, uint16(len(to)))
+		for _, id := range to {
+			p = binary.BigEndian.AppendUint16(p, id)
+		}
+		iref = appendBox(iref, typ, p)
 	}
 	if l.alpha != 0 {
 		// The alpha image refers to the primary item it is auxiliary
@@ -501,6 +610,12 @@ func appendMeta(dst []byte, f *File, l *items, props [][]byte, assocs [][]itemAs
 			ref("cdsc", id, primaryID)
 		}
 	}
+	if l.tmap != 0 {
+		// The inputs of the 'tmap' item, the base image and then the
+		// gain map, in one reference (avifEncoderAddImage in
+		// src/write.c).
+		ref("dimg", l.tmap, primaryID, l.gainMap)
+	}
 
 	parts := [][]byte{
 		fullBox(0, 0),
@@ -513,6 +628,18 @@ func appendMeta(dst []byte, f *File, l *items, props [][]byte, assocs [][]itemAs
 		parts = append(parts, appendBox(nil, "iref", fullBox(0, 0), iref))
 	}
 	parts = append(parts, appendBox(nil, "iprp", iprp))
+	if l.tmap != 0 {
+		// A GroupsListBox (ISO/IEC 14496-12, Section 8.18.3) of one
+		// 'altr' entity group, which lists the 'tmap' item, the preferred
+		// alternative, before the primary item, with a group_id after
+		// every item ID, which it may not equal, as libavif writes it
+		// (avifWriteAltrGroup in src/write.c).
+		altr := binary.BigEndian.AppendUint32(fullBox(0, 0), uint32(len(l.list))+1)
+		altr = binary.BigEndian.AppendUint32(altr, 2)
+		altr = binary.BigEndian.AppendUint32(altr, uint32(l.tmap))
+		altr = binary.BigEndian.AppendUint32(altr, primaryID)
+		parts = append(parts, appendBox(nil, "grpl", appendBox(nil, "altr", altr)))
+	}
 	return appendBox(dst, "meta", parts...)
 }
 
