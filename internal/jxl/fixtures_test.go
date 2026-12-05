@@ -102,6 +102,13 @@ var fixtures = []struct {
 		encoding:  VarDCT, upsampling: 1, sections: 1,
 	},
 	{
+		name: "hlg.jxl", kind: jxlcontainer.Naked, level: 5,
+		size: Dimensions{17, 13}, xyb: true, bits: 16,
+		color:     ColorEncoding{ColorSpace: RGB, WhitePoint: D65, Primaries: BT2100Primaries, TransferFunction: HLG, RenderingIntent: Relative},
+		intensity: 1000,
+		encoding:  VarDCT, upsampling: 1, sections: 1,
+	},
+	{
 		name: "upsampled.jxl", kind: jxlcontainer.Naked, level: 5,
 		size: Dimensions{128, 96}, xyb: true, bits: 8, extra: []ExtraChannelType{Alpha}, color: srgb, intensity: 255,
 		encoding: VarDCT, upsampling: 2, sections: 1,

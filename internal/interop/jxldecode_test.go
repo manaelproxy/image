@@ -910,8 +910,8 @@ func TestJXLDecodeLossyCjxl(t *testing.T) {
 // and 16 bits, whose XYB frames jxl.Decode converts to the primaries,
 // white point and transfer function of the colour encoding of the
 // headers, and compares them with what djxl decodes, within the
-// tolerance of checkLossy. The PQ and HLG transfer functions, of HDR
-// images, are unsupported. cjxl replaces an ICC profile that describes
+// tolerance of checkLossy, or for the PQ and HLG transfer functions, of
+// HDR images, of checkJPEGXLDecodeXYBHDR. cjxl replaces an ICC profile that describes
 // one of these colour encodings by the encoding when it writes an XYB
 // image, so the XYB images of an ICC profile, which are unsupported, are
 // those of the conformance suite.
@@ -922,10 +922,7 @@ func TestJXLDecodeLossyColor(t *testing.T) {
 		name  string
 		color png.Color
 	}{"bt709", png.Color{CICP: &png.CICP{ColorPrimaries: 1, TransferFunction: 1, FullRange: true}}})
-	unsupported := map[string]string{
-		"pq":  "XYB image of the PQ transfer function",
-		"hlg": "XYB image of the HLG transfer function",
-	}
+	hdr := map[string]jpegxl.Transfer{"pq": jpegxl.TransferPQ, "hlg": jpegxl.TransferHLG}
 	for _, cc := range cases {
 		for _, depth := range []int{8, 16} {
 			t.Run(fmt.Sprintf("%s-%d", cc.name, depth), func(t *testing.T) {
@@ -943,14 +940,12 @@ func TestJXLDecodeLossyColor(t *testing.T) {
 				if c := p.headers.Metadata.Color; c.WantICC || c.Primaries == jxl.SRGBPrimaries && c.TransferFunction == jxl.SRGB && !c.HaveGamma {
 					t.Fatalf("colour encoding %+v, not that of the colour chunk", c)
 				}
-				if want, ok := unsupported[cc.name]; ok {
-					if err != jxl.UnsupportedError(want) {
-						t.Fatalf("returned %v, want an UnsupportedError for %s", err, want)
-					}
-					return
-				}
 				if err != nil {
 					t.Fatal(err)
+				}
+				if tf, ok := hdr[cc.name]; ok {
+					checkJPEGXLDecodeXYBHDR(t, data, p.headers, tf)
+					return
 				}
 				checkLossy(t, data, p.headers, img, jxlLossyTolerance)
 			})

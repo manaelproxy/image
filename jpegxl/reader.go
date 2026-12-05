@@ -287,9 +287,7 @@ func framePixels(z *jxlcontainer.Reader, h *jxl.Headers, buf []byte) (int, error
 // colour encoding in the types that Decode returns, with the same samples.
 //
 // It returns the errors that DecodeAll returns, and an UnsupportedError
-// for what neither decodes, such as an animation or an XYB image of the
-// PQ or HLG transfer function, whose colour libjxl's decoder converts
-// from XYB for a display of the intensity target of the image.
+// for what neither decodes, such as an animation.
 func DecodeHDR(r io.Reader) (*HDRImage, error) {
 	f, err := read(r, true, true)
 	if err != nil {

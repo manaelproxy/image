@@ -216,8 +216,6 @@ func TestXYBOutput(t *testing.T) {
 		{"white-y-0", func(c *ColorEncoding) {
 			c.WhitePoint, c.White = CustomWhitePoint, Chromaticity{300000, 0}
 		}, "primaries that do not convert from sRGB"},
-		{"PQ", func(c *ColorEncoding) { c.TransferFunction = PQ }, "XYB image of the PQ transfer function"},
-		{"HLG", func(c *ColorEncoding) { c.TransferFunction = HLG }, "XYB image of the HLG transfer function"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := xyb()
@@ -238,5 +236,89 @@ func TestXYBOutput(t *testing.T) {
 	}
 	if err := CheckXYBOutput(h); err != nil {
 		t.Errorf("CheckXYBOutput returned %v for sRGB", err)
+	}
+}
+
+// TestXYBOutputHDR checks the conversion of linear light to the PQ and
+// HLG signals: values of the PQ and HLG functions of ITU-R BT.2100,
+// Tables 4 and 5, odd and unclamped, the PQ signal of linear 1 at the
+// intensity target, the luminances of the BT.2100 primaries in the
+// inverse HLG OOTF, its system gamma at the intensity target, and black
+// for a luminance of at most 0.
+func TestXYBOutputHDR(t *testing.T) {
+	near := func(t *testing.T, what string, got float32, want float64) {
+		t.Helper()
+		if math.Abs(float64(got)-want) > 1e-6 {
+			t.Errorf("%s = %v, want %v", what, got, want)
+		}
+	}
+	pq := pqEncoder(10000)
+	// The PQ signals of 100, 1000 and 10000 cd/m², which round to 0.508,
+	// 0.752 and 1, and of 0, which is c1^m2.
+	for _, tt := range []struct{ v, want float64 }{
+		{0.01, 0.5080784},
+		{0.1, 0.7518271},
+		{1, 1},
+		{0, 7.309559e-7},
+	} {
+		near(t, "PQ", pq(float32(tt.v)), tt.want)
+		if tt.v != 0 {
+			near(t, "PQ of the negated value", pq(float32(-tt.v)), -tt.want)
+		}
+	}
+	if v := pq(2); !(v > 1) {
+		t.Errorf("PQ of 20000 cd/m² = %v, want above 1", v)
+	}
+	near(t, "PQ of linear 1 at 1000 cd/m²", pqEncoder(1000)(1), 0.7518271)
+
+	for _, tt := range []struct{ v, want float64 }{
+		{1.0 / 12, 0.5},
+		{1, 1},
+		{0.25, hlgA*math.Log(12*0.25-hlgB) + hlgC},
+	} {
+		near(t, "HLG", encodeHLG(float32(tt.v)), tt.want)
+		near(t, "HLG of the negated value", encodeHLG(float32(-tt.v)), -tt.want)
+	}
+	if v := encodeHLG(2); !(v > 1) {
+		t.Errorf("HLG of 2 = %v, want above 1", v)
+	}
+
+	h := xyb()
+	h.Metadata.Color = ColorEncoding{ColorSpace: RGB, WhitePoint: D65, Primaries: BT2100Primaries, TransferFunction: HLG, RenderingIntent: Relative}
+	h.Metadata.ToneMapping.IntensityTarget = 1000
+	o, err := newXYBOutput(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.ootf == nil {
+		t.Fatal("no inverse OOTF at 1000 cd/m²")
+	}
+	for i, want := range []float64{0.2627, 0.6780, 0.0593} {
+		if math.Abs(float64(o.ootf.lum[i])-want) > 1e-4 {
+			t.Errorf("luminance of primary %d = %v, want %v", i, o.ootf.lum[i], want)
+		}
+	}
+	// At 1000 cd/m², γ is 1.2, so a pixel of luminance Y is multiplied
+	// by Y^(−1/6).
+	if math.Abs(o.ootf.exponent+1.0/6) > 1e-12 {
+		t.Errorf("exponent %v, want −1/6", o.ootf.exponent)
+	}
+	plane := func(v ...float32) [3]Plane {
+		var p [3]Plane
+		for c := range p {
+			p[c] = Plane{Width: len(v) / 3, Height: 1, Pix: []float32{v[c], v[3+c]}}
+		}
+		return p
+	}
+	p := plane(0.5, 0.5, 0.5, 0.01, -0.02, 0.01)
+	o.ootf.apply(&p)
+	near(t, "scene light of grey 0.5", p[0].Pix[0], 0.5*math.Pow(0.5, -1.0/6))
+	if p[0].Pix[1] != 0 || p[1].Pix[1] != 0 || p[2].Pix[1] != 0 {
+		t.Errorf("a pixel of negative luminance gives %v, %v, %v, want black", p[0].Pix[1], p[1].Pix[1], p[2].Pix[1])
+	}
+	// Near 300 cd/m², γ is within 1% of 1, and no OOTF is applied.
+	h.Metadata.ToneMapping.IntensityTarget = 300
+	if o, err := newXYBOutput(h); err != nil || o.ootf != nil {
+		t.Errorf("inverse OOTF %+v, %v at 300 cd/m², want none", o.ootf, err)
 	}
 }

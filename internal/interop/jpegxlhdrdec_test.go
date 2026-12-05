@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"image/color"
 	"image/draw"
 	"math"
 	"path/filepath"
@@ -35,6 +36,7 @@ import (
 	"strings"
 	"testing"
 
+	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/internal/jxlcontainer"
@@ -118,6 +120,171 @@ func checkJPEGXLDecodeHDR(t *testing.T, data []byte, h *jxl.Headers, tolerance f
 	t.Logf("largest difference from djxl %.3g", worst)
 	return m
 }
+
+// checkJPEGXLDecodeXYBHDR decodes data, an XYB image of headers h and of
+// the PQ or HLG transfer function tf, with jpegxl.DecodeHDR, and compares
+// its colour with the floating-point samples that djxl decodes, clamped
+// as jpegxl.DecodeHDR clamps them for an image of integers, and its
+// alpha exactly. A sample passes within jpegxlXYBTolerance in the
+// signal, or within jxlXYBLightTolerance in the display light that
+// jxlDisplayLight takes both back to: near 0, where the PQ and HLG
+// signals rise steeply, and in HLG, whose inverse OOTF scales a pixel by
+// a power of its luminance, a difference that the rounding of float32
+// leaves in linear light grows past any tolerance in the signal. A
+// pixel of a luminance of at most 0 in HLG, which jpegxl.DecodeHDR takes
+// to black and libjxl multiplies by its approximation of a power of a
+// negative number, passes when the luminance of the other is at most 0
+// or within jxlXYBLightTolerance of 0.
+func checkJPEGXLDecodeXYBHDR(t *testing.T, data []byte, h *jxl.Headers, tf jpegxl.Transfer) *jpegxl.HDRImage {
+	t.Helper()
+	m, err := jpegxl.DecodeHDR(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("jpegxl.DecodeHDR: %v", err)
+	}
+	px := m.Pixels
+	b := px.Bounds()
+	ref := djxlNPY(t, data)
+	if ref.width != b.Dx() || ref.height != b.Dy() {
+		t.Fatalf("djxl decoded %d×%d, jpegxl.DecodeHDR %v", ref.width, ref.height, b)
+	}
+	numColor := 3
+	lum := hdrcolor.BT2100.Luminance()
+	if h.Metadata.Color.ColorSpace == jxl.Gray {
+		numColor = 1
+		lum = [3]float64{0.2126, 0.7152, 0.0722}
+	}
+	alpha, associated := -1, false
+	for i, e := range h.Metadata.ExtraChannels {
+		if e.Type == jxl.Alpha {
+			alpha, associated = numColor+i, e.AlphaAssociated
+			break
+		}
+	}
+	target := float64(h.Metadata.ToneMapping.IntensityTarget)
+	f, float := px.(*jpegxl.FloatImage)
+	var worstSignal, worstLinear float64
+	for y := range b.Dy() {
+		for x := range b.Dx() {
+			s := ref.pix[(y*ref.width+x)*ref.channels:]
+			var got, want [3]float64
+			for k := range 3 {
+				want[k] = float64(s[min(k, numColor-1)])
+			}
+			tol := jpegxlXYBTolerance
+			if float {
+				r, g, bl, a := f.FloatAt(x, y)
+				got = [3]float64{float64(r), float64(g), float64(bl)}
+				if alpha >= 0 && math.Float32bits(a) != math.Float32bits(s[alpha]) || alpha < 0 && a != 1 {
+					t.Fatalf("pixel (%d, %d): alpha %v, djxl %v", x, y, a, s[alpha])
+				}
+			} else {
+				v, bits := jpegxlSamples(t, px, x, y)
+				one := float64(int(1)<<bits - 1)
+				wantAlpha := int32(one)
+				if alpha >= 0 {
+					wantAlpha = jxlToInt(s[alpha], bits)
+				}
+				if v[3] != wantAlpha {
+					t.Fatalf("pixel (%d, %d): alpha %d, djxl %d", x, y, v[3], wantAlpha)
+				}
+				for k := range 3 {
+					got[k] = float64(v[k]) / one
+					want[k] = min(max(want[k], 0), 1)
+					if associated {
+						want[k] = min(want[k], float64(wantAlpha)/one)
+					}
+				}
+				tol += 0.5 / one
+			}
+			gl, gy := jxlDisplayLight(got, tf, lum, target)
+			wl, wy := jxlDisplayLight(want, tf, lum, target)
+			if gy <= 0 || wy <= 0 {
+				// The luminance of one of the pixels is at most 0.
+				if !(gy <= jxlXYBLightTolerance(0)) || !(wy <= jxlXYBLightTolerance(0)) {
+					t.Fatalf("pixel (%d, %d): %v, djxl %v, display light %v and %v of luminances %v and %v", x, y, got, want, gl, wl, gy, wy)
+				}
+				continue
+			}
+			var bright float64
+			for k := range 3 {
+				bright = max(bright, math.Abs(gl[k]), math.Abs(wl[k]))
+			}
+			for k := range 3 {
+				d := math.Abs(got[k] - want[k])
+				dl := math.Abs(gl[k] - wl[k])
+				if d != d || d > tol && !(dl <= jxlXYBLightTolerance(bright)) {
+					t.Fatalf("pixel (%d, %d), channel %d: %v, djxl %v, display light %v and %v", x, y, k, got, want, gl, wl)
+				}
+				if d > tol {
+					worstLinear = max(worstLinear, dl/jxlXYBLightTolerance(bright))
+				} else {
+					worstSignal = max(worstSignal, d)
+				}
+			}
+		}
+	}
+	t.Logf("largest difference from djxl %.3g in the signal, and elsewhere %.3g of the tolerance in display light", worstSignal, worstLinear)
+	return m
+}
+
+// jxlDisplayLight returns the display light of the signal e of transfer
+// function tf, in cd/m², for an image of intensity target target, as libjxl's
+// decoder converts it from, with the luminance of primaries of
+// luminances lum: through the PQ EOTF, or the inverse of the HLG OETF and
+// the HLG OOTF of ITU-R BT.2100, Tables 4 and 5, each applied to the
+// magnitude of a negative sample. For HLG, a pixel whose scene light has
+// a luminance of at most 0, which no display light gives, returns that
+// luminance and the scene light.
+func jxlDisplayLight(e [3]float64, tf jpegxl.Transfer, lum [3]float64, target float64) (light [3]float64, luminance float64) {
+	for k, v := range e {
+		a := math.Abs(v)
+		var l float64
+		switch {
+		case tf == jpegxl.TransferPQ:
+			p := math.Pow(a, 1/(2523.0/4096*128))
+			l = math.Pow(max(p-3424.0/4096, 0)/(2413.0/4096*32-2392.0/4096*32*p), 1/(2610.0/16384)) * 10000
+		case a <= 0.5:
+			l = a * a / 3
+		default:
+			const ha = 0.17883277
+			l = (math.Exp((a-(0.5-ha*math.Log(4*ha)))/ha) + 1 - 4*ha) / 12
+		}
+		light[k] = math.Copysign(l, v)
+	}
+	luminance = lum[0]*light[0] + lum[1]*light[1] + lum[2]*light[2]
+	if tf == jpegxl.TransferHLG {
+		gamma := 1.2 * math.Pow(1.111, math.Log2(target/1000))
+		if luminance <= 0 {
+			return light, luminance
+		}
+		k := target
+		if math.Abs(1/gamma-1) > 0.01 {
+			k *= math.Pow(luminance, gamma-1)
+		}
+		for i := range light {
+			light[i] *= k
+		}
+		luminance *= k
+	}
+	return light, luminance
+}
+
+// jxlXYBLightTolerance returns the difference from djxl allowed in the
+// display light of a sample, in cd/m², where the brightest channel of the
+// pixel is bright cd/m²: 10^-5 of it, and 0.003 cd/m², 10^-5 of the
+// 255 cd/m² of linear 1 in the XYB of libjxl, which the two decoders
+// compute in float32 in their own ways, as jxlLossyTolerance allows in
+// SDR images.
+func jxlXYBLightTolerance(bright float64) float64 {
+	return 1e-5*bright + 0.003
+}
+
+// jpegxlXYBTolerance is the difference from djxl allowed in a PQ or HLG
+// signal that jpegxl.DecodeHDR converts from XYB. libjxl approximates the inverse PQ EOTF by rational polynomials
+// that switch from one to the other at 10^-4 of the intensity target
+// rather than of 10000 cd/m², which leaves an error of up to 4 × 10^-4 in
+// the signal below an intensity target of 10000 cd/m².
+const jpegxlXYBTolerance = 5e-4
 
 // describeJPEGXLColor returns the lines that jxlinfo -v prints for the
 // colour encoding and tone mapping of an image whose HDRImage.Color is c,
@@ -211,9 +378,8 @@ func checkHDRIntegers(t *testing.T, data []byte, h *jxl.Headers, px image.Image,
 // image in 16 bits with the colour chunks of jxlColorCases, losslessly and
 // lossily, with cjxl, and checks what jpegxl.DecodeHDR returns: the
 // samples that djxl decodes, those of the PNG file for a lossless file,
-// the colour space that Color.Space names, the image that jpegxl.Decode
-// returns where it decodes the file, and an UnsupportedError for the XYB
-// images of PQ and HLG, which it does not convert yet.
+// the colour space that Color.Space names, and the image that
+// jpegxl.Decode returns where it decodes the file.
 func TestJPEGXLDecodeHDRColor(t *testing.T) {
 	spaces := map[string]struct {
 		p  jpegxl.Primaries
@@ -248,18 +414,15 @@ func TestJPEGXLDecodeHDRColor(t *testing.T) {
 						}
 						hdr := cc.name == "pq" || cc.name == "hlg"
 						lossy := opts[1] != "0"
-						if hdr && lossy {
-							want := jpegxl.UnsupportedError("XYB image of the " + map[string]string{"pq": "PQ", "hlg": "HLG"}[cc.name] + " transfer function")
-							if _, err := jpegxl.DecodeHDR(bytes.NewReader(data)); err != want {
-								t.Fatalf("jpegxl.DecodeHDR returned %v, want %v", err, want)
-							}
-							return
+						var m *jpegxl.HDRImage
+						switch {
+						case hdr && lossy:
+							m = checkJPEGXLDecodeXYBHDR(t, data, p.headers, spaces[cc.name].tf)
+						case lossy:
+							m = checkJPEGXLDecodeHDR(t, data, p.headers, jxlLossyTolerance)
+						default:
+							m = checkJPEGXLDecodeHDR(t, data, p.headers, 0)
 						}
-						tol := 0.0
-						if lossy {
-							tol = jxlLossyTolerance
-						}
-						m := checkJPEGXLDecodeHDR(t, data, p.headers, tol)
 						if !lossy {
 							for y := range b.Dy() {
 								for x := range b.Dx() {
@@ -293,6 +456,91 @@ func TestJPEGXLDecodeHDRColor(t *testing.T) {
 								t.Errorf("Linear: %v", err)
 							}
 						}
+					})
+				}
+			})
+		}
+	}
+}
+
+// TestJPEGXLDecodeHDRXYB encodes the corpus images lossily with cjxl in
+// the PQ and HLG transfer functions, which it codes in XYB, and checks
+// that jpegxl.DecodeHDR converts their colour as djxl does: from 16-bit
+// PNG files of the BT.2100 colour encodings, greyscale for the greyscale
+// images and with alpha for those that have it, and from PFM files of
+// 32-bit floating-point samples, which it returns unclamped, at the
+// intensity target that cjxl chooses and at others, of which HLG takes a
+// system gamma above and below 1. jpegxl.Decode must return an
+// UnsupportedError for them.
+func TestJPEGXLDecodeHDRXYB(t *testing.T) {
+	transfers := []struct {
+		name  string
+		tf    jpegxl.Transfer
+		cicp  uint8
+		space string
+	}{
+		{"pq", jpegxl.TransferPQ, 16, "RGB_D65_202_Rel_PeQ"},
+		{"hlg", jpegxl.TransferHLG, 18, "RGB_D65_202_Rel_HLG"},
+	}
+	for _, c := range imagetest.Corpus() {
+		if c.Image.Bounds().Dx() > 512 {
+			continue
+		}
+		for _, tr := range transfers {
+			t.Run(c.Name+"/"+tr.name, func(t *testing.T) {
+				t.Parallel()
+				src := c.Image
+				b := src.Bounds()
+				var px draw.Image = image.NewNRGBA64(image.Rect(0, 0, b.Dx(), b.Dy()))
+				if src.ColorModel() == color.GrayModel {
+					px = image.NewGray16(px.Bounds())
+				}
+				draw.Draw(px, px.Bounds(), src, b.Min, draw.Src)
+				var buf bytes.Buffer
+				hc := png.Color{CICP: &png.CICP{ColorPrimaries: 9, TransferFunction: tr.cicp, FullRange: true}}
+				if err := png.EncodeHDR(&buf, &png.HDRImage{Pixels: px, Color: hc}, nil); err != nil {
+					t.Fatal(err)
+				}
+				check := func(t *testing.T, data []byte, float bool) {
+					t.Helper()
+					p, err := parseJXL(data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !p.headers.Metadata.XYBEncoded {
+						t.Fatal("cjxl wrote an image that is not XYB encoded")
+					}
+					m := checkJPEGXLDecodeXYBHDR(t, data, p.headers, tr.tf)
+					if _, ok := m.Pixels.(*jpegxl.FloatImage); ok != float {
+						t.Errorf("jpegxl.DecodeHDR returned a %T", m.Pixels)
+					}
+					// A greyscale image codes no primaries, and Color.Space
+					// returns those of BT.709 for it.
+					wantP := jpegxl.BT2100
+					if p.headers.Metadata.Color.ColorSpace == jxl.Gray {
+						wantP = jpegxl.BT709
+					}
+					if pr, tf, err := m.Color.Space(); err != nil || pr != wantP || tf != tr.tf {
+						t.Errorf("Color.Space = %v, %v, %v, want %v and %v", pr, tf, err, wantP, tr.tf)
+					}
+					if _, err := jpegxl.Decode(bytes.NewReader(data)); err != jpegxl.UnsupportedError("PQ or HLG transfer function") {
+						t.Errorf("jpegxl.Decode returned %v", err)
+					}
+				}
+				t.Run("png", func(t *testing.T) {
+					check(t, cjxlEncode(t, t.TempDir(), buf.Bytes(), "-d", "1"), false)
+				})
+				file, _ := pfm(src)
+				for _, target := range []string{"", "255", "4000"} {
+					t.Run("pfm"+target, func(t *testing.T) {
+						dir := t.TempDir()
+						writeFile(t, dir, "in.pfm", file)
+						opts := []string{"--quiet", "-d", "1", "-x", "color_space=" + tr.space}
+						if target != "" {
+							opts = append(opts, "--intensity_target="+target)
+						}
+						cjxl.run(t, dir, append(opts, "in.pfm", "out.jxl")...)
+						check(t, readFile(t, filepath.Join(dir, "out.jxl")), true)
 					})
 				}
 			})

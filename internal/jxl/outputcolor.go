@@ -31,7 +31,10 @@ import "math"
 // inverse XYB transform gives linear sRGB; a matrix folded into it
 // converts that to the linear RGB of the primaries and white point of the
 // image, or to its luminance for a greyscale image, and the transfer
-// function of the image then encodes each channel.
+// function of the image then encodes each channel. Linear 1 is white at
+// the intensity target of the image, which PQ scales to the 10000 cd/m²
+// of its signal of 1, and for which HLG takes the display light back to
+// scene light before its OETF.
 
 // An xybOutput converts the X, Y and B of a frame to the samples of the
 // colour encoding of an image.
@@ -45,14 +48,16 @@ type xybOutput struct {
 	// encode applies the transfer function of the image to linear light,
 	// or is nil for a linear one.
 	encode func(float32) float32
+	// ootf, if not nil, is the inverse HLG OOTF that takes the display
+	// light of each pixel to scene light before encode.
+	ootf *hlgInverseOOTF
 }
 
 // CheckXYBOutput returns the UnsupportedError that Decode returns for the
 // colour encoding of the image of headers h, when the image is XYB
 // encoded and libjxl's decoder converts its colours to that encoding
-// only with a colour management system, as newXYBOutput describes, or
-// it is of the PQ or HLG transfer function; and nil otherwise, without
-// decoding a frame.
+// only with a colour management system, as newXYBOutput describes; and
+// nil otherwise, without decoding a frame.
 func CheckXYBOutput(h *Headers) error {
 	if !h.Metadata.XYBEncoded {
 		return nil
@@ -67,8 +72,7 @@ func CheckXYBOutput(h *Headers) error {
 // to only with a colour management system, or to linear sRGB instead
 // (CanOutputToColorEncoding in lib/jxl/dec_xyb.cc): an ICC profile, the
 // XYB or an unknown colour space, and greyscale of another white point
-// than D65. The PQ and HLG transfer functions, of HDR images, are
-// unsupported too.
+// than D65.
 func newXYBOutput(h *Headers) (*xybOutput, error) {
 	m := &h.Metadata
 	c := &m.Color
@@ -79,10 +83,6 @@ func newXYBOutput(h *Headers) (*xybOutput, error) {
 		return nil, UnsupportedError("XYB image of an XYB or unknown colour space")
 	case c.ColorSpace == Gray && c.WhitePoint != D65:
 		return nil, UnsupportedError("XYB greyscale image of another white point than D65")
-	case !c.HaveGamma && c.TransferFunction == PQ:
-		return nil, UnsupportedError("XYB image of the PQ transfer function")
-	case !c.HaveGamma && c.TransferFunction == HLG:
-		return nil, UnsupportedError("XYB image of the HLG transfer function")
 	}
 	o := &xybOutput{intensityTarget: m.ToneMapping.IntensityTarget}
 	if h.Transform.OpsinInverse != nil {
@@ -91,11 +91,13 @@ func newXYBOutput(h *Headers) (*xybOutput, error) {
 		o.inverse = defaultOpsinInverse
 	}
 	mat := mat3From32(o.inverse.Matrix)
+	// lum is the luminance of each primary of the image: that of linear
+	// sRGB for sRGB and for greyscale, whatever the primaries of the
+	// colour encoding, which a greyscale image does not use, and the Y
+	// of the matrix of the primaries to CIE XYZ, not adapted to D50,
+	// for other primaries.
+	lum := [3]float64{0.2126, 0.7152, 0.0722}
 	if c.ColorSpace == Gray {
-		// The luminance of linear sRGB in each channel, whatever the
-		// primaries of the colour encoding, which a greyscale image does
-		// not use.
-		lum := [3]float64{0.2126, 0.7152, 0.0722}
 		mat = mat3{lum, lum, lum}.mul(mat)
 	} else if c.Primaries != SRGBPrimaries || c.WhitePoint != D65 {
 		toImage, ok := srgbToPrimaries(c)
@@ -103,6 +105,8 @@ func newXYBOutput(h *Headers) (*xybOutput, error) {
 			return nil, UnsupportedError("primaries that do not convert from sRGB")
 		}
 		mat = toImage.mul(mat)
+		toXYZ, _ := primariesToXYZ(c.primaries(), c.whitePoint())
+		lum = toXYZ[1]
 	}
 	// Primaries of nearly collinear chromaticities convert to a matrix
 	// too large for float32, which would make every sample infinite or
@@ -126,6 +130,11 @@ func newXYBOutput(h *Headers) (*xybOutput, error) {
 		o.encode = encodeBT709
 	case c.TransferFunction == DCI:
 		o.encode = gammaEncoder(1 / 2.6)
+	case c.TransferFunction == PQ:
+		o.encode = pqEncoder(o.intensityTarget)
+	case c.TransferFunction == HLG:
+		o.ootf = newHLGInverseOOTF(lum, o.intensityTarget)
+		o.encode = encodeHLG
 	}
 	return o, nil
 }
@@ -136,6 +145,9 @@ func newXYBOutput(h *Headers) (*xybOutput, error) {
 // channels are equal.
 func (o *xybOutput) convert(p *[3]Plane) {
 	xybToLinear(p, &o.inverse, o.intensityTarget)
+	if o.ootf != nil {
+		o.ootf.apply(p)
+	}
 	if o.encode == nil {
 		return
 	}
@@ -186,6 +198,114 @@ func gammaEncoder(gamma float64) func(float32) float32 {
 			return 0
 		}
 		return float32(math.Pow(float64(v), gamma))
+	}
+}
+
+// The constants of the PQ EOTF, ITU-R BT.2100, Table 4.
+const (
+	pqM1 = 2610.0 / 16384
+	pqM2 = 2523.0 / 4096 * 128
+	pqC1 = 3424.0 / 4096
+	pqC2 = 2413.0 / 4096 * 32
+	pqC3 = 2392.0 / 4096 * 32
+	// pqPeak is the luminance, in cd/m², of a PQ signal of 1.
+	pqPeak = 10000.0
+)
+
+// pqEncoder returns the function that encodes linear light, of which 1 is
+// intensityTarget cd/m², as a PQ signal: the luminance divided by the
+// 10000 cd/m² of a signal of 1 and encoded by the inverse of the PQ EOTF
+// of ITU-R BT.2100, Table 4, as OpPq and TF_PQ::EncodedFromDisplay in
+// libjxl's lib/jxl/render_pipeline/stage_from_linear.cc and
+// lib/jxl/cms/transfer_functions-inl.h encode it. As there, the function
+// is odd and does not clamp: a negative value is encoded as its
+// magnitude is and keeps its sign, and light above 10000 cd/m² gives a
+// signal above 1, which only floating-point samples show, since integers
+// clamp it. libjxl approximates the powers by rational polynomials,
+// which this computes exactly.
+func pqEncoder(intensityTarget float32) func(float32) float32 {
+	scale := float64(intensityTarget) / pqPeak
+	return func(v float32) float32 {
+		y := math.Abs(float64(v)) * scale
+		p := math.Pow(y, pqM1)
+		return float32(math.Copysign(math.Pow((pqC1+pqC2*p)/(1+pqC3*p), pqM2), float64(v)))
+	}
+}
+
+// The constants of the HLG OETF, ITU-R BT.2100, Table 5.
+var (
+	hlgA = 0.17883277
+	hlgB = 1 - 4*hlgA
+	hlgC = 0.5 - hlgA*math.Log(4*hlgA)
+)
+
+// encodeHLG applies the HLG OETF of ITU-R BT.2100, Table 5, to scene
+// light v, as TF_HLG::EncodedFromDisplay in libjxl's
+// lib/jxl/cms/transfer_functions-inl.h applies it: the function is odd,
+// and scene light above 1 gives a signal above 1, which only
+// floating-point samples show. libjxl approximates the logarithm, which
+// this computes exactly.
+func encodeHLG(v float32) float32 {
+	e := math.Abs(float64(v))
+	if e <= 1.0/12 {
+		return float32(math.Copysign(math.Sqrt(3*e), float64(v)))
+	}
+	return float32(math.Copysign(hlgA*math.Log(12*e-hlgB)+hlgC, float64(v)))
+}
+
+// An hlgInverseOOTF takes display light to the scene light of the HLG
+// OETF by the inverse of the HLG OOTF of ITU-R BT.2100, Table 5, note
+// 5i, for a display whose nominal peak luminance is the intensity target
+// of the image, 1 in linear light: each channel of a pixel is multiplied
+// by Y^((1 − γ) / γ), where Y is the luminance of the pixel (OpHlg in
+// libjxl's lib/jxl/render_pipeline/stage_from_linear.cc, and
+// HlgOOTF::ToSceneLight in lib/jxl/cms/tone_mapping-inl.h).
+type hlgInverseOOTF struct {
+	// lum holds the luminance of each primary.
+	lum [3]float32
+	// exponent is (1 − γ) / γ.
+	exponent float64
+}
+
+// hlgMaxRatio bounds the ratio by which hlgInverseOOTF multiplies a pixel,
+// as libjxl bounds it.
+const hlgMaxRatio = 1e9
+
+// newHLGInverseOOTF returns the inverse HLG OOTF for primaries of the
+// luminances lum and a display of the nominal peak luminance peak, in
+// cd/m², or nil if it changes no pixel. The system gamma is that of the
+// extended formula of ITU-R BT.2100, Table 5, note 5f,
+// 1.2 × 1.111^log2(peak / 1000), which libjxl uses at every peak, where
+// the note gives 1.2 + 0.42 log10(peak / 1000) from 400 to 2000 cd/m²; the
+// two are equal at 1000 cd/m². As in libjxl, a gamma within 1% of 1,
+// of an exponent of at most 0.01 in magnitude, is not applied.
+func newHLGInverseOOTF(lum [3]float64, peak float32) *hlgInverseOOTF {
+	gamma := 1.2 * math.Pow(1.111, math.Log2(float64(peak)/1000))
+	exponent := 1/gamma - 1
+	if math.Abs(exponent) <= 0.01 {
+		return nil
+	}
+	return &hlgInverseOOTF{
+		lum:      [3]float32{float32(lum[0]), float32(lum[1]), float32(lum[2])},
+		exponent: exponent,
+	}
+}
+
+// apply takes the display light of p, in place, to scene light. The ratio
+// of a pixel is bounded by hlgMaxRatio. A pixel of a luminance of at
+// most 0, for which the formula is undefined and which only the ringing
+// of lossy coding gives, is taken to black.
+func (o *hlgInverseOOTF) apply(p *[3]Plane) {
+	r, g, b := p[0].Pix, p[1].Pix, p[2].Pix
+	for i := range r {
+		y := o.lum[0]*r[i] + o.lum[1]*g[i] + o.lum[2]*b[i]
+		var k float32
+		if y > 0 {
+			k = float32(min(math.Pow(float64(y), o.exponent), hlgMaxRatio))
+		}
+		r[i] *= k
+		g[i] *= k
+		b[i] *= k
 	}
 }
 

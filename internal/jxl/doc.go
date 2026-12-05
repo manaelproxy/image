@@ -605,11 +605,24 @@
 //     Bradford adaptation (PrimariesToXYZ and AdaptToXYZD50 in
 //     lib/jxl/cms/jxl_cms_internal.h), or, for greyscale, to the
 //     luminance of linear sRGB; and then by the transfer function of the
-//     image, sRGB, BT.709, DCI, a gamma, or linear, with the handling of
-//     values near and below 0 of libjxl's FromLinearStage in
-//     lib/jxl/render_pipeline/stage_from_linear.cc. libjxl approximates
-//     the power of sRGB by a rational polynomial, which the package
-//     computes exactly. A YCbCr image is converted to
+//     image, sRGB, BT.709, DCI, a gamma, linear, PQ or HLG, with the
+//     handling of values near and below 0 and above 1 of libjxl's
+//     FromLinearStage in lib/jxl/render_pipeline/stage_from_linear.cc.
+//     For PQ, linear 1 is the intensity target, scaled to the 10000 cd/m²
+//     of a PQ signal of 1 and encoded by the inverse of the PQ EOTF of
+//     ITU-R BT.2100, Table 4; for HLG, display light is taken to scene
+//     light by the inverse of the HLG OOTF of BT.2100, Table 5, for a
+//     display whose nominal peak luminance is the intensity target, with
+//     the system gamma of the extended formula of its note 5f, and
+//     encoded by the HLG OETF. A pixel whose luminance is at most 0, for
+//     which the inverse OOTF is undefined, is taken to black; libjxl
+//     takes it close to black at a system gamma above 1, of an intensity
+//     target above about 300 cd/m², and multiplies it by a meaningless
+//     ratio below, which the package does not reproduce. libjxl
+//     approximates the powers and logarithms of sRGB, PQ and HLG by
+//     rational polynomials, which the package computes exactly; its PQ
+//     polynomials differ from the function by up to 4 × 10^-4 in the
+//     signal below an intensity target of 10000 cd/m². A YCbCr image is converted to
 //     RGB as JFIF converts it. A greyscale image takes the first of the
 //     three channels.
 //   - An extra channel coded at a lower resolution is upsampled by 2, 4 or
@@ -667,8 +680,7 @@
 // whose colour libjxl's decoder converts only with a colour management
 // system, which the package does not have: one of an ICC profile, of
 // greyscale of another white point than D65, or of primaries that do not
-// convert from sRGB; and for one of the PQ or HLG transfer function, whose
-// conversion depends on the luminance of the display.
+// convert from sRGB.
 //
 // Decode takes untrusted input, and returns the errors of ParseFrame,
 // FrameScan, DecodeModular, DecodeLF and DecodeHF. What it allocates and the work it

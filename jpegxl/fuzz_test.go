@@ -206,7 +206,7 @@ func FuzzDecodeHDR(f *testing.F) {
 	for _, s := range fuzzSeeds(f) {
 		f.Add(s)
 	}
-	for _, name := range []string{"hdr-pq-lossless.jxl", "hdr-hlg-lossless.jxl", "hdr-float-lossless.jxl", "hdr-float-lossy.jxl", "hdr-int24.jxl", "hdr-pq-lossy.jxl"} {
+	for _, name := range []string{"hdr-pq-lossless.jxl", "hdr-hlg-lossless.jxl", "hdr-float-lossless.jxl", "hdr-float-lossy.jxl", "hdr-int24.jxl", "hdr-pq-lossy.jxl", "hdr-hlg-lossy.jxl"} {
 		f.Add(readFixture(f, name))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {

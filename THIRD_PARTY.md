@@ -195,7 +195,7 @@ The licences of FFmpeg, zlib, libavif and aom apply to their source code, which 
 
 ## `internal/jxl/testdata/*.jxl`, `jpeg-cfl.jpg`
 
-Eighteen small JPEG XL files written by an encoder independent of this repository, and a JPEG file that its decoder wrote, so that `internal/jxlcontainer` and `internal/jxl` are tested by `go test` on files they did not write, and their truncated and corrupted copies are checked as malformed input.
+Nineteen small JPEG XL files written by an encoder independent of this repository, and a JPEG file that its decoder wrote, so that `internal/jxlcontainer` and `internal/jxl` are tested by `go test` on files they did not write, and their truncated and corrupted copies are checked as malformed input.
 
 Their pixels come from the generated corpus of `internal/imagetest`. These images of it are written with `image/png` exactly as `writeInputPNG` in `internal/interop` writes them:
 
@@ -208,6 +208,7 @@ The other inputs are written in these ways:
 
 - `gradient-gray-vertical`, written by `image/png` as the 8-bit greyscale image it is: SHA-256 `be99ac75a4c8d37d4bfa984cd006440fea5e747ad2183d77fa55aab2daf47ffc`
 - `pq-17x13.png`, `odd-17x13` as 16-bit RGB written by `png.EncodeHDR` with the `cICP` chunk of BT.2100 PQ, full range: SHA-256 `daf76b7a68a93a30884854aada36bf5a21b92fd01ccc2ac1a2384d3d836ec18b`
+- `hlg-17x13.png`, the same with the `cICP` chunk of BT.2100 HLG: SHA-256 `0b6890959f81b408b1fd40a2330dbe17841680d8be83171a4ac3fa027c65c2a5`
 - `odd-17x13.ppm`, `odd-17x13` as a binary PPM file of 8-bit samples, which `cjxl` takes an ICC profile for: SHA-256 `7e56ff9615c11379908f3e44b1b89dfaf6e5184df3f4730f2a9f90e1753e6343`
 
 The ICC profile that `cjxl` takes for `odd-17x13.ppm`, `pq.icc`, is the one that `djxl --icc_out` writes for `pq.jxl` (SHA-256 `745265d126b3bbfdb6a0e481936d5e51752d4bfed11387b83536bcba9ce1884a`).
@@ -227,6 +228,7 @@ The JPEG XL files were encoded by the pinned `cjxl` 0.13.0 that `scripts/install
 | `metadata.jxl`               | `cjxl -d 1 --compress_boxes=0 -x exif=exif.bin -x xmp=xmp.xml -x jumbf=jumbf.bin odd-17x13.png`        | `04430c5951138e3d5f6fbb1f4a97fc30d6dbec0c39b75c2c7cb5b73c68580689` |
 | `level10-brob.jxl`           | `cjxl -d 0 --codestream_level=10 -x xmp=xmp.xml odd-17x13.png`                                         | `3294a24c008f1960d79dc7412b82cbede3525c4de94f070cd1fce5696759930b` |
 | `pq.jxl`                     | `cjxl -d 1 pq-17x13.png`                                                                               | `851daabfb221d8de6cec6cb199efd662ed3307ed91cbf2d7b560ba7c13a07a19` |
+| `hlg.jxl`                    | `cjxl -d 1 hlg-17x13.png`                                                                              | `ee83283ed9a782b451bc4be3d007e38a1df533a9991b84a82e51c504664467ff` |
 | `upsampled.jxl`              | `cjxl -d 1 --resampling=2 alpha-ramp.png`                                                              | `0b705c9282c059d39cc810cb2782828a086001f15024e75153b667b3a36d14a9` |
 | `groups.jxl`                 | `cjxl -d 1 -m 1 -g 0 odd-129x67.png`                                                                   | `1ad7bf0e159727ad1dd40286b93bee95da19104dc012082058c4c10ba05f1019` |
 | `progressive.jxl`            | `cjxl -d 1 -p odd-17x13.png`                                                                           | `9db77aa99b42306d2969189b03b48aefd67915e6bf67ff80e50db8b2bebb7e38` |
@@ -247,12 +249,12 @@ The licences of libjxl and of the libraries it links, such as Brotli, apply to t
 
 ## `jpegxl/testdata/*.jxl`
 
-Six small JPEG XL files of high bit depth and HDR images written by an encoder independent of this repository, so that `jpegxl.DecodeHDR` is tested by `go test` on files it did not write, of the PQ and HLG transfer functions, of 32-bit floating-point samples, lossless and lossy, and of 24-bit integers, and their truncated and corrupted copies are checked as malformed input.
+Seven small JPEG XL files of high bit depth and HDR images written by an encoder independent of this repository, so that `jpegxl.DecodeHDR` is tested by `go test` on files it did not write, of the PQ and HLG transfer functions, of 32-bit floating-point samples, lossless and lossy, and of 24-bit integers, and their truncated and corrupted copies are checked as malformed input.
 
 Their pixels are those of `odd-17x13` of the generated corpus, written in these ways:
 
 - `pq-17x13.png`, the input of `pq.jxl` under `internal/jxl/testdata/*.jxl` above: SHA-256 `daf76b7a68a93a30884854aada36bf5a21b92fd01ccc2ac1a2384d3d836ec18b`
-- `hlg-17x13.png`, `odd-17x13` as 16-bit RGB written by `png.EncodeHDR` with the `cICP` chunk of BT.2100 HLG, full range: SHA-256 `0b6890959f81b408b1fd40a2330dbe17841680d8be83171a4ac3fa027c65c2a5`
+- `hlg-17x13.png`, the input of `hlg.jxl` under `internal/jxl/testdata/*.jxl` above: SHA-256 `0b6890959f81b408b1fd40a2330dbe17841680d8be83171a4ac3fa027c65c2a5`
 - `float-17x13.pfm`, a PFM file of little-endian 32-bit floating-point RGB whose samples are those of `odd-17x13`, each 8-bit sample v as `float32(v) / 255 * 4`, so that most lie above 1: SHA-256 `f607137e5f1aa2d29e2c0beb18cc45cad307baed64c97e6c6cbf322756cd4ed5`
 
 The JPEG XL files were encoded by the pinned `cjxl` 0.13.0 that `scripts/install-reference-codecs.sh` installs, and are kept unmodified. Each command also had `--quiet` and ended with the output file:
@@ -262,6 +264,7 @@ The JPEG XL files were encoded by the pinned `cjxl` 0.13.0 that `scripts/install
 | `hdr-pq-lossless.jxl`    | `cjxl -d 0 pq-17x13.png`                                    | `06ca03d242874bc675ab6fee645bb399e7193cda68845e24e081506f4abfbf0e` |
 | `hdr-pq-lossy.jxl`       | `cjxl -d 1 pq-17x13.png`, the same file as `pq.jxl` above   | `851daabfb221d8de6cec6cb199efd662ed3307ed91cbf2d7b560ba7c13a07a19` |
 | `hdr-hlg-lossless.jxl`   | `cjxl -d 0 hlg-17x13.png`                                   | `b22a11504dd409c0a60c9ca116f87a89ed7d3ddf994202aecd1bffffdb4f29cf` |
+| `hdr-hlg-lossy.jxl`      | `cjxl -d 1 hlg-17x13.png`, the same file as `hlg.jxl` above | `ee83283ed9a782b451bc4be3d007e38a1df533a9991b84a82e51c504664467ff` |
 | `hdr-float-lossless.jxl` | `cjxl -d 0 float-17x13.pfm`                                 | `585016ba879e9a0d9b0901a7eb1d81b0f72f6f1e473e6182c4c8744c80f7c09f` |
 | `hdr-float-lossy.jxl`    | `cjxl -d 1 float-17x13.pfm`                                 | `639a61d72dff001b2b060393c557a44e603084bc1460c47afe9f3091e0d5ad69` |
 | `hdr-int24.jxl`          | `cjxl -d 0 --override_bitdepth=24 float-17x13.pfm`          | `b2df3878e6172cdcc3b3214e0e7bbb7cb2d388df6266d98329459c3f0dc80b83` |
