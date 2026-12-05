@@ -22,7 +22,12 @@
 
 package jxl
 
-import "slices"
+import (
+	"io"
+	"slices"
+
+	"manael.org/x/image/internal/jpegdata"
+)
 
 // EncodeVarDCT returns a bare codestream of an 8-bit sRGB image whose
 // linear R, G and B, with 1 the white of an intensity target of 255, are
@@ -48,4 +53,13 @@ func EncodeVarDCT(rgb *[3]Plane, globalScale, quantLF uint32, quant int32) ([]by
 		},
 	}
 	return encodeXYBImage(h, &lin, nil, quantizer{globalScale: globalScale, quantLF: quantLF}, quant)
+}
+
+// RecompressJPEGDefaultCorrelation writes to w what RecompressJPEG writes
+// of j, but with the default colour correlation in LfGlobal in place of
+// the one written out, so that internal/interop can check against the
+// reference decoder a VarDCT frame without XYB that predicts B from Y by
+// default. It is built only with the interop build tag.
+func RecompressJPEGDefaultCorrelation(w io.Writer, j *jpegdata.JPEG) error {
+	return recompressJPEG(w, j, true)
 }

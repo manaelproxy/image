@@ -286,7 +286,10 @@ func jpegChromaSubsampling(j *jpegdata.JPEG, ct ColorTransform, comps [3]int) (C
 // data and the Exif and XMP of the file. It returns an UnsupportedError
 // for a file that JPEG XL cannot recompress, and an error for a JPEG
 // that does not describe a file, which jpegdata.Decode does not return.
-func encodeJPEG(j *jpegdata.JPEG) ([]byte, int, []jxlcontainer.Box, error) {
+// The colour correlation of the frame is written out; defaultCorrelation,
+// which only the interop tests set, codes its default instead, which
+// predicts B from Y.
+func encodeJPEG(j *jpegdata.JPEG, defaultCorrelation bool) ([]byte, int, []jxlcontainer.Box, error) {
 	if n := len(j.Components); n != 1 && n != 3 {
 		return nil, 0, nil, UnsupportedError(fmt.Sprintf("JPEG file of %d components", n))
 	}
@@ -403,7 +406,7 @@ func encodeJPEG(j *jpegdata.JPEG) ([]byte, int, []jxlcontainer.Box, error) {
 	w.pad()
 
 	bc := jpegBlockContexts(len(j.Components) == 1)
-	lf := jpegLFSections(j, &d, cs, ct, comps, &tables, &bc)
+	lf := jpegLFSections(j, &d, cs, ct, comps, &tables, &bc, defaultCorrelation)
 	groups := jpegHFGroups(j, &d, cs, comps)
 	hf, err := encodeHF(groups, &d, cs, &bc, raw)
 	if err != nil {
@@ -464,7 +467,7 @@ func jpegQuantTables(j *jpegdata.JPEG, comps [3]int) ([3][64]uint16, error) {
 // factors of 0. The DC coefficients of RGB are offset by 1024 divided
 // by their step, which the decoder of a frame without YCbCr takes away
 // (ComputeJPEGTranscodingData).
-func jpegLFSections(j *jpegdata.JPEG, d *FrameDimensions, cs ChromaSubsampling, ct ColorTransform, comps [3]int, tables *[3][64]uint16, bc *blockContextMap) []*bitWriter {
+func jpegLFSections(j *jpegdata.JPEG, d *FrameDimensions, cs ChromaSubsampling, ct ColorTransform, comps [3]int, tables *[3][64]uint16, bc *blockContextMap, defaultCorrelation bool) []*bitWriter {
 	global := new(bitWriter)
 	// The dequantisation factors of the LF image, the steps of the DC
 	// coefficients in samples from 0 to 1, in binary16 with the bits
@@ -483,13 +486,16 @@ func jpegLFSections(j *jpegdata.JPEG, d *FrameDimensions, cs ChromaSubsampling, 
 	// out: libjxl's decoder takes the default to predict B from Y in any
 	// frame (ColorCorrelationMap::Create in lib/jxl/passes_state.cc), and
 	// rejects such a frame as the recompression of a JPEG file
-	// (ColorCorrelation::IsJPEGCompatible).
-	global.bool(false)
-	global.u32(colorFactorDist, defaultColorFactor)
-	global.u(16, 0) // base correlation of X, 0 in binary16
-	global.u(16, 0) // base correlation of B
-	global.u(8, 128)
-	global.u(8, 128)
+	// (ColorCorrelation::IsJPEGCompatible). The default is coded instead
+	// if defaultCorrelation is true.
+	global.bool(defaultCorrelation)
+	if !defaultCorrelation {
+		global.u32(colorFactorDist, defaultColorFactor)
+		global.u(16, 0) // base correlation of X, 0 in binary16
+		global.u(16, 0) // base correlation of B
+		global.u(8, 128)
+		global.u(8, 128)
+	}
 	extra, _ := encodeExtraChannels(nil, d, 8)
 	global.append(extra)
 

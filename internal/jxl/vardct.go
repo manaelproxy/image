@@ -230,12 +230,11 @@ func (c *colorCorrelation) ratios(x, b int32) (float32, float32) {
 	return c.baseX + float32(float32(x)*scale), c.baseB + float32(float32(b)*scale)
 }
 
-// readVarDCT reads the fields of LfGlobal of a VarDCT frame, which an XYB
-// frame has if xyb is true, after the dequantisation factors of the LF
-// image (DecodeGlobalDCInfo in libjxl's lib/jxl/dec_frame.cc): the
-// quantiser, the block context map and the colour correlation of the
-// LF image.
-func (g *lfGlobal) readVarDCT(r *bitReader, xyb bool) {
+// readVarDCT reads the fields of LfGlobal of a VarDCT frame after the
+// dequantisation factors of the LF image (DecodeGlobalDCInfo in libjxl's
+// lib/jxl/dec_frame.cc): the quantiser, the block context map and the
+// colour correlation of the LF image.
+func (g *lfGlobal) readVarDCT(r *bitReader) {
 	// QuantizerParams, whose fields are at least 1.
 	g.quant = quantizer{globalScale: r.u32(globalScaleDist), quantLF: r.u32(quantLFDist)}
 
@@ -279,12 +278,13 @@ func (g *lfGlobal) readVarDCT(r *bitReader, xyb bool) {
 	// in lib/jxl/chroma_from_luma.cc): an all_default bit, or the colour
 	// factor, the base correlations of X and B, each at most 4 in
 	// magnitude, and the factors of the LF image, a byte each, biased by
-	// 128. B is predicted from Y by default only in an XYB frame
-	// (ColorCorrelationMap::Create).
-	g.cfl = colorCorrelation{colorFactor: defaultColorFactor}
-	if xyb {
-		g.cfl.baseB = 1
-	}
+	// 128. B is predicted from Y by default in every frame, XYB or not:
+	// libjxl's decoder creates the map of the colour correlation with
+	// its default for XYB (InitializePassesSharedState in
+	// lib/jxl/passes_state.cc and ColorCorrelationMap::Create), and only
+	// its encoder of JPEG files, which writes the colour correlation
+	// out, asks for none.
+	g.cfl = colorCorrelation{colorFactor: defaultColorFactor, baseB: 1}
 	if r.bool() {
 		g.cfl.allDefault = true
 		return
