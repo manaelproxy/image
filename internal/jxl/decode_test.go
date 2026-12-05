@@ -107,10 +107,38 @@ func TestDecodeLossyFixtures(t *testing.T) {
 	}
 }
 
+// TestDecodeFloatFixtures decodes every fixture with DecodeFloat, which
+// must return the samples that Decode returns before it rounds them, as
+// checkFloatImage checks, or the error that Decode returns.
+func TestDecodeFloatFixtures(t *testing.T) {
+	codestreams, high := fixtureCodestreams(t)
+	for i, cs := range codestreams {
+		t.Run(fixtures[i].name, func(t *testing.T) {
+			level := 5
+			if high[i] {
+				level = 10
+			}
+			h, err := ParseHeaders(cs, level)
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := Decode(cs, h, level)
+			fimg, ferr := DecodeFloat(cs, h, level)
+			switch {
+			case ferr != err:
+				t.Fatalf("DecodeFloat returned %v, Decode %v", ferr, err)
+			case err != nil:
+				t.Skip(err)
+			}
+			checkFloatImage(t, img, fimg, h)
+		})
+	}
+}
+
 // TestDecodeReconstructColor checks that Decode returns, for an XYB
 // VarDCT frame in sRGB, the linear sRGB that ReconstructColor
 // reconstructs, encoded by the transfer function of sRGB and rounded to
-// the bit depth.
+// the bit depth, and DecodeFloat the same, not rounded.
 func TestDecodeReconstructColor(t *testing.T) {
 	for _, name := range []string{"lossy.jxl", "metadata.jxl"} {
 		t.Run(name, func(t *testing.T) {
@@ -135,11 +163,19 @@ func TestDecodeReconstructColor(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			fimg, err := DecodeFloat(p.codestream, p.headers, p.z.Level())
+			if err != nil {
+				t.Fatal(err)
+			}
 			hi := float32(uint32(1)<<p.headers.Metadata.BitDepth.BitsPerSample - 1)
 			for c, s := range img.Channels {
 				for i, v := range s.Int {
-					if want := toInt(encodeSRGB(linear[c].Pix[i]), hi); v != want {
+					f := encodeSRGB(linear[c].Pix[i])
+					if want := toInt(f, hi); v != want {
 						t.Fatalf("channel %d, sample %d: %d, want %d", c, i, v, want)
+					}
+					if got := fimg.Channels[c].Float[i]; got != f {
+						t.Fatalf("DecodeFloat: channel %d, sample %d: %v, want %v", c, i, got, f)
 					}
 				}
 			}

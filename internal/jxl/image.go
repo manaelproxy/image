@@ -36,10 +36,11 @@ type Image struct {
 	Channels []Samples
 }
 
-// Samples are the samples of a channel of an Image, row by row. A channel
-// of integers of at most 16 bits has its samples in Int, from 0 to
-// 2^bits − 1, and Float is nil. Any other channel has them in Float, and
-// Int is nil: integers of more bits divided by 2^bits − 1, and
+// Samples are the samples of a channel of an Image, row by row. In an
+// Image of Decode, a channel of integers of at most 16 bits has its
+// samples in Int, from 0 to 2^bits − 1, and Float is nil. Any other
+// channel, and every channel of an Image of DecodeFloat, has them in
+// Float, and Int is nil: integers divided by 2^bits − 1, and
 // floating-point samples converted to binary32 (Sneyers et al. 2025,
 // Section 4.1.4).
 type Samples struct {
@@ -314,6 +315,9 @@ type renderer struct {
 	// restoration filters have applied to them, or is nil when the frame
 	// has none.
 	filtered []Plane
+	// float reports whether every channel is returned in floating point,
+	// as DecodeFloat returns them.
+	float bool
 }
 
 // render returns the image that the channels chans of frame fr decode
@@ -331,6 +335,7 @@ func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool
 		numColor: len(chans) - len(m.ExtraChannels),
 		width:    int(fr.Dimensions.UpsampledWidth),
 		height:   int(fr.Dimensions.UpsampledHeight),
+		float:    c.float,
 	}
 	width, height := int(h.Size.Width), int(h.Size.Height)
 	blend := needsBlending(r.f)
@@ -359,7 +364,7 @@ func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool
 	if blend {
 		out := c.blend(r)
 		for ch := range out {
-			img.Channels[ch] = fromFloat(out[ch], r.bitDepth(ch))
+			img.Channels[ch] = r.output(out[ch], r.bitDepth(ch))
 			out[ch] = nil
 		}
 		return img, nil
@@ -367,12 +372,12 @@ func (c *compositor) render(fr *Frame, chans []Channel, color []Plane, save bool
 	for ch := range chans {
 		bd := r.bitDepth(ch)
 		if ch < len(r.filtered) {
-			img.Channels[ch] = fromFloat(r.filtered[ch].Pix, bd)
+			img.Channels[ch] = r.output(r.filtered[ch].Pix, bd)
 			r.filtered[ch].Pix = nil
 		} else if r.upsampling(ch) == 1 {
 			img.Channels[ch] = r.samples(ch)
 		} else {
-			img.Channels[ch] = fromFloat(r.plane(ch, 0, 0, r.width, r.height), bd)
+			img.Channels[ch] = r.output(r.plane(ch, 0, 0, r.width, r.height), bd)
 		}
 		chans[ch].Pix = nil
 	}
@@ -428,11 +433,14 @@ func (r *renderer) upsampling(c int) int {
 	return int(r.f.ExtraChannelUpsampling[c-r.numColor])
 }
 
-// samples returns the samples of channel c, which is not upsampled.
+// samples returns the samples of channel c, which is not upsampled: in
+// floating point as toFloat converts them, unless the channel holds
+// integers of at most 16 bits and r.float is not set, which are clamped
+// to the range of the bit depth.
 func (r *renderer) samples(c int) Samples {
 	bd := r.bitDepth(c)
 	pix := r.chans[c].Pix
-	if !bd.FloatingPoint && bd.BitsPerSample <= 16 {
+	if !r.float && !bd.FloatingPoint && bd.BitsPerSample <= 16 {
 		hi := int32(1)<<bd.BitsPerSample - 1
 		s := make([]uint16, len(pix))
 		for i, v := range pix {
@@ -510,6 +518,17 @@ func customFloat(v, bits, expBits uint32) float32 {
 	}
 	exp += 127 - (1<<(expBits-1) - 1)
 	return math.Float32frombits(sign | uint32(exp)<<23 | mant)
+}
+
+// output returns the samples of a channel of bit depth bd of the last
+// frame from the floating-point samples pix that it decodes to: pix as
+// they are if r.float is set, as libjxl's decoder returns floating-point
+// output, and otherwise those that fromFloat returns.
+func (r *renderer) output(pix []float32, bd BitDepth) Samples {
+	if r.float {
+		return Samples{Float: pix}
+	}
+	return fromFloat(pix, bd)
 }
 
 // fromFloat returns the samples of a channel of bit depth bd from

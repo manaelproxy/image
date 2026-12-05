@@ -37,6 +37,7 @@ import (
 
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jxl"
+	"manael.org/x/image/internal/jxlcontainer"
 	"manael.org/x/image/jpegxl"
 	"manael.org/x/image/png"
 )
@@ -489,6 +490,67 @@ func TestJPEGXLDecodeHDRDeep(t *testing.T) {
 					}
 					if _, err := jpegxl.Decode(bytes.NewReader(data)); err == nil {
 						t.Error("jpegxl.Decode returned no error")
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestJPEGXLDecodeHDRLossyFloatAlpha codes the corpus images of at most
+// 512 pixels across, each with an alpha channel, with
+// jxl.EncodeLossyImageCodestream, as 8-bit colour coded lossily and 8-bit
+// alpha coded losslessly, and rewrites the headers with
+// jxl.RewriteHeaders so that the alpha channel holds binary16 or binary32
+// samples, the bits of its 8-bit samples. Neither cjxl nor any other
+// libjxl tool writes integer colour beside floating-point alpha: cjxl
+// writes 8-bit alpha when it encodes such a file again. jpegxl.DecodeHDR
+// must return a *jpegxl.FloatImage of the samples that djxl decodes, the
+// colour within jxlLossyTolerance, much less than the half step of
+// 8 bits that rounding it would cost, and the alpha exactly.
+func TestJPEGXLDecodeHDRLossyFloatAlpha(t *testing.T) {
+	for _, c := range imagetest.Corpus() {
+		b := c.Image.Bounds()
+		if b.Dx() > 512 {
+			continue
+		}
+		t.Run(c.Name, func(t *testing.T) {
+			t.Parallel()
+			m := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+			draw.Draw(m, m.Bounds(), c.Image, b.Min, draw.Src)
+			for i := 3; i < len(m.Pix); i += 4 {
+				m.Pix[i] = uint8(i/4*7 + 1)
+			}
+			cs, level, err := jxl.EncodeLossyImageCodestream(m, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, bd := range []jxl.BitDepth{
+				{FloatingPoint: true, BitsPerSample: 16, ExponentBits: 5},
+				{FloatingPoint: true, BitsPerSample: 32, ExponentBits: 8},
+			} {
+				t.Run(fmt.Sprint(bd.BitsPerSample), func(t *testing.T) {
+					data, err := jxl.RewriteHeaders(cs, level, func(h *jxl.Headers) {
+						h.Metadata.ExtraChannels[0].BitDepth = bd
+						h.Metadata.Modular16BitBuffers = false
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if level != 5 {
+						var buf bytes.Buffer
+						if err := jxlcontainer.Write(&buf, data, &jxlcontainer.WriteOptions{Level: level}); err != nil {
+							t.Fatal(err)
+						}
+						data = buf.Bytes()
+					}
+					p, err := parseJXL(data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					hdr := checkJPEGXLDecodeHDR(t, data, p.headers, jxlLossyTolerance)
+					if _, ok := hdr.Pixels.(*jpegxl.FloatImage); !ok {
+						t.Fatalf("jpegxl.DecodeHDR returned a %T", hdr.Pixels)
 					}
 				})
 			}

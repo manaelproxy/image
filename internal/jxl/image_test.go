@@ -67,6 +67,38 @@ func checkImage(t testing.TB, img *Image, h *Headers) {
 	}
 }
 
+// checkFloatImage checks that fimg, which DecodeFloat decoded from a
+// codestream of headers h, has every channel in floating point, and that
+// it is img, which Decode decoded from the codestream, before Decode
+// rounds the channels of integers of at most 16 bits: fromFloat converts
+// each of them to the samples of img, and the other channels are those
+// of img, bit for bit.
+func checkFloatImage(t testing.TB, img, fimg *Image, h *Headers) {
+	t.Helper()
+	if fimg.Width != img.Width || fimg.Height != img.Height || len(fimg.Channels) != len(img.Channels) {
+		t.Fatalf("DecodeFloat decoded %d×%d with %d channels, Decode %d×%d with %d", fimg.Width, fimg.Height, len(fimg.Channels), img.Width, img.Height, len(img.Channels))
+	}
+	m := &h.Metadata
+	numColor := len(img.Channels) - len(m.ExtraChannels)
+	for c, s := range fimg.Channels {
+		if len(s.Float) != img.Width*img.Height || s.Int != nil {
+			t.Fatalf("DecodeFloat: channel %d of %d integer and %d floating-point samples", c, len(s.Int), len(s.Float))
+		}
+		bd := m.BitDepth
+		if c >= numColor {
+			bd = m.ExtraChannels[c-numColor].BitDepth
+		}
+		want := img.Channels[c]
+		if want.Int != nil {
+			if got := fromFloat(s.Float, bd).Int; !slices.Equal(got, want.Int) {
+				t.Fatalf("channel %d of DecodeFloat does not round to that of Decode", c)
+			}
+		} else if !slices.EqualFunc(s.Float, want.Float, func(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }) {
+			t.Fatalf("channel %d of DecodeFloat differs from that of Decode", c)
+		}
+	}
+}
+
 func TestCustomFloat(t *testing.T) {
 	for _, tt := range []struct {
 		v, bits, exp uint32
@@ -171,13 +203,18 @@ func decodeFrame(t *testing.T, h *Headers, f *FrameHeader, chans ...[]int32) (*I
 
 // decodeLayers decodes the codestream of headers h and the frames of ls,
 // which layers writes, and checks the image it returns, if it returns
-// one.
+// one, and that DecodeFloat decodes it as checkFloatImage checks.
 func decodeLayers(t *testing.T, h *Headers, ls ...testLayer) (*Image, error) {
 	t.Helper()
 	in, parsed := layers(t, h, ls...)
 	img, err := Decode(in, parsed, 5)
+	fimg, ferr := DecodeFloat(in, parsed, 5)
+	if ferr != err {
+		t.Fatalf("DecodeFloat returned %v, Decode %v", ferr, err)
+	}
 	if err == nil {
 		checkImage(t, img, parsed)
+		checkFloatImage(t, img, fimg, parsed)
 	}
 	return img, err
 }
@@ -222,6 +259,22 @@ func TestDecodeSamples(t *testing.T) {
 			}
 			if s := img.Channels[0]; !slices.Equal(s.Int, tt.ints) || !slices.Equal(s.Float, tt.floats) {
 				t.Errorf("decoded %v %v, want %v %v", s.Int, s.Float, tt.ints, tt.floats)
+			}
+			// DecodeFloat converts integers of 16 bits or fewer as Decode
+			// converts those of more, without clamping them.
+			if tt.ints == nil {
+				return
+			}
+			cs, parsed := layers(t, h, testLayer{f, [][]int32{tt.in}})
+			fimg, err := DecodeFloat(cs, parsed, 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			factor := float32(1 / float64(uint64(1)<<tt.depth.BitsPerSample-1))
+			for i, v := range tt.in {
+				if got, want := fimg.Channels[0].Float[i], float32(v)*factor; got != want {
+					t.Errorf("DecodeFloat decoded %d to %v, want %v", v, got, want)
+				}
 			}
 		})
 	}

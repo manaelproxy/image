@@ -20,7 +20,10 @@
 
 package jxl
 
-import "errors"
+import (
+	"errors"
+	"reflect"
+)
 
 // ReplaceICC returns a copy of codestream, of the given level, whose
 // embedded ICC profile is replaced by profile, of 1 to 2^28 bytes, as the
@@ -82,4 +85,44 @@ func PermuteSections(codestream []byte, offset int, h *Headers, level int, perm 
 		out = append(out, codestream[fr.Sections[i].Start:fr.Sections[i].End]...)
 	}
 	return append(out, codestream[fr.End:]...), nil
+}
+
+// RewriteHeaders returns a copy of codestream, of the given level, whose
+// headers are those that ParseHeaders reads from it, changed by edit,
+// written again by the package's header writer, followed by its frames
+// as they are. The frames are not coded again: a decoder reads what they
+// code with the headers that edit gives, so that a test can, for
+// instance, have the integers that a channel codes taken as the bits of
+// floating-point samples, which no encoder of the package writes. It
+// returns an error for a codestream that ParseHeaders rejects, for an
+// ICC profile that cannot be embedded and for headers that ParseHeaders
+// does not read back as edit gave them, such as a field that the headers
+// do not code. A field outside its coding is a mistake of the caller, for
+// which it panics, as the writer does.
+func RewriteHeaders(codestream []byte, level int, edit func(*Headers)) ([]byte, error) {
+	h, _, err := parseHeaders(codestream, level, maxICCSize)
+	if err != nil {
+		return nil, err
+	}
+	edit(h)
+	var w bitWriter
+	w.size(h.Size)
+	w.metadata(h.Metadata)
+	w.transform(h.Transform, h.Metadata.XYBEncoded)
+	if h.Metadata.Color.WantICC {
+		if err := writeICC(&w, h.ICC); err != nil {
+			return nil, err
+		}
+	}
+	w.pad()
+	out := append([]byte{signature[0], signature[1]}, w.b...)
+	back, err := ParseHeaders(out, level)
+	if err != nil {
+		return nil, err
+	}
+	back.Len = h.Len
+	if !reflect.DeepEqual(back, h) {
+		return nil, errors.New("jxl: headers that do not survive coding")
+	}
+	return append(out, codestream[h.Len:]...), nil
 }

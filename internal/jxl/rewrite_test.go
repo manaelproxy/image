@@ -143,3 +143,62 @@ func TestRewrite(t *testing.T) {
 		}
 	}
 }
+
+// TestRewriteHeaders rewrites the headers of the fixtures as they are, and
+// with the bit depth of an extra channel changed, and reads them back: the
+// frames must be those of the fixture, and the headers those that the
+// edit gave. A field that the headers do not code, and a codestream that
+// ParseHeaders rejects, are errors.
+func TestRewriteHeaders(t *testing.T) {
+	codestreams, high := fixtureCodestreams(t)
+	for i, cs := range codestreams {
+		level := 5
+		if high[i] {
+			level = 10
+		}
+		out, err := RewriteHeaders(cs, level, func(*Headers) {})
+		if err != nil {
+			t.Fatalf("%s: %v", fixtures[i].name, err)
+		}
+		sameImage(t, cs, out, level)
+	}
+
+	var cs []byte
+	for i, fx := range fixtures {
+		if fx.name == "lossless-alpha.jxl" {
+			cs = codestreams[i]
+		}
+	}
+	half := BitDepth{FloatingPoint: true, BitsPerSample: 16, ExponentBits: 5}
+	out, err := RewriteHeaders(cs, 5, func(h *Headers) {
+		h.Metadata.ExtraChannels[0].BitDepth = half
+		h.Metadata.Modular16BitBuffers = false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := ParseHeaders(out, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.Metadata.ExtraChannels[0].BitDepth; got != half || h.Metadata.Modular16BitBuffers {
+		t.Errorf("rewritten alpha of %+v, 16-bit buffers %t", got, h.Metadata.Modular16BitBuffers)
+	}
+	orig, err := ParseHeaders(cs, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.EqualFunc(frames(t, cs, orig, 5), frames(t, out, h, 5), func(a, b *Frame) bool {
+		return bytes.Equal(cs[a.Sections[0].Start:a.End], out[b.Sections[0].Start:b.End])
+	}) {
+		t.Error("rewritten frames differ")
+	}
+
+	// An alpha channel codes no spot colour.
+	if _, err := RewriteHeaders(cs, 5, func(h *Headers) { h.Metadata.ExtraChannels[0].SpotColor[0] = 1 }); err == nil {
+		t.Error("spot colour of an alpha channel: no error")
+	}
+	if _, err := RewriteHeaders(cs[:3], 5, func(*Headers) {}); err == nil {
+		t.Error("truncated codestream: no error")
+	}
+}
