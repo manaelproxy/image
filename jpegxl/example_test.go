@@ -78,18 +78,20 @@ func ExampleDecodeAll() {
 }
 
 // A program that decodes untrusted images limits the bytes it reads and
-// checks the size that DecodeConfig reports before Decode allocates the
-// image. Decoding the files of the corpus that the tests encode takes at
-// most 160 bytes per pixel and 1 MiB besides about twice the file, which
-// the program checks by division, so that the product cannot overflow
-// an int of 32 bits. DecodeConfig reads only the headers, so the bytes
-// it reads are kept and read again by Decode, and the input is not read
-// twice.
+// checks the pixels of the frames that DecodeAllConfig reports before
+// Decode allocates them. Decoding the files of the corpus that the tests
+// encode takes at most 160 bytes for each of these pixels and 1 MiB
+// besides about twice the file, which the program checks by division,
+// so that the product cannot overflow an int of 32 bits; DecodeAll takes
+// as much. DecodeAllConfig reads the codestream to the end of its last
+// frame, skipping the sections, so the bytes it reads are kept and read
+// again by Decode, and the input is not read twice but held at most
+// three times, once here and twice in Decode.
 func Example_untrustedInput() {
 	const (
 		maxBytes  = 8 << 20   // 8 MiB of compressed data
-		maxMemory = 512 << 20 // 512 MiB for Decode besides 2 × maxBytes
-		perPixel  = 160       // what Decode takes per pixel
+		maxMemory = 512 << 20 // 512 MiB for Decode besides 3 × maxBytes
+		perPixel  = 160       // what Decode takes per pixel of the frames
 		fixed     = 1 << 20   // and what it takes besides
 	)
 	var upload bytes.Buffer // stands for a request body or a file
@@ -99,12 +101,12 @@ func Example_untrustedInput() {
 
 	r := io.LimitReader(&upload, maxBytes)
 	var head bytes.Buffer
-	c, err := jpegxl.DecodeConfig(io.TeeReader(r, &head))
+	c, err := jpegxl.DecodeAllConfig(io.TeeReader(r, &head))
 	if err != nil {
 		log.Fatal(err)
 	}
-	if c.Width > (maxMemory-fixed)/perPixel/c.Height {
-		log.Fatalf("image of %dx%d pixels is over the limit", c.Width, c.Height)
+	if c.FramePixels > (maxMemory-fixed)/perPixel {
+		log.Fatalf("frames of %d pixels are over the limit", c.FramePixels)
 	}
 	// A file larger than maxBytes is cut short by the LimitReader, and
 	// Decode returns an error for it.
@@ -112,8 +114,8 @@ func Example_untrustedInput() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("%T %v\n", m, m.Bounds())
-	// Output: *image.Gray (0,0)-(40,30)
+	fmt.Printf("%T %v, %d frame of %d pixels\n", m, m.Bounds(), c.Frames, c.FramePixels)
+	// Output: *image.Gray (0,0)-(40,30), 1 frame of 1200 pixels
 }
 
 // RecompressJPEG writes a JPEG file as a JPEG XL file that holds it

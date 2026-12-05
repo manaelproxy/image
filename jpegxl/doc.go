@@ -33,6 +33,10 @@
 // Decode, DecodeConfig and Encode follow image/jpeg and image/png, and
 // DecodeAll returns a file as an Animation of one frame, with its ICC
 // profile, Exif and XMP, as webp.DecodeAll and avif.DecodeAll do.
+// DecodeAllConfig reports, from the headers of the codestream and of its
+// frames, what Decode and DecodeAll decode, so that a caller can check it
+// against its budget, as webp.DecodeAllConfig and avif.DecodeAllConfig
+// let it.
 // RecompressJPEG writes a JPEG file as a JPEG XL file that holds it
 // losslessly, beside Encode, which encodes pixels, and ReconstructJPEG
 // writes that JPEG file again, beside Decode, which decodes pixels.
@@ -109,7 +113,11 @@
 //
 // DecodeConfig reads only the headers, and returns the errors that Decode
 // returns for them; a file whose frames are malformed or use a feature
-// above returns its error only from Decode.
+// above returns its error only from Decode. DecodeAllConfig reads the
+// headers of the frames besides, and returns the errors that Decode and
+// DecodeAll return for them, those of the frames above included, but not
+// those of the sections of the frames, which it skips, or of the boxes
+// after the codestream.
 //
 // # Metadata
 //
@@ -283,11 +291,11 @@
 //
 // # Untrusted input
 //
-// Decode, DecodeConfig and DecodeAll are written to be fed arbitrary
-// bytes: malformed input returns an error rather than a panic, and no
-// allocation is sized from a field of the file before it is checked
-// against the limits of the format and the bytes it describes are known
-// to be present.
+// Decode, DecodeConfig, DecodeAll and DecodeAllConfig are written to be
+// fed arbitrary bytes: malformed input returns an error rather than a
+// panic, and no allocation is sized from a field of the file before it
+// is checked against the limits of the format and the bytes it describes
+// are known to be present.
 //
 // Decode and DecodeAll read the file to its end and keep its codestream
 // in memory, and DecodeAll the boxes of the container besides, which add
@@ -300,6 +308,13 @@
 // allocates in proportion to what it reads; it decodes the ICC profile,
 // of up to 256 bytes for each byte of its stream and up to 16 MiB, the
 // bound beyond which it returns an UnsupportedError, but no frame.
+// DecodeAllConfig reads what DecodeConfig reads, and then the header and
+// the table of contents of each frame up to the last, of which it holds
+// at most twice the bytes of one frame header and table of contents, at
+// least 1 KiB, besides those of the sections it reads with them, and
+// skips the sections by the sizes that the table of contents gives
+// without keeping them, so that it allocates in proportion to the
+// headers and the tables of contents, whatever the size of the frames.
 //
 // The size of the image is bounded by the level of the codestream (Section
 // 2.4.6): 2^18 pixels on a side and 2^28 in all for level 5, the level of
@@ -310,14 +325,20 @@
 // reports bounds the frames that Decode decodes. Where an int is 32 bits,
 // an image of more samples than an int counts returns an UnsupportedError,
 // from DecodeConfig too, so that the size DecodeConfig reports is one that
-// Decode counts. What Decode allocates grows with the size of the image,
-// its channels and the sections decoded: decoding the files that cjxl and
-// Encode write of the images of the corpus of the tests, of 8 and 16 bits,
-// with and without alpha, lossy and lossless, takes in all at most 160
-// bytes per pixel and 1 MiB besides about twice the file, as the interop
-// tests check. That is a measure of those files, not a bound: the
-// internal/jxl package documents the bounds of each part of the decoder
-// for any file.
+// Decode counts.
+//
+// What Decode and DecodeAll allocate grows with the pixels of the frames
+// they decode, which AnimationConfig.FramePixels from DecodeAllConfig
+// counts: for each frame but the preview frame and LF frames, the larger
+// of its upsampled size and the size of the image, onto which it is
+// composited, which for the still images that the package decodes is
+// the size of the image. Decoding the files that cjxl and Encode write
+// of the images of the corpus of the tests, of 8 and 16 bits, with and
+// without alpha, lossy and lossless, takes in all at most 160 bytes for
+// each of these pixels and 1 MiB besides about twice the file, with
+// Decode and with DecodeAll alike, as the interop tests check. That is a
+// measure of those files, not a bound: the internal/jxl package
+// documents the bounds of each part of the decoder for any file.
 //
 // A file of a few dozen bytes can declare an image of 2^28 pixels, and a
 // container a level-10 image of far more, so a program that decodes
@@ -326,9 +347,11 @@
 //
 //   - It limits the bytes it reads, for example with io.LimitReader or
 //     http.MaxBytesReader, since Decode keeps the whole file in memory.
-//   - It calls DecodeConfig first and rejects an image whose size exceeds
-//     its memory budget before calling Decode, giving Decode the bytes
-//     that DecodeConfig read rather than reading the input twice.
+//   - It calls DecodeAllConfig first and rejects a file whose
+//     FramePixels exceed its memory budget before calling Decode or
+//     DecodeAll, giving them the bytes that DecodeAllConfig read rather
+//     than reading the input twice. DecodeAllConfig reads the codestream
+//     to the end of its last frame, so those bytes are about the file.
 //   - It bounds how many decodes run at once. Like image/jpeg and
 //     image/png, Decode takes no context: a reader that returns an error,
 //     such as one that checks a context, stops Decode only while it is
@@ -366,9 +389,9 @@
 // budget first, as the example of ReconstructJPEG shows.
 //
 // The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll,
-// Encode, RecompressJPEG and ReconstructJPEG may be called from any
-// number of goroutines at once, each with its own reader or writer, and
-// each runs in the goroutine that calls it.
+// DecodeAllConfig, Encode, RecompressJPEG and ReconstructJPEG may be
+// called from any number of goroutines at once, each with its own reader
+// or writer, and each runs in the goroutine that calls it.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and runs to its end once called.

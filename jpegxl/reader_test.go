@@ -295,9 +295,9 @@ func TestScale(t *testing.T) {
 	}
 }
 
-// TestDecodeUnsupported checks that Decode, DecodeConfig and DecodeAll
-// return the same UnsupportedError for an image whose samples the
-// package does not return, before they decode a frame.
+// TestDecodeUnsupported checks that Decode, DecodeConfig, DecodeAll and
+// DecodeAllConfig return the same UnsupportedError for an image whose
+// samples the package does not return, before they decode a frame.
 func TestDecodeUnsupported(t *testing.T) {
 	const w, h = 4, 3
 	for _, c := range []struct {
@@ -327,6 +327,9 @@ func TestDecodeUnsupported(t *testing.T) {
 			}
 			if _, err := DecodeAll(bytes.NewReader(data)); err != want {
 				t.Errorf("DecodeAll: %v, want %v", err, want)
+			}
+			if _, err := DecodeAllConfig(bytes.NewReader(data)); err != want {
+				t.Errorf("DecodeAllConfig: %v, want %v", err, want)
 			}
 		})
 	}
@@ -374,8 +377,8 @@ func TestLayoutUnsupported(t *testing.T) {
 
 // TestDecodeMalformed checks that every prefix of a file, naked and in a
 // container, and the file with each byte changed, returns from Decode,
-// DecodeConfig and DecodeAll an error of the kinds that they document,
-// or an image, without a panic.
+// DecodeConfig, DecodeAll and DecodeAllConfig an error of the kinds that
+// they document, or an image, without a panic.
 func TestDecodeMalformed(t *testing.T) {
 	m := image.NewNRGBA(image.Rect(0, 0, 9, 7))
 	for i := range m.Pix {
@@ -402,9 +405,10 @@ func TestDecodeMalformed(t *testing.T) {
 					}
 				}
 				// DecodeConfig reads only the headers, which a prefix
-				// may hold.
+				// may hold, and DecodeAllConfig only the codestream,
+				// which the boxes of a container may follow.
 				for fn, err := range decodeErrors(data[:n]) {
-					if err == nil && fn != "DecodeConfig" {
+					if err == nil && fn != "DecodeConfig" && fn != "DecodeAllConfig" {
 						t.Fatalf("%s of the first %d bytes of %d returned no error", fn, n, len(data))
 					}
 				}
@@ -420,13 +424,14 @@ func flip(data []byte, i int) []byte {
 	return d
 }
 
-// decodeErrors returns the errors of Decode, DecodeConfig and DecodeAll
-// on data.
+// decodeErrors returns the errors of Decode, DecodeConfig, DecodeAll and
+// DecodeAllConfig on data.
 func decodeErrors(data []byte) map[string]error {
 	_, de := Decode(bytes.NewReader(data))
 	_, ce := DecodeConfig(bytes.NewReader(data))
 	_, ae := DecodeAll(bytes.NewReader(data))
-	return map[string]error{"Decode": de, "DecodeConfig": ce, "DecodeAll": ae}
+	_, ace := DecodeAllConfig(bytes.NewReader(data))
+	return map[string]error{"Decode": de, "DecodeConfig": ce, "DecodeAll": ae, "DecodeAllConfig": ace}
 }
 
 // documented reports whether err is of a kind that the decoders
@@ -471,6 +476,9 @@ func TestDecodeReaderError(t *testing.T) {
 		}
 		if _, err := DecodeConfig(r()); n < buf.Len() && err != want {
 			t.Errorf("DecodeConfig after %d bytes: %v", n, err)
+		}
+		if _, err := DecodeAllConfig(r()); n < buf.Len() && err != want {
+			t.Errorf("DecodeAllConfig after %d bytes: %v", n, err)
 		}
 	}
 }
@@ -743,6 +751,10 @@ func TestDecodeAllMetadata(t *testing.T) {
 			}
 			if _, derr := Decode(bytes.NewReader(buf.Bytes())); derr != nil {
 				t.Errorf("Decode: %v", derr)
+			}
+			// DecodeAllConfig reads no box after the codestream.
+			if _, cerr := DecodeAllConfig(bytes.NewReader(buf.Bytes())); cerr != nil {
+				t.Errorf("DecodeAllConfig: %v", cerr)
 			}
 			if err != nil {
 				return
@@ -1060,6 +1072,142 @@ func TestReconstructJPEGReadWriteError(t *testing.T) {
 	for _, n := range []int{0, 10} {
 		if err := ReconstructJPEG(&countWriter{n: n, err: want}, bytes.NewReader(file)); err != want {
 			t.Errorf("ReconstructJPEG with a writer error after %d bytes: %v", n, err)
+		}
+	}
+}
+
+// decodeAllConfigFiles returns files that Encode writes, lossy and
+// lossless, of one group and of several, the codestreams of which
+// DecodeAllConfig reads frame by frame.
+func decodeAllConfigFiles(tb testing.TB) map[string][]byte {
+	tb.Helper()
+	small := image.NewNRGBA(image.Rect(0, 0, 13, 9))
+	for i := range small.Pix {
+		small.Pix[i] = uint8(i * 29)
+	}
+	large := image.NewNRGBA(image.Rect(0, 0, 300, 200))
+	for i := range large.Pix {
+		large.Pix[i] = uint8(i * 7 % 251)
+	}
+	files := map[string][]byte{}
+	for name, c := range map[string]struct {
+		m image.Image
+		o *Options
+	}{
+		"lossy":                    {small, nil},
+		"lossless":                 {small, &Options{Lossless: true}},
+		"lossy, several groups":    {large, nil},
+		"lossless, several groups": {large, &Options{Lossless: true}},
+	} {
+		var buf bytes.Buffer
+		if err := Encode(&buf, c.m, c.o); err != nil {
+			tb.Fatal(err)
+		}
+		files[name] = buf.Bytes()
+	}
+	return files
+}
+
+// TestDecodeAllConfig checks that DecodeAllConfig reports what DecodeAll
+// returns: the configuration of DecodeConfig, one frame and the pixels
+// of the image, for naked codestreams, files in a container with
+// metadata, and an image that the orientation turns.
+func TestDecodeAllConfig(t *testing.T) {
+	files := decodeAllConfigFiles(t)
+	var buf bytes.Buffer
+	if err := Encode(&buf, image.NewGray(image.Rect(0, 0, 7, 5)), &Options{Lossless: true, ICCProfile: []byte("profile"), Exif: []byte("II*\x00"), XMP: []byte("<x/>")}); err != nil {
+		t.Fatal(err)
+	}
+	files["container"] = buf.Bytes()
+	hd := baseHeaders(t, 3, 2)
+	hd.Metadata.Orientation = 6
+	files["orientation"] = modularFile(t, hd, [][]int32{{1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}, {0, 0, 0, 0, 0, 0}, {255, 0, 255, 0, 255, 0}})
+	for name, data := range files {
+		t.Run(name, func(t *testing.T) {
+			ac, err := DecodeAllConfig(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := DecodeAll(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := a.Frames[0].Image.Bounds()
+			if ac.Config != a.Config || ac.Frames != len(a.Frames) || ac.FramePixels != b.Dx()*b.Dy() {
+				t.Errorf("DecodeAllConfig = %+v, but DecodeAll returned %+v and %d frames of %v", ac, a.Config, len(a.Frames), b)
+			}
+		})
+	}
+}
+
+// TestDecodeAllConfigTruncated checks that DecodeAllConfig returns
+// io.ErrUnexpectedEOF for a codestream cut short in the header or the
+// table of contents of its frame, or in its sections, which it skips
+// without reading them, and reads the codestream whole.
+func TestDecodeAllConfigTruncated(t *testing.T) {
+	for name, data := range decodeAllConfigFiles(t) {
+		h, err := jxl.ParseHeaders(data, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, headerLen, sectionsLen, err := jxl.ParseFrameHeader(data[h.Len:], false, h, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tocEnd := h.Len + headerLen
+		end := tocEnd + int(sectionsLen)
+		if end != len(data) {
+			t.Fatalf("%s: the frame ends at %d of %d bytes", name, end, len(data))
+		}
+		for _, c := range []struct {
+			where      string
+			start, end int
+		}{
+			{"frame header and table of contents", h.Len, tocEnd},
+			{"sections", tocEnd, end},
+		} {
+			t.Run(name+", "+c.where, func(t *testing.T) {
+				for n := c.start; n < c.end; n++ {
+					if _, err := DecodeAllConfig(bytes.NewReader(data[:n])); err != io.ErrUnexpectedEOF {
+						t.Fatalf("cut at %d of %d bytes: %v", n, len(data), err)
+					}
+				}
+			})
+		}
+		if _, err := DecodeAllConfig(bytes.NewReader(data)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// TestDecodeAllConfigAllocations checks that DecodeAllConfig allocates
+// in proportion to the headers and the table of contents rather than to
+// the sections it skips, which hold most of the bytes of a file of a
+// large image. Under the race detector, which slows Encode, the image is
+// smaller.
+func TestDecodeAllConfigAllocations(t *testing.T) {
+	w, h := 1000, 700
+	if raceEnabled {
+		w, h = 400, 300
+	}
+	m := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for i := range m.Pix {
+		m.Pix[i] = uint8(i * 7 % 251)
+	}
+	for _, o := range []*Options{nil, {Lossless: true}} {
+		var buf bytes.Buffer
+		if err := Encode(&buf, m, o); err != nil {
+			t.Fatal(err)
+		}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		c, err := DecodeAllConfig(bytes.NewReader(buf.Bytes()))
+		runtime.ReadMemStats(&after)
+		if err != nil || c.FramePixels != w*h {
+			t.Fatalf("DecodeAllConfig = %+v, %v", c, err)
+		}
+		if n := after.TotalAlloc - before.TotalAlloc; n > 1<<16 {
+			t.Errorf("DecodeAllConfig allocated %d bytes for a %d-byte file", n, buf.Len())
 		}
 	}
 }

@@ -81,6 +81,28 @@ type Animation struct {
 	XMP        []byte
 }
 
+// AnimationConfig is what the headers of a JPEG XL file and of its frames
+// say about the Animation that DecodeAll returns for it. DecodeAllConfig
+// returns one.
+type AnimationConfig struct {
+	// Config is the colour model and size of the image, as
+	// Animation.Config holds it.
+	Config image.Config
+	// Frames is the number of displayed frames, 1 for a still image.
+	Frames int
+	// FramePixels is the number of pixels of the frames that Decode and
+	// DecodeAll decode, all of them together: the sum, over every frame
+	// of the codestream but the preview frame and LF frames, of the
+	// larger of the frame's upsampled size and the size of the image,
+	// so that it bounds compositing a frame onto the image as well as
+	// decoding it. For the still images that the package decodes it is
+	// the size of the image. Decoding the files of the corpus of the
+	// tests, with Decode or DecodeAll, takes at most 160 bytes for each
+	// of these pixels and 1 MiB besides about twice the file, which the
+	// package documentation describes as a measure rather than a bound.
+	FramePixels int
+}
+
 // Frame is one frame of an Animation.
 type Frame struct {
 	// Image is the frame as Decode returns it, turned by the orientation

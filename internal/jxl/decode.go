@@ -75,11 +75,6 @@ func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, f := range append(lfFrames, fr) {
-		if err := checkRendered(f); err != nil {
-			return nil, err
-		}
-	}
 	if err := CheckImageSize(h); err != nil {
 		return nil, err
 	}

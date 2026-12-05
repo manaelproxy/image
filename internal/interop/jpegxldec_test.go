@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"io"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -317,8 +318,9 @@ func djxlProfile(tb testing.TB, data []byte) []byte {
 }
 
 // TestJPEGXLDecodeAllocations checks the allocations that the package
-// documentation gives for jpegxl.Decode on the files that cjxl and
-// jpegxl.Encode write: at most 160 bytes per pixel and 1 MiB besides
+// documentation gives for jpegxl.Decode and jpegxl.DecodeAll on the files
+// that cjxl and jpegxl.Encode write: at most 160 bytes for each pixel
+// that jpegxl.DecodeAllConfig counts in FramePixels and 1 MiB besides
 // twice the file, for every corpus image, the 16-bit copies of the small
 // ones, and 16-bit copies of the photograph with and without alpha,
 // lossy and lossless, with an LF frame, progressive and lossy Modular.
@@ -353,18 +355,35 @@ func TestJPEGXLDecodeAllocations(t *testing.T) {
 			}
 			files = append(files, buf.Bytes())
 		}
-		pixels := uint64(c.Image.Bounds().Dx() * c.Image.Bounds().Dy())
 		for i, data := range files {
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			_, err := jpegxl.Decode(bytes.NewReader(data))
-			runtime.ReadMemStats(&after)
+			ac, err := jpegxl.DecodeAllConfig(bytes.NewReader(data))
 			if err != nil {
-				t.Fatalf("%s, file %d: %v", c.Name, i, err)
+				t.Fatalf("%s, file %d: jpegxl.DecodeAllConfig: %v", c.Name, i, err)
 			}
-			n := after.TotalAlloc - before.TotalAlloc
-			if limit := 160*pixels + 1<<20 + 2*uint64(len(data)); n > limit {
-				t.Errorf("%s, file %d: jpegxl.Decode allocated %d bytes, more than %d", c.Name, i, n, limit)
+			if b := c.Image.Bounds(); ac.FramePixels != b.Dx()*b.Dy() {
+				t.Errorf("%s, file %d: FramePixels %d for an image of %v", c.Name, i, ac.FramePixels, b)
+			}
+			limit := 160*uint64(ac.FramePixels) + 1<<20 + 2*uint64(len(data))
+			for name, decode := range map[string]func(io.Reader) error{
+				"jpegxl.Decode": func(r io.Reader) error {
+					_, err := jpegxl.Decode(r)
+					return err
+				},
+				"jpegxl.DecodeAll": func(r io.Reader) error {
+					_, err := jpegxl.DecodeAll(r)
+					return err
+				},
+			} {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				err := decode(bytes.NewReader(data))
+				runtime.ReadMemStats(&after)
+				if err != nil {
+					t.Fatalf("%s, file %d: %s: %v", c.Name, i, name, err)
+				}
+				if n := after.TotalAlloc - before.TotalAlloc; n > limit {
+					t.Errorf("%s, file %d: %s allocated %d bytes, more than %d", c.Name, i, name, n, limit)
+				}
 			}
 		}
 	}

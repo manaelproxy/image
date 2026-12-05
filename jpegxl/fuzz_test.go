@@ -120,12 +120,14 @@ func fuzzSeeds(tb testing.TB) [][]byte {
 	return seeds
 }
 
-// FuzzDecode checks that Decode, DecodeConfig and DecodeAll return only
-// the errors that they document, without a panic, for any input; that
-// Decode fails where DecodeConfig does, since it reads the same headers;
-// and that whenever Decode returns an image, DecodeConfig reports its
-// colour model and size, and DecodeAll returns it unless the metadata
-// makes it fail.
+// FuzzDecode checks that Decode, DecodeConfig, DecodeAll and
+// DecodeAllConfig return only the errors that they document, without a
+// panic, for any input; that DecodeAllConfig fails where DecodeConfig
+// does, and Decode and DecodeAll where DecodeAllConfig does, since each
+// reads what the one before it reads; and that whenever Decode returns
+// an image, DecodeConfig reports its colour model and size,
+// DecodeAllConfig them, one frame and its pixels, and DecodeAll returns
+// it unless the metadata makes it fail.
 func FuzzDecode(f *testing.F) {
 	for _, s := range fuzzSeeds(f) {
 		f.Add(s)
@@ -135,15 +137,25 @@ func FuzzDecode(f *testing.F) {
 			return
 		}
 		c, cerr := DecodeConfig(bytes.NewReader(data))
+		ac, acerr := DecodeAllConfig(bytes.NewReader(data))
 		m, err := Decode(bytes.NewReader(data))
 		a, aerr := DecodeAll(bytes.NewReader(data))
-		for fn, e := range map[string]error{"DecodeConfig": cerr, "Decode": err, "DecodeAll": aerr} {
+		for fn, e := range map[string]error{"DecodeConfig": cerr, "DecodeAllConfig": acerr, "Decode": err, "DecodeAll": aerr} {
 			if e != nil && !documented(e) {
 				t.Fatalf("%s returned %v", fn, e)
 			}
 		}
-		if cerr != nil && err == nil {
-			t.Fatalf("Decode returned an image, but DecodeConfig %v", cerr)
+		if cerr != nil && acerr == nil {
+			t.Fatalf("DecodeAllConfig returned %+v, but DecodeConfig %v", ac, cerr)
+		}
+		if acerr != nil && err == nil {
+			t.Fatalf("Decode returned an image, but DecodeAllConfig %v", acerr)
+		}
+		if acerr != nil && aerr == nil {
+			t.Fatalf("DecodeAll returned an image, but DecodeAllConfig %v", acerr)
+		}
+		if acerr == nil && ac.Config != c {
+			t.Fatalf("DecodeAllConfig returned %+v, but DecodeConfig %+v", ac.Config, c)
 		}
 		if err != nil {
 			if aerr == nil {
@@ -154,6 +166,9 @@ func FuzzDecode(f *testing.F) {
 		if b := m.Bounds(); b.Min != (image.Point{}) || b.Dx() != c.Width || b.Dy() != c.Height || m.ColorModel() != c.ColorModel {
 			t.Fatalf("%T of bounds %v, but DecodeConfig %d × %d with %v", m, b, c.Width, c.Height, c.ColorModel)
 		}
+		if ac.Frames != 1 || ac.FramePixels != c.Width*c.Height {
+			t.Fatalf("DecodeAllConfig reported %d frames of %d pixels for an image of %d × %d", ac.Frames, ac.FramePixels, c.Width, c.Height)
+		}
 		if aerr != nil {
 			var fe FormatError
 			var ue UnsupportedError
@@ -162,7 +177,7 @@ func FuzzDecode(f *testing.F) {
 			}
 			return
 		}
-		if a.Config != c || len(a.Frames) != 1 || !sameSamples(a.Frames[0].Image, m) {
+		if a.Config != ac.Config || len(a.Frames) != ac.Frames || !sameSamples(a.Frames[0].Image, m) {
 			t.Fatalf("DecodeAll returned %+v, unlike Decode and DecodeConfig", a)
 		}
 	})
