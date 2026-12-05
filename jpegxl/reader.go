@@ -635,12 +635,17 @@ type layout struct {
 	// none. associated reports whether the colour is premultiplied by it.
 	alpha      int
 	associated bool
-	// colorBits and alphaBits are the bit depths of the colour channels
-	// and of the alpha channel, from 1 to 16 for integers that toImage
-	// returns in the types of image/color.
-	colorBits, alphaBits uint32
+	// black is the index among the channels of the image of the black
+	// channel of a CMYK image, the first extra channel of the type, or -1
+	// when the image is not CMYK.
+	black int
+	// colorBits, alphaBits and blackBits are the bit depths of the colour
+	// channels, of the alpha channel and of the black channel, from 1 to
+	// 16 for integers that toImage returns in the types of image/color.
+	colorBits, alphaBits, blackBits uint32
 	// deep reports whether the image has 16 bits per sample, because a
-	// channel has more than 8, rather than 8.
+	// channel has more than 8, rather than 8. A CMYK image, which
+	// image.CMYK holds in 8 bits, never has.
 	deep bool
 	// float reports whether the image is returned as a *FloatImage,
 	// because its colour or alpha samples are floating-point numbers or
@@ -656,6 +661,17 @@ type layout struct {
 // samples and integers of more than 16 bits. Unless anim is set, for
 // DecodeAll and DecodeAllConfig, an animation is unsupported, and
 // otherwise one of a loop count that an int cannot hold.
+//
+// A CMYK image is one of a CMYK ICC profile, as cmykProfile recognises
+// it, and a black extra channel, which libjxl's ColorSpace::kRGB in
+// lib/jxl/cms/color_encoding_cms.h takes to go together: its colour
+// channels are C, M and Y and the first black channel K. It is
+// unsupported with an alpha channel, which image.CMYK does not hold, and
+// with floating-point samples or integers of more than 16 bits, which
+// DecodeHDR does not return for it either; so are a CMYK profile without
+// a black channel, which libjxl's decoder rejects too
+// (PassesDecoderState::PreparePipeline in lib/jxl/dec_cache.cc), or of a
+// greyscale image, and a black channel without a CMYK profile.
 func layoutOf(h *jxl.Headers, hdr, anim bool) (layout, error) {
 	md := &h.Metadata
 	c := &md.Color
@@ -664,8 +680,10 @@ func layoutOf(h *jxl.Headers, hdr, anim bool) (layout, error) {
 		height:      int(h.Size.Height),
 		orientation: md.Orientation,
 		alpha:       -1,
+		black:       -1,
 		colorBits:   md.BitDepth.BitsPerSample,
 	}
+	cmyk := c.WantICC && cmykProfile(h.ICC)
 	switch c.ColorSpace {
 	case jxl.RGB:
 		l.numColor = 3
@@ -682,7 +700,7 @@ func layoutOf(h *jxl.Headers, hdr, anim bool) (layout, error) {
 	case !hdr && !c.WantICC && !c.HaveGamma && (c.TransferFunction == jxl.PQ || c.TransferFunction == jxl.HLG):
 		return l, UnsupportedError("PQ or HLG transfer function")
 	}
-	if err := l.checkBitDepth(md.BitDepth, "colour", hdr); err != nil {
+	if err := l.checkBitDepth(md.BitDepth, "colour", hdr && !cmyk); err != nil {
 		return l, err
 	}
 	for i, e := range md.ExtraChannels {
@@ -700,8 +718,27 @@ func layoutOf(h *jxl.Headers, hdr, anim bool) (layout, error) {
 		case jxl.SpotColor:
 			return l, UnsupportedError("spot colour channel")
 		case jxl.Black:
-			return l, UnsupportedError("black channel of CMYK")
+			if !cmyk {
+				return l, UnsupportedError("black channel without a CMYK ICC profile")
+			}
+			if l.black >= 0 {
+				continue
+			}
+			if err := l.checkBitDepth(e.BitDepth, "black", false); err != nil {
+				return l, err
+			}
+			l.black = l.numColor + i
+			l.blackBits = e.BitDepth.BitsPerSample
 		}
+	}
+	switch {
+	case !cmyk:
+	case l.numColor == 1:
+		return l, UnsupportedError("CMYK ICC profile of a greyscale image")
+	case l.black < 0:
+		return l, UnsupportedError("CMYK image without a black channel")
+	case l.alpha >= 0:
+		return l, UnsupportedError("CMYK image with an alpha channel")
 	}
 	if err := jxl.CheckXYBOutput(h); err != nil {
 		return l, convertError(err)
@@ -709,13 +746,25 @@ func layoutOf(h *jxl.Headers, hdr, anim bool) (layout, error) {
 	if err := jxl.CheckImageSize(h); err != nil {
 		return l, convertError(err)
 	}
-	l.deep = l.colorBits > 8 || l.alphaBits > 8
+	l.deep = l.black < 0 && (l.colorBits > 8 || l.alphaBits > 8)
 	// A FloatImage holds 4 samples of 4 bytes for each pixel, which an
 	// int counts where CheckImageSize counts 3 samples of the image.
 	if l.float && uint64(l.width)*uint64(l.height) > math.MaxInt/16 {
 		return l, UnsupportedError("image too large for the address space")
 	}
 	return l, nil
+}
+
+// cmykProfile reports whether icc is an ICC profile of CMYK data: whether
+// it holds a whole header, of 128 bytes, whose bytes 16 to 19, the colour
+// space of the data, are 'CMYK'. libjxl takes such a profile to be CMYK
+// (JxlCmsSetFieldsFromICC in lib/jxl/cms/jxl_cms.cc, which rejects a
+// profile shorter than its header), and the header that it predicts
+// holds the colour space there (kIccInitialHeaderPrediction in
+// lib/jxl/icc_codec_common.cc). The rest of the profile is not read:
+// libjxl's decoder returns the channels without reading it.
+func cmykProfile(icc []byte) bool {
+	return len(icc) >= 128 && string(icc[16:20]) == "CMYK"
 }
 
 // checkBitDepth sets l.float for samples of bit depth d that are not
@@ -758,6 +807,8 @@ func (l *layout) colorModel() color.Model {
 		return color.RGBA64Model
 	case l.float:
 		return color.NRGBA64Model
+	case l.black >= 0:
+		return color.CMYKModel
 	case l.numColor == 1 && l.alpha < 0 && l.deep:
 		return color.Gray16Model
 	case l.numColor == 1 && l.alpha < 0:
@@ -778,6 +829,9 @@ func (l *layout) colorModel() color.Model {
 func (l *layout) toImage(m *jxl.Image) image.Image {
 	if l.float {
 		return l.toFloatImage(m)
+	}
+	if l.black >= 0 {
+		return l.toCMYK(m)
 	}
 	w, h := l.orientedSize()
 	r := image.Rect(0, 0, w, h)
@@ -848,6 +902,33 @@ func (l *layout) toImage(m *jxl.Image) image.Image {
 			put(p, n, gv, l.deep)
 			put(p, 2*n, bv, l.deep)
 			put(p, 3*n, a, l.deep)
+		}
+	}
+	return out
+}
+
+// toCMYK returns the samples of m, which jxl.Decode decoded from a CMYK
+// image of this layout, as an *image.CMYK turned by the orientation of the
+// layout: C, M and Y from the colour channels and K from the black
+// channel, each scaled to 8 bits and inverted, since JPEG XL codes the
+// most ink as 0 and no ink as the largest sample (the CMYK data of
+// libjxl's lib/include/jxl/cms_interface.h) where image.CMYK holds the
+// most ink as 255.
+func (l *layout) toCMYK(m *jxl.Image) *image.CMYK {
+	w, h := l.orientedSize()
+	out := image.NewCMYK(image.Rect(0, 0, w, h))
+	ink := [4][]uint16{m.Channels[0].Int, m.Channels[1].Int, m.Channels[2].Int, m.Channels[l.black].Int}
+	scales := [4]scale{newScale(l.colorBits, false), newScale(l.colorBits, false), newScale(l.colorBits, false), newScale(l.blackBits, false)}
+	i := 0
+	for y := range h {
+		for x := range w {
+			sx, sy := orientSource(x, y, l.width, l.height, l.orientation)
+			j := sy*l.width + sx
+			p := out.Pix[i : i+4 : i+4]
+			i += 4
+			for c := range p {
+				p[c] = uint8(0xff - scales[c].of(ink[c][j]))
+			}
 		}
 	}
 	return out

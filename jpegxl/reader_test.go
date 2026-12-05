@@ -30,6 +30,7 @@ import (
 	"image/draw"
 	"io"
 	"math"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -237,9 +238,13 @@ func TestDecodeSamples(t *testing.T) {
 
 // samples returns the samples of the pixel at (x, y) of m, as m's type
 // holds them: red, green, blue and alpha, grey in each of the first three
-// and alpha at the most for a greyscale image.
+// and alpha at the most for a greyscale image, and cyan, magenta, yellow
+// and black for a CMYK image.
 func samples(m image.Image, x, y int) [4]uint32 {
 	switch m := m.(type) {
+	case *image.CMYK:
+		c := m.CMYKAt(x, y)
+		return [4]uint32{uint32(c.C), uint32(c.M), uint32(c.Y), uint32(c.K)}
 	case *image.Gray:
 		v := uint32(m.GrayAt(x, y).Y)
 		return [4]uint32{v, v, v, 0xff}
@@ -281,13 +286,11 @@ func sameSamples(a, b image.Image) bool {
 
 // TestScale checks scale.of against the rounding of v / (2^bits − 1)
 // times the largest sample of 8 or 16 bits, for every sample of each bit
-// depth.
+// depth, those of more than 8 bits to 8 bits included, as a CMYK image
+// scales them.
 func TestScale(t *testing.T) {
 	for bits := uint32(1); bits <= 16; bits++ {
 		for _, deep := range []bool{false, true} {
-			if bits > 8 && !deep {
-				continue
-			}
 			s := newScale(bits, deep)
 			for v := range 1 << bits {
 				if got, want := s.of(uint16(v)), scaled(int32(v), bits, deep); got != want {
@@ -312,14 +315,52 @@ func TestDecodeUnsupported(t *testing.T) {
 			hd.Metadata.ExtraChannels[0].Type = jxl.SpotColor
 			hd.Metadata.ExtraChannels[0].SpotColor = [4]float32{1, 0, 0, 1}
 		}, "spot colour channel"},
-		{"black", func(hd *jxl.Headers) { hd.Metadata.ExtraChannels[0].Type = jxl.Black }, "black channel of CMYK"},
+		{"black", func(hd *jxl.Headers) { hd.Metadata.ExtraChannels[0].Type = jxl.Black }, "black channel without a CMYK ICC profile"},
 		{"pq", func(hd *jxl.Headers) { hd.Metadata.Color.TransferFunction = jxl.PQ }, "PQ or HLG transfer function"},
 		{"hlg", func(hd *jxl.Headers) { hd.Metadata.Color.TransferFunction = jxl.HLG }, "PQ or HLG transfer function"},
+		{"cmyk-alpha", func(hd *jxl.Headers) {
+			setCMYK(hd, cmykTestProfile(256))
+			hd.Metadata.ExtraChannels = append(hd.Metadata.ExtraChannels, extraChannel(t, jxl.Black, 8, false))
+		}, "CMYK image with an alpha channel"},
+		{"cmyk-without-black", func(hd *jxl.Headers) {
+			setCMYK(hd, cmykTestProfile(256))
+			hd.Metadata.ExtraChannels[0].Type = jxl.Depth
+		}, "CMYK image without a black channel"},
+		{"cmyk-without-extra-channels", func(hd *jxl.Headers) {
+			setCMYK(hd, cmykTestProfile(256))
+			hd.Metadata.ExtraChannels = nil
+		}, "CMYK image without a black channel"},
+		{"cmyk-gray", func(hd *jxl.Headers) {
+			setCMYK(hd, cmykTestProfile(256))
+			hd.Metadata.Color.ColorSpace = jxl.Gray
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+		}, "CMYK ICC profile of a greyscale image"},
+		// A profile shorter than its header, or of another colour space,
+		// is not CMYK, whatever its bytes 16 to 19 hold.
+		{"black-short-profile", func(hd *jxl.Headers) {
+			setCMYK(hd, cmykTestProfile(127))
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+		}, "black channel without a CMYK ICC profile"},
+		{"black-rgb-profile", func(hd *jxl.Headers) {
+			p := cmykTestProfile(256)
+			copy(p[16:], "RGB ")
+			setCMYK(hd, p)
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+		}, "black channel without a CMYK ICC profile"},
+		{"black-lowercase-profile", func(hd *jxl.Headers) {
+			p := cmykTestProfile(256)
+			copy(p[16:], "cmyk")
+			setCMYK(hd, p)
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+		}, "black channel without a CMYK ICC profile"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			hd := baseHeaders(t, w, h)
 			c.set(hd)
-			chans := [][]int32{ramp(w*h, 8, 0), ramp(w*h, 8, 1), ramp(w*h, 8, 2), ramp(w*h, 8, 3)}
+			var chans [][]int32
+			for i := range numChannels(hd) {
+				chans = append(chans, ramp(w*h, 8, i))
+			}
 			data := modularFile(t, hd, chans)
 			want := UnsupportedError(c.want)
 			if _, err := Decode(bytes.NewReader(data)); err != want {
@@ -336,6 +377,16 @@ func TestDecodeUnsupported(t *testing.T) {
 			}
 		})
 	}
+}
+
+// numChannels returns the number of channels of an image of headers hd,
+// the colour channels and the extra channels.
+func numChannels(hd *jxl.Headers) int {
+	n := 3 + len(hd.Metadata.ExtraChannels)
+	if hd.Metadata.Color.ColorSpace == jxl.Gray {
+		n -= 2
+	}
+	return n
 }
 
 // TestLayoutUnsupported checks the headers that layoutOf rejects that the
@@ -366,6 +417,27 @@ func TestLayoutUnsupported(t *testing.T) {
 			hd.Metadata.XYBEncoded = true
 			hd.Metadata.Color.WantICC = true
 		}, "XYB image of an ICC profile", false},
+		// DecodeHDR returns no CMYK image of samples that image.CMYK does
+		// not hold.
+		{"cmyk-float", func(hd *jxl.Headers) {
+			setCMYK(hd, cmykTestProfile(256))
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+			hd.Metadata.BitDepth = jxl.BitDepth{FloatingPoint: true, BitsPerSample: 32, ExponentBits: 8}
+		}, "floating-point colour samples", false},
+		{"cmyk-24-bit", func(hd *jxl.Headers) {
+			setCMYK(hd, cmykTestProfile(256))
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+			hd.Metadata.BitDepth.BitsPerSample = 24
+		}, "colour samples of 24 bits", false},
+		{"cmyk-float-black", func(hd *jxl.Headers) {
+			setCMYK(hd, cmykTestProfile(256))
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+			hd.Metadata.ExtraChannels[0].BitDepth = jxl.BitDepth{FloatingPoint: true, BitsPerSample: 16, ExponentBits: 5}
+		}, "floating-point black samples", false},
+		{"float-black-without-cmyk", func(hd *jxl.Headers) {
+			hd.Metadata.ExtraChannels[0].Type = jxl.Black
+			hd.Metadata.ExtraChannels[0].BitDepth = jxl.BitDepth{FloatingPoint: true, BitsPerSample: 16, ExponentBits: 5}
+		}, "black channel without a CMYK ICC profile", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			hd := baseHeaders(t, 4, 3)
@@ -395,6 +467,132 @@ func TestLayoutUnsupported(t *testing.T) {
 		if l, err := layoutOf(baseHeaders(t, 4, 3), hdr, false); err != nil || l.float {
 			t.Errorf("layoutOf(hdr %t): float %t, %v for the headers of the encoder", hdr, l.float, err)
 		}
+	}
+}
+
+// cmykTestProfile returns a profile of n bytes whose header, if it holds
+// one, has the colour space CMYK in bytes 16 to 19, laid out as libjxl
+// predicts the header of an ICC profile (kIccInitialHeaderPrediction in
+// lib/jxl/icc_codec_common.cc): the size, the version, the profile class,
+// the colour space, the connection space and the signature 'acsp'. The
+// package reads only the colour space of a profile, which it returns
+// without applying, so the rest is left empty.
+func cmykTestProfile(n int) []byte {
+	p := make([]byte, n)
+	binary.BigEndian.PutUint32(p, uint32(n))
+	p[8] = 4
+	copy(p[12:], "prtrCMYKLab ")
+	copy(p[36:], "acsp")
+	return p
+}
+
+// setCMYK makes hd the headers of an image of the ICC profile icc.
+func setCMYK(hd *jxl.Headers, icc []byte) {
+	hd.Metadata.Color.WantICC = true
+	hd.ICC = icc
+}
+
+// TestDecodeCMYK codes CMYK images, of a CMYK ICC profile and a black
+// extra channel, of bit depths from 1 to 16 with the Modular encoder,
+// and checks that Decode returns an *image.CMYK of every sample scaled to
+// 8 bits and inverted, turned by the orientation, that DecodeConfig
+// reports color.CMYKModel, that DecodeAll returns the same image and the
+// profile, and that DecodeHDR and DecodeHDRConfig return what Decode and
+// DecodeConfig return.
+func TestDecodeCMYK(t *testing.T) {
+	const w, h = 7, 5
+	n := w * h
+	black := func(bits uint32) jxl.ExtraChannelInfo { return extraChannel(t, jxl.Black, bits, false) }
+	depth := extraChannel(t, jxl.Depth, 12, false)
+	for _, c := range []struct {
+		name        string
+		bits        uint32
+		extra       []jxl.ExtraChannelInfo
+		orientation uint32
+		// blackIndex is the index of the black channel among the extra
+		// channels.
+		blackIndex int
+	}{
+		{"8", 8, []jxl.ExtraChannelInfo{black(8)}, 1, 0},
+		{"16", 16, []jxl.ExtraChannelInfo{black(16)}, 1, 0},
+		{"1", 1, []jxl.ExtraChannelInfo{black(1)}, 1, 0},
+		{"colour-12-black-5", 12, []jxl.ExtraChannelInfo{black(5)}, 1, 0},
+		{"colour-8-black-16", 8, []jxl.ExtraChannelInfo{black(16)}, 1, 0},
+		// The first black channel is K, and other extra channels are
+		// left out.
+		{"depth-black-black", 8, []jxl.ExtraChannelInfo{depth, black(8), black(4)}, 1, 1},
+		{"turned", 8, []jxl.ExtraChannelInfo{black(8)}, 6, 0},
+		{"mirrored", 10, []jxl.ExtraChannelInfo{black(10)}, 4, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hd := baseHeaders(t, w, h)
+			md := &hd.Metadata
+			md.BitDepth.BitsPerSample = c.bits
+			md.ExtraChannels = c.extra
+			md.Orientation = c.orientation
+			profile := cmykTestProfile(300)
+			setCMYK(hd, profile)
+			var chans [][]int32
+			for i := range 3 {
+				chans = append(chans, ramp(n, c.bits, 11*i))
+			}
+			for i, e := range c.extra {
+				chans = append(chans, ramp(n, e.BitDepth.BitsPerSample, 5+i))
+			}
+			data := modularFile(t, hd, chans)
+
+			m, err := Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm, ok := m.(*image.CMYK)
+			if !ok {
+				t.Fatalf("Decode returned %T, want *image.CMYK", m)
+			}
+			ow, oh := w, h
+			if c.orientation >= 5 {
+				ow, oh = h, w
+			}
+			if cm.Rect != image.Rect(0, 0, ow, oh) {
+				t.Fatalf("bounds %v", cm.Rect)
+			}
+			cfg, err := DecodeConfig(bytes.NewReader(data))
+			if err != nil || cfg.ColorModel != color.CMYKModel || cfg.Width != ow || cfg.Height != oh {
+				t.Errorf("DecodeConfig = %+v, %v", cfg, err)
+			}
+			a, err := DecodeAll(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.Config != cfg || len(a.Frames) != 1 || !reflect.DeepEqual(a.Frames[0].Image, m) || !bytes.Equal(a.ICCProfile, profile) {
+				t.Errorf("DecodeAll = %+v, which differs from Decode and DecodeConfig or the profile", a)
+			}
+			hm, err := DecodeHDR(bytes.NewReader(data))
+			if err != nil || !reflect.DeepEqual(hm.Pixels, m) || !bytes.Equal(hm.Color.ICCProfile, profile) {
+				t.Errorf("DecodeHDR = %+v, %v, which differs from Decode", hm, err)
+			}
+			hc, err := DecodeHDRConfig(bytes.NewReader(data))
+			if err != nil || hc.Config != cfg || hc.Float {
+				t.Errorf("DecodeHDRConfig = %+v, %v", hc, err)
+			}
+
+			kBits := c.extra[c.blackIndex].BitDepth.BitsPerSample
+			for y := range oh {
+				for x := range ow {
+					sx, sy := orientSource(x, y, w, h, c.orientation)
+					i := sy*w + sx
+					want := color.CMYK{
+						C: uint8(255 - scaled(chans[0][i], c.bits, false)),
+						M: uint8(255 - scaled(chans[1][i], c.bits, false)),
+						Y: uint8(255 - scaled(chans[2][i], c.bits, false)),
+						K: uint8(255 - scaled(chans[3+c.blackIndex][i], kBits, false)),
+					}
+					if got := cm.CMYKAt(x, y); got != want {
+						t.Fatalf("pixel (%d, %d) = %v, want %v", x, y, got, want)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -1401,7 +1599,7 @@ func TestToFloatImage(t *testing.T) {
 	}{
 		{
 			name:  "RGB, alpha",
-			l:     layout{width: w, height: h, orientation: 1, numColor: 3, alpha: 3, colorBits: 32, alphaBits: 8},
+			l:     layout{width: w, height: h, orientation: 1, numColor: 3, alpha: 3, black: -1, colorBits: 32, alphaBits: 8},
 			chans: []jxl.Samples{{Float: floats(0)}, {Float: floats(-1)}, {Float: floats(2)}, {Float: floats(0.25)}},
 			want: func(i int) [4]float32 {
 				return [4]float32{floats(0)[i], floats(-1)[i], floats(2)[i], floats(0.25)[i]}
@@ -1409,7 +1607,7 @@ func TestToFloatImage(t *testing.T) {
 		},
 		{
 			name:  "grey, premultiplied alpha after another extra channel",
-			l:     layout{width: w, height: h, orientation: 1, numColor: 1, alpha: 2, associated: true, colorBits: 12, alphaBits: 16},
+			l:     layout{width: w, height: h, orientation: 1, numColor: 1, alpha: 2, associated: true, black: -1, colorBits: 12, alphaBits: 16},
 			chans: []jxl.Samples{{Float: floats(0.125)}, {Float: floats(3)}, {Float: floats(0.5)}},
 			want: func(i int) [4]float32 {
 				g := floats(0.125)[i]
@@ -1418,7 +1616,7 @@ func TestToFloatImage(t *testing.T) {
 		},
 		{
 			name:  "grey, no alpha, turned",
-			l:     layout{width: w, height: h, orientation: 6, numColor: 1, alpha: -1, colorBits: 16},
+			l:     layout{width: w, height: h, orientation: 6, numColor: 1, alpha: -1, black: -1, colorBits: 16},
 			chans: []jxl.Samples{{Float: floats(-3)}},
 			want: func(i int) [4]float32 {
 				g := floats(-3)[i]

@@ -604,8 +604,9 @@ var jxlAnimationConformance = []string{
 // checkAnimationConformance, and jxl.Decode and jpegxl.Decode must
 // return an UnsupportedError for them, as for animations.
 // For the others jpegxl.Decode must return an UnsupportedError:
-// jxl.Decode returns one for most of them, and decodes the extra channels
-// of spot colour and black that jpegxl.Decode does not return.
+// jxl.Decode returns one for most of them, and decodes the spot colour
+// channel of spot, which jpegxl.Decode does not return, and the CMYK
+// image with alpha of cmyk_layers, which image.CMYK does not hold.
 func TestJXLDecodeConformance(t *testing.T) {
 	dir := jxlConformanceDir(t)
 	tests, err := filepath.Glob(filepath.Join(dir, "testcases", "*", "input.jxl"))
@@ -635,8 +636,12 @@ func TestJXLDecodeConformance(t *testing.T) {
 					t.Fatalf("returned %v, want an UnsupportedError", err)
 				}
 				var pe jpegxl.UnsupportedError
-				if _, err := jpegxl.Decode(bytes.NewReader(data)); !errors.As(err, &pe) {
+				_, err := jpegxl.Decode(bytes.NewReader(data))
+				if !errors.As(err, &pe) {
 					t.Fatalf("jpegxl.Decode returned %v, want an UnsupportedError", err)
+				}
+				if want := jpegxl.UnsupportedError("CMYK image with an alpha channel"); name == "cmyk_layers" && err != want {
+					t.Fatalf("jpegxl.Decode returned %v, want %v", err, want)
 				}
 				return
 			}

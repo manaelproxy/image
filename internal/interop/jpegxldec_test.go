@@ -224,6 +224,209 @@ func TestJPEGXLDecodeOrientation(t *testing.T) {
 	}
 }
 
+// jxlCMYKProfile returns the ICC profile of the conformance case
+// cmyk_layers, a CMYK profile, which the codestream of its input.jxl
+// embeds.
+func jxlCMYKProfile(tb testing.TB) []byte {
+	tb.Helper()
+	p, err := parseJXL(readFile(tb, filepath.Join(jxlConformanceDir(tb), "testcases", "cmyk_layers", "input.jxl")))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if len(p.headers.ICC) < 20 || string(p.headers.ICC[16:20]) != "CMYK" {
+		tb.Fatal("cmyk_layers embeds no CMYK profile")
+	}
+	return p.headers.ICC
+}
+
+// jxlCMYKHeaders returns the headers of a CMYK image of the given size and
+// bit depth, for jxl.EncodeModular and jxl.EncodeLayers: an RGB image of
+// the CMYK profile icc, whose colour channels are C, M and Y, with the
+// extra channels extra and then a black channel of the bit depth.
+func jxlCMYKHeaders(width, height int, bits uint32, icc []byte, extra ...jxl.ExtraChannelInfo) *jxl.Headers {
+	black := jxl.ExtraChannelInfo{Type: jxl.Black, BitDepth: jxl.BitDepth{BitsPerSample: bits}, CFAChannel: 1}
+	h := jxlEncodeHeaders(width, height, bits, false, false, append(slices.Clone(extra), black)...)
+	h.Metadata.Color.WantICC = true
+	h.ICC = icc
+	return h
+}
+
+// pamImage is an image that djxl writes as a PAM file: its size, the
+// largest sample, the tuple types, the colour first and then one for
+// each extra channel, and the samples of every channel of each pixel, row
+// by row.
+type pamImage struct {
+	width, height, depth, maxval int
+	types                        []string
+	pix                          []int32
+}
+
+// readPAM reads a PAM file of samples of one or two big-endian bytes, as
+// libjxl's lib/extras/enc/pnm.cc writes it.
+func readPAM(tb testing.TB, data []byte) *pamImage {
+	tb.Helper()
+	m := &pamImage{}
+	rest, ok := bytes.CutPrefix(data, []byte("P7\n"))
+	for ok {
+		var line []byte
+		if line, rest, ok = bytes.Cut(rest, []byte("\n")); !ok {
+			break
+		}
+		key, value, _ := strings.Cut(string(line), " ")
+		var err error
+		switch key {
+		case "WIDTH":
+			m.width, err = strconv.Atoi(value)
+		case "HEIGHT":
+			m.height, err = strconv.Atoi(value)
+		case "DEPTH":
+			m.depth, err = strconv.Atoi(value)
+		case "MAXVAL":
+			m.maxval, err = strconv.Atoi(value)
+		case "TUPLTYPE":
+			m.types = append(m.types, value)
+		case "ENDHDR":
+			size := 1
+			if m.maxval > 0xff {
+				size = 2
+			}
+			n := m.width * m.height * m.depth
+			if m.maxval < 1 || m.maxval > 0xffff || len(rest) != n*size {
+				tb.Fatalf("PAM file of %d bytes of samples for %d×%d×%d up to %d", len(rest), m.width, m.height, m.depth, m.maxval)
+			}
+			m.pix = make([]int32, n)
+			for i := range m.pix {
+				if size == 1 {
+					m.pix[i] = int32(rest[i])
+				} else {
+					m.pix[i] = int32(rest[2*i])<<8 | int32(rest[2*i+1])
+				}
+			}
+			return m
+		default:
+			tb.Fatalf("PAM header line %q", line)
+		}
+		if err != nil {
+			tb.Fatalf("PAM header line %q", line)
+		}
+	}
+	tb.Fatal("not a PAM file")
+	return nil
+}
+
+// djxlPAM decodes data with djxl to a PAM file of the samples at the bit
+// depth of the image, and reads it.
+func djxlPAM(tb testing.TB, data []byte) *pamImage {
+	tb.Helper()
+	dir := tb.TempDir()
+	writeFile(tb, dir, "in.jxl", data)
+	djxl.run(tb, dir, "--quiet", "in.jxl", "out.pam")
+	return readPAM(tb, readFile(tb, filepath.Join(dir, "out.pam")))
+}
+
+// TestJPEGXLDecodeCMYK codes CMYK images, of the profile of the
+// conformance case cmyk_layers and a black extra channel, with
+// jxl.EncodeModular and jxl.EncodeLayers: of 8, 5 and 16 bits, of
+// several groups, with another extra channel before the black one, in
+// each orientation, and of two layers, the second cropped and added to
+// the colour and replacing the black of the first. jpegxl.Decode must
+// return an *image.CMYK of the colour and black samples that djxl writes
+// to a PAM file, as djxl orients them, each scaled to 8 bits and
+// inverted; DecodeConfig must report color.CMYKModel and DecodeAll return
+// the same image and the profile.
+func TestJPEGXLDecodeCMYK(t *testing.T) {
+	icc := jxlCMYKProfile(t)
+	depth := jxl.ExtraChannelInfo{Type: jxl.Depth, BitDepth: jxl.BitDepth{BitsPerSample: 8}, CFAChannel: 1}
+	type testCase struct {
+		name        string
+		w, h        int
+		bits        uint32
+		extra       []jxl.ExtraChannelInfo
+		orientation uint32
+		opts        *jxl.ModularOptions
+		layers      bool
+	}
+	cases := []testCase{
+		{name: "8", w: 40, h: 30, bits: 8},
+		{name: "5", w: 40, h: 30, bits: 5},
+		{name: "16", w: 40, h: 30, bits: 16},
+		{name: "groups", w: 300, h: 200, bits: 8, opts: &jxl.ModularOptions{GroupDim: 128}},
+		{name: "depth-black", w: 40, h: 30, bits: 8, extra: []jxl.ExtraChannelInfo{depth}},
+		{name: "layers", w: 40, h: 30, bits: 8, layers: true},
+	}
+	for o := uint32(2); o <= 8; o++ {
+		cases = append(cases, testCase{name: fmt.Sprintf("orientation-%d", o), w: 17, h: 13, bits: 8, orientation: o})
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			hd := jxlCMYKHeaders(tt.w, tt.h, tt.bits, icc, tt.extra...)
+			hd.Metadata.Orientation = max(tt.orientation, 1)
+			var data []byte
+			if tt.layers {
+				first := jxl.LayerHeader(hd)
+				first.IsLast, first.SaveAsReference = false, 1
+				second := jxl.LayerHeader(hd)
+				second.CustomSizeOrOrigin = true
+				second.X0, second.Y0, second.Width, second.Height = 5, 3, 20, 15
+				second.Blending = jxl.BlendingInfo{Mode: jxl.BlendAdd, Source: 1}
+				second.ExtraChannelBlending[0] = jxl.BlendingInfo{Source: 1}
+				var err error
+				data, _, err = jxl.EncodeLayers(hd, []jxl.Layer{
+					{Header: first, Channels: jxlLayerSamples(hd, tt.w, tt.h, 1)},
+					{Header: second, Channels: jxlLayerSamples(hd, 20, 15, 2)},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				data = jxlEncodeFile(t, hd, jxlLayerSamples(hd, tt.w, tt.h, 1), tt.opts)
+			}
+
+			m, err := jpegxl.Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("jpegxl.Decode: %v", err)
+			}
+			cm, ok := m.(*image.CMYK)
+			if !ok {
+				t.Fatalf("jpegxl.Decode returned %T, want *image.CMYK", m)
+			}
+			c, err := jpegxl.DecodeConfig(bytes.NewReader(data))
+			if err != nil || c.ColorModel != color.CMYKModel || c.Width != cm.Rect.Dx() || c.Height != cm.Rect.Dy() {
+				t.Errorf("jpegxl.DecodeConfig = %+v, %v, for an image of %v", c, err, cm.Rect)
+			}
+			a, err := jpegxl.DecodeAll(bytes.NewReader(data))
+			if err != nil || len(a.Frames) != 1 || !bytes.Equal(a.Frames[0].Image.(*image.CMYK).Pix, cm.Pix) || !bytes.Equal(a.ICCProfile, icc) {
+				t.Errorf("jpegxl.DecodeAll returned %v, which differs from jpegxl.Decode or the profile", err)
+			}
+
+			ref := djxlPAM(t, data)
+			if ref.width != cm.Rect.Dx() || ref.height != cm.Rect.Dy() {
+				t.Fatalf("djxl decoded %d×%d, jpegxl %v", ref.width, ref.height, cm.Rect)
+			}
+			if len(ref.types) == 0 || ref.types[0] != "RGB" || ref.depth != 3+len(ref.types)-1 {
+				t.Fatalf("djxl wrote a PAM file of depth %d and tuple types %q", ref.depth, ref.types)
+			}
+			black := 2 + slices.Index(ref.types, "Black")
+			if black < 3 {
+				t.Fatalf("djxl wrote no black channel, but %q", ref.types)
+			}
+			scale := func(v int32) uint8 {
+				return uint8(0xff - (int(v)*0xff*2+ref.maxval)/(2*ref.maxval))
+			}
+			for y := range ref.height {
+				for x := range ref.width {
+					px := ref.pix[(y*ref.width+x)*ref.depth:]
+					want := color.CMYK{C: scale(px[0]), M: scale(px[1]), Y: scale(px[2]), K: scale(px[black])}
+					if got := cm.CMYKAt(x, y); got != want {
+						t.Fatalf("pixel (%d, %d): %v, djxl %v", x, y, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
 // TestJPEGXLDecodeAllCjxl checks the metadata that jpegxl.DecodeAll
 // returns of the files that cjxl writes: the Exif and XMP given to cjxl,
 // in boxes it does not compress and in the 'brob' boxes it compresses
