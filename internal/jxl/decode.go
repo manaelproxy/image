@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 
 	"manael.org/x/image/internal/jpegdata"
 	"manael.org/x/image/internal/jxlcontainer"
@@ -38,18 +39,21 @@ const maxDecodedSamples = math.MaxInt / 8
 
 // Decode decodes the still image of codestream, whose headers h
 // ParseHeaders read for the given level, to its samples (Sneyers et al.
-// 2025, Sections 4.1.4, 4.2, 6, 7.2, 7.3 and 9.3; the render pipeline
-// that libjxl's PassesDecoderState::PreparePipeline in
-// lib/jxl/dec_cache.cc builds). The codestream holds a single frame,
-// besides a preview frame, which is skipped, and the LF frames that
-// code its LF image, which are decoded first. The colour channels of a
-// Modular frame are converted to samples, and those of a VarDCT frame
-// reconstructed; they are filtered by the restoration filters that the
-// frame header asks for, and those of an XYB frame converted to the
-// colour encoding of the image. An extra channel coded at a lower
-// resolution is upsampled, and a frame that is cropped or not blended by
-// replacing the canvas is blended onto a canvas of zeros, the reference
-// frame that no earlier frame filled.
+// 2025, Sections 3.2.4, 4.1.4, 4.2, 6, 7.2, 7.3 and 9.3; the render
+// pipeline that libjxl's PassesDecoderState::PreparePipeline in
+// lib/jxl/dec_cache.cc builds). The codestream holds frames up to the
+// last, besides a preview frame, which is skipped: LF frames, which code
+// the LF image of the frames after them, and frames that are composited
+// as a compositor composites them, the last of which is the image. The
+// colour channels of a Modular frame are converted to samples, and
+// those of a VarDCT frame reconstructed; they are filtered by the
+// restoration filters that the frame header asks for, and those of an
+// XYB frame converted to the colour encoding of the image. An extra
+// channel coded at a lower resolution is upsampled, and a frame that is
+// cropped or not blended by replacing the canvas is blended onto the
+// reference slots that it names. Each frame is decoded, so that a
+// malformed one returns its error, but a frame that is neither the last
+// nor blended onto by a later one is not rendered.
 //
 // The samples are those of libjxl's decoder, in the colour space of the
 // image. Integers of at most 16 bits of a lossless frame are the samples
@@ -62,45 +66,83 @@ const maxDecodedSamples = math.MaxInt / 8
 //
 // It returns a FormatError for a malformed codestream, io.ErrUnexpectedEOF
 // when it ends early, and an UnsupportedError for one that the package
-// cannot decode yet: an image of several frames, such as an animation, or
-// whose frame refers to others, more than one LF frame of a level, a
-// frame wider or taller than the image, YCbCr in a Modular frame, a frame
-// with patches, splines or noise, the colour channels upsampled, and an
-// XYB image of a colour encoding that libjxl converts to only with a
-// colour management system, or of the PQ or HLG transfer function. An
-// image of more samples than an int counts, which only a 32-bit platform
-// reaches within the limits of a level, is unsupported too.
+// cannot decode yet: an animation, more than 65536 frames, more than one
+// LF frame of a level before the same frame, YCbCr in a Modular frame, a
+// frame with patches, splines or noise, the colour channels upsampled,
+// and an XYB image of a colour encoding that libjxl converts to only
+// with a colour management system, or of the PQ or HLG transfer
+// function. An image or a frame of more samples than an int counts, or
+// frames of more pixels together, which only a 32-bit platform reaches
+// within the limits of a level, are unsupported too.
 func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
-	fr, lfFrames, err := stillFrame(codestream, h, level)
-	if err != nil {
-		return nil, err
-	}
 	if err := CheckImageSize(h); err != nil {
 		return nil, err
 	}
-	f := &fr.Header
+	frames, err := stillFrames(codestream, h, level)
+	if err != nil {
+		return nil, err
+	}
 	var out *xybOutput
-	if f.ColorTransform == ColorTransformXYB {
+	if slices.ContainsFunc(frames, func(s stillFrame) bool { return s.xyb }) {
 		if out, err = newXYBOutput(h); err != nil {
 			return nil, err
 		}
 	}
-	lfImages, err := decodeLFFrames(codestream, h, lfFrames)
-	if err != nil {
-		return nil, err
+	c := &compositor{h: h}
+	var (
+		lf  lfImages
+		img *Image
+	)
+	for _, s := range frames {
+		// The frame is read again, as stillFrames read it, rather than
+		// kept from then.
+		fr, err := ParseFrame(codestream, s.offset, h, level)
+		if err != nil {
+			return nil, err
+		}
+		f := &fr.Header
+		if f.Type == LFFrame {
+			// An LF frame is kept as its colour channels at its size,
+			// filtered and before its colour transform, as the render
+			// pipeline of libjxl's decoder keeps it for the frames that
+			// use it (the stage that PassesDecoderState::PreparePipeline
+			// in lib/jxl/dec_cache.cc adds for a frame of a dc_level),
+			// until another LF frame of its level replaces it. Its extra
+			// channels are decoded and dropped.
+			color, _, err := frameColor(codestream, h, fr, &lf)
+			if err != nil {
+				return nil, err
+			}
+			lf[f.LFLevel-1] = &color
+			continue
+		}
+		// The last frame, which stillFrames returns last, returns the
+		// image, and the others nil.
+		if img, err = c.decodeFrame(codestream, fr, &lf, out, s.keep); err != nil {
+			return nil, err
+		}
 	}
+	return img, nil
+}
+
+// decodeFrame decodes frame fr, which is not an LF frame, and renders it
+// with c.render, the LF image of the frame, if it uses one, being that of
+// lf and the XYB colour being converted by out.
+func (c *compositor) decodeFrame(codestream []byte, fr *Frame, lf *lfImages, out *xybOutput, save bool) (*Image, error) {
+	h := c.h
+	f := &fr.Header
 	if f.Encoding == Modular && f.ColorTransform == ColorTransformNone {
-		if _, err := lfImages.of(fr); err != nil {
+		if _, err := lf.of(fr); err != nil {
 			return nil, err
 		}
 		chans, err := DecodeModular(codestream, h, fr)
 		if err != nil {
 			return nil, err
 		}
-		return render(h, fr, chans, nil)
+		return c.render(fr, chans, nil, save)
 	}
 
-	color, extra, err := frameColor(codestream, h, fr, &lfImages)
+	color, extra, err := frameColor(codestream, h, fr, lf)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +161,7 @@ func Decode(codestream []byte, h *Headers, level int) (*Image, error) {
 		numColor = 1
 	}
 	chans := append(make([]Channel, numColor, numColor+len(extra)), extra...)
-	return render(h, fr, chans, color[:numColor])
+	return c.render(fr, chans, color[:numColor], save)
 }
 
 // ReconstructJPEG writes to w the JPEG file that a JPEG XL file
@@ -188,8 +230,8 @@ func ReconstructJPEG(w io.Writer, codestream []byte, level int, boxes []jxlconta
 // CheckImageSize returns the UnsupportedError that Decode returns for an
 // image of headers h of more samples than maxDecodedSamples, which only
 // an int of 32 bits reaches within the limits of a level, and nil
-// otherwise, without decoding a frame. A frame that Decode decodes is no
-// larger than the image, so this bounds its samples too.
+// otherwise, without decoding a frame. FrameScan checks each frame, which
+// may be larger than the image, against the same bound.
 func CheckImageSize(h *Headers) error {
 	if uint64(h.Size.Width)*uint64(h.Size.Height)*numChannels(h) > maxDecodedSamples {
 		return UnsupportedError("image too large for the address space")
@@ -303,22 +345,4 @@ func (l *lfImages) of(fr *Frame) (*[3]Plane, error) {
 		return nil, FormatError(fmt.Sprintf("frame uses an LF frame of level %d that no frame coded", f.LFLevel+1))
 	}
 	return l[f.LFLevel], nil
-}
-
-// decodeLFFrames decodes the LF frames frames, in order, each to its
-// colour channels at its size, filtered and before its colour transform,
-// as the render pipeline of libjxl's decoder keeps them for the frames
-// that use them (the stage that PassesDecoderState::PreparePipeline in
-// lib/jxl/dec_cache.cc adds for a frame of a dc_level), and returns the
-// last of each level. Its extra channels are decoded and dropped.
-func decodeLFFrames(codestream []byte, h *Headers, frames []*Frame) (lfImages, error) {
-	var l lfImages
-	for _, fr := range frames {
-		color, _, err := frameColor(codestream, h, fr, &l)
-		if err != nil {
-			return l, err
-		}
-		l[fr.Header.LFLevel-1] = &color
-	}
-	return l, nil
 }

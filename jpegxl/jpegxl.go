@@ -98,8 +98,8 @@ type AnimationConfig struct {
 	// of the codestream but the preview frame and LF frames, of the
 	// larger of the frame's upsampled size and the size of the image,
 	// so that it bounds compositing a frame onto the image as well as
-	// decoding it. For the still images that the package decodes it is
-	// the size of the image. Decoding the files of the corpus of the
+	// decoding it. For a still image of one frame it is the size of the
+	// image. Decoding the files of the corpus of the
 	// tests, with Decode or DecodeAll, takes at most 160 bytes for each
 	// of these pixels and 1 MiB besides about twice the file, which the
 	// package documentation describes as a measure rather than a bound.
@@ -152,6 +152,11 @@ type HDRConfig struct {
 	Float bool
 	// Color is the colour encoding of the samples.
 	Color Color
+	// FramePixels is the number of pixels of the frames that DecodeHDR
+	// decodes, all of them together, counted as AnimationConfig counts
+	// them, so that it bounds what DecodeHDR does, which the size of
+	// Config does not for a still image of several frames.
+	FramePixels int
 }
 
 // Color is the colour encoding of the samples of an HDRImage, as the image

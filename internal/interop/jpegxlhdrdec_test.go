@@ -413,8 +413,9 @@ func TestJPEGXLDecodeHDRMetadata(t *testing.T) {
 
 // TestJPEGXLDecodeHDRAllocations checks the allocations that the package
 // documentation gives for jpegxl.DecodeHDR: at most 160 bytes for each
-// pixel of the image whose size jpegxl.DecodeHDRConfig reports and 1 MiB
-// besides twice the file, for the files that cjxl writes losslessly and
+// pixel of the frames that jpegxl.DecodeHDRConfig counts in FramePixels,
+// those of the image for these files of one frame, and 1 MiB besides
+// twice the file, for the files that cjxl writes losslessly and
 // lossily, as VarDCT and lossy Modular, from PFM files of every corpus
 // image, of 32-bit floating-point samples, and losslessly from 16-bit PQ
 // PNG files of them.
@@ -441,7 +442,10 @@ func TestJPEGXLDecodeHDRAllocations(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s, file %d: jpegxl.DecodeHDRConfig: %v", c.Name, i, err)
 			}
-			pixels := uint64(hc.Width) * uint64(hc.Height)
+			if hc.FramePixels != hc.Width*hc.Height {
+				t.Errorf("%s, file %d: jpegxl.DecodeHDRConfig reports %d frame pixels for an image of %d×%d", c.Name, i, hc.FramePixels, hc.Width, hc.Height)
+			}
+			pixels := uint64(hc.FramePixels)
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
 			_, err = jpegxl.DecodeHDR(bytes.NewReader(data))

@@ -3,9 +3,10 @@
 # internal/interop: cwebp, dwebp, img2webp, webpmux and anim_dump from
 # libwebp, avifenc, avifdec and avifgainmaputil from libavif, cjxl, djxl
 # and jxlinfo from libjxl, ultrahdr_app from libultrahdr, and ffmpeg from
-# FFmpeg, and the files of the libjxl conformance suite and of the Argon
+# FFmpeg, and the files of the libjxl conformance suite, with the
+# reference images of its test cases of layers, and of the Argon
 # conformance suite for AV1. Each archive is checked against its SHA-256 before it is
-# unpacked, and each Argon file after it is downloaded. The tools are for development and CI
+# unpacked, and each Argon file and reference image after it is downloaded. The tools are for development and CI
 # only; the module never runs them outside the interop build tag.
 #
 # Usage: scripts/install-reference-codecs.sh [DIR]
@@ -50,6 +51,8 @@ LIBJXL_SHA256_LINUX_AARCH64=387ccda06301ebda7128c33dc2cce39962cf978eca5ddb6fb288
 # archive GitHub makes of that commit by its SHA-256.
 JXL_CONFORMANCE_COMMIT=b1d0f990b03e57bf6d137c365cd5dc8b470b9191
 JXL_CONFORMANCE_SHA256=5d006fb1e709e9736499b945044f41a2b9e4d9d9c403469fa849138e9559bef0
+JXL_REFERENCE_BLENDMODES=6ef265631818f313a70cb23788d1185408ce07243db8d5940553e7ea7467b786
+JXL_REFERENCE_SUNSET_LOGO=bf1c1d5626ced3746df867cf3e3a25f3d17512c2e837b5e3a04743660e42ad81
 
 LIBULTRAHDR_VERSION=2.0.2
 LIBULTRAHDR_SHA256=aa8d193bb887c348c419780511dd03b374f4e07af8812b6d3f80c8537cf1ef2c
@@ -140,6 +143,18 @@ rm -rf "$dest/share/jxl-conformance"
 mkdir -p "$dest/share/jxl-conformance"
 tar -xzf "$work/jxl-conformance.tar.gz" -C "$dest/share/jxl-conformance" --strip-components 1
 echo "$JXL_CONFORMANCE_COMMIT" >"$dest/share/jxl-conformance/COMMIT"
+# The reference image of a test case, reference_image.npy, is not in the
+# archive but in the suite's bucket, named by the SHA-256 that the
+# test.json of the case gives at the pinned commit. The tests compare the
+# images that they composite of layers with theirs; ref.png is a preview
+# that differs from them. blendmodes and blendmodes_5 share theirs.
+for ref in \
+	blendmodes:$JXL_REFERENCE_BLENDMODES \
+	blendmodes_5:$JXL_REFERENCE_BLENDMODES \
+	sunset_logo:$JXL_REFERENCE_SUNSET_LOGO; do
+	fetch "https://storage.googleapis.com/jxl-conformance/objects/${ref#*:}" "${ref#*:}" \
+		"$dest/share/jxl-conformance/testcases/${ref%%:*}/reference_image.npy"
+done
 echo "Installed the libjxl conformance suite at $JXL_CONFORMANCE_COMMIT into $dest/share/jxl-conformance"
 
 # ultrahdr_app, built statically against libjpeg-turbo, without SIMD so

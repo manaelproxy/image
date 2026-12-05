@@ -155,7 +155,10 @@
 // the frames that either reads one after another as Decode checks them
 // before it decodes any, with the same errors, and counts the pixels that
 // decoding them takes, so that such a reader reports them, and the errors
-// of the frame headers, without decoding a section.
+// of the frame headers, without decoding a section. It follows what each
+// frame leaves in the reference slots, so that it returns the FormatError
+// of a frame blended onto a slot that libjxl's decoder refuses to blend
+// onto, and returns an UnsupportedError past 65536 frames.
 //
 // # Entropy coding
 //
@@ -553,10 +556,11 @@
 //
 // # Pixels
 //
-// Decode decodes a still image whose codestream holds one frame, besides
-// a preview frame, which it skips, and the LF frames that code the LF
-// image of the frame, to the samples of each channel on the canvas of
-// the image, as the render pipeline of libjxl's decoder produces them
+// Decode decodes a still image, whose codestream holds one frame or
+// several composited into it, besides a preview frame, which it skips,
+// and the LF frames that code the LF images of the frames, to the samples
+// of each channel on the canvas of the image, as the render pipeline of
+// libjxl's decoder produces them with coalescing, its default
 // (PassesDecoderState::PreparePipeline in lib/jxl/dec_cache.cc). It does
 // not apply the orientation of the image metadata, and returns the
 // samples in the colour space of the image: it does not render spot
@@ -617,12 +621,28 @@
 //     smallest and largest of them, and summed in the order and with the
 //     fused multiply-adds of libjxl's UpsamplingStage.
 //   - A frame that is cropped (Section 3.2.4), or that blends a channel
-//     by another mode than replacing, is blended onto the reference frame
-//     it names (Section 9.3.2), which no earlier frame filled and which
-//     is therefore zero: replacing, adding, alpha blending, premultiplied
-//     or not, adding weighted by alpha and multiplying, with the
-//     arithmetic of libjxl's PerformBlending, and the canvas that the
-//     frame does not cover is zero.
+//     by another mode than replacing, is blended onto what the reference
+//     slot that it names for the channel holds (Section 9.3.2), or onto
+//     zeros where the slot is empty: replacing, adding, alpha blending,
+//     premultiplied or not, adding weighted by alpha and multiplying, with
+//     the arithmetic of libjxl's PerformBlending, extra channels first,
+//     with the alpha before blending. The canvas that the frame does not
+//     cover takes the samples of the slot, and the part of the frame off
+//     the canvas, which may be larger than the image and start at
+//     negative offsets, is dropped. A frame that is not displayed, a
+//     ReferenceOnly frame or one of zero duration that is not the last,
+//     is only kept.
+//   - A frame that can be referenced, one that is not an LF frame or the
+//     last and that has a duration of zero or a slot other than 0, is
+//     kept in the slot that it names, of the four, as libjxl's
+//     FinalizeFrame keeps it: before its colour transform, at its own
+//     size, if its header says so, and otherwise after it, as it is
+//     blended onto the canvas, or at its own size if it is not blended.
+//     A frame blended onto the colour channels of a frame kept before its
+//     colour transform, or onto a slot that holds a frame smaller than
+//     the image, is malformed, as libjxl's BlendingStage refuses it. A
+//     frame is kept only if a later frame blends onto what it leaves in
+//     its slot.
 //   - The colour channels of a lossless Modular frame with restoration
 //     filters are converted to floating point and filtered as the section
 //     above describes, with the sigma of the frame header for every block
@@ -641,11 +661,9 @@
 //     fraction of the range.
 //
 // The package returns an UnsupportedError for what it cannot decode yet:
-// an image of several frames other than LF frames, among them animations,
-// layers that are blended onto each other and the reference frames of
-// patches, more than one LF frame of a level, a frame wider or taller than
-// the image, YCbCr in a Modular frame, patches, splines and noise, and
-// upsampling of the colour channels. It returns one too for an XYB image
+// animations, more than 65536 frames, more than one LF frame of a level
+// before the frame that uses it, YCbCr in a Modular frame, patches,
+// splines and noise, and upsampling of the colour channels. It returns one too for an XYB image
 // whose colour libjxl's decoder converts only with a colour management
 // system, which the package does not have: one of an ICC profile, of
 // greyscale of another white point than D65, or of primaries that do not
@@ -655,21 +673,27 @@
 // Decode takes untrusted input, and returns the errors of ParseFrame,
 // FrameScan, DecodeModular, DecodeLF and DecodeHF. What it allocates and the work it
 // does are bounded by the size of the image, which ParseHeaders checks
-// against the level of the codestream, and the number of extra channels.
-// libjxl's decoder decodes every LF frame, and a frame cropped from the
-// canvas up to the limits of the level, so that a codestream of a few
-// bytes for each LF frame, or with an image header of a single pixel,
-// takes as much as an image of the largest size that the level allows;
-// Decode decodes at most one LF frame of each level, the image scaled down
-// by 8 or more on each side, and a frame no wider or taller than the
-// image. Besides the channels that DecodeModular allocates, 4 bytes for
+// against the level of the codestream, the number of extra channels, and
+// the size of each frame, which ParseFrame checks against the level as
+// it checks the image, and which may be larger than the image. What each
+// frame takes is bounded by the larger of its size and that of the image,
+// which FrameScan counts in FramePixels, so that a codestream of a few
+// bytes for each frame, or with an image header of a single pixel, can
+// take as much as frames of the largest size that the level allows, as
+// it does in libjxl's decoder; a caller bounds FramePixels. Decode
+// decodes at most one LF frame of each level before each frame, the
+// image scaled down by 8 or more on each side, and at most 65536 frames.
+// Besides the channels that DecodeModular allocates, 4 bytes for
 // each sample of the frame, or what DecodeLF, DecodeHF and
 // ReconstructColor allocate for a VarDCT frame, it allocates the samples
 // of the image, 2 bytes each for integers of at most 16 bits and 4 for the
 // others. A channel that it upsamples or blends takes, in addition, 4
 // bytes for each of its samples at the resolution at which it is coded and
 // for each sample of the frame on the canvas, and a blended frame 4 bytes
-// for each sample of the canvas while it is converted. The colour channels
+// for each sample of the canvas while it is converted. Each of the four
+// reference slots that a later frame blends onto holds 4 bytes for each
+// sample of each channel of the frame it keeps, at the size of the image
+// or of that frame, until another frame replaces it. The colour channels
 // of a frame with restoration filters, of a VarDCT frame and of an XYB
 // Modular one take 12 bytes for each pixel of the frame, rounded up to
 // whole blocks, and 12 more while they are filtered, and 4 bytes for each

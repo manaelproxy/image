@@ -207,6 +207,8 @@ func TestDecodeHDRFixtures(t *testing.T) {
 				Config: image.Config{ColorModel: m.Pixels.ColorModel(), Width: b.Dx(), Height: b.Dy()},
 				Float:  tc.float,
 				Color:  m.Color,
+				// The fixtures are of one frame.
+				FramePixels: b.Dx() * b.Dy(),
 			}
 			if !reflect.DeepEqual(c, want) {
 				t.Errorf("DecodeHDRConfig = %+v, want %+v", c, want)

@@ -356,35 +356,96 @@ func TestJPEGXLDecodeAllocations(t *testing.T) {
 			files = append(files, buf.Bytes())
 		}
 		for i, data := range files {
-			ac, err := jpegxl.DecodeAllConfig(bytes.NewReader(data))
-			if err != nil {
-				t.Fatalf("%s, file %d: jpegxl.DecodeAllConfig: %v", c.Name, i, err)
-			}
-			if b := c.Image.Bounds(); ac.FramePixels != b.Dx()*b.Dy() {
-				t.Errorf("%s, file %d: FramePixels %d for an image of %v", c.Name, i, ac.FramePixels, b)
-			}
-			limit := 160*uint64(ac.FramePixels) + 1<<20 + 2*uint64(len(data))
-			for name, decode := range map[string]func(io.Reader) error{
-				"jpegxl.Decode": func(r io.Reader) error {
-					_, err := jpegxl.Decode(r)
-					return err
-				},
-				"jpegxl.DecodeAll": func(r io.Reader) error {
-					_, err := jpegxl.DecodeAll(r)
-					return err
-				},
-			} {
-				var before, after runtime.MemStats
-				runtime.ReadMemStats(&before)
-				err := decode(bytes.NewReader(data))
-				runtime.ReadMemStats(&after)
-				if err != nil {
-					t.Fatalf("%s, file %d: %s: %v", c.Name, i, name, err)
-				}
-				if n := after.TotalAlloc - before.TotalAlloc; n > limit {
-					t.Errorf("%s, file %d: %s allocated %d bytes, more than %d", c.Name, i, name, n, limit)
-				}
+			name := fmt.Sprintf("%s, file %d", c.Name, i)
+			if b := c.Image.Bounds(); checkJPEGXLAllocations(t, name, data) != b.Dx()*b.Dy() {
+				t.Errorf("%s: FramePixels for an image of %v", name, b)
 			}
 		}
 	}
+
+	// Files of several frames: those of the conformance suite, and those
+	// that jxl.EncodeLayers writes of a frame much larger than the
+	// image, and of many frames smaller than it, each of which counts the
+	// image in FramePixels.
+	dir := jxlConformanceDir(t)
+	for _, name := range jxlLayerConformance {
+		checkJPEGXLAllocations(t, name, readFile(t, filepath.Join(dir, "testcases", name, "input.jxl")))
+	}
+	hd := jxlEncodeHeaders(64, 48, 8, false, true)
+	large := jxl.LayerHeader(hd)
+	large.CustomSizeOrOrigin = true
+	large.X0, large.Y0, large.Width, large.Height = -300, -200, 600, 400
+	small := func(i int) jxl.Layer {
+		f := jxl.LayerHeader(hd)
+		f.CustomSizeOrOrigin = true
+		f.X0, f.Y0, f.Width, f.Height = int32(i%7*8), int32(i%5*8), 8, 8
+		f.Blending = jxl.BlendingInfo{Mode: jxl.BlendBlend, Source: 1}
+		f.ExtraChannelBlending[0] = f.Blending
+		f.IsLast, f.SaveAsReference = false, 1
+		return jxl.Layer{Header: f, Channels: jxlLayerSamples(hd, 8, 8, i)}
+	}
+	var many []jxl.Layer
+	for i := range 200 {
+		many = append(many, small(i))
+	}
+	many[len(many)-1].Header.IsLast, many[len(many)-1].Header.SaveAsReference = true, 0
+	for name, ls := range map[string][]jxl.Layer{
+		"larger frame": {{Header: large, Channels: jxlLayerSamples(hd, 600, 400, 1)}},
+		"many frames":  many,
+	} {
+		data, _, err := jxl.EncodeLayers(hd, ls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkJPEGXLAllocations(t, name, data)
+	}
+}
+
+// checkJPEGXLAllocations checks that jpegxl.Decode, jpegxl.DecodeAll and
+// jpegxl.DecodeHDR allocate at most 160 bytes for each pixel that
+// jpegxl.DecodeAllConfig counts in FramePixels of data, and 1 MiB besides
+// twice the file, that jpegxl.DecodeHDRConfig counts as many, and returns
+// FramePixels.
+func checkJPEGXLAllocations(t *testing.T, name string, data []byte) int {
+	t.Helper()
+	ac, err := jpegxl.DecodeAllConfig(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("%s: jpegxl.DecodeAllConfig: %v", name, err)
+	}
+	hc, err := jpegxl.DecodeHDRConfig(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("%s: jpegxl.DecodeHDRConfig: %v", name, err)
+	}
+	if hc.FramePixels != ac.FramePixels {
+		t.Errorf("%s: jpegxl.DecodeHDRConfig reports %d frame pixels, jpegxl.DecodeAllConfig %d", name, hc.FramePixels, ac.FramePixels)
+	}
+	limit := 160*uint64(ac.FramePixels) + 1<<20 + 2*uint64(len(data))
+	for fn, decode := range map[string]func(io.Reader) error{
+		"jpegxl.Decode": func(r io.Reader) error {
+			_, err := jpegxl.Decode(r)
+			return err
+		},
+		"jpegxl.DecodeAll": func(r io.Reader) error {
+			_, err := jpegxl.DecodeAll(r)
+			return err
+		},
+		"jpegxl.DecodeHDR": func(r io.Reader) error {
+			_, err := jpegxl.DecodeHDR(r)
+			return err
+		},
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		err := decode(bytes.NewReader(data))
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatalf("%s: %s: %v", name, fn, err)
+		}
+		n := after.TotalAlloc - before.TotalAlloc
+		if n > limit {
+			t.Errorf("%s: %s allocated %d bytes, more than %d", name, fn, n, limit)
+		}
+		t.Logf("%s: %s: %.1f bytes for each of %d pixels", name, fn, float64(n)/float64(ac.FramePixels), ac.FramePixels)
+	}
+	return ac.FramePixels
 }

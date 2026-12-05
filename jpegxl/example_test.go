@@ -239,8 +239,8 @@ func Example_imageDecode() {
 }
 
 // DecodeHDR reads an HDR image, here of the PQ transfer function, whose
-// size DecodeHDRConfig reports for the caller to check against its budget
-// first, as DecodeConfig does before Decode. The SDR rendition is made
+// frames DecodeHDRConfig counts for the caller to check against its
+// budget first, as DecodeAllConfig does before Decode. The SDR rendition is made
 // step by step: Linear converts the signal to linear light, ToneMap
 // compresses it from the intensity target of the image, ConvertPrimaries
 // takes it to the primaries of sRGB, and SRGB encodes it, clipping what
@@ -254,8 +254,8 @@ func ExampleDecodeHDR() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if c.Width*c.Height > 4096*4096 {
-		log.Fatalf("image of %dx%d pixels is over the limit", c.Width, c.Height)
+	if c.FramePixels > 4096*4096 {
+		log.Fatalf("frames of %d pixels are over the limit", c.FramePixels)
 	}
 	m, err := jpegxl.DecodeHDR(bytes.NewReader(data))
 	if err != nil {

@@ -189,15 +189,16 @@ func ReconstructJPEG(w io.Writer, r io.Reader) error {
 // the number of its displayed frames and the pixels of its frames
 // together, without decoding any frame, so that a caller can check them
 // against its budget before calling Decode or DecodeAll. A still image is
-// reported as the one frame that DecodeAll returns for it.
+// reported as the one frame that DecodeAll returns for it, and its
+// FramePixels count each frame that is composited into it.
 //
 // It reads the headers of the codestream, the embedded ICC profile
 // included, and the header and table of contents of each frame up to the
 // last, skipping the sections of each by the sizes that its table of
 // contents gives, and returns the errors that Decode and DecodeAll return
-// for them, such as the UnsupportedError of an image of several frames or
-// of a frame larger than the image, and io.ErrUnexpectedEOF for a file
-// that ends before the last section of the last frame. It keeps no
+// for them, such as the UnsupportedError of an animation or of more than
+// 65536 frames, and io.ErrUnexpectedEOF for a file that ends before the
+// last section of the last frame. It keeps no
 // section and decodes none, so it allocates in proportion to the headers
 // and the tables of contents, whatever the size of the frames. It reads
 // no box after the codestream, so DecodeAll may fail on a file that
@@ -219,6 +220,23 @@ func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 	if err != nil {
 		return AnimationConfig{}, err
 	}
+	pixels, err := framePixels(z, h, buf)
+	if err != nil {
+		return AnimationConfig{}, err
+	}
+	// DecodeAll returns a still image as one frame, however many frames
+	// are composited into it.
+	return AnimationConfig{Config: l.config(), Frames: 1, FramePixels: pixels}, nil
+}
+
+// framePixels reads the header and the table of contents of each frame
+// of the codestream of z, whose headers h buf begins with, up to the
+// last, checks them with a FrameScan and skips the sections by the sizes
+// that the table of contents gives, and returns the pixels of the frames
+// that FrameScan counts. It holds at most twice the bytes of one frame
+// header and table of contents, at least 1 KiB, besides those of the
+// sections it reads with them, and keeps none of them.
+func framePixels(z *jxlcontainer.Reader, h *jxl.Headers, buf []byte) (int, error) {
 	s := jxl.NewFrameScan(h)
 	preview := h.Metadata.Preview != nil
 	for {
@@ -227,18 +245,19 @@ func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 			headerLen   int
 			sectionsLen uint64
 		)
+		var err error
 		buf, err = readUntil(z, buf, func(buf []byte) error {
 			var err error
 			fr, headerLen, sectionsLen, err = jxl.ParseFrameHeader(buf, preview, h, z.Level())
 			return convertError(err)
 		})
 		if err != nil {
-			return AnimationConfig{}, err
+			return 0, err
 		}
 		preview = false
 		done, err := s.Next(fr)
 		if err != nil {
-			return AnimationConfig{}, convertError(err)
+			return 0, convertError(err)
 		}
 		// The sections that buf holds are dropped, and the rest skipped.
 		buf = buf[headerLen:]
@@ -246,22 +265,16 @@ func DecodeAllConfig(r io.Reader) (AnimationConfig, error) {
 			buf = buf[sectionsLen:]
 		} else {
 			if err := skip(z, sectionsLen-uint64(len(buf))); err != nil {
-				return AnimationConfig{}, err
+				return 0, err
 			}
 			buf = nil
 		}
 		if done {
-			break
+			// FrameScan returns an UnsupportedError for frames of more
+			// pixels than an int counts.
+			return int(s.FramePixels()), nil
 		}
 	}
-	pixels := s.FramePixels()
-	if pixels > math.MaxInt {
-		// The frames that Decode decodes are no larger than the image,
-		// which layoutOf checks an int counts.
-		return AnimationConfig{}, UnsupportedError("frames too large for the address space")
-	}
-	// DecodeAll returns a still image as one frame.
-	return AnimationConfig{Config: l.config(), Frames: 1, FramePixels: int(pixels)}, nil
 }
 
 // DecodeHDR reads a still JPEG XL image from r and returns it as an
@@ -295,17 +308,24 @@ func DecodeHDR(r io.Reader) (*HDRImage, error) {
 
 // DecodeHDRConfig returns the colour model and size of the Pixels that
 // DecodeHDR returns for a JPEG XL image, whether they are a *FloatImage,
-// and the colour encoding, without decoding the image. It reads the file
-// only up to the end of the headers of its codestream, as DecodeConfig
-// does, and returns the errors that DecodeHDR returns for them. It returns
-// no Exif or XMP, whose boxes may follow the codestream.
+// the colour encoding and the pixels of its frames together, without
+// decoding any frame, so that a caller can check them against its budget
+// before calling DecodeHDR. It reads the headers of the codestream and
+// the header and table of contents of each frame, skipping the sections,
+// as DecodeAllConfig does, and returns the errors that DecodeHDR returns
+// for them, and io.ErrUnexpectedEOF for a file that ends before the last
+// section of the last frame. It allocates in proportion to the headers
+// and the tables of contents, whatever the size of the frames. It reads
+// no box after the codestream, so it returns no Exif or XMP, and
+// DecodeHDR may fail on a file that it reads, on its metadata as on a
+// section that only decoding finds malformed or unsupported.
 func DecodeHDRConfig(r io.Reader) (HDRConfig, error) {
 	z, err := jxlcontainer.NewReader(r, false)
 	if err != nil {
 		return HDRConfig{}, convertError(err)
 	}
 	z.StopAtCodestreamEnd()
-	h, _, err := readHeaders(z)
+	h, buf, err := readHeaders(z)
 	if err != nil {
 		return HDRConfig{}, err
 	}
@@ -313,7 +333,11 @@ func DecodeHDRConfig(r io.Reader) (HDRConfig, error) {
 	if err != nil {
 		return HDRConfig{}, err
 	}
-	return HDRConfig{Config: l.config(), Float: l.float, Color: colorOf(h)}, nil
+	pixels, err := framePixels(z, h, buf)
+	if err != nil {
+		return HDRConfig{}, err
+	}
+	return HDRConfig{Config: l.config(), Float: l.float, Color: colorOf(h), FramePixels: pixels}, nil
 }
 
 // skip reads n bytes of the codestream from z and drops them, and returns

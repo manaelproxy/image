@@ -415,10 +415,10 @@ func TestDecodeMalformed(t *testing.T) {
 						}
 					}
 				}
-				// DecodeConfig and DecodeHDRConfig read only the
-				// headers, which a prefix may hold, and DecodeAllConfig
-				// only the codestream, which the boxes of a container
-				// may follow.
+				// DecodeConfig reads only the headers, which a prefix
+				// may hold, and DecodeAllConfig and DecodeHDRConfig only
+				// the codestream, which the boxes of a container may
+				// follow.
 				for fn, err := range decodeErrors(data[:n]) {
 					if err == nil && fn != "DecodeConfig" && fn != "DecodeAllConfig" && fn != "DecodeHDRConfig" {
 						t.Fatalf("%s of the first %d bytes of %d returned no error", fn, n, len(data))

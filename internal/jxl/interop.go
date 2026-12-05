@@ -23,7 +23,9 @@
 package jxl
 
 import (
+	"fmt"
 	"io"
+	"reflect"
 	"slices"
 
 	"manael.org/x/image/internal/jpegdata"
@@ -62,4 +64,87 @@ func EncodeVarDCT(rgb *[3]Plane, globalScale, quantLF uint32, quant int32) ([]by
 // default. It is built only with the interop build tag.
 func RecompressJPEGDefaultCorrelation(w io.Writer, j *jpegdata.JPEG) error {
 	return recompressJPEG(w, j, true)
+}
+
+// A Layer is a frame of a codestream that EncodeLayers writes: its header
+// and its channels, as DecodeModular returns them, the colour channels
+// and then each extra channel, of the size of the frame divided by
+// 2^DimShift, rounded up.
+type Layer struct {
+	Header   FrameHeader
+	Channels []Channel
+}
+
+// EncodeLayers returns a codestream of the headers h and of a lossless
+// Modular frame for each of layers, of its header and channels, coded as
+// EncodeModular codes the channels of its frame, so that internal/interop
+// can check how the reference decoder composites frames before an entry
+// point of the package writes them. It returns the errors of
+// EncodeModular for the headers, and an error for a frame header that
+// does not survive coding, for an upsampled frame, and for channels that
+// do not match the frame or have samples outside the range of their bit
+// depth. It is built only with the interop build tag.
+func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
+	out, parsed, level, err := encodeModularHeaders(h)
+	if err != nil {
+		return nil, 0, err
+	}
+	m := &parsed.Metadata
+	numColor := numColorChannels(m)
+	for i := range layers {
+		f := &layers[i].Header
+		chans := layers[i].Channels
+		if f.Encoding != Modular || f.ColorTransform != ColorTransformNone || f.Upsampling != 1 || f.Flags != 0 {
+			return nil, 0, fmt.Errorf("jxl: frame %d is not a plain Modular frame", i)
+		}
+		if len(chans) != numColor+len(m.ExtraChannels) {
+			return nil, 0, fmt.Errorf("jxl: %d channels for frame %d of an image of %d", len(chans), i, numColor+len(m.ExtraChannels))
+		}
+		d := f.dimensions()
+		shapes := make([]Channel, len(chans))
+		for c, ch := range chans {
+			bd, shift := m.BitDepth, uint32(0)
+			if c >= numColor {
+				e := &m.ExtraChannels[c-numColor]
+				bd, shift = e.BitDepth, e.DimShift
+				if f.ExtraChannelUpsampling[c-numColor] != 1<<shift {
+					return nil, 0, fmt.Errorf("jxl: frame %d upsamples extra channel %d", i, c-numColor)
+				}
+			}
+			w := int(divCeil(uint64(d.Width), 1<<shift))
+			ht := int(divCeil(uint64(d.Height), 1<<shift))
+			if ch.Width != w || ch.Height != ht || len(ch.Pix) != w*ht {
+				return nil, 0, fmt.Errorf("jxl: channel %d of frame %d of %d×%d, want %d×%d", c, i, ch.Width, ch.Height, w, ht)
+			}
+			top := int32(1)<<bd.BitsPerSample - 1
+			if slices.ContainsFunc(ch.Pix, func(v int32) bool { return v < 0 || v > top }) {
+				return nil, 0, fmt.Errorf("jxl: channel %d of frame %d outside the %d-bit range", c, i, bd.BitsPerSample)
+			}
+			shapes[c] = Channel{Width: w, Height: ht, HShift: int(shift), VShift: int(shift), Pix: ch.Pix}
+		}
+		start := len(out)
+		if out, err = appendModularFrame(out, parsed, f, shapes, encodeOptions{groupShift: -1}); err != nil {
+			return nil, 0, err
+		}
+		back, err := ParseFrame(out, start, parsed, level)
+		if err != nil {
+			return nil, 0, fmt.Errorf("jxl: frame %d that cannot be encoded: %w", i, err)
+		}
+		if !reflect.DeepEqual(back.Header, *f) {
+			return nil, 0, fmt.Errorf("jxl: frame %d whose header does not survive coding", i)
+		}
+	}
+	return out, level, nil
+}
+
+// LayerHeader returns the header of the frame that EncodeModular writes
+// of an image of headers h, which EncodeLayers writes as given: a
+// RegularFrame that replaces the canvas and is the last, without
+// filters. It is built only with the interop build tag.
+func LayerHeader(h *Headers) FrameHeader {
+	f := losslessFrameHeader(&h.Metadata, h.Size, chooseGroupShift(h.Size))
+	// The frame does not code the adjustments of quantisation of an XYB
+	// VarDCT frame, which take their defaults.
+	f.XQMScale, f.BQMScale = 2, 2
+	return f
 }
