@@ -33,17 +33,18 @@ import (
 	"manael.org/x/image/internal/imagetest"
 )
 
-// TestConcurrentUse runs Encode, Decode, DecodeConfig, DecodeAll and
-// RecompressJPEG from several goroutines at once on the same images and
-// files, and checks that each call gives the result that a call on its
-// own gives. The files are those that Encode writes of a greyscale image
-// losslessly, of an RGB one lossily and losslessly, and of a translucent
-// one of 16 bits lossily with Exif and XMP, which the container holds at
-// level 10, so that both the bare codestream and the container are read,
-// and VarDCT and Modular frames are decoded; and the JPEG file that
-// image/jpeg writes of the RGB image is recompressed. The images are small because the
-// encoders are slow under the race detector. The package keeps no
-// mutable state between calls, which `go test -race` checks here.
+// TestConcurrentUse runs Encode, Decode, DecodeConfig, DecodeAll,
+// RecompressJPEG and ReconstructJPEG from several goroutines at once on
+// the same images and files, and checks that each call gives the result
+// that a call on its own gives. The files are those that Encode writes of
+// a greyscale image losslessly, of an RGB one lossily and losslessly, and
+// of a translucent one of 16 bits lossily with Exif and XMP, which the
+// container holds at level 10, so that both the bare codestream and the
+// container are read, and VarDCT and Modular frames are decoded; and the
+// JPEG file that image/jpeg writes of the RGB image is recompressed and
+// reconstructed. The images are small because the encoders are slow
+// under the race detector. The package keeps no mutable state between
+// calls, which `go test -race` checks here.
 func TestConcurrentUse(t *testing.T) {
 	rgb := corpusImage(t, "odd-17x13")
 	jobs := []useJob{
@@ -142,9 +143,10 @@ type useJob struct {
 	jpeg, recompressed []byte
 }
 
-// check runs Encode on src, Decode, DecodeConfig and DecodeAll on data
-// and RecompressJPEG on jpeg, and reports the first call whose result
-// differs from the one recorded.
+// check runs Encode on src, Decode, DecodeConfig and DecodeAll on data,
+// RecompressJPEG on jpeg and ReconstructJPEG on recompressed, and reports
+// the first call whose result differs from the one recorded or, for
+// ReconstructJPEG, from jpeg.
 func (j *useJob) check() error {
 	var buf bytes.Buffer
 	if err := Encode(&buf, j.src, j.o); err != nil {
@@ -181,6 +183,13 @@ func (j *useJob) check() error {
 		}
 		if !bytes.Equal(buf.Bytes(), j.recompressed) {
 			return errors.New("concurrent RecompressJPEG wrote a different file")
+		}
+		buf.Reset()
+		if err := ReconstructJPEG(&buf, bytes.NewReader(j.recompressed)); err != nil {
+			return err
+		}
+		if !bytes.Equal(buf.Bytes(), j.jpeg) {
+			return errors.New("concurrent ReconstructJPEG wrote another JPEG file")
 		}
 	}
 	return nil

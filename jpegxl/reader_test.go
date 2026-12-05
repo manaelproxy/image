@@ -22,6 +22,7 @@ package jpegxl
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -866,6 +867,199 @@ func TestRegister(t *testing.T) {
 		}
 		if prefix := buf.String()[:2]; o != nil != strings.HasPrefix(buf.String(), containerSignature) || o == nil && prefix != codestreamSignature {
 			t.Errorf("file starts with %q", buf.Bytes()[:12])
+		}
+	}
+}
+
+// recompressed returns the JPEG XL file that RecompressJPEG writes of the
+// JPEG file data.
+func recompressed(tb testing.TB, data []byte) []byte {
+	tb.Helper()
+	var buf bytes.Buffer
+	if err := RecompressJPEG(&buf, bytes.NewReader(data)); err != nil {
+		tb.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// TestReconstructJPEG reconstructs the JPEG files that image/jpeg writes
+// of the corpus images, but for the greyscale ones, which RecompressJPEG
+// does not recompress, and one with Exif and XMP, from the files that
+// RecompressJPEG writes of them: ReconstructJPEG must write each JPEG
+// file again byte for byte.
+func TestReconstructJPEG(t *testing.T) {
+	jpegs := map[string][]byte{"metadata": metadataJPEG(t)}
+	for _, c := range testCorpus() {
+		if c.Image.ColorModel() != color.GrayModel {
+			jpegs[c.Name] = testJPEG(t, c.Image)
+		}
+	}
+	for name, data := range jpegs {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := ReconstructJPEG(&buf, bytes.NewReader(recompressed(t, data))); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf.Bytes(), data) {
+				t.Fatalf("reconstructed %d bytes, not the %d of the JPEG file", buf.Len(), len(data))
+			}
+		})
+	}
+}
+
+// metadataJPEG returns the JPEG file that image/jpeg writes of a corpus
+// image, with an Exif of orientation 6 and an XMP in APP1 segments.
+func metadataJPEG(tb testing.TB) []byte {
+	tb.Helper()
+	jpg := testJPEG(tb, corpusImage(tb, "odd-17x13"))
+	return slices.Concat(jpg[:2],
+		jpegSegment(0xe1, []byte("Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00")),
+		jpegSegment(0xe1, []byte("http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>")),
+		jpg[2:])
+}
+
+// box returns a box of the container format of the given type and
+// payload (Sneyers et al. 2025, Section 2.1.2).
+func box(typ string, payload []byte) []byte {
+	b := binary.BigEndian.AppendUint32(nil, uint32(8+len(payload)))
+	return append(append(b, typ...), payload...)
+}
+
+// splitFile returns the file in the container format that holds the
+// codestream and the boxes of the file data, with the codestream split
+// into two 'jxlp' boxes after its first k bytes and the 'jbrd' box
+// between them, where cjxl --lossless_jpeg=1 puts it after the headers.
+func splitFile(tb testing.TB, data []byte, k int) []byte {
+	tb.Helper()
+	z, err := jxlcontainer.NewReader(bytes.NewReader(data), true)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	cs, err := io.ReadAll(z)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	var jbrd []byte
+	var others [][]byte
+	for _, b := range z.Boxes() {
+		if b.Type == jxlcontainer.TypeJPEGReconstruction {
+			jbrd = box(string(b.Type[:]), b.Data)
+		} else {
+			others = append(others, box(string(b.Type[:]), b.Data))
+		}
+	}
+	file := slices.Concat([]byte(containerSignature), box("ftyp", []byte("jxl \x00\x00\x00\x00jxl ")))
+	file = append(file, slices.Concat(others...)...)
+	file = append(file, box("jxlp", append([]byte{0, 0, 0, 0}, cs[:k]...))...)
+	file = append(file, jbrd...)
+	return append(file, box("jxlp", append([]byte{0x80, 0, 0, 1}, cs[k:]...))...)
+}
+
+// TestReconstructJPEGBoxOrder reconstructs a JPEG file from a file whose
+// 'jbrd' box lies between two 'jxlp' boxes: after the headers, where
+// cjxl puts it, and after the start of the frame, where libjxl's decoder
+// does not use it, which returns an UnsupportedError.
+func TestReconstructJPEGBoxOrder(t *testing.T) {
+	data := testJPEG(t, corpusImage(t, "odd-17x13"))
+	file := recompressed(t, data)
+	z, err := jxlcontainer.NewReader(bytes.NewReader(file), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := io.ReadAll(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := jxl.ParseHeaders(cs, z.Level())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := ReconstructJPEG(&buf, bytes.NewReader(splitFile(t, file, h.Len))); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf.Bytes(), data) {
+		t.Fatalf("reconstructed %d bytes, not the %d of the JPEG file", buf.Len(), len(data))
+	}
+	var w countWriter
+	err = ReconstructJPEG(&w, bytes.NewReader(splitFile(t, file, h.Len+1)))
+	if want := UnsupportedError("'jbrd' box after the start of the first frame"); err != want || w.written != 0 {
+		t.Errorf("'jbrd' box after the start of the frame: %v, %d bytes written, want %v", err, w.written, want)
+	}
+}
+
+// TestReconstructJPEGErrors checks the errors that ReconstructJPEG
+// returns, without writing anything, for a file that is empty or ends
+// early, one that is not a JPEG XL file, one without reconstruction data, naked or in
+// the container format, and reconstruction data that are malformed.
+func TestReconstructJPEGErrors(t *testing.T) {
+	file := recompressed(t, testJPEG(t, corpusImage(t, "odd-17x13")))
+	var encoded, contained bytes.Buffer
+	if err := Encode(&encoded, corpusImage(t, "odd-17x13"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := Encode(&contained, corpusImage(t, "odd-17x13"), &Options{XMP: []byte("<x/>")}); err != nil {
+		t.Fatal(err)
+	}
+	// The first fields of the reconstruction data, set to all ones,
+	// declare more of them than the box holds.
+	i := bytes.Index(file, []byte("jbrd"))
+	if i < 0 {
+		t.Fatal("no 'jbrd' box")
+	}
+	badJBRD := slices.Clone(file)
+	badJBRD[i+4] = 0xff
+	z, err := jxlcontainer.NewReader(bytes.NewReader(file), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := io.ReadAll(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxes := slices.DeleteFunc(z.Boxes(), func(b jxlcontainer.Box) bool { return b.Type == jxlcontainer.TypeJPEGReconstruction })
+	var noJBRD bytes.Buffer
+	if err := jxlcontainer.Write(&noJBRD, cs, &jxlcontainer.WriteOptions{Boxes: boxes}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		data []byte
+		want func(error) bool
+	}{
+		{"empty", nil, func(err error) bool { return err == io.ErrUnexpectedEOF }},
+		{"jpeg", testJPEG(t, corpusImage(t, "odd-17x13")), func(err error) bool { return errors.As(err, new(FormatError)) }},
+		{"truncated", file[:len(file)-10], func(err error) bool { return err == io.ErrUnexpectedEOF }},
+		{"naked", encoded.Bytes(), func(err error) bool { return err == UnsupportedError("JPEG XL file without JPEG reconstruction data") }},
+		{"container", contained.Bytes(), func(err error) bool { return err == UnsupportedError("JPEG XL file without JPEG reconstruction data") }},
+		{"removed", noJBRD.Bytes(), func(err error) bool { return err == UnsupportedError("JPEG XL file without JPEG reconstruction data") }},
+		{"malformed", badJBRD, func(err error) bool { return errors.As(err, new(FormatError)) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var w countWriter
+			err := ReconstructJPEG(&w, bytes.NewReader(c.data))
+			if !c.want(err) {
+				t.Errorf("ReconstructJPEG: %v", err)
+			}
+			if w.written != 0 {
+				t.Errorf("ReconstructJPEG wrote %d bytes with %v", w.written, err)
+			}
+		})
+	}
+}
+
+// TestReconstructJPEGReadWriteError checks that ReconstructJPEG returns
+// an error of the reader or of the writer as it is.
+func TestReconstructJPEGReadWriteError(t *testing.T) {
+	file := recompressed(t, testJPEG(t, corpusImage(t, "odd-17x13")))
+	want := errors.New("reader error")
+	if err := ReconstructJPEG(io.Discard, &errReader{r: bytes.NewReader(file), err: want}); err != want {
+		t.Errorf("ReconstructJPEG with a reader error: %v", err)
+	}
+	want = errors.New("writer error")
+	for _, n := range []int{0, 10} {
+		if err := ReconstructJPEG(&countWriter{n: n, err: want}, bytes.NewReader(file)); err != want {
+			t.Errorf("ReconstructJPEG with a writer error after %d bytes: %v", n, err)
 		}
 	}
 }

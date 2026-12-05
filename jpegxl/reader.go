@@ -21,6 +21,7 @@
 package jpegxl
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -124,6 +125,62 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 		a.ICCProfile = f.h.ICC
 	}
 	return a, nil
+}
+
+// ReconstructJPEG reads a JPEG XL file from r that holds a JPEG file
+// losslessly, as RecompressJPEG and cjxl --lossless_jpeg=1 write one,
+// and writes to w that JPEG file, byte for byte as djxl writes it. Unlike
+// Decode, it does not decode the pixels: it completes the JPEG file that
+// the reconstruction data of the 'jbrd' box describe with the quantised
+// DCT coefficients of the one VarDCT frame of the codestream, the ICC
+// profile of the codestream and the Exif and XMP of the first 'Exif' and
+// 'xml ' boxes, decompressed from a 'brob' box, as the package
+// documentation describes.
+//
+// It reads the file to its end and keeps it in memory, as DecodeAll
+// does, and allocates in proportion to the size of the image, which
+// DecodeConfig reports. It returns an UnsupportedError for a file
+// without a 'jbrd' box, or with one after the start of the first frame,
+// which libjxl's decoder does not use, and for an ICC profile of more
+// than 16 MiB, as Decode does; a FormatError for a malformed file, for
+// reconstruction data that are malformed, and for a file whose
+// codestream or metadata cannot complete the JPEG file that they
+// describe, which the package documentation lists; and
+// io.ErrUnexpectedEOF for one that ends early. Nothing is written to w
+// before the whole JPEG file is reconstructed. An error from r or w is
+// returned as is.
+func ReconstructJPEG(w io.Writer, r io.Reader) error {
+	z, err := jxlcontainer.NewReader(r, true)
+	if err != nil {
+		return convertError(err)
+	}
+	codestream, err := io.ReadAll(z)
+	if err != nil {
+		return convertError(err)
+	}
+	h, err := parseHeaders(codestream, z.Level())
+	if err != nil {
+		return err
+	}
+	// libjxl's decoder attaches the reconstruction data to the first
+	// frame, which starts where the headers end, and does not use a
+	// 'jbrd' box that it reads after that (HandleBoxes and
+	// JxlDecoderProcessCodestream in lib/jxl/decode.cc).
+	if offset, ok := z.JPEGReconstructionOffset(); ok && offset > uint64(h.Len) {
+		return UnsupportedError("'jbrd' box after the start of the first frame")
+	}
+	if err := jxl.CheckImageSize(h); err != nil {
+		return convertError(err)
+	}
+	// The file is reconstructed in memory, since jxl.ReconstructJPEG may
+	// find an error in the reconstruction data once it has written part
+	// of the file.
+	var buf bytes.Buffer
+	if err := jxl.ReconstructJPEG(&buf, codestream, z.Level(), z.Boxes()); err != nil {
+		return convertError(err)
+	}
+	_, err = w.Write(buf.Bytes())
+	return err
 }
 
 // metadata returns the Exif of the first 'Exif' box of boxes, from its

@@ -5,7 +5,7 @@
 
 Pure Go image codecs for WebP, AVIF, JPEG XL, PNG with its animation and HDR extensions, and Ultra HDR JPEG, written from the format specifications.
 
-> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `png` package decodes and encodes still, animated and HDR PNG images, the `ultrahdr` package decodes and encodes Ultra HDR JPEG images, the `avif` package decodes and encodes still AVIF images, HDR AVIF images among them, and image sequences, and the `jpegxl` package decodes and encodes still JPEG XL images and recompresses JPEG files to JPEG XL losslessly. Nothing marked "Planned" below is available until a release says so.
+> **Status:** the `webp` package decodes and encodes still and animated WebP images, the `png` package decodes and encodes still, animated and HDR PNG images, the `ultrahdr` package decodes and encodes Ultra HDR JPEG images, the `avif` package decodes and encodes still AVIF images, HDR AVIF images among them, and image sequences, and the `jpegxl` package decodes and encodes still JPEG XL images, recompresses JPEG files to JPEG XL losslessly and reconstructs them. Nothing marked "Planned" below is available until a release says so.
 
 ## Packages
 
@@ -176,7 +176,7 @@ Where the encoder falls behind, and the time it takes, follow from choices the p
 
 ### JPEG XL
 
-The decoder and the encoder are written from [the article by the authors of the format](https://arxiv.org/abs/2506.05987) and from libjxl, as the [design principles](#design-principles) explain, and checked against `cjxl`, `djxl` and `jxlinfo` from libjxl 0.13.0 and the files of its conformance suite, as [CONTRIBUTING.md](CONTRIBUTING.md) describes; conformance to ISO/IEC 18181 is not claimed. The package exposes `Decode`, `DecodeConfig`, `DecodeAll`, `Encode` and `RecompressJPEG`, and registers `"jxl"` with `image.RegisterFormat`.
+The decoder and the encoder are written from [the article by the authors of the format](https://arxiv.org/abs/2506.05987) and from libjxl, as the [design principles](#design-principles) explain, and checked against `cjxl`, `djxl` and `jxlinfo` from libjxl 0.13.0 and the files of its conformance suite, as [CONTRIBUTING.md](CONTRIBUTING.md) describes; conformance to ISO/IEC 18181 is not claimed. The package exposes `Decode`, `DecodeConfig`, `DecodeAll`, `Encode`, `RecompressJPEG` and `ReconstructJPEG`, and registers `"jxl"` with `image.RegisterFormat`.
 
 The Exif and XMP that a file holds in Brotli-compressed `brob` boxes, as `cjxl` writes them by default, are decompressed by `internal/brotli`, a Brotli decoder written from [RFC 7932](https://www.rfc-editor.org/rfc/rfc7932.html), since neither the standard library nor `golang.org/x` has one. It is checked against the boxes that `cjxl` compresses at each Brotli effort, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
@@ -194,7 +194,7 @@ The Exif and XMP that a file holds in Brotli-compressed `brob` boxes, as `cjxl` 
 | Upsampled colour channels, YCbCr in Modular frames               | Later                     | Not in scope                           |
 | Floating-point samples, more than 16 bits, PQ and HLG            | Later                     | Later                                  |
 | Spot colour and black (CMYK) channels                            | Later                     | Not in scope                           |
-| Lossless JPEG recompression (`jbrd`)                             | Pixels; JPEG file later   | Supported, `RecompressJPEG`            |
+| Lossless JPEG recompression (`jbrd`)                             | Pixels, `ReconstructJPEG` | Supported, `RecompressJPEG`            |
 
 `jpegxl.Decode` reads the container with `internal/jxlcontainer` and decodes the codestream with `internal/jxl`: a still image of one frame, Modular or VarDCT, besides a preview frame and the LF frames that code its LF image, which it decodes to the samples that `djxl` decodes, within the rounding of float32 where libjxl computes in floating point. It returns the image turned by the orientation of the image header, as libjxl's decoder turns it by default, and `jpegxl.DecodeConfig` reports the size after it. The image types are those described under [Image types](#image-types).
 
@@ -204,7 +204,9 @@ The Exif and XMP that a file holds in Brotli-compressed `brob` boxes, as `cjxl` 
 
 `jpegxl.RecompressJPEG` writes a JPEG file as a JPEG XL file from which `djxl` writes the JPEG file again byte for byte, without decoding its pixels: the quantised DCT coefficients are coded as one VarDCT frame in the colour space and the chroma subsampling of the JPEG file, without XYB, and the rest of the file in a `jbrd` box of reconstruction data, laid out as `cjxl --lossless_jpeg=1` lays them out. The ICC profile of the JPEG file is the colour encoding of the image, and its first Exif and XMP go in `Exif` and `xml ` boxes, which `jpegxl.DecodeAll` returns. `jpegxl.Decode` decodes the file as it decodes any VarDCT frame. It returns an `UnsupportedError` for a JPEG file that JPEG XL cannot hold or that `cjxl` rejects, such as one of four components or of 12-bit samples, or a file that `image/jpeg` writes of a greyscale image, which holds a quantisation table that no component uses; the package documentation lists them.
 
-`djxl` decodes every file that `jpegxl.Encode` writes from the corpus to the samples that it encodes, for a lossless file, and to those that `jpegxl.Decode` returns, for a lossy one, as [CONTRIBUTING.md](CONTRIBUTING.md) describes, and writes the JPEG file again from every file that `jpegxl.RecompressJPEG` writes of the JPEG files that the tests recompress. How the encoders compare with `cjxl` in size, speed and memory is described below.
+`jpegxl.ReconstructJPEG` writes the JPEG file again, byte for byte as `djxl` writes it, from a file that `jpegxl.RecompressJPEG` or `cjxl --lossless_jpeg=1` wrote, without decoding its pixels: it completes the reconstruction data of the `jbrd` box with the quantised DCT coefficients of the VarDCT frame, taking back the prediction of the chroma from luma that `cjxl` makes, and with the ICC profile of the codestream and the Exif and XMP of the file's boxes, decompressed from `brob` boxes as `cjxl` writes them by default. It returns an `UnsupportedError` for a file without a `jbrd` box, or with one after the start of the first frame, which libjxl's decoder does not use, and a `FormatError` for reconstruction data that libjxl's reader rejects and for a codestream or metadata that cannot complete the JPEG file they describe; the package documentation lists them.
+
+`djxl` decodes every file that `jpegxl.Encode` writes from the corpus to the samples that it encodes, for a lossless file, and to those that `jpegxl.Decode` returns, for a lossy one, as [CONTRIBUTING.md](CONTRIBUTING.md) describes, and writes the JPEG file again from every file that `jpegxl.RecompressJPEG` writes of the JPEG files that the tests recompress. `jpegxl.ReconstructJPEG` writes the same JPEG files as `djxl` from those files, from the files that `cjxl --lossless_jpeg=1` writes of them and from the recompressed JPEG files of the conformance suite. How the encoders compare with `cjxl` in size, speed and memory is described below.
 
 #### Compression
 
@@ -313,7 +315,7 @@ The photograph of 750 × 562 pixels allocates 12 MiB per encode, mostly the line
 ### Limitations
 
 - `Decode` and `DecodeConfig` reject animated WebP and AVIF image sequences with an unsupported-feature error rather than decode them as their first frame, so callers can tell them apart from a still image. Animated WebP is decoded by `webp.DecodeAll` instead, and AVIF image sequences by `avif.DecodeAll`.
-- `jpegxl.Decode` and `jpegxl.DecodeConfig` reject animated JPEG XL images with an unsupported-feature error, and the `jpegxl` package decodes and encodes neither animations nor high bit depth and HDR images yet, which [#30](https://github.com/manaelproxy/image/issues/30) and [#31](https://github.com/manaelproxy/image/issues/31) add. It recompresses JPEG files but does not yet write a JPEG file back from a JPEG XL file, which [#416](https://github.com/manaelproxy/image/issues/416) adds.
+- `jpegxl.Decode` and `jpegxl.DecodeConfig` reject animated JPEG XL images with an unsupported-feature error, and the `jpegxl` package decodes and encodes neither animations nor high bit depth and HDR images yet, which [#30](https://github.com/manaelproxy/image/issues/30) and [#31](https://github.com/manaelproxy/image/issues/31) add.
 - A binary that includes the `avif` package must carry [AOM_PATENT_LICENSE](AOM_PATENT_LICENSE) in its legal notices, as Section 1.2.1 of that licence requires.
 - Colour management is limited to what HDR renditions need, described under [HDR colour](#hdr-colour): ICC profiles and colour information boxes are not applied, and decoded pixels are returned in the coded colour space.
 
@@ -341,6 +343,14 @@ func RecompressJPEG(w io.Writer, r io.Reader) error
 ```
 
 It takes the JPEG file as an `io.Reader`, as `Decode` takes a file, since it codes the coefficients of the file rather than its pixels, and has no `Options`, since the file decides everything it writes. Its errors are those of [Errors](#errors), a `FormatError` for input that is not a JPEG file.
+
+It also adds `ReconstructJPEG`, beside `Decode`, which writes the JPEG file that a JPEG XL file holds losslessly rather than decoding an image:
+
+```go
+func ReconstructJPEG(w io.Writer, r io.Reader) error
+```
+
+It writes the JPEG file to an `io.Writer`, as `Encode` writes a file, rather than returning an `image.Image`, since the JPEG file is the bytes it reconstructs and not pixels, and has no options, since the JPEG XL file decides everything it writes. Its errors are those of [Errors](#errors), an `UnsupportedError` for a JPEG XL file that holds no JPEG file, and it writes nothing before the JPEG file is whole, so nothing with an error.
 
 The `avif` package adds `DecodeFrameConfig`, which returns the colour model and size of the coded frame that `Decode` decodes, before the transformative properties that `DecodeConfig` reports the size after. `Decode` decodes the whole frame before it crops it, so a caller that budgets its memory checks this size, as [Resource limits](#resource-limits) describes; one that reads AVIF only through `image.DecodeConfig` cannot, and is bounded only by the decoder's own limit on the frame.
 
@@ -726,9 +736,11 @@ The AV1 encoder lays the frame out in whole superblocks of 16-bit samples, so wh
 
 `jpegxl.RecompressJPEG` takes untrusted input like `Decode`. It reads a JPEG file of at most 1 GiB, of an image of at most 2<sup>28</sup> pixels, the size that level 5 allows, and returns an `UnsupportedError` for a larger file once it has read 1 GiB of it, and for a larger image once it has read the frame header, before it allocates the coefficients. It keeps the file in memory and, for the photograph of the corpus tiled to 3000 × 2248 pixels without chroma subsampling, holds about 22 bytes per pixel at once besides it, so a caller that recompresses untrusted files limits the bytes it reads and checks the size that `image/jpeg.DecodeConfig` reports against its budget first, as the package example shows.
 
+`jpegxl.ReconstructJPEG` takes untrusted input like `Decode`, and is bounded as it is: it reads the file to its end and keeps it in memory, returns an `UnsupportedError` for an ICC profile of more than 16 MiB, and reconstructs a frame no larger than the image that `jpegxl.DecodeConfig` reports, and no larger than 65535 pixels on a side. It keeps the quantised coefficients of the frame, 2 bytes each, and the JPEG file, which it writes only once it is whole. Reconstructing the JPEG files of the tests, from the files that `cjxl` and `jpegxl.RecompressJPEG` write, allocates at most 32 bytes per pixel and 1 MiB besides twice the file, which the interop tests check, and the photograph of the corpus tiled to 3000 × 2248 pixels without chroma subsampling about 24 bytes per pixel, so a caller that reconstructs untrusted files limits the bytes it reads and checks the size from `jpegxl.DecodeConfig` against its budget first, as the package example shows.
+
 ### Concurrency and cancellation
 
-The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, `jpegxl.RecompressJPEG` and `avif.DecodeGainMap` may run in any number of goroutines at once, each with its own reader or writer. `ultrahdr.Image.HDR`, `ultrahdr.GenerateGainMap`, `ultrahdr.EncodeAll` and `avif.GainMapImage.HDR` only read the `Image`, `GainMapImage` and `LinearImage` they are given, so several goroutines may call them on the same ones as long as none of them changes them.
+The packages keep no mutable state, so `Decode`, `DecodeConfig`, `DecodeAll`, `DecodeAllConfig`, `Encode` and `EncodeAll`, in every package, `jpegxl.RecompressJPEG`, `jpegxl.ReconstructJPEG` and `avif.DecodeGainMap` may run in any number of goroutines at once, each with its own reader or writer. `ultrahdr.Image.HDR`, `ultrahdr.GenerateGainMap`, `ultrahdr.EncodeAll` and `avif.GainMapImage.HDR` only read the `Image`, `GainMapImage` and `LinearImage` they are given, so several goroutines may call them on the same ones as long as none of them changes them.
 
 The AV1 encoder that `avif.Encode` and `avif.EncodeAll` use searches in up to `GOMAXPROCS` goroutines besides the one that calls it, or up to `avif.Options.MaxGoroutines` if that is fewer, and writes the same bytes whatever their number. It runs in fewer when the image is small, as the AVIF results under Compression describe, and each goroutine holds about 2 MiB of scratch space while the encode runs.
 

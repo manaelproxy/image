@@ -34,7 +34,8 @@
 // DecodeAll returns a file as an Animation of one frame, with its ICC
 // profile, Exif and XMP, as webp.DecodeAll and avif.DecodeAll do.
 // RecompressJPEG writes a JPEG file as a JPEG XL file that holds it
-// losslessly, beside Encode, which encodes pixels.
+// losslessly, beside Encode, which encodes pixels, and ReconstructJPEG
+// writes that JPEG file again, beside Decode, which decodes pixels.
 // Importing the package registers the "jxl" format with
 // image.RegisterFormat, for a naked codestream and for a file in the
 // container format, by their signatures (Sneyers et al. 2025, Section
@@ -241,6 +242,45 @@
 //   - A file that is not written again byte for byte from what the
 //     reconstruction data hold, or beyond the limits of their fields.
 //
+// # JPEG reconstruction
+//
+// ReconstructJPEG writes the JPEG file that a JPEG XL file holds
+// losslessly, byte for byte as djxl writes it, whether RecompressJPEG or
+// cjxl --lossless_jpeg=1 wrote the file. It does not decode the pixels:
+// it reads the reconstruction data of the 'jbrd' box, which hold the
+// segments, the Huffman tables and the scans of the JPEG file, and
+// completes them with the quantised DCT coefficients and the
+// quantisation tables of the one VarDCT frame of the codestream, taking
+// back the prediction of the chroma from luma that cjxl makes, with the
+// ICC profile of the codestream, and with the Exif and the XMP of the
+// first 'Exif' and 'xml ' boxes, decompressed from a 'brob' box as cjxl
+// writes them by default. libjxl's decoder uses the 'jbrd' box only
+// before the first frame, after the image headers, where cjxl puts it
+// between two 'jxlp' boxes.
+//
+// ReconstructJPEG returns an UnsupportedError for a file without a
+// 'jbrd' box, a naked codestream among them, for one whose 'jbrd' box
+// comes after the start of the first frame, and for reconstruction data
+// of an ICC profile in an image that has none, from which libjxl's
+// decoder writes a profile that it makes of the colour encoding. It
+// returns a FormatError for reconstruction data that libjxl's reader
+// rejects, and for a file whose codestream or metadata cannot complete
+// the JPEG file that they describe:
+//
+//   - A codestream of other than one frame, besides a preview, or a frame
+//     that is not VarDCT, that is XYB, upsampled or cropped, that uses an
+//     LF frame, or that is larger than 65535 pixels on a side, the most
+//     that a JPEG file holds.
+//   - A colour correlation other than the factors of the tiles, a
+//     quantisation table of DCT8 that is not a RAW table of the
+//     denominator 1/2040 and of weights below 65536, as cjxl writes those
+//     of the JPEG file, a varblock other than DCT8, two channels that
+//     give one quantisation table different values, and a DCT
+//     coefficient beyond ±4095.
+//   - Missing 'Exif' or 'xml ' boxes for the segments that the
+//     reconstruction data mark as theirs, boxes or segments of sizes that
+//     differ, and more than one Exif or XMP.
+//
 // # Untrusted input
 //
 // Decode, DecodeConfig and DecodeAll are written to be fed arbitrary
@@ -308,10 +348,27 @@
 // size that image/jpeg.DecodeConfig reports against its memory budget,
 // as the example of RecompressJPEG shows.
 //
+// ReconstructJPEG takes untrusted input too, and is bounded as Decode is:
+// it reads the file to its end and keeps it in memory, with its boxes,
+// and returns an UnsupportedError for an ICC profile of more than 16 MiB.
+// The frame is no larger than the image whose size DecodeConfig reports,
+// and no larger than 65535 pixels on a side. What it allocates grows with
+// the size of the image: it keeps the quantised coefficients of the
+// frame, 2 bytes for each coefficient of each component, and the JPEG
+// file, which it writes only once it has reconstructed it whole, so that
+// nothing is written with an error. Reconstructing the JPEG files of the
+// tests, from the files that cjxl and RecompressJPEG write, takes in all
+// at most 32 bytes per pixel and 1 MiB besides about twice the file, as
+// the interop tests check, and about 24 for the photograph of the corpus
+// tiled to 3000 × 2248 pixels without chroma subsampling. A program that
+// reconstructs JPEG files from untrusted sources limits the bytes it
+// reads and checks the size that DecodeConfig reports against its memory
+// budget first, as the example of ReconstructJPEG shows.
+//
 // The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll,
-// Encode and RecompressJPEG may be called from any number of goroutines
-// at once, each with its own reader or writer, and each runs in the
-// goroutine that calls it.
+// Encode, RecompressJPEG and ReconstructJPEG may be called from any
+// number of goroutines at once, each with its own reader or writer, and
+// each runs in the goroutine that calls it.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and runs to its end once called.

@@ -220,6 +220,52 @@ func FuzzRecompressJPEG(f *testing.F) {
 	})
 }
 
+// FuzzReconstructJPEG checks that ReconstructJPEG returns only the
+// errors that it documents, without writing anything, for any input, and
+// that whenever it writes a JPEG file that RecompressJPEG recompresses,
+// ReconstructJPEG writes that file again from what RecompressJPEG writes.
+// It starts from the files that RecompressJPEG writes of the JPEG files
+// that image/jpeg writes of the corpus images of at most 64 × 64 pixels,
+// but for the greyscale ones, of one with Exif and XMP, and of one with
+// its 'jbrd' box between two 'jxlp' boxes.
+func FuzzReconstructJPEG(f *testing.F) {
+	for _, c := range imagetest.Corpus() {
+		if b := c.Image.Bounds(); b.Dx()*b.Dy() <= 64*64 && c.Image.ColorModel() != color.GrayModel {
+			f.Add(recompressed(f, testJPEG(f, c.Image)))
+		}
+	}
+	f.Add(recompressed(f, metadataJPEG(f)))
+	f.Add(splitFile(f, recompressed(f, testJPEG(f, corpusImage(f, "odd-17x13"))), 20))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if !withinFuzzBudget(data) {
+			return
+		}
+		var buf bytes.Buffer
+		err := ReconstructJPEG(&buf, bytes.NewReader(data))
+		if err != nil {
+			if !documented(err) {
+				t.Fatalf("ReconstructJPEG returned %v", err)
+			}
+			if buf.Len() != 0 {
+				t.Fatalf("%d bytes written with %v", buf.Len(), err)
+			}
+			return
+		}
+		jpg := slices.Clone(buf.Bytes())
+		buf.Reset()
+		if err := RecompressJPEG(&buf, bytes.NewReader(jpg)); err != nil {
+			return
+		}
+		var again bytes.Buffer
+		if err := ReconstructJPEG(&again, &buf); err != nil {
+			t.Fatalf("ReconstructJPEG of the file that RecompressJPEG writes of its JPEG file: %v", err)
+		}
+		if !bytes.Equal(again.Bytes(), jpg) {
+			t.Fatalf("reconstructed %d bytes from the file that RecompressJPEG writes of a JPEG file of %d", again.Len(), len(jpg))
+		}
+	})
+}
+
 // fuzzKinds is the number of image types that fuzzImage makes.
 const fuzzKinds = 12
 
