@@ -51,8 +51,9 @@
 // conforms to the Professional profile, and with it to the Main and High
 // profiles, which the AOMedia Patent License requires of a decoder it
 // covers: it decodes every Main, High and Professional profile stream of
-// the Argon conformance suite to its reference output. See the repository README for the scope, limitations
-// and API conventions, and PATENTS.md for the patent terms.
+// the Argon conformance suite to its reference output. See
+// docs/formats/avif.md for the scope and limitations, docs/api.md for
+// the shared API conventions, and PATENTS.md for the patent terms.
 //
 // A binary that includes the package carries the AOMedia Patent License
 // 1.0, in the repository's AOM_PATENT_LICENSE file, in its documentation

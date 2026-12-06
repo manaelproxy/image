@@ -152,7 +152,7 @@ func webpBenchEncoders() []benchEncoder {
 // testing package takes the first measurement of a sub-benchmark that
 // uses b.Loop before it applies -cpu. avifenc writes 4:2:0, which is all
 // that av1.Encode codes, rather than its default of 4:4:4 for a PNG.
-// av1.Encode, which the figures in README.md measure, is given the image
+// av1.Encode, which the figures in docs/benchmarks.md measure, is given the image
 // converted to 4:2:0 outside the timed loop, as toYCbCr420 converts it,
 // and its output is wrapped in a file by av1AVIF inside it, rather than
 // encoded with avif.Encode, which converts the image with internal/ycbcr

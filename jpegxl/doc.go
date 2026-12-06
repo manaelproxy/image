@@ -52,8 +52,9 @@
 // Importing the package registers the "jxl" format with
 // image.RegisterFormat, for a naked codestream and for a file in the
 // container format, by their signatures (Sneyers et al. 2025, Section
-// 2.1.2). See the repository README for the scope, limitations and API
-// conventions, and PATENTS.md for the patent terms.
+// 2.1.2). See docs/formats/jpegxl.md for the scope and limitations,
+// docs/api.md for the shared API conventions, and PATENTS.md for the
+// patent terms.
 //
 // # Decoding
 //
@@ -175,8 +176,8 @@
 // A lossless frame of an animation is coded without the reversible colour
 // transforms (RCT, Section 5.1.1) that Encode tries for each group, for
 // the reason that PATENTS.md gives, so that its files are about 1.2 times
-// the size that they would be with them; README.md gives the figures
-// measured against cjxl.
+// the size that they would be with them; docs/benchmarks.md gives the
+// figures measured against cjxl.
 //
 // The samples are in the colour space of the image, which the colour
 // encoding of the image header or the embedded ICC profile describes
@@ -188,7 +189,7 @@
 //
 // Decode, DecodeConfig and DecodeAll return an UnsupportedError, rather
 // than an image they would misread, for what the package does not
-// decode, which README.md lists:
+// decode:
 //
 //   - More than 65536 frames, and, from Decode and DecodeConfig, an
 //     animation, which DecodeAll decodes.
@@ -479,8 +480,8 @@
 // The files are about 86% of the size of the JPEG files, a little larger
 // than those of cjxl --lossless_jpeg=1, which chooses more of the coding
 // from the statistics of the file, such as the prediction of the chroma
-// from luma; README.md gives the figures measured on the JPEG files of
-// the tests.
+// from luma; docs/benchmarks.md gives the figures measured on the JPEG
+// files of the tests.
 //
 // RecompressJPEG returns a FormatError for a file that is not a JPEG
 // file, io.ErrUnexpectedEOF for one that ends early, and an

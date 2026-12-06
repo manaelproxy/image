@@ -50,7 +50,7 @@ reviews:
     - path: "**/*.go"
       instructions: |
         Pure Go WebP and AVIF codecs in the single module manael.org/x/image.
-        Source of truth: AGENTS.md; scope and API conventions: README.md.
+        Source of truth: AGENTS.md; codec scope: docs/formats.md; shared API conventions: docs/api.md.
 
         - Flag cgo, `import "C"`, assembly files, WASM runtimes, os/exec, and
           dependencies other than the standard library and golang.org/x.
@@ -65,7 +65,10 @@ reviews:
         - The webp, avif and jpegxl packages are public API that follows image/jpeg and
           image/png (Decode, DecodeConfig, Encode, image.RegisterFormat,
           FormatError, UnsupportedError). Flag removed or changed exported
-          identifiers, and API changes that do not update README.md.
+          identifiers, and API changes that do not update the package documentation.
+          A shared convention also updates docs/api.md. Do not ask for
+          implementation detail, benchmark tables or resource budgets to be
+          added to README.md.
 
     - path: "**/*_test.go"
       instructions: |

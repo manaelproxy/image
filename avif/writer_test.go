@@ -307,7 +307,8 @@ func TestEncodeLossless(t *testing.T) {
 
 // TestEncode16Bit checks that Encode codes the 16-bit image types at
 // 10 bits and the others at 8, and that Decode returns a 16-bit image of
-// the type that README.md specifies for 10-bit samples at every quality:
+// the type that Decode's documentation specifies for 10-bit samples at
+// every quality:
 // an *image.Gray16 for an *image.Gray16, and an *image.NRGBA64 for an
 // *image.NRGBA64 or *image.RGBA64, opaque or not, since the file holds
 // straight colour.

@@ -166,7 +166,7 @@ func planeFits(s []uint16, stride, w, h int) bool {
 // (AVIF, Section 9.1.2): the colour values were multiplied by alpha
 // before they were converted to Y′CbCr.
 //
-// The image is of the type that README.md specifies, which keeps the
+// The image is of the type that avif.Decode documents, which keeps the
 // samples as they are only where the standard library's colour model
 // reads them by the equations d says they were made with:
 //
