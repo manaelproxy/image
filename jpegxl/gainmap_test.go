@@ -318,6 +318,87 @@ func TestConcurrentGainMap(t *testing.T) {
 	}
 }
 
+// TestCodestreamFramesPreviewIsLast checks that a preview frame whose
+// header says it is the last frame does not end the scan: the image
+// frame after it is counted, and a file that holds only that preview
+// is not an image of no frames.
+func TestCodestreamFramesPreviewIsLast(t *testing.T) {
+	file := encodeLossless(t, filledRGBA(8, 4))
+	z, err := jxlcontainer.NewReader(bytes.NewReader(file), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := io.ReadAll(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten, err := jxl.RewriteHeaders(cs, z.Level(), func(h *jxl.Headers) {
+		h.Metadata.Preview = &jxl.Dimensions{Width: h.Size.Width, Height: h.Size.Height}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := jxl.ParseHeaders(rewritten, z.Level())
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := rewritten[h.Len:]
+	both := append(append([]byte{}, rewritten[:h.Len]...), frame...)
+	both = append(both, frame...)
+	n, pixels, err := codestreamFrames(both, h, z.Level())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || pixels == 0 {
+		t.Fatalf("frames %d pixels %d, want the image frame after the preview", n, pixels)
+	}
+	if _, _, err := codestreamFrames(rewritten, h, z.Level()); err == nil {
+		t.Fatal("a preview frame with no image frame was read as an image")
+	}
+}
+
+// TestGainMapFuzzBudget checks that the budget of FuzzDecodeGainMap
+// covers the gain map codestream, including one stored compressed, when
+// that image is larger than maxFuzzSamples and the primary image is not.
+func TestGainMapFuzzBudget(t *testing.T) {
+	if !gainMapsWithinFuzzBudget(gainMapSeed(t)) {
+		t.Fatal("seed over the fuzz budget")
+	}
+	small := encodeLossless(t, filledGray(8, 4))
+	z, err := jxlcontainer.NewReader(bytes.NewReader(small), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := io.ReadAll(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 4096 × 256 is 2^20 pixels, within level 5 and past maxFuzzSamples.
+	big, err := jxl.RewriteHeaders(cs, z.Level(), func(h *jxl.Headers) {
+		h.Size.Width = 1 << 12
+		h.Size.Height = 1 << 8
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := isoMetadata(t, gainmap.Uniform(2), true)
+	bundle := gainMapBundle(meta, nil, nil, big)
+	base := encodeLossless(t, filledRGBA(8, 4))
+	for _, compress := range []bool{false, true} {
+		box := jxlcontainer.Box{Type: typeJHGM, Data: bundle}
+		if compress {
+			box = jxlcontainer.Box{Type: jxlcontainer.TypeBrotli, Data: append([]byte("jhgm"), storedBrotli(string(bundle))...)}
+		}
+		data := wrapCodestream(t, base, box)
+		if gainMapsWithinFuzzBudget(data) {
+			t.Errorf("compress %v: gain map image within the fuzz budget", compress)
+		}
+		if !withinFuzzBudget(data) {
+			t.Errorf("compress %v: the primary image is over the fuzz budget", compress)
+		}
+	}
+}
+
 // gainMapSeed is a small file with a gain map, a seed for the fuzz
 // targets.
 func gainMapSeed(tb testing.TB) []byte {

@@ -356,8 +356,11 @@ func colorFromEncoding(e jxl.ColorEncoding) Color {
 
 // codestreamFrames counts the frames of codestream that are neither the
 // preview frame nor an LF frame, and the pixels that Decode would decode,
-// as FrameScan counts them. A frame that does not advance is a
-// FormatError, so a codestream cannot make the scan loop.
+// as FrameScan counts them. The scan ends when Next reports that the
+// frame is the last one Decode reads. A preview frame and an LF frame
+// are not that frame even when their header says they are the last, so
+// the frames after them are still read. A frame that does not advance is
+// a FormatError, so a codestream cannot make the scan loop.
 func codestreamFrames(cs []byte, h *jxl.Headers, level int) (int, uint64, error) {
 	scan := jxl.NewFrameScan(h)
 	off := h.Len
@@ -367,13 +370,14 @@ func codestreamFrames(cs []byte, h *jxl.Headers, level int) (int, uint64, error)
 		if err != nil {
 			return 0, 0, convertError(err)
 		}
-		if _, err := scan.Next(fr); err != nil {
+		done, err := scan.Next(fr)
+		if err != nil {
 			return 0, 0, convertError(err)
 		}
 		if !fr.Preview && fr.Header.Type != jxl.LFFrame {
 			content++
 		}
-		if fr.Header.IsLast {
+		if done {
 			return content, scan.FramePixels(), nil
 		}
 		if fr.End <= off || fr.End > len(cs) {
