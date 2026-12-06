@@ -70,9 +70,10 @@ const maxDecodedSamples = math.MaxInt / 8
 // when it ends early, and an UnsupportedError for one that the package
 // cannot decode yet: an animation of more than one displayed frame,
 // which DecodeFrames decodes, more than 65536 frames, more than one
-// LF frame of a level before the same frame, a frame with splines or
-// noise or whose patches draw more than 16 times its pixels or hold more
-// blendings than libjxl's bound, and an XYB
+// LF frame of a level before the same frame, a frame with noise or
+// whose patches draw more than 16 times its pixels or hold more
+// blendings than libjxl's bound, splines whose estimated area exceeds
+// the point at which libjxl's decoder warns, and an XYB
 // image of a colour encoding that libjxl converts to only with a colour
 // management system. An image or a frame of more samples than an int
 // counts, or frames of more pixels together, which only a 32-bit platform
@@ -195,9 +196,9 @@ func (c *compositor) decodeFrame(codestream []byte, fr *Frame, lf *lfImages, out
 	f := &fr.Header
 	// The colour channels of a Modular frame that is neither XYB nor
 	// YCbCr are converted as they are rendered, unless they are upsampled
-	// or patches are drawn onto them or from them, which frameColor and
-	// keepPreCT need first.
-	if f.Encoding == Modular && f.ColorTransform == ColorTransformNone && f.Upsampling == 1 && f.Flags&FlagPatches == 0 && !keepPreCT {
+	// or patches or splines are drawn onto them, or patches from them,
+	// which frameColor and keepPreCT need first.
+	if f.Encoding == Modular && f.ColorTransform == ColorTransformNone && f.Upsampling == 1 && f.Flags&(FlagPatches|FlagSplines) == 0 && !keepPreCT {
 		if _, err := lf.of(fr); err != nil {
 			return nil, err
 		}
@@ -321,20 +322,23 @@ func numChannels(h *Headers) uint64 {
 }
 
 // frameColor decodes frame fr, a VarDCT frame, a Modular frame in XYB or
-// YCbCr, an upsampled Modular frame, a Modular frame with patches or an
-// LF frame, and returns its colour channels at the upsampled size of the
-// frame, in floating point, Cb and Cr of a YCbCr frame upsampled from
-// their chroma subsampling, filtered by the restoration filters of the
-// frame at the size at which they are coded, then upsampled, and before
-// its colour transform, and its extra channels. The LF image of a frame
-// that uses an LF frame is that of lfImages.
+// YCbCr, an upsampled Modular frame, a Modular frame with patches or
+// splines or an LF frame, and returns its colour channels at the
+// upsampled size of the frame, in floating point, Cb and Cr of a YCbCr
+// frame upsampled from their chroma subsampling, filtered by the
+// restoration filters of the frame at the size at which they are coded,
+// then upsampled, and before its colour transform, and its extra
+// channels. The LF image of a frame that uses an LF frame is that of
+// lfImages.
 //
 // The patches of a frame are drawn from the frames that refs holds, after
-// the restoration filters and before the channels are upsampled (the
-// order of the stages of libjxl's PassesDecoderState::PreparePipeline in
-// lib/jxl/dec_cache.cc), onto the extra channels too, which are then
-// returned in floating point at the upsampled size of the frame, as the
-// third result, rather than as they are decoded, as the second.
+// the restoration filters and before the channels are upsampled, and the
+// splines are drawn onto the colour channels there, after the patches
+// (the order of the stages of libjxl's PassesDecoderState::PreparePipeline
+// in lib/jxl/dec_cache.cc). Patches are drawn onto the extra channels
+// too, which are then returned in floating point at the upsampled size
+// of the frame, as the third result, rather than as they are decoded, as
+// the second.
 func frameColor(codestream []byte, h *Headers, fr *Frame, lfImages *lfImages, refs *[4]reference) ([3]Plane, []Channel, []Plane, error) {
 	var color [3]Plane
 	lfImage, err := lfImages.of(fr)
@@ -355,6 +359,9 @@ func frameColor(codestream []byte, h *Headers, fr *Frame, lfImages *lfImages, re
 			return color, nil, nil, err
 		}
 		extra, extraFloat := drawPatches(h, fr, &color, hf.Channels, lf.patches, refs)
+		if lf.splines != nil {
+			lf.splines.draw(&color)
+		}
 		upsampleColor(&color, fr, &h.Transform)
 		return color, extra, extraFloat, nil
 	}
@@ -404,6 +411,9 @@ func frameColor(codestream []byte, h *Headers, fr *Frame, lfImages *lfImages, re
 		restore(&color, fl, invSigma, blocksX)
 	}
 	extra, extraFloat := drawPatches(h, fr, &color, chans[numColor:], g.patches, refs)
+	if g.splines != nil {
+		g.splines.draw(&color)
+	}
 	upsampleColor(&color, fr, &h.Transform)
 	return color, extra, extraFloat, nil
 }

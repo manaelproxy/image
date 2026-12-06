@@ -276,7 +276,8 @@
 //
 // DecodeModular returns an UnsupportedError for a VarDCT frame and one
 // with patches, splines or noise: Decode draws the patches, from the
-// frames kept before, which DecodeModular does not have. The decoder takes untrusted input, and
+// frames kept before, and the splines, which DecodeModular does not
+// render. The decoder takes untrusted input, and
 // returns a FormatError for a malformed stream:
 //
 //   - An MA tree with a property above 255, a predictor above 13, a
@@ -767,7 +768,8 @@
 //
 // The package returns an UnsupportedError for what it cannot decode yet:
 // more than 65536 frames, more than one LF frame of a level before the
-// frame that uses it, splines and noise, and patches that draw more than
+// frame that uses it, noise, splines whose estimated area exceeds the
+// point at which libjxl's decoder warns, and patches that draw more than
 // 16 times the pixels of their frame or that hold more blendings than
 // libjxl's bound. It returns one too
 // for an XYB image whose colour libjxl's decoder converts only with a
@@ -930,10 +932,11 @@
 // leaving the adaptive smoothing of the LF image on. It leaves out the
 // other transforms, AFV, those smaller than 8 × 8, the DCT32x8 and
 // DCT8x32 and those larger than 32 × 32, an adaptive quantisation field,
-// quantisation tables estimated from the image, both filters, splines,
-// noise, LF frames and progressive passes: any of them is added only
-// after the claims that PATENTS.md lists for it are read again. Without
-// them most of its files are larger than those of cjxl at its default
+// quantisation tables estimated from the image, both filters, noise,
+// LF frames and progressive passes: any of them is added only
+// after the claims that PATENTS.md lists for it are read again. Splines
+// are not encoded, as PATENTS.md records. Without the tools left out,
+// most of its files are larger than those of cjxl at its default
 // effort at the same SSIM.
 //
 // EncodeImage and EncodeLossyImage also store repeated content once, in

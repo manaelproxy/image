@@ -56,6 +56,7 @@ JXL_REFERENCE_SUNSET_LOGO=bf1c1d5626ced3746df867cf3e3a25f3d17512c2e837b5e3a04743
 JXL_REFERENCE_ANIMATION_ICOS4D=77a060cfa0d4df183255424e13e4f41a90b3edcea1248e3f22a3b7fcafe89e49
 JXL_REFERENCE_ANIMATION_ICOS4D_5=ddf2d3c90f64e55a4701c86fe603846d1d515e147e83e1f9cb6ea925d6266cf9
 JXL_REFERENCE_ANIMATION_NEWTONS_CRADLE=4309286cd22fa4008db3dcceee6a72a806c9291bd7e035cf555f3b470d0693d8
+JXL_REFERENCE_ANIMATION_SPLINE=a571c5cbba58affeeb43c44c13f81e2b1962727eb9d4e017e4f25d95c7388f10
 JXL_REFERENCE_SPOT=82de72e756db992792b8e3eb5eac5194ef83e9ab4dc03e846492fbedde7b58da
 JXL_REFERENCE_PATCHES_LOSSLESS=806201a2c99d27a54c400134b3db7bfc57476f9bc0775e59eea802d28aba75de
 
@@ -153,7 +154,8 @@ echo "$JXL_CONFORMANCE_COMMIT" >"$dest/share/jxl-conformance/COMMIT"
 # test.json of the case gives at the pinned commit. The tests compare the
 # images that they composite of layers, and the frames of animations,
 # with theirs; ref.png is a preview that differs from them. blendmodes and
-# blendmodes_5 share theirs.
+# blendmodes_5 share theirs, and so do animation_spline and
+# animation_spline_5.
 for ref in \
 	blendmodes:$JXL_REFERENCE_BLENDMODES \
 	blendmodes_5:$JXL_REFERENCE_BLENDMODES \
@@ -161,6 +163,8 @@ for ref in \
 	animation_icos4d:$JXL_REFERENCE_ANIMATION_ICOS4D \
 	animation_icos4d_5:$JXL_REFERENCE_ANIMATION_ICOS4D_5 \
 	animation_newtons_cradle:$JXL_REFERENCE_ANIMATION_NEWTONS_CRADLE \
+	animation_spline:$JXL_REFERENCE_ANIMATION_SPLINE \
+	animation_spline_5:$JXL_REFERENCE_ANIMATION_SPLINE \
 	spot:$JXL_REFERENCE_SPOT \
 	patches_lossless:$JXL_REFERENCE_PATCHES_LOSSLESS; do
 	fetch "https://storage.googleapis.com/jxl-conformance/objects/${ref#*:}" "${ref#*:}" \

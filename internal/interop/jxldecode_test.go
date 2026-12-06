@@ -732,6 +732,8 @@ var jxlAnimationConformance = []string{
 	"animation_icos4d",         // 8 bits with alpha, lossy frames cropped
 	"animation_icos4d_5",       // the same at level 5, of a larger peak error
 	"animation_newtons_cradle", // 8 bits with alpha, lossless frames cropped
+	"animation_spline",         // 8 bits, lossy frames with splines
+	"animation_spline_5",       // the same at level 5
 }
 
 // TestJXLDecodeConformance decodes the bitstreams of the libjxl
