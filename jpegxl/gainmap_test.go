@@ -278,6 +278,11 @@ func TestGainMapLimits(t *testing.T) {
 	if pixelsFit(uint64(math.MaxInt), 1) || !pixelsFit(1, 1) || pixelsFit(math.MaxUint64, 0) {
 		t.Fatal("pixelsFit")
 	}
+	// 65536² fits in an int where one is 64 bits and not where it is 32.
+	_, err := pixelsOf(1<<16, 1<<16)
+	if (err == nil) != (math.MaxInt > math.MaxInt32) {
+		t.Fatalf("pixelsOf(65536, 65536): %v, MaxInt %d", err, math.MaxInt)
+	}
 }
 
 // TestConcurrentGainMap runs DecodeGainMap and HDR from several

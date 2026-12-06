@@ -323,11 +323,45 @@
 // so, that of the alternate rendition, to which the base image is
 // converted first.
 //
+// GenerateGainMap computes the gain map that turns an SDR rendition
+// into an HDR one, as avif.GenerateGainMap does, with the same options
+// and defaults, and describes the alternate rendition by the primaries
+// of the base image and the PQ transfer function. The base image is the
+// SDR rendition only.
+//
+// EncodeGainMap writes that image. The base image is coded as Encode
+// codes one, lossily at Options.Quality or losslessly, and its Exif and
+// XMP are those of the GainMapImage. A lossy base is converted to XYB
+// as sRGB, so its colour encoding must be the sRGB one Encode writes,
+// in BT.709 primaries. A lossless base may name other primaries: the
+// colour encoding then replaces the one Encode writes, when it matches
+// the channels of the image. The tone mapping stays an intensity target
+// of 255.
+//
+// The gain map is coded by the lossless path of the still-image
+// encoder, so its samples come back exactly, as one naked codestream
+// of level 5. A single-channel gain map is greyscale and a
+// multi-channel one is RGB, except that an image whose red, green and
+// blue are equal in every pixel is greyscale, as that encoder codes
+// it. The codestream uses the tools that encoder already uses, and no
+// others. It is not lossy, and there is no gain map on an animation.
+//
+// The bundle is version 0, the metadata that internal/gainmap
+// serializes, the colour encoding of Alternate when the header writer
+// can write it, AlternateICC compressed with the ICC writer of
+// internal/jxl, and the naked codestream. The box is not
+// Brotli-compressed. The backward direction, which would make the base
+// image the HDR rendition, is never written. A gain map whose alternate
+// headroom is not greater than the base one, an alpha channel on the
+// gain map, and a base image whose transfer function is not sRGB are
+// an UnsupportedError, before anything is written.
+//
 // This product includes Gain Map technology under license by Adobe.
 //
 // The notice is the one that Adobe's Gain Map Specification Patent
 // License requires; PATENTS.md records why the package relies on it, and
-// the other patents that concern decoding gain maps.
+// the other patents that concern reading, applying, generating and
+// writing gain maps.
 //
 // # Metadata
 //

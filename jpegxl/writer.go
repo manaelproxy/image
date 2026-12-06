@@ -412,3 +412,76 @@ func recompressJPEG(w io.Writer, data []byte, maxBlocks int) error {
 	}
 	return convertError(jxl.RecompressJPEG(w, j))
 }
+
+// EncodeGainMap writes the still image m to w as a JPEG XL file with a
+// gain map: the base image, which every JPEG XL decoder shows, and a
+// 'jhgm' box holding the gain map, as JxlGainMapWriteBundle in libjxl's
+// lib/extras/gain_map.cc writes that bundle. A nil o encodes the base
+// image lossily at DefaultQuality.
+//
+// The base image is coded as Encode codes an image, at Options.Quality
+// or losslessly when Options.Lossless is set, and its Exif and XMP are
+// those of m, written as Encode writes them. The ICC profile, Exif and
+// XMP of o must be empty, since m carries them. The tone mapping of the
+// base image stays the default Encode writes, an intensity target of 255.
+// A lossy base is converted to XYB as sRGB, so its colour encoding must
+// be the sRGB one Encode writes, in BT.709 primaries, or the greyscale
+// encoding Encode writes for a grey image, which stands for those
+// primaries. A lossless base may name other primaries: the colour
+// encoding of m.Color then replaces the one Encode writes, when the
+// header writer can write it and it matches the channels of the image.
+//
+// The gain map is coded by the lossless path of the still-image encoder,
+// so Decode returns its samples exactly, as one naked codestream of level
+// 5. A single-channel gain map is greyscale and a multi-channel one is
+// RGB, except that an image whose red, green and blue are equal in every
+// pixel is greyscale, as that encoder codes it. The codestream uses the
+// tools that encoder already uses, patches included, and no others. It is
+// not lossy: the recovery values are a small 8-bit image. There is no
+// gain map on an animation.
+//
+// The bundle is version 0, the metadata that internal/gainmap serializes,
+// the colour encoding of Alternate when the header writer can write it,
+// AlternateICC compressed with the ICC writer of internal/jxl when it is
+// set, and the naked codestream. The box is not Brotli-compressed. The
+// backward direction, which would make the base image the HDR rendition,
+// is never written. EncodeGainMap writes Alternate as it is given;
+// GenerateGainMap sets it to the primaries of the base image and the PQ
+// transfer function.
+//
+// A GainMapImage whose GainMap is nil is written as Encode would write
+// its base image, without a gain map, which DecodeGainMap reads as such;
+// its Metadata must be nil too. Alternate is then ignored, and so is
+// GainMapError always.
+//
+// EncodeGainMap checks m before anything is written, and returns:
+//
+//   - a FormatError for a nil m, a nil or empty base image, a gain map
+//     without metadata or metadata without a gain map, an empty gain map
+//     or one of another aspect ratio than the base image, metadata that
+//     breaks the constraints of Ultra HDR v1.1, "HDR Gain map metadata",
+//     or whose values the fractions of the metadata cannot hold or round
+//     to values that break them, and Exif that does not start with a
+//     byte-order mark, or metadata set in o;
+//   - an UnsupportedError for a base image whose transfer function is not
+//     sRGB, for a lossy base that is not in BT.709 primaries, for tone
+//     mapping other than the default, for a colour encoding of the base
+//     image that does not match its channels, for metadata whose
+//     alternate headroom is not greater than the base one, which is how
+//     an HDR base is asked for, and for the backward direction if the
+//     metadata that would be written carried it, for a gain map with an
+//     alpha channel, for a gain map larger than the base image or whose
+//     codestream level 5 does not hold, for an alternate colour encoding
+//     that cannot be written when the metadata does not say to use the
+//     colour space of the base image, for an ICC profile, Exif or XMP of
+//     more than 16 MiB, and for a base image or a gain map too large for
+//     an int to count the bytes of.
+//
+// An error from w is returned as is.
+func EncodeGainMap(w io.Writer, m *GainMapImage, o *Options) error {
+	cs, level, boxes, err := encodeGainMap(m, o)
+	if err != nil {
+		return err
+	}
+	return writeFile(w, cs, level, boxes)
+}
