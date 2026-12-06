@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.2](https://github.com/manaelproxy/image/compare/v0.2.1...v0.2.2) (2026-12-06)
+
+
+### Features
+
+* **jpegxl:** decode JPEG XL gain maps ([f39ab26](https://github.com/manaelproxy/image/commit/f39ab2688e0594f718173c3be7cd231c5acdccca)), closes [#479](https://github.com/manaelproxy/image/issues/479)
+* **jpegxl:** decode JPEG XL gain maps ([#487](https://github.com/manaelproxy/image/issues/487)) ([f39ab26](https://github.com/manaelproxy/image/commit/f39ab2688e0594f718173c3be7cd231c5acdccca))
+* **jpegxl:** encode JPEG XL gain maps ([da10f65](https://github.com/manaelproxy/image/commit/da10f653fd51c0c0f3cc6b54f1cf9112379c3c01)), closes [#480](https://github.com/manaelproxy/image/issues/480)
+* **jpegxl:** encode JPEG XL gain maps ([#489](https://github.com/manaelproxy/image/issues/489)) ([da10f65](https://github.com/manaelproxy/image/commit/da10f653fd51c0c0f3cc6b54f1cf9112379c3c01))
+
 ## [0.2.1](https://github.com/manaelproxy/image/compare/v0.2.0...v0.2.1) (2026-12-06)
 
 
