@@ -155,8 +155,19 @@ func TestGenerateGainMapErrors(t *testing.T) {
 	}
 }
 
+// gainMapChannelCases is the single- and multi-channel gain maps the
+// encode tests write. The race detector runs the multi-channel one:
+// the encoder is several times as slow there, and the package is
+// already near the time the race job allows.
+func gainMapChannelCases() []bool {
+	if raceEnabled {
+		return []bool{true}
+	}
+	return []bool{false, true}
+}
+
 func TestEncodeGainMapRoundTrip(t *testing.T) {
-	for _, multi := range []bool{false, true} {
+	for _, multi := range gainMapChannelCases() {
 		t.Run("multi="+boolName(multi), func(t *testing.T) {
 			m := mustGainMap(t, multi)
 			m.Exif = append([]byte(nil), exifLittleEndian...)
@@ -264,6 +275,10 @@ func readBundle(tb testing.TB, data []byte) *gainBundle {
 // GenerateGainMap reconstructs the HDR rendition within the tolerance
 // the Ultra HDR checks record, for a small opaque corpus image.
 func TestEncodeGainMapHDR(t *testing.T) {
+	// The corpus image is what the race detector leaves out of an encode.
+	if raceEnabled {
+		return
+	}
 	var sdr *image.RGBA
 	for _, c := range imagetest.Corpus() {
 		b := c.Image.Bounds()
@@ -278,7 +293,7 @@ func TestEncodeGainMapHDR(t *testing.T) {
 		t.Fatal("no small opaque corpus image")
 	}
 	src := scaledLinear(t, sdr, BT709, 4)
-	for _, multi := range []bool{false, true} {
+	for _, multi := range gainMapChannelCases() {
 		t.Run(boolName(multi), func(t *testing.T) {
 			o := DefaultGainMapOptions()
 			o.Scale = 1
@@ -341,6 +356,10 @@ func TestEncodeGainMapHDR(t *testing.T) {
 }
 
 func TestEncodeGainMapGray(t *testing.T) {
+	// The race detector runs TestEncodeGainMapRoundTrip for this encode.
+	if raceEnabled {
+		return
+	}
 	sdr := filledGray(8, 6)
 	m, err := GenerateGainMap(sdr, scaledLinear(t, sdr, BT709, 4), nil)
 	if err != nil {
@@ -363,6 +382,10 @@ func TestEncodeGainMapGray(t *testing.T) {
 }
 
 func TestEncodeGainMapColor(t *testing.T) {
+	// The race detector runs TestEncodeGainMapRoundTrip for this encode.
+	if raceEnabled {
+		return
+	}
 	sdr := filledRGBA(8, 6)
 	o := DefaultGainMapOptions()
 	o.Primaries = DisplayP3
@@ -398,6 +421,10 @@ func TestEncodeGainMapColor(t *testing.T) {
 }
 
 func TestEncodeGainMapAlternate(t *testing.T) {
+	// The race detector runs TestEncodeGainMapRoundTrip for this encode.
+	if raceEnabled {
+		return
+	}
 	m := mustGainMap(t, false)
 	m.Metadata.UseBaseColorSpace = false
 	var buf bytes.Buffer
@@ -424,6 +451,10 @@ func TestEncodeGainMapAlternate(t *testing.T) {
 }
 
 func TestEncodeGainMapWithoutGainMap(t *testing.T) {
+	// The race detector runs TestEncodeGainMapRoundTrip for this encode.
+	if raceEnabled {
+		return
+	}
 	m := mustGainMap(t, false)
 	m.GainMap, m.Metadata = nil, nil
 	m.Alternate = Color{}
@@ -446,6 +477,10 @@ func TestEncodeGainMapWithoutGainMap(t *testing.T) {
 }
 
 func TestEncodeGainMapLossy(t *testing.T) {
+	// The race detector runs TestEncodeGainMapRoundTrip for this encode.
+	if raceEnabled {
+		return
+	}
 	m := mustGainMap(t, true)
 	var buf bytes.Buffer
 	if err := EncodeGainMap(&buf, m, nil); err != nil {
@@ -522,6 +557,10 @@ type failWriter struct{ err error }
 func (w failWriter) Write([]byte) (int, error) { return 0, w.err }
 
 func TestEncodeGainMapGray16(t *testing.T) {
+	// The race detector runs TestEncodeGainMapRoundTrip for this encode.
+	if raceEnabled {
+		return
+	}
 	m := mustGainMap(t, false)
 	g16 := image.NewGray16(m.GainMap.Bounds())
 	draw.Draw(g16, g16.Bounds(), m.GainMap, m.GainMap.Bounds().Min, draw.Src)
@@ -552,8 +591,15 @@ func TestConcurrentEncodeGainMap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	errc := make(chan error, 8)
-	for range 8 {
+	// Two calls still overlap, which is what the race detector checks.
+	// Eight encodes of even a small image spend the time the package
+	// has left under that detector.
+	n := 8
+	if raceEnabled {
+		n = 2
+	}
+	errc := make(chan error, n)
+	for range n {
 		go func() {
 			var buf bytes.Buffer
 			if err := EncodeGainMap(&buf, m, &Options{Lossless: true}); err != nil {
@@ -568,7 +614,7 @@ func TestConcurrentEncodeGainMap(t *testing.T) {
 			errc <- nil
 		}()
 	}
-	for range 8 {
+	for range n {
 		if err := <-errc; err != nil {
 			t.Fatal(err)
 		}
