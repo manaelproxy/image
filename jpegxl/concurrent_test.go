@@ -143,10 +143,12 @@ type useJob struct {
 	jpeg, recompressed []byte
 }
 
-// check runs Encode on src, Decode, DecodeConfig and DecodeAll on data,
-// RecompressJPEG on jpeg and ReconstructJPEG on recompressed, and reports
-// the first call whose result differs from the one recorded or, for
-// ReconstructJPEG, from jpeg.
+// check runs Encode on src, Decode, DecodeConfig, DecodeAll and
+// DecodeGainMap on data, RecompressJPEG on jpeg and ReconstructJPEG on
+// recompressed, and reports the first call whose result differs from the
+// one recorded or, for ReconstructJPEG, from jpeg. The files have no gain
+// map, so DecodeGainMap returns the base image and HDR returns
+// ErrNoGainMap.
 func (j *useJob) check() error {
 	var buf bytes.Buffer
 	if err := Encode(&buf, j.src, j.o); err != nil {
@@ -175,6 +177,16 @@ func (j *useJob) check() error {
 	}
 	if err := sameAnimation(a, j.all); err != nil {
 		return fmt.Errorf("concurrent DecodeAll: %v", err)
+	}
+	g, err := DecodeGainMap(bytes.NewReader(j.data))
+	if err != nil {
+		return err
+	}
+	if g.GainMap != nil || g.GainMapError != nil || !sameSamples(g.Base, j.decoded) {
+		return errors.New("concurrent DecodeGainMap differed")
+	}
+	if _, err := g.HDR(1); err != ErrNoGainMap {
+		return fmt.Errorf("concurrent HDR: %v", err)
 	}
 	if j.jpeg != nil {
 		buf.Reset()

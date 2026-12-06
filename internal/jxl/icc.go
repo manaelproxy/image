@@ -48,6 +48,25 @@ const (
 	iccHeaderSize = 128
 )
 
+// ReadICCProfile reads a profile written by EncodeICC. maxProfile is the
+// bound readICC takes, at most maxICCSize: a larger profile is an
+// UnsupportedError once the stream gives its size.
+func ReadICCProfile(b []byte, maxProfile uint64) ([]byte, error) {
+	r := newBitReader(b)
+	p := readICC(r, maxProfile)
+	if r.err != nil {
+		return nil, r.err
+	}
+	r.zeroPadToByte()
+	if r.err != nil {
+		return nil, r.err
+	}
+	if r.pos != uint64(len(b))*8 {
+		return nil, FormatError("bytes after the ICC profile")
+	}
+	return p, nil
+}
+
 // readICC reads the stream of an embedded ICC profile and returns the
 // profile, or nil when it records an error. A profile of more than
 // maxProfile bytes, at most maxICCSize, records an UnsupportedError once

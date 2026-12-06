@@ -27,6 +27,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -86,6 +87,81 @@ func withinFuzzBudget(data []byte) bool {
 	}
 }
 
+// codestreamWithinFuzzBudget reports whether the image of cs, of the
+// given level, each frame that Decode reads and those frames together
+// have at most maxFuzzSamples pixels. A codestream that does not parse
+// is within the budget: the decoder returns before it decodes a frame.
+func codestreamWithinFuzzBudget(cs []byte, level int) bool {
+	h, err := jxl.ParseHeaders(cs, level)
+	if err != nil {
+		return true
+	}
+	if uint64(h.Size.Width)*uint64(h.Size.Height) > maxFuzzSamples {
+		return false
+	}
+	s := jxl.NewFrameScan(h)
+	for offset := h.Len; ; {
+		fr, err := jxl.ParseFrame(cs, offset, h, level)
+		if err != nil {
+			return true
+		}
+		if d := &fr.Dimensions; uint64(d.UpsampledWidth)*uint64(d.UpsampledHeight) > maxFuzzSamples {
+			return false
+		}
+		done, err := s.Next(fr)
+		if s.FramePixels() > maxFuzzSamples {
+			return false
+		}
+		if err != nil || done {
+			return true
+		}
+		if fr.End <= offset || fr.End > len(cs) {
+			return true
+		}
+		offset = fr.End
+	}
+}
+
+// gainMapsWithinFuzzBudget reports whether data and each gain map
+// codestream it holds, including one compressed in a 'brob' box, are
+// within the budget of withinFuzzBudget. A bundle that does not parse is
+// within it, since DecodeGainMap returns before it decodes the gain map.
+// A compressed bundle that would expand past the bound DecodeGainMap
+// uses for an image of maxFuzzSamples pixels is not.
+func gainMapsWithinFuzzBudget(data []byte) bool {
+	if !withinFuzzBudget(data) {
+		return false
+	}
+	z, err := jxlcontainer.NewReader(bytes.NewReader(data), true)
+	if err != nil {
+		return true
+	}
+	if _, err := io.ReadAll(z); err != nil {
+		return true
+	}
+	payloads, compressed := jhgmPayloads(z.Boxes())
+	if len(payloads) != 1 {
+		return true
+	}
+	bundle := payloads[0]
+	if compressed[0] {
+		limit, err := jhgmLimit(maxFuzzSamples)
+		if err != nil {
+			return false
+		}
+		bundle, err = decompressJHGM(bundle, limit)
+		if err != nil {
+			var ue UnsupportedError
+			return !errors.As(err, &ue)
+		}
+	}
+	parsed, err := parseGainMapBundle(bundle)
+	if err != nil {
+		return true
+	}
+	return codestreamWithinFuzzBudget(parsed.codestream, 5)
+}
+
 // fuzzSeeds returns files that Encode writes, of each layout that Decode
 // returns, lossy and lossless, with metadata, uncompressed and in 'brob'
 // boxes, with an orientation, and with spot colour channels, the CMYK
@@ -142,6 +218,7 @@ func fuzzSeeds(tb testing.TB) [][]byte {
 	for _, fx := range patchFixtures {
 		seeds = append(seeds, readFixture(tb, fx.name))
 	}
+	seeds = append(seeds, gainMapSeed(tb))
 	return seeds
 }
 
@@ -323,6 +400,49 @@ func FuzzDecodeHDR(f *testing.F) {
 			t.Fatalf("Linear returned %v", lerr)
 		case lerr == nil && l.Rect != px.Bounds():
 			t.Fatalf("Linear returned %v for an image of %v", l.Rect, px.Bounds())
+		}
+	})
+}
+
+// FuzzDecodeGainMap checks that DecodeGainMap returns only the errors
+// that it documents, without a panic, for any input; that a file it
+// reads is one Decode reads to the same base image; and that HDR does
+// not panic, returning ErrNoGainMap when there is no gain map. It starts
+// from the seeds of FuzzDecode, one of which is a file with a gain map.
+// A gain map codestream is budgeted too, compressed or not: a frame of
+// it can be larger than its image, which withinFuzzBudget does not see.
+func FuzzDecodeGainMap(f *testing.F) {
+	for _, s := range fuzzSeeds(f) {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if !gainMapsWithinFuzzBudget(data) {
+			return
+		}
+		g, err := DecodeGainMap(bytes.NewReader(data))
+		if err != nil {
+			if !documented(err) {
+				t.Fatalf("DecodeGainMap returned %v", err)
+			}
+			return
+		}
+		m, derr := Decode(bytes.NewReader(data))
+		if derr != nil || !sameSamples(m, g.Base) {
+			t.Fatalf("Decode returned %v, unlike the base image", derr)
+		}
+		if g.GainMap == nil {
+			if _, herr := g.HDR(math.Inf(1)); herr != ErrNoGainMap {
+				t.Fatalf("HDR returned %v, want ErrNoGainMap", herr)
+			}
+			return
+		}
+		if g.GainMapError != nil || g.Metadata == nil {
+			t.Fatalf("gain map set with error %v and metadata %v", g.GainMapError, g.Metadata)
+		}
+		for _, boost := range []float64{2, math.Inf(1)} {
+			if _, herr := g.HDR(boost); herr != nil && !documented(herr) {
+				t.Fatalf("HDR(%v) returned %v", boost, herr)
+			}
 		}
 	})
 }

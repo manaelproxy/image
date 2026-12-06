@@ -1006,3 +1006,47 @@ func (s scale) of(v uint16) uint32 {
 	}
 	return uint32((uint64(v)*uint64(s.max)*2 + uint64(s.in)) / (2 * uint64(s.in)))
 }
+
+// DecodeGainMap reads a still JPEG XL image and the gain map of its
+// 'jhgm' box, as JxlGainMapReadBundle in libjxl's lib/extras/gain_map.cc
+// reads that bundle. The primary image is the base image, which Decode
+// returns and which a decoder that does not know the box shows. The box
+// holds a version byte, ISO 21496-1 gain map metadata, a colour-encoding
+// bundle, a compressed ICC profile and a naked codestream, the gain map
+// image. A 'brob' box whose inner type is 'jhgm' is the same bundle,
+// compressed (Sneyers et al. 2025, Section 2.4.2).
+//
+// With no 'jhgm' box, DecodeGainMap returns the base image, a nil gain
+// map and a nil error. A gain map that cannot be used does the same, and
+// GainMapError says why, so a caller still shows the base image:
+//
+//   - a version other than 0, an UnsupportedError;
+//   - a length, or a colour encoding or ICC profile, that the bytes of
+//     the bundle do not hold, a FormatError;
+//   - metadata whose base rendition is the HDR one, or whose alternate
+//     headroom is not greater than the base one, an UnsupportedError;
+//   - a second 'jhgm' box, a FormatError;
+//   - a colour encoding that Color.Space cannot convert, when the
+//     metadata does not say to use the colour space of the base image,
+//     an UnsupportedError;
+//   - a gain map codestream that the still-image decoder does not
+//     support, that decoder's error, or one larger than the base image
+//     or of another aspect ratio.
+//
+// Anything that keeps the primary image from being read is returned as
+// Decode returns it. An animation, or a still image of several frames,
+// is an UnsupportedError from DecodeGainMap, before a gain map is
+// decoded: the package does not apply a gain map to video or to an image
+// sequence. Decode, DecodeConfig, DecodeHDR, DecodeHDRConfig, DecodeAll,
+// DecodeAllConfig and image.Decode ignore the box and return the primary
+// image.
+//
+// The fractions of the metadata are converted as internal/gainmap
+// converts ISO 21496-1 metadata, as libultrahdr converts them. The text
+// of that specification is not used here; CONTRIBUTING.md lists the
+// sources. The gain map image is greyscale or RGB, without an extra
+// channel, and its samples are the gain map rather than a
+// colour-managed photograph.
+func DecodeGainMap(r io.Reader) (*GainMapImage, error) {
+	return decodeGainMap(r)
+}
