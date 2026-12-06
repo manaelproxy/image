@@ -159,7 +159,9 @@ func (o *Options) boxes() ([]jxlcontainer.Box, error) {
 //
 // The image is coded as a lossy XYB VarDCT frame at the quality of o, or
 // as a lossless Modular frame when o sets Lossless, as the package
-// documentation describes. Its colour values are taken to be sRGB, which
+// documentation describes. Repeated content is stored once in a
+// reference-only frame and drawn back; an image with none is the single
+// frame. Its colour values are taken to be sRGB, which
 // the image header says, or to be in the colour space of the ICC profile
 // of o, which the codestream then embeds. It is coded as greyscale when
 // every pixel is grey, or, with an ICC profile, when its colour model is
@@ -250,8 +252,9 @@ const maxEncodedFrames = 65536
 // only choice that EncodeAll makes about the frames, and a fixed rule,
 // for the reason PATENTS.md gives: it is never chosen by the size that a
 // frame codes to, no frame is coded whole in its place, and no frame
-// refers to anything but the canvas before it. A lossless animation
-// decodes to the same samples as if every frame were coded whole, and
+// refers to anything but the canvas before it or draws a patch. A
+// lossless animation decodes to the same samples as if every frame were
+// coded whole, and
 // the pixels of a lossy frame outside its region are those of the frames
 // before it, as DecodeAll returns them.
 //

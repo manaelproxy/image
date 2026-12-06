@@ -930,11 +930,16 @@
 // leaving the adaptive smoothing of the LF image on. It leaves out the
 // other transforms, AFV, those smaller than 8 × 8, the DCT32x8 and
 // DCT8x32 and those larger than 32 × 32, an adaptive quantisation field,
-// quantisation tables estimated from the image, both filters, and
-// patches, splines, noise, LF frames and progressive passes: any of them
-// is added only after the claims that PATENTS.md lists for it are read
-// again. Without them most of its files are larger than those of
-// cjxl at its default effort at the same SSIM.
+// quantisation tables estimated from the image, both filters, splines,
+// noise, LF frames and progressive passes: any of them is added only
+// after the claims that PATENTS.md lists for it are read again. Without
+// them most of its files are larger than those of cjxl at its default
+// effort at the same SSIM.
+//
+// EncodeImage and EncodeLossyImage also store repeated content once, in
+// a reference-only Modular frame, and draw it back onto the displayed
+// frame, as patchenc.go describes, for the reason PATENTS.md gives.
+// EncodeModular and the frames of an animation write no patches.
 //
 // linearToXYB converts linear RGB to XYB as the inverse of xybToLinear
 // with the default inverse XYB transform (Sneyers et al. 2025, Section

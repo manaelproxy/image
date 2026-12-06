@@ -105,7 +105,21 @@ func decodeFile(t testing.TB, data []byte) *encodedImage {
 	if (p.z.Kind() == jxlcontainer.Naked) != (level == 5) {
 		t.Errorf("a file of kind %v at level %d", p.z.Kind(), level)
 	}
-	if len(p.frames) != 1 {
+	switch len(p.frames) {
+	case 1:
+		f := &p.frames[0].Header
+		if f.Type != RegularFrame || !f.IsLast || f.Flags&FlagPatches != 0 {
+			t.Fatalf("frame of type %d, last %v, flags %#x", f.Type, f.IsLast, f.Flags)
+		}
+	case 2:
+		// A still image may hold its repeated content in a reference
+		// frame and draw it onto the one displayed frame.
+		a, b := &p.frames[0].Header, &p.frames[1].Header
+		if a.Type != ReferenceOnly || !a.SaveBeforeColorTransform || a.SaveAsReference != patchReferenceSlot || a.IsLast ||
+			b.Type != RegularFrame || !b.IsLast || b.Flags&FlagPatches == 0 {
+			t.Fatalf("frames of type %d/%v slot %d and %d/%v flags %#x", a.Type, a.IsLast, a.SaveAsReference, b.Type, b.IsLast, b.Flags)
+		}
+	default:
 		t.Fatalf("%d frames", len(p.frames))
 	}
 	img, err := Decode(p.codestream, p.headers, level)

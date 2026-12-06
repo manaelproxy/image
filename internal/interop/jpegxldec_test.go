@@ -916,10 +916,13 @@ func djxlProfile(tb testing.TB, data []byte) []byte {
 // that jpegxl.DecodeAllConfig counts in FramePixels and 1 MiB besides
 // twice the file, for every corpus image, the 16-bit copies of the small
 // ones, and 16-bit copies of the photograph with and without alpha,
-// lossy and lossless, with an LF frame, progressive and lossy Modular;
-// of still images of several frames; and of the animations of the
-// conformance suite and those that cjxl writes of the sequences of
-// imagetest, lossless and lossy, which only jpegxl.DecodeAll decodes.
+// lossy and lossless, with an LF frame, progressive and lossy Modular.
+// FramePixels of one of those images is the image, or twice the image
+// when repeated content is kept in a reference frame, which counts as
+// well. It also checks still images of several frames, and the
+// animations of the conformance suite and those that cjxl writes of
+// the sequences of imagetest, lossless and lossy, which only
+// jpegxl.DecodeAll decodes.
 func TestJPEGXLDecodeAllocations(t *testing.T) {
 	cases := append(imagetest.Corpus(), jxlDeepImages()...)
 	photo := imagetest.Corpus()[0].Image
@@ -951,10 +954,14 @@ func TestJPEGXLDecodeAllocations(t *testing.T) {
 			}
 			files = append(files, buf.Bytes())
 		}
+		pixels := c.Image.Bounds().Dx() * c.Image.Bounds().Dy()
 		for i, data := range files {
 			name := fmt.Sprintf("%s, file %d", c.Name, i)
-			if b := c.Image.Bounds(); checkJPEGXLAllocations(t, name, data) != b.Dx()*b.Dy() {
-				t.Errorf("%s: FramePixels for an image of %v", name, b)
+			// A reference frame is not displayed, and FramePixels counts
+			// it at least as the size of the image, so a still image that
+			// has one reports twice the image.
+			if got := checkJPEGXLAllocations(t, name, data); got != pixels && got != 2*pixels {
+				t.Errorf("%s: FramePixels %d, want %d or %d", name, got, pixels, 2*pixels)
 			}
 		}
 	}

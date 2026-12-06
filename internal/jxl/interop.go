@@ -115,52 +115,24 @@ type PatchBlending struct {
 // of a mode that uses one is written only for several extra channels,
 // and the clamp only for a mode that uses it.
 func writePatches(ps []Patch, numExtra int) (*bitWriter, error) {
-	var syms []entropySymbol
-	add := func(ctx int, v uint32) { syms = append(syms, entropySymbol{ctx: uint32(ctx), value: v}) }
-	add(patchNumSourcesContext, uint32(len(ps)))
+	d := &patchDictionary{stride: numExtra + 1}
 	for _, p := range ps {
 		if len(p.Positions) == 0 || p.Width == 0 || p.Height == 0 {
 			return nil, fmt.Errorf("jxl: empty patch")
 		}
-		add(patchSlotContext, p.Slot)
-		add(patchSourcePositionContext, p.X0)
-		add(patchSourcePositionContext, p.Y0)
-		add(patchSizeContext, p.Width-1)
-		add(patchSizeContext, p.Height-1)
-		add(patchCountContext, uint32(len(p.Positions)-1))
-		for i, pos := range p.Positions {
-			if i == 0 {
-				add(patchPositionContext, pos.X)
-				add(patchPositionContext, pos.Y)
-			} else {
-				last := p.Positions[i-1]
-				add(patchOffsetContext, packSigned(int32(pos.X)-int32(last.X)))
-				add(patchOffsetContext, packSigned(int32(pos.Y)-int32(last.Y)))
-			}
+		src := len(d.sources)
+		d.sources = append(d.sources, patchSource{slot: p.Slot, x0: p.X0, y0: p.Y0, width: p.Width, height: p.Height})
+		for _, pos := range p.Positions {
 			if len(pos.Blendings) != numExtra+1 {
 				return nil, fmt.Errorf("jxl: %d blendings of a patch of an image of %d extra channels", len(pos.Blendings), numExtra)
 			}
+			d.positions = append(d.positions, patchPosition{x: pos.X, y: pos.Y, source: src})
 			for _, b := range pos.Blendings {
-				m := patchMode(b.Mode)
-				add(patchModeContext, uint32(m))
-				if m.usesAlpha() && numExtra > 1 {
-					add(patchAlphaContext, b.AlphaChannel)
-				}
-				if m.usesClamp() {
-					c := uint32(0)
-					if b.Clamp {
-						c = 1
-					}
-					add(patchClampContext, c)
-				}
+				d.blendings = append(d.blendings, patchBlending{mode: patchMode(b.Mode), alpha: b.AlphaChannel, clamp: b.Clamp})
 			}
 		}
 	}
-	w := new(bitWriter)
-	if err := writeEntropyStream(w, numPatchContexts, syms, entropyOptions{}); err != nil {
-		return nil, err
-	}
-	return w, nil
+	return writePatchDictionary(d, numExtra)
 }
 
 // EncodeLayers returns a codestream of the headers h and of a lossless
@@ -236,6 +208,12 @@ func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
 		start := len(out)
 		opts := encodeOptions{groupShift: -1, noRCT: !f.ChromaSubsampling.Is444()}
 		if patches != nil {
+			// A frame of several groups codes its dictionary in the same
+			// place, and the still-image encoder does. EncodeLayers keeps
+			// the streams it was written to produce, which have none.
+			if d.NumGroups() != 1 {
+				return nil, 0, fmt.Errorf("jxl: patches in a frame of several groups")
+			}
 			if opts.patches, err = writePatches(patches, len(m.ExtraChannels)); err != nil {
 				return nil, 0, err
 			}

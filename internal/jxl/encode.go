@@ -58,25 +58,39 @@ type ModularOptions struct {
 // samples outside the range of the bit depth or options that it does not
 // take.
 func EncodeModular(h *Headers, chans []Channel, opts *ModularOptions) ([]byte, int, error) {
+	o, err := modularEncodeOptions(opts)
+	if err != nil {
+		return nil, 0, err
+	}
+	return encodeModular(h, chans, o)
+}
+
+// modularEncodeOptions returns the encoder's choices for opts, which may
+// be nil for the defaults. GroupDim, when it is set, is 128, 256, 512 or
+// 1024.
+func modularEncodeOptions(opts *ModularOptions) (encodeOptions, error) {
 	o := encodeOptions{groupShift: -1}
 	if opts != nil && opts.GroupDim != 0 {
 		switch opts.GroupDim {
 		case 128, 256, 512, 1024:
 			o.groupShift = bits.Len(uint(opts.GroupDim)) - 8
 		default:
-			return nil, 0, fmt.Errorf("jxl: groups of %d", opts.GroupDim)
+			return encodeOptions{}, fmt.Errorf("jxl: groups of %d", opts.GroupDim)
 		}
 	}
-	return encodeModular(h, chans, o)
+	return o, nil
 }
 
-// EncodeImage writes m to w as a JPEG XL file of a single lossless
-// Modular frame, which EncodeModular encodes with the options opts, which
+// EncodeImage writes m to w as a JPEG XL file of a lossless Modular
+// frame, which EncodeModular encodes with the options opts, which
 // may be nil for the defaults: the bare codestream when it needs no more
 // than level 5, and otherwise the codestream in a container with a 'jxll'
 // box of level 10, as cjxl writes a file of that level (Sneyers et al.
 // 2025, Section 2.4.6). The image is coded in sRGB, the colour space
 // that image/color assumes, with its bounds moved to the origin.
+// Repeated content is also stored once, in a reference-only frame, and
+// drawn back onto the displayed frame, as patchenc.go describes. An image
+// with none is the single frame EncodeModular writes.
 //
 // m is coded as greyscale when the red, green and blue of every pixel
 // are equal, and in RGB otherwise; with an alpha channel only when a
@@ -131,7 +145,14 @@ func EncodeImageCodestream(m image.Image, icc []byte, opts *ModularOptions) ([]b
 	if err != nil {
 		return nil, 0, err
 	}
-	return EncodeModular(h, chans, opts)
+	o, err := modularEncodeOptions(opts)
+	if err != nil {
+		return nil, 0, err
+	}
+	if cs, level, ok, err := encodeImagePatches(h, chans, o); err != nil || ok {
+		return cs, level, err
+	}
+	return encodeModular(h, chans, o)
 }
 
 // DefaultQuality is the quality of EncodeLossyImage with nil options.
@@ -144,14 +165,17 @@ type LossyOptions struct {
 	Quality int
 }
 
-// EncodeLossyImage writes m to w as a JPEG XL file of a single lossy
+// EncodeLossyImage writes m to w as a JPEG XL file of a lossy
 // VarDCT frame in XYB (Sneyers et al. 2025, Section 6), at the quality
 // that opts gives, DefaultQuality if opts is nil, which
 // qualityQuantizer maps to the quantisation of the frame. It writes the
 // bare codestream when it needs no more than level 5, and otherwise the
 // codestream in a container with a 'jxll' box of level 10, as
 // EncodeImage does. The frame is coded with the restricted set of coding
-// tools that vardctenc.go describes.
+// tools that vardctenc.go describes. Repeated content is also stored
+// once, in a lossless reference-only frame, and added back onto the
+// VarDCT frame, as patchenc.go describes. An image with none is the
+// single VarDCT frame.
 //
 // The image is read as EncodeImage reads it, with its bounds moved to
 // the origin: it is coded as greyscale when the red, green and blue of
@@ -190,6 +214,9 @@ func EncodeLossyImageCodestream(m image.Image, opts *LossyOptions) ([]byte, int,
 	h, chans, err := fromImage(m, nil)
 	if err != nil {
 		return nil, 0, err
+	}
+	if cs, level, ok, err := encodeLossyPatches(h, chans, quality); err != nil || ok {
+		return cs, level, err
 	}
 	return encodeXYBFrames(h, []uint32{0}, wholeFrame(chans, h.Size), quality)
 }
@@ -280,11 +307,13 @@ type AnimationOptions struct {
 // codes with straight colour, whose frames then have the colour of the
 // others divided by alpha as color.NRGBA64Model divides it.
 //
-// With Lossless, each frame is coded as EncodeImageCodestream codes an
-// image, with the ICC profile of opts, but with no RCT in any of its
-// streams, so that no colour transform switches from one frame or group
-// to the next, for the reason PATENTS.md gives. Otherwise each is coded
-// as EncodeLossyImageCodestream codes an image, at the quality of opts.
+// With Lossless, each frame is coded as EncodeModular codes the channels
+// of an image, with the ICC profile of opts, but with no RCT in any of
+// its streams and with no patches, so that no colour transform switches
+// from one frame or group to the next and no frame draws from another,
+// for the reason PATENTS.md gives. Otherwise each is coded as
+// encodeXYBFrames codes an image, at the quality of opts, again with no
+// patches.
 //
 // It returns errEmptyImage for no frames, a nil frame or a first frame
 // of no pixels, an error for a number of durations other than that of

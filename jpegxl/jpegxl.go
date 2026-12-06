@@ -107,9 +107,12 @@ type AnimationConfig struct {
 	// larger of the frame's upsampled size and the size of the image,
 	// so that it bounds compositing a frame onto the image as well as
 	// decoding it. For a still image of one frame it is the size of the
-	// image. Decoding the files of the corpus of the
-	// tests, with Decode or DecodeAll, takes at most 160 bytes for each
-	// of these pixels and 1 MiB besides about twice the file, which the
+	// image. A reference frame that holds repeated content counts as
+	// well, so a still image that has one reports twice the image when
+	// the reference is no larger than the image. Decoding the files of
+	// the corpus of the tests, with Decode or DecodeAll, takes at most
+	// 160 bytes for each of these pixels and 1 MiB besides about twice
+	// the file, which the
 	// package documentation describes as a measure rather than a bound.
 	FramePixels int
 }

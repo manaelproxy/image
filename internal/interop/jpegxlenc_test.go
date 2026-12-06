@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"manael.org/x/image/internal/imagetest"
+	"manael.org/x/image/internal/jxl"
 	"manael.org/x/image/internal/jxlcontainer"
 	"manael.org/x/image/jpegxl"
 )
@@ -65,6 +66,106 @@ func TestJPEGXLEncodeDjxl(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestJPEGXLEncodePatchesDjxl encodes still images of two copies of a
+// rectangle, greyscale and with alpha, losslessly and at the default
+// quality. Each file holds a reference-only frame, kept in slot 3, and a
+// displayed frame with patches. djxl must decode the samples that
+// jpegxl.Decode returns, exactly from a lossless file and within the
+// tolerance of lossy files otherwise, and from a lossless file the
+// samples encoded. jxlinfo must read each file as the Go packages read it.
+func TestJPEGXLEncodePatchesDjxl(t *testing.T) {
+	white := color.NRGBA{255, 255, 255, 255}
+	cases := []struct {
+		name string
+		m    image.Image
+	}{
+		{"gray", repeatedGray(48, 32, 220, 20, 4, 4, 2, 3, 28, 16)},
+		{"nrgba", repeatedNRGBA(48, 32, white, color.NRGBA{200, 10, 20, 255}, 4, 4, 2, 2, 30, 18)},
+		{"alpha", repeatedNRGBA(48, 32, color.NRGBA{240, 240, 240, 255}, color.NRGBA{10, 20, 30, 100}, 5, 3, 3, 4, 20, 14)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, lossless := range []bool{true, false} {
+				t.Run(fmt.Sprintf("lossless %v", lossless), func(t *testing.T) {
+					var buf bytes.Buffer
+					o := &jpegxl.Options{Lossless: lossless}
+					if !lossless {
+						o = nil
+					}
+					if err := jpegxl.Encode(&buf, tc.m, o); err != nil {
+						t.Fatalf("Encode: %v", err)
+					}
+					data := buf.Bytes()
+					p, err := parseJXL(data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(p.frames) != 2 {
+						t.Fatalf("%d frames", len(p.frames))
+					}
+					a, b := &p.frames[0].Header, &p.frames[1].Header
+					if a.Type != jxl.ReferenceOnly || !a.SaveBeforeColorTransform || a.SaveAsReference != 3 || a.IsLast ||
+						b.Type != jxl.RegularFrame || !b.IsLast || b.Flags&jxl.FlagPatches == 0 {
+						t.Fatalf("frames %+v %+v", a, b)
+					}
+					if lossless {
+						want, bits, _ := jxlImageWant(tc.m)
+						bb := tc.m.Bounds()
+						checkJXLEncoded(t, data, want, bb.Dx(), bb.Dy(), bits)
+						checkJPEGXLDecode(t, data, p.headers, 0)
+						return
+					}
+					if a.Encoding != jxl.Modular || a.ColorTransform != jxl.ColorTransformXYB || b.Encoding != jxl.VarDCT {
+						t.Fatalf("encodings %d/%d and %d", a.Encoding, a.ColorTransform, b.Encoding)
+					}
+					if _, _, err := checkJXLInfo(t, data); err != nil {
+						t.Fatal(err)
+					}
+					checkJPEGXLDecode(t, data, p.headers, jpegxlLossyTolerance(p.headers.Metadata.BitDepth.BitsPerSample))
+				})
+			}
+		})
+	}
+}
+
+// repeatedNRGBA returns an image of two copies of a gw × gh rectangle of
+// fg on a background of bg.
+func repeatedNRGBA(w, h int, bg, fg color.NRGBA, gw, gh, x0, y0, x1, y1 int) *image.NRGBA {
+	m := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			m.SetNRGBA(x, y, bg)
+		}
+	}
+	fill := func(x, y int) {
+		for yy := y; yy < y+gh; yy++ {
+			for xx := x; xx < x+gw; xx++ {
+				m.SetNRGBA(xx, yy, fg)
+			}
+		}
+	}
+	fill(x0, y0)
+	fill(x1, y1)
+	return m
+}
+
+// repeatedGray returns an image of two copies of a gw × gh rectangle of
+// fg on a background of bg.
+func repeatedGray(w, h int, bg, fg uint8, gw, gh, x0, y0, x1, y1 int) *image.Gray {
+	m := image.NewGray(image.Rect(0, 0, w, h))
+	for i := range m.Pix {
+		m.Pix[i] = bg
+	}
+	for _, o := range []image.Point{{x0, y0}, {x1, y1}} {
+		for y := o.Y; y < o.Y+gh; y++ {
+			for x := o.X; x < o.X+gw; x++ {
+				m.SetGray(x, y, color.Gray{fg})
+			}
+		}
+	}
+	return m
 }
 
 // TestJPEGXLEncodeMetadata encodes a colour image and a greyscale one
