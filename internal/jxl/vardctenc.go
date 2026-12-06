@@ -51,13 +51,14 @@ import (
 // table of contents and the sections of encodeLF and encodeHF, of the varblocks that quantizeHF
 // chooses and quantises, quantised with q and with quantisation quant
 // for every varblock, with the Modular streams of encodeExtraChannels
-// written where each section codes them. A frame of one section holds
-// them one after another, and each section of a frame of several is
-// padded to a byte boundary. It returns an error for a quantisation that
-// checkQuantization rejects, the errors of quantizeHF, encodeLF and
-// encodeHF, and an error for a section too large for the table of
-// contents, having written nothing.
-func writeVarDCTFrame(w *bitWriter, f *FrameHeader, m *ImageMetadata, size Dimensions, xyb *[3]Plane, extra []Channel, q quantizer, quant int32) error {
+// written where each section codes them. patches, if not nil, is the
+// patch dictionary LfGlobal codes first, before the LF factors. A frame
+// of one section holds them one after another, and each section of a
+// frame of several is padded to a byte boundary. It returns an error for
+// a quantisation that checkQuantization rejects, the errors of
+// quantizeHF, encodeLF and encodeHF, and an error for a section too
+// large for the table of contents, having written nothing.
+func writeVarDCTFrame(w *bitWriter, f *FrameHeader, m *ImageMetadata, size Dimensions, xyb *[3]Plane, extra []Channel, q quantizer, quant int32, patches *bitWriter) error {
 	if err := checkQuantization(q, quant); err != nil {
 		return err
 	}
@@ -77,6 +78,14 @@ func writeVarDCTFrame(w *bitWriter, f *FrameHeader, m *ImageMetadata, size Dimen
 		return err
 	}
 	sections := append(lf, hf...)
+	// The patch dictionary is the first thing LfGlobal codes, before the
+	// LF factors that encodeLF wrote at the start of the section.
+	if patches != nil {
+		pre := new(bitWriter)
+		pre.append(patches)
+		pre.append(sections[0])
+		sections[0] = pre
+	}
 	// LfGlobal ends with the global tree and stream, and each group with
 	// its stream after the final state of ANS (Sneyers et al. 2025,
 	// Section 9.1.1); the LF groups code none of the channels of the
@@ -209,7 +218,7 @@ func writeXYBHeaders(w *bitWriter, h *Headers) {
 func writeXYBFrame(w *bitWriter, h *Headers, f *FrameHeader, rgb *[3]Plane, extra []Channel, q quantizer, quant int32) error {
 	m := &h.Metadata
 	linearToXYB(rgb, m.ToneMapping.IntensityTarget)
-	return writeVarDCTFrame(w, f, m, h.Size, rgb, extra, q, quant)
+	return writeVarDCTFrame(w, f, m, h.Size, rgb, extra, q, quant, nil)
 }
 
 // errQuantizer is returned for a quantiser that the encoder cannot write.

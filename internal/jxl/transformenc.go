@@ -344,7 +344,11 @@ func (p *transformed) withChannelPalette(at int) *transformed {
 // withColorPalette returns the stream of p, which has no transforms,
 // with a palette of the colours of its channels from the first that have
 // its size, up to maxColorPaletteChannels and at least two, or nil if
-// there are fewer than two or more than maxColorPalette colours.
+// there are fewer than two, more than maxColorPalette colours, or a
+// sample outside 0 .. 2^16 − 1. A colour is packed into 16 bits for each
+// channel, which holds a sample of a picture. A residual can be negative:
+// the low bits of it would be kept, and its sign would fill the channels
+// packed after it.
 func (p *transformed) withColorPalette() *transformed {
 	first := &p.chans[0]
 	n := 1
@@ -364,6 +368,11 @@ func (p *transformed) withColorPalette() *transformed {
 	}
 	indexOf := make(map[uint64]int32)
 	for i := range pixels {
+		for c := range n {
+			if uint32(p.chans[c].Pix[i]) > 0xffff {
+				return nil
+			}
+		}
 		key := colorAt(i)
 		if _, ok := indexOf[key]; !ok {
 			if len(indexOf) == maxColorPalette {

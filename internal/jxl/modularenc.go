@@ -70,9 +70,14 @@ type encodeOptions struct {
 	// animation are coded, for the reason PATENTS.md gives.
 	noRCT bool
 	// patches, if not nil, is the patch dictionary that LfGlobal codes
-	// first, of a frame of a single group with patches, which only the
-	// test writer EncodeLayers writes.
+	// first. EncodeLayers still refuses one in a frame of several groups;
+	// a still image may have one, and the dictionary is prepended to the
+	// LfGlobal section.
 	patches *bitWriter
+	// colorChannels is the number of colour channels the frame codes, or
+	// 0 for the number the image header gives. A lossy reference frame
+	// codes three XYB channels even when the image is greyscale.
+	colorChannels int
 }
 
 // encodeModular is EncodeModular with the choices of opts.
@@ -162,10 +167,14 @@ func encodeModularHeaders(h *Headers, anim bool) ([]byte, *Headers, int, error) 
 func appendModularFrame(out []byte, h *Headers, f *FrameHeader, shapes []Channel, opts encodeOptions) ([]byte, error) {
 	d := f.dimensions()
 	numColor, bits := numColorChannels(&h.Metadata), encodedBits(&h.Metadata)
+	if opts.colorChannels != 0 {
+		numColor = opts.colorChannels
+	}
 	var sections [][]byte
 	if d.NumGroups() == 1 {
-		// LfGlobal: the default LF dequantisation factors, no global
-		// tree, and the Modular stream that codes every channel.
+		// LfGlobal: the patch dictionary, the default LF dequantisation
+		// factors, no global tree, and the Modular stream that codes
+		// every channel.
 		var sec bitWriter
 		if opts.patches != nil {
 			sec.append(opts.patches)
@@ -177,11 +186,18 @@ func appendModularFrame(out []byte, h *Headers, f *FrameHeader, shapes []Channel
 		sec.pad()
 		sections = [][]byte{sec.b}
 	} else {
-		if opts.patches != nil {
-			return nil, errors.New("jxl: patches in a frame of several groups")
-		}
 		e := &groupEncoder{chans: shapes, numColor: numColor, bits: bits, preferGlobal: opts.preferGlobal, noRCT: opts.noRCT}
 		sections = e.encode(&d)
+		// LfGlobal of a frame of several groups is its own section. The
+		// dictionary comes before the LF factors that the section starts
+		// with, and the section stays padded to a byte.
+		if opts.patches != nil {
+			var lf bitWriter
+			lf.append(opts.patches)
+			lf.appendBits(sections[0], uint64(len(sections[0]))*8)
+			lf.pad()
+			sections[0] = lf.b
+		}
 	}
 	sizes := make([]uint32, len(sections))
 	total := 0
@@ -365,8 +381,18 @@ func sameHeaders(parsed, h *Headers) bool {
 // given size of the image of headers h, and returns them with the shifts
 // of those channels.
 func frameChannels(h *Headers, size Dimensions, chans []Channel) ([]Channel, error) {
+	return frameChannelsChecked(h, size, chans, 0, false)
+}
+
+// frameChannelsChecked is frameChannels with the colour channels numbered
+// numColor, or those of the image when numColor is 0. signed is set for a
+// reference frame, whose residuals are not samples of the bit depth and
+// may be negative; the range is then left to the caller.
+func frameChannelsChecked(h *Headers, size Dimensions, chans []Channel, numColor int, signed bool) ([]Channel, error) {
 	m := &h.Metadata
-	numColor := numColorChannels(m)
+	if numColor == 0 {
+		numColor = numColorChannels(m)
+	}
 	if len(chans) != numColor+len(m.ExtraChannels) {
 		return nil, fmt.Errorf("jxl: %d channels for an image of %d", len(chans), numColor+len(m.ExtraChannels))
 	}
@@ -382,10 +408,12 @@ func frameChannels(h *Headers, size Dimensions, chans []Channel) ([]Channel, err
 		if c.Width != w || c.Height != ht || len(c.Pix) != w*ht {
 			return nil, fmt.Errorf("jxl: channel %d of %d×%d with %d samples, want %d×%d", i, c.Width, c.Height, len(c.Pix), w, ht)
 		}
-		top := int32(1)<<bd.BitsPerSample - 1
-		for j, v := range c.Pix {
-			if v < 0 || v > top {
-				return nil, fmt.Errorf("jxl: channel %d: sample %d at (%d, %d) outside the %d-bit range", i, v, j%w, j/w, bd.BitsPerSample)
+		if !signed {
+			top := int32(1)<<bd.BitsPerSample - 1
+			for j, v := range c.Pix {
+				if v < 0 || v > top {
+					return nil, fmt.Errorf("jxl: channel %d: sample %d at (%d, %d) outside the %d-bit range", i, v, j%w, j/w, bd.BitsPerSample)
+				}
 			}
 		}
 		shapes[i] = Channel{Width: w, Height: ht, HShift: int(shift), VShift: int(shift), Pix: c.Pix}

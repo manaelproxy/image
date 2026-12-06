@@ -151,7 +151,8 @@
 // are written smaller where their pixels stay the same, as cjxl writes
 // the cropped frames of GIF and APNG files. The rule is fixed, for the
 // reason PATENTS.md gives: no region is chosen by the size that it codes
-// to, and no frame refers to anything but the canvas before it. The
+// to, and no frame refers to anything but the canvas before it or draws
+// a patch. The
 // animation header has 1000 ticks per second, so that each duration is
 // written rounded to the nearest millisecond, as DecodeAll returns it,
 // and the loop count of the Animation. The frames share the colour form
@@ -311,6 +312,12 @@
 //     colour transforms and palettes that make each group smallest and
 //     MA trees fixed in the code, from which Decode returns the samples
 //     exactly.
+//
+// Repeated content of a still image is also stored once, in a
+// reference-only frame, and drawn back onto the displayed frame by
+// adding, as PATENTS.md records, in a lossy frame and a lossless one
+// alike. An image with none is the single frame above. EncodeAll writes
+// no patches.
 //
 // An image is coded in greyscale when every pixel is grey, and in RGB
 // otherwise; with an alpha channel only when a pixel is not opaque, coded
