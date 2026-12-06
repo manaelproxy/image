@@ -66,8 +66,16 @@
 // and --ec_resampling write them, which Decode upsamples to it (Sections
 // 3.2.3 and 7.3), and may draw patches, rectangles of the frames kept in
 // the reference slots, blended onto it at the positions that it lists
-// (Section 7.1.2), as cjxl codes repeated content such as text. It
-// returns the image turned
+// (Section 7.1.2), as cjxl codes repeated content such as text.
+//
+// A frame may also draw splines, curves through control points, whose
+// colour and thickness vary along them (Section 7.1.1). Decode draws
+// them onto the colour channels after the patches and before upsampling,
+// where libjxl's decoder draws them. It returns an UnsupportedError when
+// the estimated area of the curves exceeds the point at which that
+// decoder warns, which it still draws.
+//
+// It returns the image turned
 // by the orientation of the image header (Section 3.1.2), as libjxl's
 // decoder turns it by default, so that the image and the size that
 // DecodeConfig reports are those for display. It returns the standard
@@ -179,9 +187,11 @@
 //
 //   - More than 65536 frames, and, from Decode and DecodeConfig, an
 //     animation, which DecodeAll decodes.
-//   - Splines and noise, and patches that draw more than 16 times the
-//     pixels of their frame or hold more blendings than the bound that
-//     libjxl's decoder checks as they grow, both of which it decodes.
+//   - Noise, and splines whose estimated area exceeds the point at which
+//     libjxl's decoder warns, which it still draws.
+//   - Patches that draw more than 16 times the pixels of their frame or
+//     hold more blendings than the bound that libjxl's decoder checks as
+//     they grow, both of which it decodes.
 //   - Floating-point samples and integers of more than 16 bits, in the
 //     colour channels or the alpha channel, and the PQ and HLG transfer
 //     functions, of high bit depth and HDR images, which DecodeHDR

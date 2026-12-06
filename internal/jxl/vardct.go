@@ -50,14 +50,20 @@ type LF struct {
 // It returns a FormatError for a malformed section, io.ErrUnexpectedEOF
 // when one ends early, and an UnsupportedError for a frame that the
 // package cannot decode yet: one with patches, which are drawn from
-// earlier frames, splines or noise, and one whose LF image is coded in an
-// LF frame.
+// earlier frames, splines, which Decode draws, or noise, and one whose
+// LF image is coded in an LF frame.
 //
 // Nothing is allocated for an LF group before its section is decoded:
 // the samples of its streams as each channel is decoded, and its LF
 // image, the metadata of its blocks and its varblocks, at most 43 bytes
 // for each block of 64 pixels, once its streams are.
 func DecodeLF(codestream []byte, h *Headers, fr *Frame) (*LF, error) {
+	switch {
+	case fr.Header.Flags&FlagPatches != 0:
+		return nil, UnsupportedError("patches")
+	case fr.Header.Flags&FlagSplines != 0:
+		return nil, UnsupportedError("splines")
+	}
 	return decodeLF(codestream, h, fr, nil, false, nil)
 }
 

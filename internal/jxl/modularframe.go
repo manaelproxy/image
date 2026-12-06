@@ -67,8 +67,15 @@ const almostZero = 1e-8
 // It returns a FormatError for a malformed stream, io.ErrUnexpectedEOF
 // when a section ends early, and an UnsupportedError for a frame that
 // the package cannot decode yet: a VarDCT frame and one with patches,
-// which are drawn from earlier frames, splines or noise.
+// which are drawn from earlier frames, splines, which Decode draws, or
+// noise.
 func DecodeModular(codestream []byte, h *Headers, fr *Frame) ([]Channel, error) {
+	switch {
+	case fr.Header.Flags&FlagPatches != 0:
+		return nil, UnsupportedError("patches")
+	case fr.Header.Flags&FlagSplines != 0:
+		return nil, UnsupportedError("splines")
+	}
 	chans, _, err := decodeModularFrame(codestream, h, fr, nil)
 	return chans, err
 }
@@ -112,8 +119,9 @@ type lfGlobal struct {
 	// in a Modular frame the colour channels before them.
 	modular *sectionDecoder
 	// patches is the patch dictionary of a frame with patches, and nil
-	// otherwise.
+	// otherwise. splines is the draw cache of a frame with splines.
 	patches *patchDictionary
+	splines *splines
 }
 
 // defaultLFFactors are the dequantisation factors of the LF image that
@@ -132,17 +140,16 @@ var defaultLFFactors = [3]float32{1.0 / 4096, 1.0 / 512, 1.0 / 256}
 // which readPatches reads and checks against the frames that refs holds,
 // of the size at which the frame is coded, padded to whole blocks for a
 // VarDCT frame (FrameDimensions::Set in libjxl's
-// lib/jxl/frame_dimensions.h). readLFGlobal returns an UnsupportedError
-// for a frame with patches if refs is nil, and for one with splines or
-// noise, which LfGlobal codes next.
+// lib/jxl/frame_dimensions.h), and then the splines, which readSplines
+// reads. readLFGlobal returns an UnsupportedError for a frame with
+// patches if refs is nil, and for one with noise, which LfGlobal codes
+// after the splines.
 func readLFGlobal(codestream []byte, h *Headers, fr *Frame, refs *[4]reference) (*lfGlobal, error) {
 	f := &fr.Header
 	d := &fr.Dimensions
 	switch {
 	case f.Flags&FlagPatches != 0 && refs == nil:
 		return nil, UnsupportedError("patches")
-	case f.Flags&FlagSplines != 0:
-		return nil, UnsupportedError("splines")
 	case f.Flags&FlagNoise != 0:
 		return nil, UnsupportedError("noise")
 	}
@@ -165,6 +172,12 @@ func readLFGlobal(codestream []byte, h *Headers, fr *Frame, refs *[4]reference) 
 			return nil, err
 		}
 	}
+	if f.Flags&FlagSplines != 0 {
+		var err error
+		if g.splines, err = readSplines(r, d.Width, d.Height); err != nil {
+			return nil, err
+		}
+	}
 
 	// The dequantisation factors of the LF image (DequantMatrices::DecodeDC
 	// in lib/jxl/quant_weights.cc): an all_default bit, or an F16 for each
@@ -183,6 +196,19 @@ func readLFGlobal(codestream []byte, h *Headers, fr *Frame, refs *[4]reference) 
 	}
 	if r.err != nil {
 		return nil, r.err
+	}
+	if g.splines != nil {
+		// The draw cache uses the colour correlation of a VarDCT frame and
+		// the default, X independent of Y and B equal to Y, otherwise
+		// (Splines::InitializeDrawCache in lib/jxl/splines.cc). The area
+		// it estimates is that of the frame after upsampling.
+		yx, yb := float32(0), float32(1)
+		if f.Encoding == VarDCT {
+			yx, yb = g.cfl.ratios(0, 0)
+		}
+		if err := g.splines.prepare(d.UpsampledWidth, d.UpsampledHeight, yx, yb); err != nil {
+			return nil, err
+		}
 	}
 
 	// The channels of the Modular image (DecodeGlobalInfo): the colour

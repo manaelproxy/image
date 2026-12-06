@@ -43,7 +43,7 @@ type FormatError string
 func (e FormatError) Error() string { return "jpegxl: invalid format: " + string(e) }
 
 // UnsupportedError reports that the input is a valid JPEG XL file that
-// uses a feature outside the package's scope, such as splines, or an
+// uses a feature outside the package's scope, such as noise, or an
 // animation given to Decode, which DecodeAll decodes, that Encode or
 // EncodeAll was given an image, an animation or options that the package
 // does not encode, such as an ICC profile with lossy coding or more than

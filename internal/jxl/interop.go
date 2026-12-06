@@ -74,11 +74,29 @@ func RecompressJPEGDefaultCorrelation(w io.Writer, j *jpegdata.JPEG) error {
 // of the frame divided by its chroma subsampling, rounded up.
 //
 // A frame with patches, of the flag FlagPatches and of a single group,
-// draws Patches, which LfGlobal codes first.
+// draws Patches, which LfGlobal codes first. A frame with splines, of
+// the flag FlagSplines and of a single group, draws Splines, which
+// LfGlobal codes after the patches, with the quantisation adjustment
+// SplineQuant.
 type Layer struct {
-	Header   FrameHeader
-	Channels []Channel
-	Patches  []Patch
+	Header      FrameHeader
+	Channels    []Channel
+	Patches     []Patch
+	Splines     []Spline
+	SplineQuant int32
+}
+
+// A Spline is a curve that a Layer draws onto the colour channels
+// (Sneyers et al. 2025, Section 7.1.1). Points are its control points,
+// the first the starting point, in pixels of the frame at the size at
+// which it is coded. Color and Sigma are the quantised DCT-32
+// coefficients of its colour, X, Y and B, and of its thickness. It is
+// built only with the interop build tag, and the encoder of images does
+// not detect curves to write one.
+type Spline struct {
+	Points [][2]int32
+	Color  [3][32]int32
+	Sigma  [32]int32
 }
 
 // A Patch is a rectangle of a reference slot that a Layer copies at each
@@ -135,6 +153,65 @@ func writePatches(ps []Patch, numExtra int) (*bitWriter, error) {
 	return writePatchDictionary(d, numExtra)
 }
 
+// writeSplines writes ss as the splines of a frame, with the quantisation
+// adjustment quant, as readSplines reads them. The first control point of
+// the first curve is unsigned. The control points after a starting point
+// are the double deltas of the rounded points.
+func writeSplines(ss []Spline, quant int32) (*bitWriter, error) {
+	if len(ss) == 0 {
+		return nil, fmt.Errorf("jxl: no splines")
+	}
+	var syms []entropySymbol
+	add := func(ctx int, v uint32) {
+		syms = append(syms, entropySymbol{ctx: uint32(ctx), value: v})
+	}
+	add(splineCountContext, uint32(len(ss)-1))
+	var lastX, lastY int32
+	for i, s := range ss {
+		if len(s.Points) == 0 {
+			return nil, fmt.Errorf("jxl: spline with no control point")
+		}
+		x, y := s.Points[0][0], s.Points[0][1]
+		if i == 0 {
+			if x < 0 || y < 0 {
+				return nil, fmt.Errorf("jxl: negative starting point of the first spline")
+			}
+			add(splineStartContext, uint32(x))
+			add(splineStartContext, uint32(y))
+		} else {
+			add(splineStartContext, packSigned(x-lastX))
+			add(splineStartContext, packSigned(y-lastY))
+		}
+		lastX, lastY = x, y
+	}
+	add(splineQuantContext, packSigned(quant))
+	for _, s := range ss {
+		add(splinePointsContext, uint32(len(s.Points)-1))
+		px, py := s.Points[0][0], s.Points[0][1]
+		var pdx, pdy int32
+		for _, p := range s.Points[1:] {
+			ndx, ndy := p[0]-px, p[1]-py
+			add(splineDeltaContext, packSigned(ndx-pdx))
+			add(splineDeltaContext, packSigned(ndy-pdy))
+			pdx, pdy = ndx, ndy
+			px, py = p[0], p[1]
+		}
+		for c := range s.Color {
+			for i := range s.Color[c] {
+				add(splineDCTContext, packSigned(s.Color[c][i]))
+			}
+		}
+		for i := range s.Sigma {
+			add(splineDCTContext, packSigned(s.Sigma[i]))
+		}
+	}
+	var w bitWriter
+	if err := writeEntropyStream(&w, numSplineContexts, syms, entropyOptions{}); err != nil {
+		return nil, err
+	}
+	return &w, nil
+}
+
 // EncodeLayers returns a codestream of the headers h and of a lossless
 // Modular frame for each of layers, of its header and channels, coded as
 // EncodeModular codes the channels of its frame, so that internal/interop
@@ -149,7 +226,8 @@ func writePatches(ps []Patch, numExtra int) (*bitWriter, error) {
 // have samples outside the range of their bit depth, for a frame of
 // several groups whose first channel, Cb subsampled, fits in a group,
 // which a decoder would take from LfGlobal, and for patches in a frame of
-// several groups or that have no position. It is built only with the
+// several groups or that have no position, and for splines in a frame of
+// several groups or that have no control point. It is built only with the
 // interop build tag.
 func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
 	out, parsed, level, err := encodeModularHeaders(h, true)
@@ -161,9 +239,13 @@ func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
 		f := &layers[i].Header
 		chans := layers[i].Channels
 		patches := layers[i].Patches
+		curves := layers[i].Splines
 		flags := uint64(0)
 		if patches != nil {
-			flags = FlagPatches
+			flags |= FlagPatches
+		}
+		if curves != nil {
+			flags |= FlagSplines
 		}
 		if f.Encoding != Modular || f.ColorTransform == ColorTransformXYB || f.Upsampling != 1 || f.Flags != flags {
 			return nil, 0, fmt.Errorf("jxl: frame %d is not a plain Modular frame", i)
@@ -215,6 +297,14 @@ func EncodeLayers(h *Headers, layers []Layer) ([]byte, int, error) {
 				return nil, 0, fmt.Errorf("jxl: patches in a frame of several groups")
 			}
 			if opts.patches, err = writePatches(patches, len(m.ExtraChannels)); err != nil {
+				return nil, 0, err
+			}
+		}
+		if curves != nil {
+			if d.NumGroups() != 1 {
+				return nil, 0, fmt.Errorf("jxl: splines in a frame of several groups")
+			}
+			if opts.splines, err = writeSplines(curves, layers[i].SplineQuant); err != nil {
 				return nil, 0, err
 			}
 		}

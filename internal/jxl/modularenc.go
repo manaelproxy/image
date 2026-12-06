@@ -74,6 +74,10 @@ type encodeOptions struct {
 	// a still image may have one, and the dictionary is prepended to the
 	// LfGlobal section.
 	patches *bitWriter
+	// splines, if not nil, is the spline stream that LfGlobal codes after
+	// the patch dictionary. The encoder of images does not detect curves
+	// to write; EncodeLayers passes a stream the tests built.
+	splines *bitWriter
 	// colorChannels is the number of colour channels the frame codes, or
 	// 0 for the number the image header gives. A lossy reference frame
 	// codes three XYB channels even when the image is greyscale.
@@ -172,12 +176,15 @@ func appendModularFrame(out []byte, h *Headers, f *FrameHeader, shapes []Channel
 	}
 	var sections [][]byte
 	if d.NumGroups() == 1 {
-		// LfGlobal: the patch dictionary, the default LF dequantisation
-		// factors, no global tree, and the Modular stream that codes
-		// every channel.
+		// LfGlobal: the patch dictionary, the splines, the default LF
+		// dequantisation factors, no global tree, and the Modular stream
+		// that codes every channel.
 		var sec bitWriter
 		if opts.patches != nil {
 			sec.append(opts.patches)
+		}
+		if opts.splines != nil {
+			sec.append(opts.splines)
 		}
 		sec.bool(true)
 		sec.bool(false)
@@ -189,11 +196,16 @@ func appendModularFrame(out []byte, h *Headers, f *FrameHeader, shapes []Channel
 		e := &groupEncoder{chans: shapes, numColor: numColor, bits: bits, preferGlobal: opts.preferGlobal, noRCT: opts.noRCT}
 		sections = e.encode(&d)
 		// LfGlobal of a frame of several groups is its own section. The
-		// dictionary comes before the LF factors that the section starts
-		// with, and the section stays padded to a byte.
-		if opts.patches != nil {
+		// dictionary and the splines come before the LF factors that the
+		// section starts with, and the section stays padded to a byte.
+		if opts.patches != nil || opts.splines != nil {
 			var lf bitWriter
-			lf.append(opts.patches)
+			if opts.patches != nil {
+				lf.append(opts.patches)
+			}
+			if opts.splines != nil {
+				lf.append(opts.splines)
+			}
 			lf.appendBits(sections[0], uint64(len(sections[0]))*8)
 			lf.pad()
 			sections[0] = lf.b
