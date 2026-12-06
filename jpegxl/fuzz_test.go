@@ -27,6 +27,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -142,6 +143,7 @@ func fuzzSeeds(tb testing.TB) [][]byte {
 	for _, fx := range patchFixtures {
 		seeds = append(seeds, readFixture(tb, fx.name))
 	}
+	seeds = append(seeds, gainMapSeed(tb))
 	return seeds
 }
 
@@ -323,6 +325,47 @@ func FuzzDecodeHDR(f *testing.F) {
 			t.Fatalf("Linear returned %v", lerr)
 		case lerr == nil && l.Rect != px.Bounds():
 			t.Fatalf("Linear returned %v for an image of %v", l.Rect, px.Bounds())
+		}
+	})
+}
+
+// FuzzDecodeGainMap checks that DecodeGainMap returns only the errors
+// that it documents, without a panic, for any input; that a file it
+// reads is one Decode reads to the same base image; and that HDR does
+// not panic, returning ErrNoGainMap when there is no gain map. It starts
+// from the seeds of FuzzDecode, one of which is a file with a gain map.
+func FuzzDecodeGainMap(f *testing.F) {
+	for _, s := range fuzzSeeds(f) {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if !withinFuzzBudget(data) {
+			return
+		}
+		g, err := DecodeGainMap(bytes.NewReader(data))
+		if err != nil {
+			if !documented(err) {
+				t.Fatalf("DecodeGainMap returned %v", err)
+			}
+			return
+		}
+		m, derr := Decode(bytes.NewReader(data))
+		if derr != nil || !sameSamples(m, g.Base) {
+			t.Fatalf("Decode returned %v, unlike the base image", derr)
+		}
+		if g.GainMap == nil {
+			if _, herr := g.HDR(math.Inf(1)); herr != ErrNoGainMap {
+				t.Fatalf("HDR returned %v, want ErrNoGainMap", herr)
+			}
+			return
+		}
+		if g.GainMapError != nil || g.Metadata == nil {
+			t.Fatalf("gain map set with error %v and metadata %v", g.GainMapError, g.Metadata)
+		}
+		for _, boost := range []float64{2, math.Inf(1)} {
+			if _, herr := g.HDR(boost); herr != nil && !documented(herr) {
+				t.Fatalf("HDR(%v) returned %v", boost, herr)
+			}
 		}
 	})
 }

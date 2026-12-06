@@ -41,6 +41,11 @@
 // let it. DecodeHDR returns high bit depth and HDR images, which Decode
 // rejects, with their colour encoding, as avif.DecodeHDR and
 // png.DecodeHDR do.
+//
+// DecodeGainMap reads a still image and the gain map of its 'jhgm' box,
+// as avif.DecodeGainMap reads a tone map item, and GainMapImage.HDR
+// applies it.
+//
 // RecompressJPEG writes a JPEG file as a JPEG XL file that holds it
 // losslessly, beside Encode, which encodes pixels, and ReconstructJPEG
 // writes that JPEG file again, beside Decode, which decodes pixels.
@@ -280,6 +285,50 @@
 // meaningless ratio. The package does not encode high bit depth and HDR
 // images.
 //
+// # Gain maps
+//
+// DecodeGainMap reads a still image and the gain map that its 'jhgm' box
+// holds, as JxlGainMapReadBundle in libjxl's lib/extras/gain_map.cc reads
+// that bundle: a version byte, gain map metadata, a colour-encoding
+// bundle, a compressed ICC profile and a naked codestream. A 'brob' box
+// whose inner type is 'jhgm' is the same bundle, compressed. The primary
+// image is the base image, which Decode returns. The codestream is the
+// gain map image, greyscale or RGB, and its samples are the gain map
+// rather than a colour-managed photograph.
+//
+// GainMapMetadata has the fields and units of avif.GainMapMetadata, so
+// that metadata is copied between a JPEG XL file, an AVIF file and an
+// Ultra HDR JPEG file field by field. The fractions of the bundle are
+// converted as internal/gainmap converts ISO 21496-1 metadata, as
+// libultrahdr converts them. The text of that specification is not used
+// here.
+//
+// With no 'jhgm' box, DecodeGainMap returns the base image, a nil gain
+// map and a nil error. A gain map that cannot be used does the same, and
+// GainMapError says why: a version other than 0, metadata whose base
+// rendition is the HDR one or whose alternate headroom is not greater
+// than the base one, a colour encoding that Color.Space cannot convert
+// when the metadata does not say to use the colour space of the base
+// image, a second box, or a gain map codestream that the still-image
+// decoder does not support. An animation, or a still image of several
+// frames, is an UnsupportedError from DecodeGainMap, before a gain map
+// is decoded. Decode, DecodeConfig, DecodeHDR, DecodeHDRConfig,
+// DecodeAll, DecodeAllConfig and image.Decode ignore the box.
+//
+// GainMapImage.HDR applies the gain map as avif.GainMapImage.HDR does,
+// with internal/gainmap, after converting the base image to linear light
+// as HDRImage.Linear does. It returns ErrNoGainMap when the image has no
+// gain map. The result has the primaries of the colour space the gain
+// map is applied in: that of the base image, or, when the metadata says
+// so, that of the alternate rendition, to which the base image is
+// converted first.
+//
+// This product includes Gain Map technology under license by Adobe.
+//
+// The notice is the one that Adobe's Gain Map Specification Patent
+// License requires; PATENTS.md records why the package relies on it, and
+// the other patents that concern decoding gain maps.
+//
 // # Metadata
 //
 // DecodeAll returns the ICC profile embedded in the codestream, and the
@@ -459,9 +508,10 @@
 //
 // # Untrusted input
 //
-// Decode, DecodeConfig, DecodeAll, DecodeAllConfig, DecodeHDR and
-// DecodeHDRConfig are written to be fed arbitrary bytes: malformed input
-// returns an error rather than a panic, and no allocation is sized from a
+// Decode, DecodeConfig, DecodeAll, DecodeAllConfig, DecodeHDR,
+// DecodeHDRConfig and DecodeGainMap are written to be fed arbitrary
+// bytes: malformed input returns an error rather than a panic, and no
+// allocation is sized from a
 // field of the file before it is checked against the limits of the format
 // and the bytes it describes are known to be present.
 //
@@ -470,6 +520,19 @@
 // up to no more than the file, and the Exif and XMP that it decompresses
 // from 'brob' boxes, of up to 16 MiB each, which a few bytes of Brotli
 // can expand to. DecodeHDR reads and keeps what DecodeAll does.
+//
+// DecodeGainMap reads and keeps what DecodeAll does, and the base image,
+// of at most 8 bytes per pixel, while it decodes the gain map
+// codestream, which takes what Decode takes for that codestream. The
+// pixels of both codestreams count toward the limits Decode documents:
+// together they must fit in an int, where an int is 32 bits. A 'brob'
+// box of the 'jhgm' box is decompressed to at most 16 MiB plus 64 KiB
+// plus 16 bytes per pixel of the base image, and a larger expansion is
+// an UnsupportedError in GainMapError before the rest of the bundle is
+// read. GainMapImage.HDR allocates two linear images of 12 bytes per
+// pixel of the base image and up to 12 bytes per pixel of the gain map,
+// at most 36 bytes per pixel of the base image.
+//
 // DecodeConfig reads past the boxes before
 // the codestream without keeping them, and the codestream up to the end
 // of its headers, the embedded ICC profile included,
@@ -573,10 +636,12 @@
 // budget first, as the example of ReconstructJPEG shows.
 //
 // The package keeps no mutable state, so Decode, DecodeConfig, DecodeAll,
-// DecodeAllConfig, DecodeHDR, DecodeHDRConfig, Encode, EncodeAll,
-// RecompressJPEG and ReconstructJPEG may be called from any number of
-// goroutines at once, each with its own reader or writer, and each runs
-// in the goroutine that calls it.
+// DecodeAllConfig, DecodeHDR, DecodeHDRConfig, DecodeGainMap, Encode,
+// EncodeAll, RecompressJPEG and ReconstructJPEG may be called from any
+// number of goroutines at once, each with its own reader or writer, and
+// each runs in the goroutine that calls it. GainMapImage.HDR only reads
+// the GainMapImage it is given, so several goroutines may call it on the
+// same one as long as none of them changes it.
 //
 // Encode takes time and memory in proportion to the number of pixels of
 // the image, which the caller controls, and runs to its end once called.

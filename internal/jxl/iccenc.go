@@ -35,6 +35,18 @@ import (
 // errICCSize is returned for a profile that cannot be embedded.
 var errICCSize = errors.New("jxl: ICC profile of no bytes or more than 2^28")
 
+// EncodeICC writes profile as readICC reads an embedded profile, padded
+// with zero bits to a byte, as JxlGainMapWriteBundle in libjxl's
+// lib/extras/gain_map.cc stores the compressed ICC of a gain map bundle.
+func EncodeICC(profile []byte) ([]byte, error) {
+	var w bitWriter
+	if err := writeICC(&w, profile); err != nil {
+		return nil, err
+	}
+	w.pad()
+	return append([]byte(nil), w.b...), nil
+}
+
 // writeICC writes profile, of 1 to 2^28 bytes, as the stream of an
 // embedded ICC profile: the size of the stream and then the stream,
 // whose bytes are coded in the contexts that readICC reads them in.

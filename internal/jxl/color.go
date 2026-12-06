@@ -257,3 +257,36 @@ func readCustomxy(r *bitReader) Chromaticity {
 func unpackSigned(v uint32) int32 {
 	return int32(v>>1) ^ -int32(v&1)
 }
+
+// WriteColorEncoding writes a colour encoding as the colour-encoding
+// bundle of JxlGainMapWriteBundle in libjxl's lib/extras/gain_map.cc
+// writes it: the ColorEncoding bundle of the image headers, padded with
+// zero bits to a byte. The caller stores the length of the returned
+// bytes in the gain map bundle.
+func WriteColorEncoding(e ColorEncoding) []byte {
+	var w bitWriter
+	w.color(e)
+	w.pad()
+	return append([]byte(nil), w.b...)
+}
+
+// ReadColorEncoding reads a colour encoding written by
+// WriteColorEncoding, as JxlGainMapReadBundle in libjxl's
+// lib/extras/gain_map.cc reads the bundle with the header reader. b is
+// exactly the bytes of one encoding: a bit that remains after the bundle
+// is a FormatError, and so is padding that is not zero.
+func ReadColorEncoding(b []byte) (ColorEncoding, error) {
+	r := newBitReader(b)
+	c := readColorEncoding(r)
+	if r.err != nil {
+		return ColorEncoding{}, r.err
+	}
+	r.zeroPadToByte()
+	if r.err != nil {
+		return ColorEncoding{}, r.err
+	}
+	if r.pos != uint64(len(b))*8 {
+		return ColorEncoding{}, FormatError("bytes after the colour encoding")
+	}
+	return c, nil
+}

@@ -155,6 +155,84 @@ type HDRImage struct {
 	XMP  []byte
 }
 
+// ErrNoGainMap is returned by GainMapImage.HDR for an image without a
+// gain map, which a display shows as its base image.
+var ErrNoGainMap = errors.New("jpegxl: image has no gain map")
+
+// GainMapImage is a still JPEG XL image with a gain map, as DecodeGainMap
+// reads it: the base image, which is the primary image that every JPEG XL
+// decoder shows, and the gain map that turns it into the alternate
+// rendition. It is the way to read the HDR rendition of a JPEG XL file
+// whose primary image is SDR.
+type GainMapImage struct {
+	// Base is the primary image as Decode returns it.
+	Base image.Image
+	// Color is the colour encoding of Base, as DecodeHDR returns it.
+	Color Color
+	// Exif and XMP are the metadata that DecodeAll returns for the file,
+	// each nil for none. They are not parsed or applied.
+	Exif []byte
+	XMP  []byte
+
+	// GainMap is the gain map image, the samples of the codestream in the
+	// 'jhgm' box, as Decode would return that codestream: an *image.Gray
+	// or *image.Gray16 for a single-channel gain map, and an *image.RGBA
+	// or *image.RGBA64 for a multi-channel one. The samples are the gain
+	// map, not a colour-managed photograph. It is nil when the file has
+	// no gain map that can be used, which GainMapError explains.
+	GainMap image.Image
+	// Metadata describes GainMap, and is nil when it is.
+	Metadata *GainMapMetadata
+	// Alternate is the colour encoding of the alternate rendition: the
+	// colour-encoding bundle of the 'jhgm' box, or a copy of Color when
+	// Metadata says to use the colour space of the base image. It is the
+	// zero Color when GainMap is nil.
+	Alternate Color
+	// AlternateICC is the ICC profile of the alternate rendition, the
+	// compressed profile of the 'jhgm' box decompressed, or nil when the
+	// bundle has none. It is nil when GainMap is nil.
+	AlternateICC []byte
+	// GainMapError reports why a file that signals a gain map is returned
+	// without one: the bundle or the gain map codestream is invalid, a
+	// FormatError, or uses what the package does not decode, an
+	// UnsupportedError. A display shows the base image then. It is nil
+	// when GainMap is set, and for a file that signals no gain map.
+	GainMapError error
+}
+
+// GainMapMetadata describes how a gain map turns the base image into the
+// alternate rendition. It has the fields and units of avif.GainMapMetadata
+// and ultrahdr.Metadata, so that metadata is copied between a JPEG XL
+// file, an AVIF file and an Ultra HDR JPEG file field by field:
+// GainMapMin, GainMapMax, HDRCapacityMin and HDRCapacityMax are base-2
+// logarithms of boosts, not the boosts themselves. DecodeGainMap converts
+// the fractions of the bundle to them as internal/gainmap converts those
+// of ISO 21496-1 metadata, as libultrahdr converts them.
+//
+// The per-channel fields hold the red, green and blue values in that
+// order. Metadata that gives one value for every channel repeats it.
+type GainMapMetadata struct {
+	// GainMapMin and GainMapMax are log2 of the minimum and maximum
+	// content boost, the gains that a gain map sample of 0 and of its
+	// greatest value stand for.
+	GainMapMin, GainMapMax [3]float64
+	// Gamma is the gamma that the gain map samples are encoded with.
+	Gamma [3]float64
+	// OffsetSDR and OffsetHDR are the base and alternate offsets: added
+	// to the base image and subtracted from the result, so that black
+	// pixels have a gain.
+	OffsetSDR, OffsetHDR [3]float64
+	// HDRCapacityMin and HDRCapacityMax are log2 of the display boosts
+	// at which the gain map starts to be applied and is applied in full:
+	// the HDR headrooms of the base and of the alternate rendition.
+	HDRCapacityMin, HDRCapacityMax float64
+	// UseBaseColorSpace reports that the gain map is applied in the
+	// colour space of the base image, rather than in that of the
+	// alternate rendition. Ultra HDR metadata always applies it in the
+	// colour space of the base image.
+	UseBaseColorSpace bool
+}
+
 // HDRConfig is the configuration of a JPEG XL image as DecodeHDRConfig
 // reads it from the headers: the colour model and size of the Pixels that
 // DecodeHDR returns, and the colour encoding.
