@@ -46,9 +46,9 @@ var (
 
 const (
 	// maxDimension is the largest width or height the package reads or
-	// writes. VP8 stores each in 14 bits (RFC 6386, Section 9.1), and the
-	// README sets the same limit for VP8L, whose 14-bit fields store the
-	// size minus one (RFC 9649, Section 3.4).
+	// writes, the limit the package documentation states. VP8 stores each
+	// in 14 bits (RFC 6386, Section 9.1), and VP8L uses the same limit:
+	// its 14-bit fields store the size minus one (RFC 9649, Section 3.4).
 	maxDimension = 1<<14 - 1
 
 	// maxRIFFSize is the largest value of the RIFF header's File Size

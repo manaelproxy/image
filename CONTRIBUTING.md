@@ -354,7 +354,7 @@ The AV1 encoder searches in up to `GOMAXPROCS` goroutines, and `BenchmarkAVIFEnc
 
 ## Working from specifications
 
-Codecs are implemented from their specifications, listed in the [README](README.md). When code is written, cite the section it implements in a comment (for example `// RFC 9649, Section 3.7`), so that a reviewer can check it against the text.
+Codecs are implemented from their specifications, listed in the [README](README.md). The exceptions, JPEG XL and gain maps, are set out below and in [docs/design.md](docs/design.md). When code is written, cite the section it implements in a comment (for example `// RFC 9649, Section 3.7`), so that a reviewer can check it against the text.
 
 Reading an existing codec to understand a passage of the specification or to compare output is fine. Translating one, wholesale or function by function, is not: it imports that codec's licence and its bugs, and it hides whether the specification was understood. Code adapted from another project needs its licence to be compatible with MIT and a row in [THIRD_PARTY.md](THIRD_PARTY.md).
 
@@ -449,10 +449,21 @@ The Markdown documents divide their text into paragraphs of one topic each, so t
 
 A list item follows the same rules. Its first paragraph states the point, as the bold lead sentence of each decision in [PATENTS.md](PATENTS.md) does, and the reasoning continues in paragraphs of the item, indented by two spaces, one for each patent, source or step it discusses.
 
+Each fact has one authoritative document, and a change updates that document rather than copying the fact into a second one. The [README](README.md) is the entry point: an overview, a summary of the formats, installation, a short example, performance highlights, the untrusted-input warning and the licence notices. Implementation detail, a benchmark table, an API contract or a resource budget is not added to it.
+
+- [docs/design.md](docs/design.md) holds the design principles, including the specification exceptions.
+- [docs/formats/](docs/formats.md) holds the scope of each codec, including partial support and features that are not released. The package documentation remains the contract for behaviour and errors.
+- [docs/api.md](docs/api.md) holds the API conventions shared by the packages. A package's `doc.go` and its exported comments hold that package's API, errors, safe use and resource limits.
+- [docs/benchmarks.md](docs/benchmarks.md) holds the measurements, with their dates, corpus and caveats. A measured consumption is not written up as a guaranteed bound.
+- [docs/resource-limits.md](docs/resource-limits.md) holds the cross-package rules for untrusted input and concurrency. The ceilings for one package stay in its documentation.
+- [PATENTS.md](PATENTS.md), [THIRD_PARTY.md](THIRD_PARTY.md) and [SECURITY.md](SECURITY.md) stay the authorities for patents, third-party material and vulnerability reports.
+
+A link replaces a restatement. When a section moves, the references to it move with it, including the release check below and the notes in code comments that point at a figure or a scope table.
+
 ## Releases
 
 Releases are made by [release-please](https://github.com/googleapis/release-please) in the [Release workflow](.github/workflows/release.yml). From the Conventional Commits subjects on `main`, it keeps a release pull request open that bumps the version and updates `CHANGELOG.md`; merging that pull request tags the commit `vX.Y.Z` and publishes the GitHub release. The tag is the Go module version, so a release has no assets.
 
-Merging the release pull request is the security gate: before merging it, check that the latest Fuzz run on `main` passed, and that every decoder added or changed since the last release has been reviewed for the untrusted-input rules in the [README](README.md) (bounded allocation, no panics or unbounded loops on malformed input) and has a fuzz target.
+Merging the release pull request is the security gate: before merging it, check that the latest Fuzz run on `main` passed, and that every decoder added or changed since the last release has been reviewed for the untrusted-input rules in [docs/resource-limits.md](docs/resource-limits.md) and in that decoder's package documentation (bounded allocation, no panics or unbounded loops on malformed input, and caller-side limits that the documentation does not replace) and has a fuzz target.
 
 Before 1.0.0, a breaking change (`feat!:` or a `BREAKING CHANGE:` footer) bumps the minor version rather than moving to 1.0.0, and `feat` and `fix` both bump the patch version, so that a new minor version is the signal that the API changed incompatibly. From 1.0.0 the usual rules apply: `fix` bumps the patch version, `feat` the minor version and a breaking change the major version. Other types do not appear in the changelog.

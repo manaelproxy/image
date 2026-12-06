@@ -47,7 +47,7 @@ import (
 //     first XMP of the file with metadata.
 //
 // It logs the sizes of the JPEG files and of the files that
-// jpegxl.RecompressJPEG writes, which README.md records.
+// jpegxl.RecompressJPEG writes, which docs/benchmarks.md records.
 func TestJPEGXLRecompressJPEGDjxl(t *testing.T) {
 	var jpegSize, jxlSize atomic.Int64
 	var files, unsupported atomic.Int32

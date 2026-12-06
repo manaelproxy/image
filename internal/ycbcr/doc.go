@@ -34,7 +34,7 @@
 // 4:2:2, 4:4:4 and monochrome samples that the AV1 decoding process
 // outputs, with the
 // alpha image, straight or premultiplied, to the image types that
-// README.md specifies for the AVIF decoder; Describe chooses the colour
+// avif.Decode documents; Describe chooses the colour
 // description that applies to them. ToImage keeps the samples as they
 // are where the standard library's colour model reads them by the same
 // equations, and returns an UnsupportedError for samples it would
