@@ -447,7 +447,13 @@ func pixelsFit(a, b uint64) bool {
 // product does not fit in an int.
 func imagePixels(m image.Image) (int, error) {
 	b := m.Bounds()
-	w, h := b.Dx(), b.Dy()
+	return pixelsOf(b.Dx(), b.Dy())
+}
+
+// pixelsOf returns the pixels of a w × h image, or an UnsupportedError
+// when the product does not fit in an int. A non-positive side is no
+// pixels, which the caller rejects as an empty image.
+func pixelsOf(w, h int) (int, error) {
 	if w <= 0 || h <= 0 {
 		return 0, nil
 	}
@@ -539,4 +545,328 @@ func gainMapError(err error) error {
 		return UnsupportedError(bu)
 	}
 	return publicError(err)
+}
+
+// encodeGainMap is EncodeGainMap. It checks m and o before anything is
+// written, codes the gain map with the lossless still-image encoder and
+// the base image as Encode codes it, and returns that codestream, its
+// level and the boxes, the 'jhgm' box among them.
+func encodeGainMap(m *GainMapImage, o *Options) (cs []byte, level int, boxes []jxlcontainer.Box, err error) {
+	if m == nil {
+		return nil, 0, nil, FormatError("nil image")
+	}
+	if err := checkStillImage(m.Base); err != nil {
+		return nil, 0, nil, err
+	}
+	if o != nil && (len(o.ICCProfile) != 0 || len(o.Exif) != 0 || len(o.XMP) != 0) {
+		return nil, 0, nil, FormatError("Options with an ICC profile, Exif or XMP, which EncodeGainMap takes from the GainMapImage")
+	}
+	if _, tf, err := m.Color.Space(); err != nil || tf != TransferSRGB {
+		return nil, 0, nil, UnsupportedError("transfer function of the base image is not sRGB")
+	}
+	lossless := o != nil && o.Lossless
+	p, _, _ := m.Color.Space()
+	if !lossless && p != BT709 {
+		return nil, 0, nil, UnsupportedError("lossy coding of a base image that is not in BT.709 primaries, which converts the colour to XYB as sRGB")
+	}
+	if m.Color.ToneMapping != (ToneMapping{}) && m.Color.ToneMapping != (ToneMapping{IntensityTarget: 255}) {
+		return nil, 0, nil, UnsupportedError("tone mapping of the base image, which Encode writes as an intensity target of 255")
+	}
+	boxes, err = (&Options{Exif: m.Exif, XMP: m.XMP}).boxes()
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if m.GainMap != nil || m.Metadata != nil {
+		bundle, err := gainMapBundleOf(m)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		boxes = append(boxes, jxlcontainer.Box{Type: typeJHGM, Data: bundle})
+	}
+	cs, level, err = encodeBaseCodestream(m.Base, m.Color, o)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return cs, level, boxes, nil
+}
+
+// checkStillImage checks m as Encode checks an image, before anything is
+// written.
+func checkStillImage(m image.Image) error {
+	if m == nil {
+		return FormatError("nil image")
+	}
+	b := m.Bounds()
+	if b.Empty() {
+		return FormatError("image of no pixels")
+	}
+	if wd, ht := uint64(b.Dx()), uint64(b.Dy()); wd > maxDimension || ht > maxDimension || wd*ht > maxPixels {
+		return UnsupportedError(fmt.Sprintf("image size %dx%d beyond the size that level 5 allows", wd, ht))
+	}
+	return nil
+}
+
+// gainMapBundleOf checks the gain map of m and returns the 'jhgm' bundle
+// JxlGainMapWriteBundle writes: version 0, the metadata, the colour
+// encoding of Alternate when the header writer can write it, the
+// compressed AlternateICC, and a naked codestream of the gain map.
+func gainMapBundleOf(m *GainMapImage) ([]byte, error) {
+	switch {
+	case m.GainMap == nil:
+		return nil, FormatError("gain map metadata without a gain map")
+	case m.Metadata == nil:
+		return nil, FormatError("gain map without metadata")
+	}
+	bb, gb := m.Base.Bounds(), m.GainMap.Bounds()
+	if gb.Empty() {
+		return nil, FormatError("empty gain map")
+	}
+	if err := gainmap.CheckDimensions(bb.Dx(), bb.Dy(), gb.Dx(), gb.Dy()); err != nil {
+		return nil, gainMapError(err)
+	}
+	md := m.Metadata.internal()
+	if err := headroomError(md.Validate()); err != nil {
+		return nil, err
+	}
+	iso, err := gainmap.ToISO(md)
+	if err != nil {
+		return nil, gainMapError(err)
+	}
+	// Rounding to fractions must not make the alternate headroom no
+	// longer greater than the base one, or break another constraint.
+	rounded := iso.Metadata()
+	if err := headroomError(rounded.Validate()); err != nil {
+		return nil, err
+	}
+	if gainMapHasAlpha(m.GainMap) {
+		return nil, UnsupportedError("gain map with an alpha channel, which a gain map image has none")
+	}
+	bp, err := pixelsOf(bb.Dx(), bb.Dy())
+	if err != nil {
+		return nil, err
+	}
+	gp, err := pixelsOf(gb.Dx(), gb.Dy())
+	if err != nil {
+		return nil, err
+	}
+	if !pixelsFit(uint64(bp), uint64(gp)) {
+		return nil, UnsupportedError("frames too large for the address space")
+	}
+	if len(m.AlternateICC) > maxMetadataSize {
+		return nil, UnsupportedError(fmt.Sprintf("alternate ICC profile of %d bytes, more than 16 MiB", len(m.AlternateICC)))
+	}
+	enc, err := alternateEncoding(m)
+	if err != nil {
+		return nil, err
+	}
+	var icc []byte
+	if len(m.AlternateICC) != 0 {
+		icc, err = jxl.EncodeICC(m.AlternateICC)
+		if err != nil {
+			return nil, UnsupportedError("alternate ICC profile that cannot be compressed")
+		}
+	}
+	// The gain map is a naked codestream, which DecodeGainMap reads at
+	// level 5. The lossless still-image encoder codes it, so its samples
+	// come back exactly, and a codestream that level does not hold is
+	// rejected before the file is written.
+	gm, _, err := jxl.EncodeImageCodestream(m.GainMap, nil, nil)
+	if err != nil {
+		return nil, convertError(err)
+	}
+	h, err := parseHeaders(gm, 5)
+	if err != nil {
+		return nil, UnsupportedError("gain map image that a naked codestream of level 5 does not hold")
+	}
+	if len(h.Metadata.ExtraChannels) != 0 {
+		return nil, UnsupportedError("gain map with an alpha channel, which a gain map image has none")
+	}
+	meta := gainmap.AppendISO(nil, &iso, m.Metadata.UseBaseColorSpace)
+	if len(meta) < 5 || meta[4]&gainmap.ISOBackwardDirection != 0 {
+		return nil, UnsupportedError("gain map metadata whose base image is the HDR rendition")
+	}
+	return writeGainMapBundle(meta, enc, icc, gm)
+}
+
+// gainMapHasAlpha reports whether m has a pixel that is not opaque, which
+// the still-image encoder would code as an alpha channel.
+func gainMapHasAlpha(m image.Image) bool {
+	b := m.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, a := m.At(x, y).RGBA()
+			if a != 0xffff {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// alternateEncoding returns the colour-encoding bundle of Alternate, or
+// nil when the header writer cannot write it and the metadata says to use
+// the colour space of the base image. Otherwise that is an
+// UnsupportedError, because DecodeGainMap needs the encoding then.
+func alternateEncoding(m *GainMapImage) ([]byte, error) {
+	enc, ok := colorEncodingOf(m.Alternate)
+	if ok && !m.Metadata.UseBaseColorSpace && !alternateApplicable(enc) {
+		ok = false
+	}
+	if !ok {
+		if m.Metadata.UseBaseColorSpace {
+			return nil, nil
+		}
+		return nil, UnsupportedError("colour encoding of the alternate rendition")
+	}
+	b := jxl.WriteColorEncoding(enc)
+	if len(b) > 255 {
+		if m.Metadata.UseBaseColorSpace {
+			return nil, nil
+		}
+		return nil, UnsupportedError("colour encoding of the alternate rendition")
+	}
+	return b, nil
+}
+
+// alternateApplicable reports whether the colour encoding e is one
+// Color.Space converts. A bundle does not carry an ICC profile inside
+// the encoding, so an encoding that wants one is not.
+func alternateApplicable(e jxl.ColorEncoding) bool {
+	c := colorFromEncoding(e)
+	_, _, err := c.Space()
+	return err == nil
+}
+
+// writeGainMapBundle lays out a bundle as JxlGainMapWriteBundle in
+// libjxl's lib/extras/gain_map.cc writes it: version 0, a big-endian
+// uint16 length and the metadata, a uint8 length and the colour encoding,
+// a big-endian uint32 length and the compressed ICC profile, and the
+// naked codestream. The box is not Brotli-compressed.
+func writeGainMapBundle(meta, color, icc, cs []byte) ([]byte, error) {
+	if len(meta) > 0xffff {
+		return nil, UnsupportedError(fmt.Sprintf("gain map metadata of %d bytes", len(meta)))
+	}
+	if len(color) > 255 {
+		return nil, UnsupportedError("colour encoding of the alternate rendition")
+	}
+	b := make([]byte, 0, 1+2+len(meta)+1+len(color)+4+len(icc)+len(cs))
+	b = append(b, 0)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(meta)))
+	b = append(b, meta...)
+	b = append(b, byte(len(color)))
+	b = append(b, color...)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(icc)))
+	b = append(b, icc...)
+	return append(b, cs...), nil
+}
+
+// encodeBaseCodestream returns the codestream Encode writes of m, labelled
+// with c when c is not the colour encoding Encode writes and the coding
+// is lossless. A lossy frame is converted to XYB as sRGB, so a colour
+// encoding other than the one Encode writes is an UnsupportedError.
+func encodeBaseCodestream(m image.Image, c Color, o *Options) ([]byte, int, error) {
+	lossless := o != nil && o.Lossless
+	var (
+		cs    []byte
+		level int
+		err   error
+	)
+	if lossless {
+		cs, level, err = jxl.EncodeImageCodestream(m, nil, nil)
+	} else {
+		quality := DefaultQuality
+		if o != nil {
+			quality = o.Quality
+		}
+		cs, level, err = jxl.EncodeLossyImageCodestream(m, &jxl.LossyOptions{Quality: quality})
+	}
+	if err != nil {
+		return nil, 0, convertError(err)
+	}
+	h, err := parseHeaders(cs, level)
+	if err != nil {
+		return nil, 0, err
+	}
+	if colorCompatible(colorOf(h), c) {
+		return cs, level, nil
+	}
+	if !lossless {
+		return nil, 0, UnsupportedError("lossy coding of a base image whose colour encoding is not the sRGB one Encode writes, which converts the colour to XYB")
+	}
+	if (c.ColorSpace == ColorSpaceGray) != (h.Metadata.Color.ColorSpace == jxl.Gray) {
+		return nil, 0, UnsupportedError("colour encoding of the base image does not match its channels")
+	}
+	enc, ok := colorEncodingOf(c)
+	if !ok {
+		return nil, 0, UnsupportedError("colour encoding of the base image")
+	}
+	cs, err = jxl.RewriteHeaders(cs, level, func(hd *jxl.Headers) {
+		hd.Metadata.Color = enc
+	})
+	if err != nil {
+		return nil, 0, convertError(err)
+	}
+	return cs, level, nil
+}
+
+// colorCompatible reports whether got, the colour encoding of a
+// codestream, is the one want asks EncodeGainMap to write. A greyscale
+// sRGB encoding names no primaries and stands for BT.709, which is what
+// Encode writes for a grey image.
+func colorCompatible(got, want Color) bool {
+	if sameColorFields(got, want) {
+		return true
+	}
+	gp, gt, gerr := got.Space()
+	wp, wt, werr := want.Space()
+	if gerr != nil || werr != nil || gp != wp || gt != wt || gp != BT709 || gt != TransferSRGB {
+		return false
+	}
+	return got.ColorSpace == ColorSpaceGray
+}
+
+// sameColorFields reports whether a and b describe the same colour
+// encoding, apart from tone mapping, which the base image keeps at the
+// default Encode writes, and apart from an ICC profile, which the base
+// image does not carry.
+func sameColorFields(a, b Color) bool {
+	return a.ColorSpace == b.ColorSpace &&
+		a.WhitePoint == b.WhitePoint && a.White == b.White &&
+		a.ColorPrimaries == b.ColorPrimaries &&
+		a.Red == b.Red && a.Green == b.Green && a.Blue == b.Blue &&
+		a.Gamma == b.Gamma && a.TransferFunction == b.TransferFunction &&
+		a.RenderingIntent == b.RenderingIntent
+}
+
+// colorEncodingOf returns c as a colour encoding the header writer can
+// write and the header reader reads back as the same fields, apart from
+// tone mapping and an ICC profile. The profile is stored beside the
+// encoding, and tone mapping is not part of the bundle.
+func colorEncodingOf(c Color) (jxl.ColorEncoding, bool) {
+	var e jxl.ColorEncoding
+	if len(c.ICCProfile) != 0 {
+		e = jxl.ColorEncoding{WantICC: true, ColorSpace: jxl.ColorSpace(c.ColorSpace)}
+	} else {
+		e = jxl.ColorEncoding{
+			ColorSpace:       jxl.ColorSpace(c.ColorSpace),
+			WhitePoint:       jxl.WhitePoint(c.WhitePoint),
+			White:            jxl.Chromaticity(c.White),
+			Primaries:        jxl.Primaries(c.ColorPrimaries),
+			Red:              jxl.Chromaticity(c.Red),
+			Green:            jxl.Chromaticity(c.Green),
+			Blue:             jxl.Chromaticity(c.Blue),
+			HaveGamma:        c.Gamma != 0,
+			Gamma:            c.Gamma,
+			TransferFunction: jxl.TransferFunction(c.TransferFunction),
+			RenderingIntent:  jxl.RenderingIntent(c.RenderingIntent),
+		}
+	}
+	b := jxl.WriteColorEncoding(e)
+	got, err := jxl.ReadColorEncoding(b)
+	if err != nil || len(b) > 255 || !sameColorFields(colorFromEncoding(got), c) {
+		return jxl.ColorEncoding{}, false
+	}
+	// got is what the header reader returns, including fields it fills
+	// with their defaults, which is what RewriteHeaders writes back.
+	return got, true
 }

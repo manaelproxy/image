@@ -34,6 +34,8 @@ import (
 	"testing"
 	"time"
 
+	"manael.org/x/image/internal/gainmap"
+	"manael.org/x/image/internal/hdrcolor"
 	"manael.org/x/image/internal/imagetest"
 	"manael.org/x/image/internal/jpegdata"
 	"manael.org/x/image/internal/jxl"
@@ -859,6 +861,80 @@ func FuzzEncodeAll(f *testing.F) {
 					}
 				}
 			}
+		}
+	})
+}
+
+// FuzzEncodeGainMap checks that EncodeGainMap returns only a FormatError
+// or an UnsupportedError, and writes nothing, when it rejects an input,
+// and that a file it writes is one DecodeGainMap reads back: the gain
+// map samples exactly, the metadata as the fractions of the bundle hold
+// it, and, when the base image is lossless, its samples exactly.
+func FuzzEncodeGainMap(f *testing.F) {
+	pix := bytes.Repeat([]byte{20, 40, 60, 255, 30, 80, 10, 255}, 8)
+	f.Add(uint8(2), uint8(8), int8(0), int8(0), uint8(1), pix)
+	f.Add(uint8(2), uint8(4), int8(1), int8(-2), uint8(2), []byte{10, 20, 30, 200, 40, 50, 60, 255})
+	f.Fuzz(func(t *testing.T, kind, width uint8, x0, y0 int8, flags uint8, pix []byte) {
+		base := fuzzImage(kind, int(width)%16+1, int(x0), int(y0), pix)
+		lossless := flags&1 != 0
+		m := &GainMapImage{Base: base, Color: described(BT709, TransferFunctionSRGB)}
+		switch {
+		case flags&2 != 0:
+			b := base.Bounds()
+			gm := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+			m.GainMap = gm
+			m.Metadata = metadataFrom(gainmap.Uniform(1), true)
+			m.Metadata.HDRCapacityMax = m.Metadata.HDRCapacityMin
+			m.Alternate = described(BT709, TransferFunctionPQ)
+		case flags&4 == 0:
+			s, err := hdrcolor.FromSRGB(base, hdrcolor.BT709)
+			if err != nil {
+				t.Fatalf("FromSRGB: %v", err)
+			}
+			o := DefaultGainMapOptions()
+			o.Scale = int(flags)%3 + 1
+			o.MultiChannel = flags&8 != 0
+			g, err := GenerateGainMap(base, &LinearImage{Pix: s.Pix, Stride: s.Stride, Rect: s.Rect, Primaries: BT709}, &o)
+			if err != nil {
+				t.Fatalf("GenerateGainMap: %v", err)
+			}
+			m = g
+		}
+		var buf bytes.Buffer
+		err := EncodeGainMap(&buf, m, &Options{Lossless: lossless})
+		if err != nil {
+			if buf.Len() != 0 {
+				t.Fatalf("EncodeGainMap wrote %d bytes and returned %v", buf.Len(), err)
+			}
+			switch err.(type) {
+			case FormatError, UnsupportedError:
+				return
+			default:
+				t.Fatalf("EncodeGainMap: %T %v", err, err)
+			}
+		}
+		g, err := DecodeGainMap(bytes.NewReader(buf.Bytes()))
+		if err != nil || g.GainMapError != nil {
+			t.Fatalf("DecodeGainMap: %v, gain map error %v", err, g.GainMapError)
+		}
+		if m.GainMap == nil {
+			if g.GainMap != nil {
+				t.Fatal("decoded a gain map that was not written")
+			}
+		} else if !samePixels(m.GainMap, g.GainMap) {
+			t.Fatal("gain map samples")
+		}
+		if m.Metadata != nil {
+			iso, err := gainmap.ToISO(m.Metadata.internal())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if g.Metadata == nil || *g.Metadata.internal() != iso.Metadata() || g.Metadata.UseBaseColorSpace != m.Metadata.UseBaseColorSpace {
+				t.Fatalf("metadata %+v", g.Metadata)
+			}
+		}
+		if lossless && !samePixels(m.Base, g.Base) {
+			t.Fatal("base image")
 		}
 	})
 }

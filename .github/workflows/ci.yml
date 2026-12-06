@@ -97,5 +97,7 @@ jobs:
         with:
           go-version: "1.27"
 
+      # avif and jpegxl finish within a minute of Go's 10 minute package
+      # limit on a slow runner. Twelve minutes leaves that runner room.
       - name: Test with the race detector
-        run: go test -race ./...
+        run: go test -race -timeout 12m ./...
